@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 
 import com.google.common.collect.HashBasedTable;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableTable;
 import com.google.common.collect.Table;
@@ -32,10 +33,22 @@ import com.google.devtools.build.lib.analysis.platform.PlatformProviderUtils;
 import com.google.devtools.build.lib.bazel.bzlmod.ExternalDepsException;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
+import com.google.devtools.build.lib.cmdline.TargetPattern;
+import com.google.devtools.build.lib.packages.BuildType;
+import com.google.devtools.build.lib.packages.NoSuchPackageException;
+import com.google.devtools.build.lib.packages.NonconfigurableAttributeMapper;
+import com.google.devtools.build.lib.packages.Rule;
+import com.google.devtools.build.lib.packages.Target;
+import com.google.devtools.build.lib.pkgcache.FilteringPolicies;
 import com.google.devtools.build.lib.rules.platform.ToolchainRule;
 import com.google.devtools.build.lib.server.FailureDetails.Toolchain.Code;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredValueCreationException;
+import com.google.devtools.build.lib.skyframe.PackageValue;
+import com.google.devtools.build.lib.skyframe.RepositoryMappingValue;
 import com.google.devtools.build.lib.skyframe.TargetPatternUtil;
 import com.google.devtools.build.lib.util.StringUtil;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -83,9 +96,17 @@ public class RegisteredToolchainsFunction implements SkyFunction {
       return null;
     }
 
+    // ImmutableSet keeps the registration order, which determines toolchain priority.
+    ImmutableSet<Label> toolchainLabels =
+        filterToolchainTypes(
+            env, ImmutableSet.copyOf(declarations.labels()), key.toolchainType());
+    if (toolchainLabels == null) {
+      return null;
+    }
+
     // Load the configured target for each, and get the declared toolchain providers.
     ImmutableList<DeclaredToolchainInfo> registeredToolchains =
-        configureRegisteredToolchains(env, configuration, declarations.labels());
+        configureRegisteredToolchains(env, configuration, toolchainLabels);
     if (env.valuesMissing()) {
       return null;
     }
@@ -118,6 +139,76 @@ public class RegisteredToolchainsFunction implements SkyFunction {
     return RegisteredToolchainsValue.create(
         validToolchains.build(),
         rejectedToolchains != null ? ImmutableTable.copyOf(rejectedToolchains) : null);
+  }
+
+  /**
+   * Skips native declarations for unrelated types before configured target analysis.
+   *
+   * <p>Each configuration can now have one {@link RegisteredToolchainsValue.Key} per requested
+   * type instead of one for all types. When only a subset of registered types is requested, these
+   * keys together configure fewer toolchain declarations.
+   */
+  @Nullable
+  private static ImmutableSet<Label> filterToolchainTypes(
+      Environment env, ImmutableSet<Label> labels, Label requestedType)
+      throws InterruptedException {
+    SkyframeLookupResult packages =
+        env.getValuesAndExceptions(
+            labels.stream().map(Label::getPackageIdentifier).collect(toImmutableSet()));
+
+    ImmutableMap.Builder<Label, Label> declaredTypes = ImmutableMap.builder();
+    for (Label label : labels) {
+      Target target = getTarget(packages, label);
+      if (target instanceof Rule rule
+          && !rule.getRuleClassObject().isStarlark()
+          && rule.getRuleClass().equals(ToolchainRule.RULE_NAME)) {
+        Label declaredType =
+            NonconfigurableAttributeMapper.of(rule)
+                .get(ToolchainRule.TOOLCHAIN_TYPE_ATTR, BuildType.LABEL);
+        // Configured target analysis reports missing mandatory toolchain_type attributes.
+        if (declaredType != null && !declaredType.equals(requestedType)) {
+          declaredTypes.put(label, declaredType);
+        }
+      }
+    }
+    if (env.valuesMissing()) {
+      return null;
+    }
+
+    ImmutableMap<Label, Label> types = declaredTypes.buildOrThrow();
+    ImmutableSet<PackageIdentifier> typePackages =
+        types.values().stream().map(Label::getPackageIdentifier).collect(toImmutableSet());
+    SkyframeLookupResult typeValues = env.getValuesAndExceptions(typePackages);
+
+    ImmutableSet.Builder<Label> result = ImmutableSet.builder();
+    for (Label label : labels) {
+      Label declaredType = types.get(label);
+      // A native toolchain_type always identifies itself. Aliases and other rules still need
+      // configuration, since they can resolve to the requested type through a select().
+      if (declaredType != null) {
+        Target typeTarget = getTarget(typeValues, declaredType);
+        if (typeTarget instanceof Rule rule
+            && !rule.getRuleClassObject().isStarlark()
+            && rule.getRuleClass().equals("toolchain_type")) {
+          continue;
+        }
+      }
+      result.add(label);
+    }
+    return env.valuesMissing() ? null : result.build();
+  }
+
+  @Nullable
+  private static Target getTarget(SkyframeLookupResult packages, Label label) {
+    try {
+      PackageValue value =
+          (PackageValue)
+              packages.getOrThrow(label.getPackageIdentifier(), NoSuchPackageException.class);
+      return value == null ? null : value.getPackage().getTargetOrNull(label.getName());
+    } catch (NoSuchPackageException e) {
+      // Let configured target analysis report the invalid declaration with its usual context.
+      return null;
+    }
   }
 
   /**
