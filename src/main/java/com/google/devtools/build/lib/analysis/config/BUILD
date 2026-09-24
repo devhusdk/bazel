@@ -136,6 +136,7 @@ java_library(
         ":build_options",
         ":core_options",
         "//src/main/java/com/google/devtools/common/options",
+        "//third_party:guava",
     ],
 )
 

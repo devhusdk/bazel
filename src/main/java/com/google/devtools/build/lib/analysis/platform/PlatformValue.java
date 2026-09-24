@@ -17,6 +17,9 @@ package com.google.devtools.build.lib.analysis.platform;
 import static java.util.Objects.requireNonNull;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CommonOptions;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.config.ParsedFlagsValue;
@@ -47,8 +50,12 @@ public record PlatformValue(PlatformInfo platformInfo, Optional<ParsedFlagsValue
     return new PlatformValue(platformInfo, Optional.of(parsedFlags));
   }
 
-  public static Key key(Label platformLabel, ImmutableMap<String, Label> flagAliasMappings) {
-    return Key.create(platformLabel, flagAliasMappings);
+  /** Returns the key for the given platform as seen from a configuration with the given options. */
+  public static Key key(Label platformLabel, BuildOptions options) {
+    return Key.create(
+        platformLabel,
+        options.get(CoreOptions.class).getCommandLineFlagAliases(),
+        CommonOptions.noConfigOptions(options));
   }
 
   /**
@@ -56,14 +63,19 @@ public record PlatformValue(PlatformInfo platformInfo, Optional<ParsedFlagsValue
    *
    * @param label The platform label.
    * @param flagAliasMappings {@code --flag_alias} maps that apply to this build.
+   * @param noConfigOptions The options of the no-config configuration in which the platform is
+   *     analyzed.
    */
   @AutoCodec
-  public record Key(Label label, ImmutableMap<String, Label> flagAliasMappings) implements SkyKey {
+  public record Key(
+      Label label, ImmutableMap<String, Label> flagAliasMappings, BuildOptions noConfigOptions)
+      implements SkyKey {
     private static final SkyKeyInterner<Key> interner = new SkyKeyInterner<>();
 
     @AutoCodec.Instantiator
-    static Key create(Label label, ImmutableMap<String, Label> flagAliasMappings) {
-      return interner.intern(new Key(label, flagAliasMappings));
+    static Key create(
+        Label label, ImmutableMap<String, Label> flagAliasMappings, BuildOptions noConfigOptions) {
+      return interner.intern(new Key(label, flagAliasMappings, noConfigOptions));
     }
 
     @Override
