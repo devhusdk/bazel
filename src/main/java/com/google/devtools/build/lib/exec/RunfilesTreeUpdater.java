@@ -19,6 +19,7 @@ import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.RunfilesTree;
+import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.analysis.RunfilesSupport;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
 import com.google.devtools.build.lib.util.OS;
@@ -154,7 +155,9 @@ public class RunfilesTreeUpdater {
 
     switch (tree.getSymlinksMode()) {
       case CREATE -> {
-        helper.createRunfilesSymlinks(tree.getMapping());
+        // The callers download the runfiles first, so the file system can tell which of them are
+        // directories.
+        helper.createRunfilesSymlinks(tree.getMapping(), StaticInputMetadataProvider.empty());
         helper.linkManifest();
       }
       case SKIP -> helper.createMinimalRunfilesDirectory();
