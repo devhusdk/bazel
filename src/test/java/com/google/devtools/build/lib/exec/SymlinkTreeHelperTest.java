@@ -24,6 +24,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FilesetOutputSymlink;
+import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -119,7 +120,7 @@ public final class SymlinkTreeHelperTest {
         symlinkMap.put(PathFragment.create(WORKSPACE_NAME + "/file"), file);
         symlinkMap.put(PathFragment.create(WORKSPACE_NAME + "/symlink"), symlink);
 
-        helper.createRunfilesSymlinks(symlinkMap);
+        helper.createRunfilesSymlinks(symlinkMap, StaticInputMetadataProvider.empty());
       }
       case FILESET -> {
         HashMap<PathFragment, PathFragment> symlinkMap = new HashMap<>();
@@ -192,7 +193,7 @@ public final class SymlinkTreeHelperTest {
 
     HashMap<PathFragment, Artifact> symlinkMap = new HashMap<>();
     symlinkMap.put(PathFragment.create(WORKSPACE_NAME + "/file"), file);
-    helper.createRunfilesSymlinks(symlinkMap);
+    helper.createRunfilesSymlinks(symlinkMap, StaticInputMetadataProvider.empty());
 
     assertThat(treeFile.readSymbolicLink()).isEqualTo(file.getPath().asFragment());
     // With native symlink support, the existing link is kept as-is. Without it, it must be
