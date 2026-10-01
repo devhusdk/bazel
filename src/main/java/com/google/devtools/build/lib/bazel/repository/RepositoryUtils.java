@@ -122,6 +122,13 @@ public class RepositoryUtils {
     // TODO(#30160): Repos with symlinks pointing out of the repo are currently excluded from the
     // remote repo contents cache since cross-FS resolution of symlinks proved tricky to get right.
     boolean symlinksResolveWithinRepo = true;
+    // Without support for symlinks to files, which is optional on Windows, only symlinks to
+    // directories can be created when a repo is materialized from the remote repo contents cache.
+    // Note that tools run by repo rules can presumably create these symlinks even if Bazel itself
+    // doesn't.
+    boolean fileSymlinksSupported =
+        repoDir.getFileSystem().supportsSymbolicLinksNatively(repoDir.asFragment());
+    boolean symlinksCanBeMaterialized = true;
     // The contents of a repo retrieved from the remote repo contents cache are served from memory,
     // where a name only matches a directory entry with the exact same spelling. On disk, a symlink
     // can also resolve if its target is spelled differently, e.g. with different case on a
@@ -136,6 +143,9 @@ public class RepositoryUtils {
         FileSystemUtils.ensureSymbolicLink(workspaceSymlinkUnderExternal, workspace);
       }
       for (Path symlink : symlinks) {
+        if (!fileSymlinksSupported && !symlink.isDirectory()) {
+          symlinksCanBeMaterialized = false;
+        }
         PathFragment target = symlink.readSymbolicLink();
         PathFragment originalTarget = target;
         if (!isSpelledExactly(repoDir, symlink, target, directoryEntries)) {
@@ -226,7 +236,8 @@ public class RepositoryUtils {
           String.format("Failed to rewrite symlinks under %s: %s", repoDir, e.getMessage()), e);
     }
     return new ReplantSymlinksResult(
-        portableSymlinksOnly, symlinksResolveWithinRepo && symlinkTargetsSpelledExactly);
+        portableSymlinksOnly,
+        symlinksResolveWithinRepo && symlinksCanBeMaterialized && symlinkTargetsSpelledExactly);
   }
 
   /**
