@@ -261,7 +261,6 @@ java_library(
     srcs = ["StarlarkExecTransitionLoader.java"],
     deps = [
         ":build_options",
-        ":common_options",
         ":core_options",
         ":starlark_defined_config_transition",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_cluster",
