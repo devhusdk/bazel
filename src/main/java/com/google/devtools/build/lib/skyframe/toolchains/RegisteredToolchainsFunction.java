@@ -30,42 +30,34 @@ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.InvalidConfigurationException;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
 import com.google.devtools.build.lib.analysis.platform.PlatformProviderUtils;
-import com.google.devtools.build.lib.bazel.bzlmod.BazelDepGraphValue;
 import com.google.devtools.build.lib.bazel.bzlmod.ExternalDepsException;
-import com.google.devtools.build.lib.bazel.bzlmod.Module;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
-import com.google.devtools.build.lib.cmdline.RepositoryName;
-import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
-import com.google.devtools.build.lib.cmdline.TargetPattern;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.NoSuchPackageException;
 import com.google.devtools.build.lib.packages.NonconfigurableAttributeMapper;
 import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.Target;
-import com.google.devtools.build.lib.pkgcache.FilteringPolicies;
 import com.google.devtools.build.lib.rules.platform.ToolchainRule;
 import com.google.devtools.build.lib.server.FailureDetails.Toolchain.Code;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetKey;
 import com.google.devtools.build.lib.skyframe.ConfiguredValueCreationException;
 import com.google.devtools.build.lib.skyframe.PackageValue;
-import com.google.devtools.build.lib.skyframe.RepositoryMappingValue;
 import com.google.devtools.build.lib.skyframe.TargetPatternUtil;
-import com.google.devtools.build.lib.skyframe.TargetPatternUtil.InvalidTargetPatternException;
-import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
-import java.util.Set;
+import java.util.Collection;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
- * {@link SkyFunction} that returns all registered toolchains available for toolchain resolution.
+ * {@link SkyFunction} that returns all registered toolchains available for toolchain resolution in
+ * a given target configuration.
  */
 public class RegisteredToolchainsFunction implements SkyFunction {
 
@@ -76,52 +68,29 @@ public class RegisteredToolchainsFunction implements SkyFunction {
     RegisteredToolchainsValue.Key key = (RegisteredToolchainsValue.Key) skyKey;
     BuildConfigurationValue configuration =
         (BuildConfigurationValue) env.getValue(key.getConfigurationKey());
-    RepositoryMappingValue mainRepoMapping =
-        (RepositoryMappingValue) env.getValue(RepositoryMappingValue.key(RepositoryName.MAIN));
-    if (env.valuesMissing()) {
+    if (configuration == null) {
       return null;
     }
 
-    TargetPattern.Parser mainRepoParser =
-        new TargetPattern.Parser(
-            PathFragment.EMPTY_FRAGMENT, RepositoryName.MAIN, mainRepoMapping.repositoryMapping());
-    ImmutableList.Builder<SignedTargetPattern> targetPatternBuilder = new ImmutableList.Builder<>();
-
-    // Get the toolchains from the configuration.
-    // Reverse the list so the last one defined takes precedences.
-    PlatformConfiguration platformConfiguration =
-        configuration.getFragment(PlatformConfiguration.class);
+    // Expand the registered toolchains. This is shared by all configurations with the same
+    // --extra_toolchains.
+    ToolchainDeclarationsValue declarations;
     try {
-      targetPatternBuilder.addAll(
-          TargetPatternUtil.parseAllSigned(
-              platformConfiguration.getExtraToolchains().reverse(), mainRepoParser));
-    } catch (InvalidTargetPatternException e) {
-      throw new RegisteredToolchainsFunctionException(
-          new InvalidToolchainLabelException(e), Transience.PERSISTENT);
+      declarations =
+          (ToolchainDeclarationsValue)
+              env.getValueOrThrow(
+                  ToolchainDeclarationsValue.Key.create(
+                      configuration.getFragment(PlatformConfiguration.class).getExtraToolchains()),
+                  InvalidToolchainLabelException.class);
+    } catch (InvalidToolchainLabelException e) {
+      throw new RegisteredToolchainsFunctionException(e, Transience.PERSISTENT);
     }
-
-    // Get registered toolchains from the external dep graph.
-    ImmutableList<TargetPattern> bzlmodToolchains = getBzlmodToolchains(env);
-    if (bzlmodToolchains == null) {
+    if (declarations == null) {
       return null;
     }
-    targetPatternBuilder.addAll(TargetPatternUtil.toSigned(bzlmodToolchains));
 
-    // Expand target patterns.
-    ImmutableSet<Label> toolchainLabels;
-    try {
-      toolchainLabels =
-          TargetPatternUtil.expandTargetPatterns(
-              env, targetPatternBuilder.build(), FilteringPolicies.ruleTypeExplicit("toolchain"));
-      if (env.valuesMissing()) {
-        return null;
-      }
-    } catch (TargetPatternUtil.InvalidTargetPatternException e) {
-      throw new RegisteredToolchainsFunctionException(
-          new InvalidToolchainLabelException(e), Transience.PERSISTENT);
-    }
-
-    toolchainLabels = filterToolchainTypes(env, toolchainLabels, key.toolchainType());
+    ImmutableSet<Label> toolchainLabels =
+        filterToolchainTypes(env, declarations.labels(), key.toolchainType());
     if (toolchainLabels == null) {
       return null;
     }
@@ -172,7 +141,7 @@ public class RegisteredToolchainsFunction implements SkyFunction {
    */
   @Nullable
   private static ImmutableSet<Label> filterToolchainTypes(
-      Environment env, ImmutableSet<Label> labels, Label requestedType)
+      Environment env, ImmutableList<Label> labels, Label requestedType)
       throws InterruptedException {
     SkyframeLookupResult packages =
         env.getValuesAndExceptions(
@@ -234,35 +203,8 @@ public class RegisteredToolchainsFunction implements SkyFunction {
   }
 
   @Nullable
-  private static ImmutableList<TargetPattern> getBzlmodToolchains(Environment env)
-      throws InterruptedException, RegisteredToolchainsFunctionException {
-    BazelDepGraphValue bazelDepGraphValue =
-        (BazelDepGraphValue) env.getValue(BazelDepGraphValue.KEY);
-    if (bazelDepGraphValue == null) {
-      return null;
-    }
-    ImmutableList.Builder<TargetPattern> toolchains = ImmutableList.builder();
-    for (Module module : bazelDepGraphValue.getDepGraph().values()) {
-      TargetPattern.Parser parser =
-          new TargetPattern.Parser(
-              PathFragment.EMPTY_FRAGMENT,
-              bazelDepGraphValue.getCanonicalRepoNameLookup().inverse().get(module.getKey()),
-              bazelDepGraphValue.getFullRepoMapping(module.getKey()));
-      for (String pattern : module.getToolchainsToRegister()) {
-        try {
-          toolchains.add(parser.parse(pattern));
-        } catch (TargetParsingException e) {
-          throw new RegisteredToolchainsFunctionException(
-              new InvalidToolchainLabelException(pattern, e), Transience.PERSISTENT);
-        }
-      }
-    }
-    return toolchains.build();
-  }
-
-  @Nullable
   private static ImmutableList<DeclaredToolchainInfo> configureRegisteredToolchains(
-      Environment env, BuildConfigurationValue configuration, Set<Label> labels)
+      Environment env, BuildConfigurationValue configuration, Collection<Label> labels)
       throws InterruptedException, RegisteredToolchainsFunctionException {
     ImmutableSet<ActionLookupKey> keys =
         labels.stream()
