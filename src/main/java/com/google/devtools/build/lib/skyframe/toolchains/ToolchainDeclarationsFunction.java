@@ -14,10 +14,8 @@
 package com.google.devtools.build.lib.skyframe.toolchains;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.bazel.bzlmod.BazelDepGraphValue;
 import com.google.devtools.build.lib.bazel.bzlmod.Module;
-import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
@@ -42,17 +40,17 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
   @Override
   public SkyValue compute(SkyKey skyKey, Environment env)
       throws RegisteredToolchainsFunctionException, InterruptedException {
-    ToolchainDeclarationsValue.Key key = (ToolchainDeclarationsValue.Key) skyKey;
-    RepositoryMappingValue mainRepoMapping =
+    var key = (ToolchainDeclarationsValue.Key) skyKey;
+    var mainRepoMapping =
         (RepositoryMappingValue) env.getValue(RepositoryMappingValue.key(RepositoryName.MAIN));
     if (mainRepoMapping == null) {
       return null;
     }
 
-    TargetPattern.Parser mainRepoParser =
+    var mainRepoParser =
         new TargetPattern.Parser(
             PathFragment.EMPTY_FRAGMENT, RepositoryName.MAIN, mainRepoMapping.repositoryMapping());
-    ImmutableList.Builder<SignedTargetPattern> targetPatternBuilder = new ImmutableList.Builder<>();
+    var targetPatternBuilder = ImmutableList.<SignedTargetPattern>builder();
 
     // Get the toolchains from the configuration.
     // Reverse the list so the last one defined takes precedences.
@@ -72,31 +70,28 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
     targetPatternBuilder.addAll(TargetPatternUtil.toSigned(bzlmodToolchains));
 
     // Expand target patterns.
-    ImmutableSet<Label> toolchainLabels;
     try {
-      toolchainLabels =
+      var toolchainLabels =
           TargetPatternUtil.expandTargetPatterns(
               env, targetPatternBuilder.build(), FilteringPolicies.ruleTypeExplicit("toolchain"));
       if (env.valuesMissing()) {
         return null;
       }
-    } catch (TargetPatternUtil.InvalidTargetPatternException e) {
+      return new ToolchainDeclarationsValue(toolchainLabels.asList());
+    } catch (InvalidTargetPatternException e) {
       throw new RegisteredToolchainsFunctionException(
           new InvalidToolchainLabelException(e), Transience.PERSISTENT);
     }
-
-    return new ToolchainDeclarationsValue(toolchainLabels.asList());
   }
 
   @Nullable
   private static ImmutableList<TargetPattern> getBzlmodToolchains(Environment env)
       throws InterruptedException, RegisteredToolchainsFunctionException {
-    BazelDepGraphValue bazelDepGraphValue =
-        (BazelDepGraphValue) env.getValue(BazelDepGraphValue.KEY);
+    var bazelDepGraphValue = (BazelDepGraphValue) env.getValue(BazelDepGraphValue.KEY);
     if (bazelDepGraphValue == null) {
       return null;
     }
-    ImmutableList.Builder<TargetPattern> toolchains = ImmutableList.builder();
+    var toolchains = ImmutableList.<TargetPattern>builder();
     for (Module module : bazelDepGraphValue.getDepGraph().values()) {
       TargetPattern.Parser parser =
           new TargetPattern.Parser(
