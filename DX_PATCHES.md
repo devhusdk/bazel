@@ -36,6 +36,7 @@ Cherry-picked as they are; drop each once a release carries it.
 - Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
 - Bound the backlog of asynchronous sandbox deletions to 256 trees (#31886); past that, an action
   deletes its own tree.
+- Store targets in in-memory sandbox stash contents relative to the exec root (#32392).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
