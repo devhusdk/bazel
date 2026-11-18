@@ -127,6 +127,10 @@ One commit per PR, its head adapted to the base where needed.
   directory and conflict; the baseline platform keeps the bare name.
 - Report a failed repo fetch behind a source symlink as an I/O error (#33758, fixes #33757),
   not a crash with exit code 37.
+- Keep no completion contexts in Skyframe: replayed target and aspect events rebuild theirs from
+  the graph (#32757). Its author measured 14.97 GiB of live heap before and 10.90 GiB after, with
+  72,138 top-level targets. Downloads for replayed events still need #33621.
+  The test depends on `actions`, because the base has no `completion_context` target.
 
 ## Fork patches
 
