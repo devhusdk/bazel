@@ -34,6 +34,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
   private final boolean acceptCached;
   private final boolean uploadLocalResults;
   private final boolean verboseFailures;
+  private final boolean canFindMissingBlobs;
 
   RepositoryRemoteHelpersFactoryImpl(
       BlazeDirectories directories,
@@ -45,7 +46,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
       String remoteInstanceName,
       boolean acceptCached,
       boolean uploadLocalResults,
-      boolean verboseFailures) {
+      boolean verboseFailures,
+      boolean canFindMissingBlobs) {
     this.directories = directories;
     this.cache = cache;
     this.remoteExecutor = remoteExecutor;
@@ -56,6 +58,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
     this.acceptCached = acceptCached;
     this.uploadLocalResults = uploadLocalResults;
     this.verboseFailures = verboseFailures;
+    this.canFindMissingBlobs = canFindMissingBlobs;
   }
 
   @Nullable
@@ -85,6 +88,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
         commandId,
         acceptCached,
         uploadLocalResults,
-        verboseFailures);
+        verboseFailures,
+        canFindMissingBlobs);
   }
 }

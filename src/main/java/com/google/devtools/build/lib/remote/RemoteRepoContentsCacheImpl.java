@@ -20,6 +20,7 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transformAsync;
 import static com.google.common.util.concurrent.Futures.whenAllSucceed;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.devtools.build.lib.remote.util.Utils.getFromFuture;
 import static com.google.devtools.build.lib.remote.util.Utils.waitForBulkTransfer;
 import static com.google.devtools.build.lib.unsafe.StringUnsafe.getInternalStringBytes;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
@@ -30,6 +31,7 @@ import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Command;
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.Directory;
+import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.OutputDirectory;
 import build.bazel.remote.execution.v2.OutputFile;
 import build.bazel.remote.execution.v2.Platform;
@@ -133,6 +135,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private final boolean uploadLocalResults;
   private final boolean verboseFailures;
   private final DigestUtil digestUtil;
+  private final boolean canFindMissingBlobs;
   private final Action baseAction;
   private final Digest commandDigest;
 
@@ -143,7 +146,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       String commandId,
       boolean acceptCached,
       boolean uploadLocalResults,
-      boolean verboseFailures) {
+      boolean verboseFailures,
+      boolean canFindMissingBlobs) {
     this.directories = directories;
     this.cache = cache;
     this.buildRequestId = buildRequestId;
@@ -152,6 +156,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     this.uploadLocalResults = uploadLocalResults;
     this.verboseFailures = verboseFailures;
     this.digestUtil = cache.digestUtil;
+    this.canFindMissingBlobs = canFindMissingBlobs;
     this.baseAction =
         Action.newBuilder()
             .setCommandDigest(digestUtil.compute(COMMAND))
@@ -293,8 +298,37 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return false;
     }
 
-    return remoteFs.injectRemoteRepo(
-        repoName, repoDirectoryContentFuture.resultNow(), markerFileContent);
+    Tree repoContents = repoDirectoryContentFuture.resultNow();
+    if (canFindMissingBlobs
+        && !getFromFuture(cache.findMissingDigests(context, getFileDigests(repoContents)))
+            .isEmpty()) {
+      // The remote cache has lost files of the repo. Materializing the repo, e.g. when another
+      // repo rule uses one of its files by path, can't recover from that
+      // (https://github.com/bazelbuild/bazel/issues/30218), so treat this as a cache miss.
+      // Fetching the repo uploads the lost files again.
+      return false;
+    }
+
+    return remoteFs.injectRemoteRepo(repoName, repoContents, markerFileContent);
+  }
+
+  /** Returns the digests of the files in the given tree that would have to be downloaded. */
+  private static ImmutableSet<Digest> getFileDigests(Tree tree) {
+    var digests = ImmutableSet.<Digest>builder();
+    addFileDigests(tree.getRoot(), digests);
+    for (Directory directory : tree.getChildrenList()) {
+      addFileDigests(directory, digests);
+    }
+    return digests.build();
+  }
+
+  private static void addFileDigests(Directory directory, ImmutableSet.Builder<Digest> digests) {
+    for (FileNode file : directory.getFilesList()) {
+      // Empty files are never downloaded.
+      if (file.getDigest().getSizeBytes() > 0) {
+        digests.add(file.getDigest());
+      }
+    }
   }
 
   private enum CacheOp {

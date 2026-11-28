@@ -355,9 +355,16 @@ public final class RemoteModule extends BlazeModule {
   /**
    * Initializes the repository remote helpers factory and primes the {@link
    * RemoteExternalOverlayFileSystem} (when one is in use) with the per-build state it needs.
+   *
+   * @param canFindMissingBlobs whether the remote cache, if any, reports which blobs it is missing
+   *     rather than treating all of them as missing
    */
   private void initRepoHelpersAndOverlayFs(
-      CommandEnvironment env, String buildRequestId, String invocationId, boolean verboseFailures) {
+      CommandEnvironment env,
+      String buildRequestId,
+      String invocationId,
+      boolean verboseFailures,
+      boolean canFindMissingBlobs) {
     if (actionContextProvider == null) {
       return;
     }
@@ -376,7 +383,8 @@ public final class RemoteModule extends BlazeModule {
             remoteOptions.remoteInstanceName,
             remoteOptions.remoteAcceptCached,
             remoteOptions.remoteUploadLocalResults,
-            verboseFailures));
+            verboseFailures,
+            canFindMissingBlobs));
     if (env.getDirectories().getOutputBase().getFileSystem()
         instanceof RemoteExternalOverlayFileSystem remoteFs) {
       remoteFs.beforeCommand(
@@ -716,7 +724,13 @@ public final class RemoteModule extends BlazeModule {
           remoteOptions,
           digestUtil,
           checkDiskCacheActionResultIntegrity);
-      initRepoHelpersAndOverlayFs(env, buildRequestId, invocationId, verboseFailures);
+      // HttpCacheClient reports all blobs as missing.
+      initRepoHelpersAndOverlayFs(
+          env,
+          buildRequestId,
+          invocationId,
+          verboseFailures,
+          /* canFindMissingBlobs= */ !enableHttpCache);
       return true;
     }
 
@@ -906,7 +920,8 @@ public final class RemoteModule extends BlazeModule {
 
     actionInputFetcher = createActionInputFetcher(actionContextProvider.getCombinedCache());
 
-    initRepoHelpersAndOverlayFs(env, buildRequestId, invocationId, verboseFailures);
+    initRepoHelpersAndOverlayFs(
+        env, buildRequestId, invocationId, verboseFailures, /* canFindMissingBlobs= */ true);
 
     buildEventArtifactUploaderFactoryDelegate.init(
         new ByteStreamBuildEventArtifactUploaderFactory(
