@@ -35,6 +35,11 @@ import javax.annotation.Nullable;
  *
  * <p>Operations performed by this class are atomic on the file system level under the assumption
  * that the cache directory is not subject to concurrent file deletion.
+ *
+ * <p>The mtime of a cached file (and of its canonical id marker, if one was requested) reflects the
+ * most recent time it was stored or retrieved, so that the cache can be garbage collected by
+ * deleting the least recently used files. Should a file be deleted while it is being retrieved, the
+ * resulting {@link IOException} is treated as a cache miss by callers.
  */
 public class DownloadCache {
 
@@ -102,6 +107,11 @@ public class DownloadCache {
 
   public void setHardlink(boolean useHardlinks) {
     this.useHardlinks = useHardlinks;
+  }
+
+  @Nullable
+  public Path getPath() {
+    return path;
   }
 
   /** Returns true iff the cache path is set. */
@@ -208,15 +218,25 @@ public class DownloadCache {
       if (!hasCanonicalId(cacheKey, keyType, canonicalId)) {
         return null;
       }
+      // Also mark the canonical id as used, so that garbage collection doesn't delete the marker
+      // of an entry that is still being looked up by it.
+      touchIgnoringErrors(cacheEntry.getChild(ID_PREFIX + hashCanonicalId(keyType, canonicalId)));
     }
 
-    try {
-      FileSystemUtils.touchFile(cacheValue);
-    } catch (IOException e) {
-      // Ignore, because the cache might be on a read-only volume.
-    }
+    touchIgnoringErrors(cacheValue);
 
     return cacheValue;
+  }
+
+  private static void touchIgnoringErrors(Path path) {
+    try {
+      // Unlike FileSystemUtils#touchFile, this doesn't create an empty file if the entry was
+      // concurrently garbage collected.
+      path.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
+    } catch (IOException e) {
+      // Ignore, because the cache might be on a read-only volume or the entry may have been
+      // garbage collected in the meantime.
+    }
   }
 
   interface FileWriter {

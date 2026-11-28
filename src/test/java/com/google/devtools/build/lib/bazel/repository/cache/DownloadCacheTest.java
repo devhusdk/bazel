@@ -299,4 +299,31 @@ public class DownloadCacheTest {
             hash, targetPath, keyType, /* canonicalId= */ null, /* mayHardlink= */ true);
     assertThat(lookupNoId).isEqualTo(targetPath);
   }
+
+  @Test
+  public void testGetUpdatesMtimeOfValueAndCanonicalId() throws Exception {
+    downloadCache.put(hash, downloadedFile, keyType, "fooid");
+    downloadCache.put(hash, downloadedFile, keyType, "barid");
+    Path cacheEntry = keyType.getCachePath(repositoryCachePath).getChild(hash);
+    // Contains the value and one marker per canonical id.
+    assertThat(cacheEntry.getDirectoryEntries()).hasSize(3);
+    for (Path child : cacheEntry.getDirectoryEntries()) {
+      child.setLastModifiedTime(1L);
+    }
+
+    Path targetPath = scratch.dir("/external").getChild(downloadedFile.getBaseName());
+    assertThat(downloadCache.get(hash, targetPath, keyType, "fooid", /* mayHardlink= */ false))
+        .isEqualTo(targetPath);
+
+    // Garbage collection deletes the least recently used files first, so the value and the marker
+    // of the canonical id that was looked up must be marked as used, but not the other marker.
+    List<Path> touched = new ArrayList<>();
+    for (Path child : cacheEntry.getDirectoryEntries()) {
+      if (child.getLastModifiedTime() > 1L) {
+        touched.add(child);
+      }
+    }
+    assertThat(touched).hasSize(2);
+    assertThat(touched).contains(cacheEntry.getChild(DownloadCache.DEFAULT_CACHE_FILENAME));
+  }
 }
