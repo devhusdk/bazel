@@ -451,6 +451,28 @@ public abstract class ActionInputPrefetcherTestBase {
   }
 
   @Test
+  public void prefetchFiles_downloadRemoteFiles_withResolvedPath_missingParentDirectory()
+      throws Exception {
+    // The output tree was deleted after the action that created the symlink ran, and the action
+    // was an action cache hit since, so nothing recreated the symlink's parent directory.
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    PathFragment resolvedPath =
+        artifactRoot.getRoot().asPath().getRelative("other/target").asFragment();
+    Artifact a = createRemoteArtifact("dir/file", "hello world", resolvedPath, metadata, cas);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    assertThat(a.getPath().getParentDirectory().exists()).isFalse();
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(a.getPath().isSymbolicLink()).isTrue();
+    assertThat(a.getPath().readSymbolicLink()).isEqualTo(resolvedPath);
+    assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
   public void prefetchFiles_lostFileRequestedThroughDifferentInputs_failuresNameOwnInput()
       throws Exception {
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
