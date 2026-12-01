@@ -1409,7 +1409,6 @@ public abstract class BuildWithoutTheBytesIntegrationTestBase extends BuildInteg
             ],
         )
         """);
-    setDownloadMinimal();
     buildTarget("//:foobar");
 
     // The action cache outlives the output directories, so the action generating the tree artifact
@@ -1466,7 +1465,6 @@ public abstract class BuildWithoutTheBytesIntegrationTestBase extends BuildInteg
 
         my_rule(name = "my")
         """);
-    setDownloadMinimal();
     buildTarget("//a:my");
 
     // The action cache outlives the output directories, so the action generating the tree artifact

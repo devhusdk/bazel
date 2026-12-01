@@ -565,7 +565,7 @@ public abstract class ActionInputPrefetcherTestBase {
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
     Map<HashCode, byte[]> cas = new HashMap<>();
     PathFragment resolvedPath = artifactRoot.getRoot().asPath().getChild("target").asFragment();
-    Pair<TreeArtifact, ImmutableList<TreeFileArtifact>> treeAndChildren =
+    Pair<SpecialArtifact, ImmutableList<TreeFileArtifact>> treeAndChildren =
         createRemoteTreeArtifact(
             "dir",
             /* localContentMap= */ ImmutableMap.of(),
@@ -573,7 +573,7 @@ public abstract class ActionInputPrefetcherTestBase {
             resolvedPath,
             metadata,
             cas);
-    TreeArtifact tree = treeAndChildren.getFirst();
+    SpecialArtifact tree = treeAndChildren.getFirst();
     ImmutableList<TreeFileArtifact> children = treeAndChildren.getSecond();
     AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
     emulateFileSystemWithoutNativeSymlinks();
