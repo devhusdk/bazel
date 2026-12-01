@@ -61,7 +61,7 @@ import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
-import com.google.devtools.build.lib.remote.LazyMaterializer;
+import com.google.devtools.build.lib.remote.RemoteExternalOverlayFileSystem;
 import com.google.devtools.build.lib.runtime.BlazeCommand;
 import com.google.devtools.build.lib.runtime.BlazeCommandResult;
 import com.google.devtools.build.lib.runtime.Command;
@@ -703,11 +703,13 @@ public final class ModCommand implements BlazeCommand {
       buildozerInput.append("format\n");
     }
 
-    if (modTidyValue.buildozer().getFileSystem() instanceof LazyMaterializer lazyMaterializer) {
+    if (modTidyValue.buildozer().getFileSystem()
+        instanceof RemoteExternalOverlayFileSystem remoteFs) {
       // A repo retrieved from the remote repo contents cache may not be on disk yet, but buildozer
       // is executed directly rather than read through Bazel's file system.
       try {
-        lazyMaterializer.ensureMaterialized(modTidyValue.buildozerRepo(), "bazel mod tidy");
+        remoteFs.ensureMaterialized(
+            modTidyValue.buildozerRepo(), /* location= */ null, env.getReporter());
       } catch (InterruptedException e) {
         String errorMessage = "mod command interrupted: " + e.getMessage();
         env.getReporter().handle(Event.error(errorMessage));

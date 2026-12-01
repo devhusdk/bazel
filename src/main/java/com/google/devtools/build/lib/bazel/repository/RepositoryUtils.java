@@ -226,11 +226,7 @@ public class RepositoryUtils {
   }
 
   private static boolean resolvesToDirectory(Path symlink) {
-    try {
-      return symlink.isDirectory();
-    } catch (IOException e) {
-      // The symlink can't be resolved, e.g. because it is part of a loop.
-      return false;
-    }
+    // False if the symlink can't be resolved, e.g. because it is part of a loop.
+    return symlink.isDirectory();
   }
 }
