@@ -115,11 +115,11 @@ jobs:
           - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
-    env:
-      BAZEL_SH: ${{ matrix.ext && 'C:\msys64\usr\bin\bash.exe' || '' }}
     steps:
       - if: runner.os == 'Windows'
-        run: git config --global core.autocrlf false
+        run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
       - uses: actions/checkout@v4
       - if: runner.os == 'Windows'
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
