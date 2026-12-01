@@ -41,6 +41,7 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public class ArFunctionTest {
   @Rule public TemporaryFolder folder = new TemporaryFolder();
+
   /*
    * .ar archive created with ar cr test_files.ar archived_first.txt archived_second.md
    * The files contain short UTF-8 encoded strings.

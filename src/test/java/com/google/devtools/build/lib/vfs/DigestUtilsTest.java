@@ -75,6 +75,82 @@ public final class DigestUtilsTest {
   }
 
   @Test
+  public void cacheHitWithoutRestatingWhenTheCallerSuppliesTheStat() throws Exception {
+    AtomicInteger getDigestCounter = new AtomicInteger(0);
+    AtomicInteger statCounter = new AtomicInteger(0);
+
+    FileSystem tracingFileSystem =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public byte[] getDigest(PathFragment path) throws IOException {
+            getDigestCounter.incrementAndGet();
+            return super.getDigest(path);
+          }
+
+          @Override
+          public FileStatus stat(PathFragment path, boolean followSymlinks) throws IOException {
+            statCounter.incrementAndGet();
+            return super.stat(path, followSymlinks);
+          }
+        };
+
+    DigestUtils.configureCache(/* maximumSize= */ 100);
+
+    Path file = tracingFileSystem.getPath("/file.txt");
+    FileSystemUtils.writeContentAsLatin1(file, "some contents");
+
+    // Without a stat, DigestUtils has to stat the file itself to build the cache key.
+    byte[] digest = DigestUtils.manuallyComputeDigest(file, /* status= */ null);
+    assertThat(getDigestCounter.get()).isEqualTo(1);
+    assertThat(statCounter.get()).isEqualTo(1);
+
+    // A caller that already stat'ed the file gets the cached digest without a further stat, which
+    // only works if both spellings of the key agree.
+    FileStatus stat = file.stat();
+    getDigestCounter.set(0);
+    statCounter.set(0);
+    assertThat(DigestUtils.manuallyComputeDigest(file, stat)).isEqualTo(digest);
+    assertThat(getDigestCounter.get()).isEqualTo(0);
+    assertThat(statCounter.get()).isEqualTo(0);
+  }
+
+  @Test
+  public void modifiedFile_staleEntryIsAMissAndIsReplaced() throws Exception {
+    AtomicInteger getDigestCounter = new AtomicInteger(0);
+    FileSystem tracingFileSystem =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public byte[] getDigest(PathFragment path) throws IOException {
+            getDigestCounter.incrementAndGet();
+            return super.getDigest(path);
+          }
+        };
+
+    DigestUtils.configureCache(/* maximumSize= */ 100);
+
+    Path file = tracingFileSystem.getPath("/file.txt");
+    FileSystemUtils.writeContentAsLatin1(file, "some contents");
+    byte[] digest = DigestUtils.manuallyComputeDigest(file, /* status= */ null);
+    assertThat(getDigestCounter.get()).isEqualTo(1);
+    assertThat(DigestUtils.getCacheStats().missCount()).isEqualTo(1);
+
+    // The file changes (in size, so no clock is needed). The entry is present but stale: that is a
+    // miss, the digest is recomputed, and the entry is replaced rather than kept alongside.
+    FileSystemUtils.writeContentAsLatin1(file, "other contents!");
+    byte[] newDigest = DigestUtils.manuallyComputeDigest(file, /* status= */ null);
+    assertThat(newDigest).isNotEqualTo(digest);
+    assertThat(getDigestCounter.get()).isEqualTo(2);
+    assertThat(DigestUtils.getCacheStats().missCount()).isEqualTo(2);
+    assertThat(DigestUtils.getCacheStats().hitCount()).isEqualTo(0);
+    assertThat(DigestUtils.getCacheStats().evictionCount()).isEqualTo(0);
+
+    // The replaced entry serves the new contents without a further read.
+    assertThat(DigestUtils.manuallyComputeDigest(file, /* status= */ null)).isEqualTo(newDigest);
+    assertThat(getDigestCounter.get()).isEqualTo(2);
+    assertThat(DigestUtils.getCacheStats().hitCount()).isEqualTo(1);
+  }
+
+  @Test
   public void manuallyComputeDigest() throws Exception {
     byte[] digest = {1, 2, 3};
     FileSystem noDigestFileSystem =
@@ -92,7 +168,7 @@ public final class DigestUtilsTest {
     Path file = noDigestFileSystem.getPath("/f.txt");
     FileSystemUtils.writeContentAsLatin1(file, "contents");
 
-    assertThat(DigestUtils.manuallyComputeDigest(file)).isEqualTo(digest);
+    assertThat(DigestUtils.manuallyComputeDigest(file, /* status= */ null)).isEqualTo(digest);
   }
 
   @Test

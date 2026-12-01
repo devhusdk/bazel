@@ -681,6 +681,15 @@ public final class SkyframeActionExecutor {
       result = activeAction.getResultOrDependOnFuture(env, actionLookupData, action, callback);
     } catch (ActionExecutionException e) {
       finalException = e;
+    } catch (InterruptedException e) {
+      // Interrupted actions may still have open output streams. Preserve the interruption if
+      // closing the context also fails.
+      try {
+        actionExecutionContext.close();
+      } catch (IOException closeException) {
+        e.addSuppressed(closeException);
+      }
+      throw e;
     }
 
     if (result != null || finalException != null) {
@@ -1495,8 +1504,7 @@ public final class SkyframeActionExecutor {
   private static void setupActionFsFileOutErr(FileOutErr fileOutErr, Action action)
       throws ActionExecutionException {
     try {
-      fileOutErr.getOutputPath().getParentDirectory().createDirectoryAndParents();
-      fileOutErr.getErrorPath().getParentDirectory().createDirectoryAndParents();
+      fileOutErr.createParentDirectories();
     } catch (IOException e) {
       String message =
           String.format(

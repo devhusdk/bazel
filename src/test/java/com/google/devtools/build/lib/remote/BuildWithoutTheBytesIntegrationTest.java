@@ -19,6 +19,7 @@ import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContent;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Sets;
@@ -38,6 +39,7 @@ import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.skyframe.rewinding.RewindingTestsHelper;
 import com.google.devtools.build.lib.standalone.StandaloneModule;
 import com.google.devtools.build.lib.testutil.ActionEventRecorder;
+import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -76,6 +78,7 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
   }
 
   @TestParameter public boolean useDiskCache;
+  private Path diskCacheDir;
 
   @Override
   protected ImmutableList<String> getStartupOptions() {
@@ -102,7 +105,8 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
     }
 
     if (useDiskCache) {
-      addOptions("--disk_cache=" + UUID.randomUUID());
+      diskCacheDir = getWorkspace().getRelative(UUID.randomUUID().toString());
+      addOptions("--disk_cache=" + diskCacheDir.getPathString());
     }
   }
 
@@ -953,6 +957,105 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
   }
 
   @Test
+  public void actionRewinding_prunedRunfilesInput_recovers() throws Exception {
+    var cacheWorker = IntegrationTestUtils.createWorker("--noaction_cache_integrity_check");
+    try (var ignored = cacheWorker.start()) {
+      addOptions("--remote_executor=grpc://localhost:" + cacheWorker.getPort());
+      enableActionRewinding();
+      write(
+          "a/rules.bzl",
+          """
+          def _tool_impl(ctx):
+              ctx.actions.write(
+                  ctx.outputs.executable,
+                  '#!/bin/sh\\ncat "$1" > "$2"; echo "$3" > "$4"\\n',
+                  is_executable = True,
+              )
+              return [DefaultInfo(
+                  executable = ctx.outputs.executable,
+                  runfiles = ctx.runfiles(files = [ctx.file.data]),
+              )]
+
+          tool = rule(
+              implementation = _tool_impl,
+              attrs = {"data": attr.label(allow_single_file = True)},
+              executable = True,
+          )
+
+          def _prune_impl(ctx):
+              output = ctx.actions.declare_file(ctx.label.name + ".out")
+              unused = ctx.actions.declare_file(ctx.label.name + ".unused")
+              tool = ctx.attr.tool[DefaultInfo].files_to_run
+              ctx.actions.run(
+                  executable = "%s",
+                  tools = [tool],
+                  inputs = [ctx.file.src],
+                  outputs = [output, unused],
+                  arguments = [
+                      tool.executable.path,
+                      ctx.file.src.path,
+                      output.path,
+                      tool.executable.path + ".runfiles",
+                      unused.path,
+                  ],
+                  unused_inputs_list = unused,
+              )
+              return [DefaultInfo(files = depset([output]))]
+
+          prune = rule(
+              implementation = _prune_impl,
+              attrs = {
+                  "src": attr.label(allow_single_file = True),
+                  "tool": attr.label(executable = True, cfg = "exec"),
+              },
+          )
+          """
+              .formatted(
+                  OS.getCurrent() == OS.WINDOWS ? "C:/msys64/usr/bin/bash.exe" : "/bin/bash"));
+      write(
+          "a/BUILD",
+          """
+          load(":rules.bzl", "prune", "tool")
+
+          genrule(
+              name = "foo",
+              outs = ["foo.out"],
+              cmd = "echo -n foo > $@",
+          )
+          genrule(
+              name = "trigger",
+              srcs = [":foo", "trigger.in"],
+              outs = ["trigger.out"],
+              cmd = "cat $(location :foo) $(location trigger.in) > $@",
+          )
+          genrule(
+              name = "data",
+              outs = ["data.out"],
+              cmd = "echo data > $@",
+          )
+          tool(name = "tool", data = ":data")
+          prune(name = "prune", src = ":trigger", tool = ":tool")
+          """);
+      write("a/trigger.in", "before");
+      buildTarget("//a:prune");
+
+      // Rewind :foo before :prune rediscovers its inputs. The previous execution pruned the
+      // runfiles tree, so its metadata is not available while checking :prune's action cache.
+      cacheWorker.evictBlob("foo".getBytes(UTF_8));
+      if (useDiskCache) {
+        addOptions("--disk_cache=" + UUID.randomUUID());
+      }
+      write("a/trigger.in", "after");
+      var rewoundKeys = rewindingTestsHelper.collectOrderedRewoundKeys();
+      setDownloadToplevel();
+      buildTarget("//a:prune");
+
+      assertRewoundActions(rewoundKeys, "//a:foo");
+      assertValidOutputFile("a/prune.out", "fooafter\n");
+    }
+  }
+
+  @Test
   public void actionRewinding_lostInputWithStaleActionCacheEntry_recovers() throws Exception {
     // The unverified worker serves cached action results even if the blobs they reference are
     // missing from the CAS, emulating a remote cache without integrity checks. Rewinding must not
@@ -1513,6 +1616,103 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
     getOutputPath("tree").deleteTree();
     getOutputPath("out").delete();
     buildTarget("//:gen");
+  }
+
+  @Test
+  public void remoteAction_inputsOnlyInDiskCache(@TestParameter boolean consumerMayBeCached)
+      throws Exception {
+    assumeTrue(useDiskCache);
+    write(
+        "a/defs.bzl",
+        """
+        def _tree_impl(ctx):
+            d = ctx.actions.declare_directory(ctx.label.name)
+            ctx.actions.run_shell(
+                outputs = [d],
+                command = "echo tree > $1/file",
+                arguments = [d.path],
+                execution_requirements = {"no-remote": ""},
+            )
+            return DefaultInfo(files = depset([d]))
+
+        tree = rule(_tree_impl)
+
+        def _tool_impl(ctx):
+            ctx.actions.write(ctx.outputs.executable, "", is_executable = True)
+            return DefaultInfo(
+                executable = ctx.outputs.executable,
+                runfiles = ctx.runfiles(files = [ctx.file.data]),
+            )
+
+        tool = rule(
+            _tool_impl,
+            attrs = {"data": attr.label(allow_single_file = True)},
+            executable = True,
+        )
+        """);
+    write(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "tool", "tree")
+
+        genrule(
+            name = "input",
+            outs = ["input.out"],
+            cmd = "echo input > $@",
+            tags = ["no-remote"],
+        )
+
+        tree(name = "tree")
+
+        genrule(
+            name = "runfile",
+            outs = ["runfile.out"],
+            cmd = "echo runfile > $@",
+            tags = ["no-remote"],
+        )
+
+        tool(
+            name = "tool",
+            data = ":runfile",
+        )
+
+        # Builds the same inputs as :consumer, but runs locally.
+        genrule(
+            name = "local_consumer",
+            srcs = [":input", ":tree"],
+            outs = ["local_consumer.out"],
+            cmd = "touch $@",
+            tags = ["no-remote"],
+            tools = [":tool"],
+        )
+
+        genrule(
+            name = "consumer",
+            srcs = [":input", ":tree"],
+            outs = ["consumer.out"],
+            cmd = "cat $(execpath :input) $(execpath :tree)/file " +
+                  "$(execpath :tool).runfiles/%s/a/runfile.out > $@",
+            tags = %s,
+            tools = [":tool"],
+        )
+        """
+            .formatted(
+                TestConstants.WORKSPACE_NAME, consumerMayBeCached ? "[]" : "[\"no-cache\"]"));
+
+    // Populate the disk cache, but not the remote cache.
+    buildTarget("//a:local_consumer");
+
+    // Turn the inputs of :consumer into disk cache hits that aren't downloaded.
+    var populatedDiskCacheDir = diskCacheDir;
+    getOutputBase().getRelative("action_cache").deleteTreesBelow();
+    restartServer();
+    addOptions("--disk_cache=" + populatedDiskCacheDir.getPathString());
+    setDownloadToplevel();
+    disableActionRewinding();
+
+    buildTarget("//a:consumer");
+
+    assertValidOutputFile("a/consumer.out", "input\ntree\nrunfile\n");
   }
 
   @Test

@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.analysis.TargetCompleteEvent;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase;
 import com.google.devtools.build.lib.exec.TestPolicy;
+import com.google.devtools.build.lib.runtime.commands.InfoCommand;
 import com.google.devtools.build.lib.runtime.commands.RunCommand;
 import com.google.devtools.build.lib.skyframe.ActionExecutionValue;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
@@ -106,6 +107,88 @@ public abstract class BuildWithoutTheBytesIntegrationTestBase extends BuildInteg
 
     assertOutputsDoNotExist("//:foo");
     assertOutputsDoNotExist("//:foobar");
+  }
+
+  // The trailing line break cannot be avoided with a batch tool on Windows.
+  private static final String CAPTURED_STDOUT =
+      OS.getCurrent() == OS.WINDOWS ? "hello stdout\r\n" : "hello stdout";
+
+  private void writeStdoutRule() throws IOException {
+    // A rule whose only output is the captured stdout of a tool invoked via ctx.actions.run.
+    boolean isWindows = OS.getCurrent() == OS.WINDOWS;
+    write(
+        "a/defs.bzl",
+        """
+        def _impl(ctx):
+            tool = ctx.actions.declare_file(ctx.label.name + "%s")
+            ctx.actions.write(
+                tool,
+                %s,
+                is_executable = True,
+            )
+            out = ctx.actions.declare_file(ctx.label.name + ".out")
+            ctx.actions.run(
+                outputs = [],
+                executable = tool,
+                stdout = out,
+                mnemonic = "Capture",
+            )
+            return DefaultInfo(files = depset([out]))
+
+        capture = rule(implementation = _impl)
+        """
+            .formatted(
+                isWindows ? ".bat" : ".sh",
+                isWindows
+                    ? "\"@echo off\\necho hello stdout\\n\""
+                    : "\"#!/bin/bash\\nprintf '%s' 'hello stdout'\\n\""));
+    write(
+        "a/BUILD",
+        """
+        load(":defs.bzl", "capture")
+
+        capture(name = "capture")
+        """);
+  }
+
+  @Test
+  public void stdoutOutput_notDownloadedUnderMinimal() throws Exception {
+    // The stdout output is an ordinary output: under build-without-the-bytes it is not eagerly
+    // downloaded, but its (remote) metadata is available.
+    if (!hasAccessToRemoteOutputs()) {
+      return;
+    }
+    writeStdoutRule();
+
+    buildTarget("//a:capture");
+    waitDownloads();
+
+    assertOnlyOutputRemoteContent("//a:capture", "capture.out", CAPTURED_STDOUT);
+  }
+
+  @Test
+  public void stdoutOutput_downloadedWithRegex() throws Exception {
+    // remote_download_regex matching the stdout file forces it to be downloaded, just like any
+    // other output.
+    writeStdoutRule();
+    addOptions("--remote_download_regex=.*capture\\.out$");
+
+    buildTarget("//a:capture");
+    waitDownloads();
+
+    assertOnlyOutputContent("//a:capture", "capture.out", CAPTURED_STDOUT);
+  }
+
+  @Test
+  public void stdoutOutput_downloadTopLevel() throws Exception {
+    // Requesting top-level outputs downloads the stdout output with its captured content.
+    setDownloadToplevel();
+    writeStdoutRule();
+
+    buildTarget("//a:capture");
+    waitDownloads();
+
+    assertOnlyOutputContent("//a:capture", "capture.out", CAPTURED_STDOUT);
   }
 
   @Test
@@ -2024,6 +2107,31 @@ public abstract class BuildWithoutTheBytesIntegrationTestBase extends BuildInteg
 
     // Since nothing was invalidated, returning to the build command leaves no completion work.
     assertThat(completionStats.recomputed()).isEqualTo(0);
+  }
+
+  @Test
+  public void infoAfterBuild_keepsCompletionsOfPreviousBuild() throws Exception {
+    writeFooAndBar();
+    var completionStats = new SkyframeEvaluationCollector(SkyFunctions.TARGET_COMPLETION);
+    getRuntimeWrapper().registerSubscriber(completionStats);
+
+    buildTarget("//:foo", "//:bar");
+    waitDownloads();
+
+    assertThat(completionStats.recomputed()).isEqualTo(2);
+
+    // The info command neither completes targets nor downloads outputs, so it must not be treated
+    // as a change of command mode that discards the completions of the preceding build. See
+    // https://github.com/bazelbuild/bazel/issues/32363.
+    addOptions("workspace");
+    runtimeWrapper.newCommand(InfoCommand.class);
+    runtimeWrapper.executeCustomCommand();
+
+    buildTarget("//:foo", "//:bar");
+    waitDownloads();
+
+    assertThat(completionStats.recomputed()).isEqualTo(0);
+    assertThat(targetCompletions()).containsExactly("//:foo (build)", "//:bar (build)");
   }
 
   @Test

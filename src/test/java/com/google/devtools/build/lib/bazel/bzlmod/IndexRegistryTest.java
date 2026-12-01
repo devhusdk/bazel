@@ -20,6 +20,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.bazel.bzlmod.BzlmodTestUtil.createModuleKey;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableList;
@@ -38,10 +39,14 @@ import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
 import com.google.devtools.build.lib.bazel.repository.downloader.HttpDownloader;
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
+import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.Writer;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -687,6 +692,33 @@ public class IndexRegistryTest extends FoundationTestCase {
   }
 
   @Test
+  public void testGetModuleFilePinnedNotFound() throws Exception {
+    downloadCache.setPath(scratch.dir("cache"));
+    server.start();
+
+    String url = server.getUrl() + "/myreg/modules/foo/1.0/MODULE.bazel";
+    ModuleKey fooKey = createModuleKey("foo", "1.0");
+    Registry registry =
+        registryFactory.createRegistry(
+            server.getUrl() + "/myreg",
+            LockfileMode.UPDATE,
+            ImmutableMap.of(url, Optional.of(sha256("original"))),
+            ImmutableMap.of(),
+            Optional.empty(),
+            ImmutableSet.of());
+    var e =
+        assertThrows(
+            IOException.class, () -> registry.getModuleFile(fooKey, reporter, downloadManager));
+    assertThat(e)
+        .hasMessageThat()
+        .isEqualTo(
+            ("Failed to fetch registry file %s recorded in MODULE.bazel.lock: GET returned 404 Not"
+                    + " Found. If this file was intentionally removed from the registry, delete"
+                    + " its entry from MODULE.bazel.lock and run `bazel mod deps`.")
+                .formatted(url));
+  }
+
+  @Test
   public void testGetModuleFileChecksumMismatchIgnoredWithLockfileModeOff() throws Exception {
     downloadCache.setPath(scratch.dir("cache"));
 
@@ -881,8 +913,87 @@ public class IndexRegistryTest extends FoundationTestCase {
                     sha256(registryJson)));
   }
 
+  @Test
+  public void testBazelRegistryJsonPinnedNotFound() throws Exception {
+    downloadCache.setPath(scratch.dir("cache"));
+    String sourceJson = "{\"type\": \"local_path\", \"path\": \"../bar/project_x\"}";
+    server.serve("/modules/foo/1.0/source.json", sourceJson.getBytes(UTF_8));
+    server.start();
+
+    String registryJsonUrl = server.getUrl() + "/bazel_registry.json";
+    ModuleKey fooKey = createModuleKey("foo", "1.0");
+    ImmutableMap<String, Optional<Checksum>> emptyModuleHashes = ImmutableMap.of();
+    var knownFiles =
+        ImmutableMap.of(
+            registryJsonUrl,
+            Optional.of(sha256("{\"module_base_path\": \"/hello/foo\"}")),
+            server.getUrl() + "/modules/foo/1.0/source.json",
+            Optional.of(sha256(sourceJson)));
+    Registry registry =
+        registryFactory.createRegistry(
+            server.getUrl(),
+            LockfileMode.UPDATE,
+            knownFiles,
+            ImmutableMap.of(),
+            Optional.empty(),
+            ImmutableSet.of());
+    var e =
+        assertThrows(
+            IOException.class,
+            () -> registry.getRepoSpec(fooKey, emptyModuleHashes, reporter, downloadManager));
+    assertThat(e)
+        .hasMessageThat()
+        .isEqualTo(
+            ("Failed to fetch registry file %s recorded in MODULE.bazel.lock: GET returned 404 Not"
+                    + " Found. If this file was intentionally removed from the registry, delete"
+                    + " its entry from MODULE.bazel.lock and run `bazel mod deps`.")
+                .formatted(registryJsonUrl));
+  }
+
   private static Checksum sha256(String content) throws Checksum.InvalidChecksumException {
     return Checksum.fromString(
         DownloadCache.KeyType.SHA256, Hashing.sha256().hashString(content, UTF_8).toString());
+  }
+
+  @Test
+  public void getLocalRegistryPath_unixAbsolutePath() throws Exception {
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+    assertThat(IndexRegistry.getLocalRegistryPath(new URI("file:///tmp/registry")))
+        .isEqualTo(PathFragment.create("/tmp/registry"));
+  }
+
+  @Test
+  public void getLocalRegistryPath_windowsDriveInPath() throws Exception {
+    assumeTrue(OS.getCurrent() == OS.WINDOWS);
+    assertThat(IndexRegistry.getLocalRegistryPath(new URI("file:///C:/ws/registry")))
+        .isEqualTo(PathFragment.create("C:/ws/registry"));
+  }
+
+  @Test
+  public void getLocalRegistryPath_windowsRejectsDriveLetterAsHost() {
+    assumeTrue(OS.getCurrent() == OS.WINDOWS);
+    var e =
+        assertThrows(
+            URISyntaxException.class,
+            () -> IndexRegistry.getLocalRegistryPath(new URI("file://C:/ws/registry")));
+    assertThat(e).hasMessageThat().contains("must have an absolute path");
+  }
+
+  @Test
+  public void getLocalRegistryPath_rejectsRelativePath() {
+    var e =
+        assertThrows(
+            URISyntaxException.class,
+            () -> IndexRegistry.getLocalRegistryPath(new URI("file:relative/registry")));
+    assertThat(e).hasMessageThat().contains("must have an absolute path");
+  }
+
+  @Test
+  public void getLocalRegistryPath_rejectsEmptyPath() {
+    var e =
+        assertThrows(
+            URISyntaxException.class,
+            () -> IndexRegistry.getLocalRegistryPath(new URI("file://server")));
+    assertThat(e).hasMessageThat().contains("must have an absolute path");
   }
 }

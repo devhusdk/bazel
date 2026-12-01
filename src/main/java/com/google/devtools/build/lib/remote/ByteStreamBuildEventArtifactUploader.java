@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote;
 
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.DigestUtil.isOldStyleDigestFunction;
 import static com.google.devtools.build.lib.remote.util.RxFutures.toCompletable;
@@ -218,10 +219,20 @@ class ByteStreamBuildEventArtifactUploader extends AbstractReferenceCounted
       }
     }
 
-    if (file.type == LocalFileType.OUTPUT_DIRECTORY
-        || ((file.type == LocalFileType.SUCCESSFUL_TEST_OUTPUT
-                || file.type == LocalFileType.FAILED_TEST_OUTPUT)
-            && path.isDirectory())) {
+    if (file.type == LocalFileType.OUTPUT_DIRECTORY || file.type == LocalFileType.OUTPUT_SYMLINK) {
+      return new PathMetadata(
+          path,
+          /* digest= */ null,
+          /* directory= */ file.type == LocalFileType.OUTPUT_DIRECTORY,
+          /* symlink= */ file.type == LocalFileType.OUTPUT_SYMLINK,
+          /* remote= */ false,
+          /* isBuildToolLog= */ false,
+          digestFunction);
+    }
+    var stat = path.stat();
+    if ((file.type == LocalFileType.SUCCESSFUL_TEST_OUTPUT
+            || file.type == LocalFileType.FAILED_TEST_OUTPUT)
+        && stat.isDirectory()) {
       return new PathMetadata(
           path,
           /* digest= */ null,
@@ -231,18 +242,8 @@ class ByteStreamBuildEventArtifactUploader extends AbstractReferenceCounted
           /* isBuildToolLog= */ false,
           digestFunction);
     }
-    if (file.type == LocalFileType.OUTPUT_SYMLINK) {
-      return new PathMetadata(
-          path,
-          /* digest= */ null,
-          /* directory= */ false,
-          /* symlink= */ true,
-          /* remote= */ false,
-          /* isBuildToolLog= */ false,
-          digestFunction);
-    }
 
-    Digest digest = digestUtil.compute(path);
+    Digest digest = digestUtil.compute(path, stat);
     return new PathMetadata(
         path,
         digest,
@@ -437,6 +438,9 @@ class ByteStreamBuildEventArtifactUploader extends AbstractReferenceCounted
 
   @Override
   public ListenableFuture<PathConverter> upload(Map<Path, LocalFile> files) {
+    if (files.isEmpty()) {
+      return immediateFuture(PathConverter.NO_CONVERSION);
+    }
     return toListenableFuture(doUpload(files).subscribeOn(scheduler));
   }
 

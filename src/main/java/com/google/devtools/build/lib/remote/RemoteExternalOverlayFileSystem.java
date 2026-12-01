@@ -78,7 +78,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
+import net.starlark.java.syntax.Location;
 
 /**
  * A file system that overlays the native file system with a {@link RemoteExternalFileSystem} for
@@ -107,7 +109,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Nullable private Reporter reporter;
   @Nullable private String buildRequestId;
   @Nullable private String commandId;
-  @Nullable private MemoizingEvaluator evaluator;
+  @Nullable private Supplier<MemoizingEvaluator> evaluator;
   @Nullable private Duration remoteCacheTtl;
   @Nullable private ListeningExecutorService materializationExecutor;
 
@@ -126,7 +128,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       Reporter reporter,
       String buildRequestId,
       String commandId,
-      MemoizingEvaluator evaluator,
+      Supplier<MemoizingEvaluator> evaluator,
       Duration remoteCacheTtl) {
     checkState(
         this.cache == null
@@ -175,7 +177,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // refetching is not atomic.
     materializedRepos.forEach(this::evictInMemoryRepo);
     reposWithLostFiles.forEach(this::evictInMemoryRepo);
-    invalidateRepoDirectories(evaluator, reposWithLostFiles);
+    // The evaluator may have been replaced during the command.
+    invalidateRepoDirectories(evaluator.get(), reposWithLostFiles);
     reposWithLostFiles.clear();
     this.evaluator = null;
   }
@@ -324,11 +327,10 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
               /* locationIndex= */ 1,
               expirationTime,
               /* inMemoryOutput= */ false));
-      fs.setExecutable(filePath, file.getIsExecutable());
       // The RE API does not track whether a file is readable or writable. We choose to make all
       // files readable and not writable to ensure that other repo rules can't accidentally modify
       // the cached repo.
-      fs.setWritable(filePath, false);
+      fs.chmod(filePath, file.getIsExecutable() ? 0555 : 0444);
     }
     for (var symlink : dir.getSymlinksList()) {
       String name = unicodeToInternal(symlink.getName());
@@ -392,7 +394,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    * Bazel or local actions are handled automatically by the file system or {@link
    * AbstractActionInputPrefetcher}.
    */
-  public void ensureMaterialized(RepositoryName repo, ExtendedEventHandler reporter)
+  public void ensureMaterialized(
+      RepositoryName repo, @Nullable Location location, ExtendedEventHandler reporter)
       throws IOException, InterruptedException {
     if (!markerFileContents.containsKey(repo.getName())) {
       // The repo has not been injected into the in-memory file system.
@@ -411,15 +414,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
                   }
                   return materializationExecutor.submit(
                       () -> {
-                        doMaterialize(repo, reporter);
+                        doMaterialize(repo, location, reporter);
                         return null;
                       });
                 }));
   }
 
-  private void doMaterialize(RepositoryName repo, ExtendedEventHandler reporter)
+  private void doMaterialize(
+      RepositoryName repo, @Nullable Location location, ExtendedEventHandler reporter)
       throws IOException, InterruptedException {
-    reporter.handle(Event.debug("Materializing remote repo %s".formatted(repo)));
+    reporter.handle(Event.debug(location, "Materializing remote repo %s".formatted(repo)));
     materializeSubtree(externalDirectory.getChild(repo.getName()));
     materializedRepos.add(repo.getName());
 
@@ -459,6 +463,20 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     var reposToDiscard = ImmutableSet.copyOf(markerFileContents.keySet());
     reposToDiscard.forEach(this::evictInMemoryRepo);
     invalidateRepoDirectories(evaluator, reposToDiscard);
+  }
+
+  @Override
+  public int getMaterializationPermissions(PathFragment path, int defaultPermissions)
+      throws IOException {
+    if (path.startsWith(externalDirectory)) {
+      // injectRemoteRepo prefetches before setting markerFileContents, so fsForPath would select
+      // nativeFs. Read externalFs directly so prefetched files preserve the cached executable bit.
+      var stat = externalFs.statIfFound(path, /* followSymlinks= */ true);
+      if (stat != null && stat.isFile()) {
+        return (stat.getPermissions() & 0100) != 0 ? 0555 : 0444;
+      }
+    }
+    return defaultPermissions;
   }
 
   /**
@@ -541,9 +559,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // .bzl files are typically small and the loads between them can form complex DAGs that can only
     // be discovered layer by layer, so prefetching is worthwhile to reduce the number of sequential
     // cache requests.
-    // The REPO.bazel file, if present, is a dependency of any package and will thus have to be
-    // fetched anyway.
-    return path.getFileExtension().equals("bzl") || path.getBaseName().equals("REPO.bazel");
+    // The REPO.bazel and .bazelignore files, if present, are dependencies of any package and will
+    // thus have to be fetched anyway. Prefetching them also ensures that their loss from the remote
+    // cache results in a cache miss rather than a build failure.
+    return path.getFileExtension().equals("bzl")
+        || path.getBaseName().equals("REPO.bazel")
+        || path.getBaseName().equals(".bazelignore");
   }
 
   @Override
@@ -876,6 +897,10 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       if (!(stat(path, /* followSymlinks= */ true)
           instanceof RemoteActionFileSystem.RemoteInMemoryFileInfo info)) {
         throw Errno.EISDIR.exception(path);
+      }
+      if (inputPrefetcher.isAvailable(nativeFs.getPath(path), info.getMetadata())) {
+        // The file has been downloaded before, e.g. as an input of an action.
+        return nativeFs.getInputStream(path);
       }
       reporter.post(
           new ExtendedEventHandler.FetchProgress() {
