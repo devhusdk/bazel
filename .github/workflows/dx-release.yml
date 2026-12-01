@@ -103,6 +103,7 @@ jobs:
           - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
           - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
           - {platform: darwin-arm64, os: macos-15, target: "//src:bazel", out: bazel}
+          - {platform: darwin-x86_64, os: macos-15-intel, target: "//src:bazel", out: bazel}
           - {platform: windows-x86_64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w", ext: .exe}
           - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe}
     runs-on: ${{ matrix.os }}
