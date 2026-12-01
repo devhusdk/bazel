@@ -1,0 +1,174 @@
+# Builds, tests and publishes the devhusdk patched Bazel (9.3.3 plus fixes, see DX_PATCHES.md).
+# The build label is "9.3.3 dx.N", not the tag: bazel_features reads any dash suffix as a
+# prerelease below 9.3.3 and ignores everything after a space.
+# Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
+# with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
+name: dx release
+
+on:
+  push:
+    branches: [dx-9.3.3]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. 9.3.3-dx.1; the build label replaces the first dash with a space"
+        required: true
+      publish:
+        description: "Create the GitHub release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag || '9.3.3-dx.0' }}
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - name: java
+            targets: >-
+              //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+              //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+              //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
+          - name: integration
+            targets: >-
+              //src/test/py/bazel:remote_repo_contents_cache_test
+              //src/test/py/bazel:mod_command_test
+              //src/test/shell/bazel:bazel_repository_cache_test
+    name: test-linux (${{ matrix.group.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: >-
+          bazel test --test_output=errors --keep_going --build_tests_only
+          --verbose_failures ${{ matrix.group.targets }}
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-linux-${{ matrix.group.name }}
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  test-windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install MSYS2 tools
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        shell: bash
+        run: >-
+          bazel --output_user_root=C:/b test --test_output=errors --keep_going
+          --build_tests_only --verbose_failures --copt=-w --host_copt=-w
+          //src/test/py/bazel:launcher_test
+          //src/test/cpp:blaze_util_test
+          //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-windows
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
+          - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
+          - {platform: darwin-arm64, os: macos-15, target: "//src:bazel", out: bazel}
+          - {platform: windows-x86_64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w", ext: .exe}
+          - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      BAZEL_SH: ${{ matrix.ext && 'C:\msys64\usr\bin\bash.exe' || '' }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          label="${TAG/-/ }"
+          root=()
+          if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
+          bazel "${root[@]}" build -c opt --stamp --embed_label="$label" \
+            ${{ matrix.flags }} ${{ matrix.target }}
+          mkdir -p out
+          cp "bazel-bin/src/${{ matrix.out }}" "out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+      - name: Smoke test
+        if: matrix.platform != 'windows-arm64'
+        shell: bash
+        run: |
+          bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+          chmod +x "$bin"
+          "$bin" --ignore_all_rc_files version | tr -d "\r" | tee version.txt
+          grep -Fx "Build label: ${TAG/-/ }" version.txt
+          mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
+          echo 'module(name = "compat", bazel_compatibility = [">=9.3.3"])' > MODULE.bazel
+          "$bin" --ignore_all_rc_files mod graph
+          "$bin" --ignore_all_rc_files test --test_output=errors @bazel_tools//tools/jdk:proguard_allowlister_test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    if: inputs.publish
+    needs: [build, test-linux, test-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          for f in bazel-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/bazel-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file DX_PATCHES.md
