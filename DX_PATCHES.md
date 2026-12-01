@@ -23,3 +23,5 @@ On top:
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
 - `proguard_allowlister` in C++, accepts leading whitespace (#32999).
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
+- `--rules_dx_requires_patched_bazel`: a no-op common option. rules_dx's rc files set it, so a
+  Bazel without these patches fails fast with an unknown-option error.

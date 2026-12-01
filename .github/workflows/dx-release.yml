@@ -44,6 +44,10 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
               //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
+          - name: options
+            targets: >-
+              --test_filter=com.google.devtools.build.lib.runtime.CommonCommandOptionsTest
+              //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
           - name: integration
             targets: >-
               //src/test/py/bazel:remote_repo_contents_cache_test

@@ -100,6 +100,16 @@ public class CommonCommandOptions extends OptionsBase {
   public boolean announceRcOptions;
 
   @Option(
+      name = "rules_dx_requires_patched_bazel",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.NO_OP},
+      help =
+          "No-op. Only the devhusdk patched Bazel knows this option, so rc files that set it make"
+              + " any other Bazel fail with an unknown-option error.")
+  public boolean rulesDxRequiresPatchedBazel;
+
+  @Option(
       name = "always_profile_slow_operations",
       defaultValue = "true",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
