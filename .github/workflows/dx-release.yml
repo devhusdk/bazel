@@ -89,6 +89,7 @@ jobs:
           --build_tests_only --verbose_failures --copt=-w --host_copt=-w
           //src/test/py/bazel:launcher_test
           //src/test/cpp:blaze_util_test
+          //src/test/cpp/util:file_test
           //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
       - name: Upload test logs
