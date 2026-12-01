@@ -27,6 +27,8 @@ concurrency:
 
 env:
   TAG: ${{ inputs.tag || '9.3.3-dx.0' }}
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
 
 jobs:
   test-linux:
