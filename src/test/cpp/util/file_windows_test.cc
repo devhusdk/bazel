@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "src/main/cpp/util/file_platform.h"
@@ -216,6 +218,37 @@ TEST_F(FileWindowsTest, TestMakeDirectories) {
   string winpath = tmpdir + "\\dir4\\dir5";
   std::replace(winpath.begin(), winpath.end(), '/', '\\');
   ASSERT_TRUE(MakeDirectories(string("\\\\?\\") + winpath, 0777));
+}
+
+TEST_F(FileWindowsTest, TestMakeDirectoriesConcurrently) {
+  string tmpdir;
+  GET_TEST_TMPDIR(tmpdir);
+  ASSERT_LT(0, tmpdir.size());
+
+  for (int round = 0; round < 20; ++round) {
+    string dir = JoinPath(tmpdir, "race" + std::to_string(round) + "/a/b");
+    std::vector<std::thread> threads;
+    bool ok[8];
+    for (int i = 0; i < 8; ++i) {
+      threads.emplace_back([&dir, &ok, i] { ok[i] = MakeDirectories(dir, 0777); });
+    }
+    for (std::thread& thread : threads) {
+      thread.join();
+    }
+    for (int i = 0; i < 8; ++i) {
+      EXPECT_TRUE(ok[i]) << dir << " thread " << i;
+    }
+  }
+}
+
+TEST_F(FileWindowsTest, TestMakeDirectoriesFailsOnFile) {
+  string tmpdir;
+  GET_TEST_TMPDIR(tmpdir);
+  ASSERT_LT(0, tmpdir.size());
+
+  string file = JoinPath(tmpdir, "not_a_dir");
+  ASSERT_TRUE(WriteFile("x", 1, file, 0644));
+  ASSERT_FALSE(MakeDirectories(file, 0777));
 }
 
 TEST_F(FileWindowsTest, TestCanAccess) {

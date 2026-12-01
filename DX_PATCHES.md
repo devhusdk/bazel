@@ -25,3 +25,5 @@ On top:
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
 - `--rules_dx_requires_patched_bazel`: a no-op common option. rules_dx's rc files set it, so a
   Bazel without these patches fails fast with an unknown-option error.
+- Windows client: `MakeDirectories` tolerates another client creating the same directory at the
+  same time, like the POSIX client does (fixes `MakeDirectories(c:\bz) failed: (error: 183)`).

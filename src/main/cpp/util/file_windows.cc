@@ -585,8 +585,15 @@ bool MakeDirectoriesW(const wstring& path, unsigned int mode) {
         << "MakeDirectoriesW(" << blaze_util::WstringToCstring(abs_path)
         << ") could not find dirname: " << GetLastErrorString();
   }
-  return MakeDirectoriesW(parent, mode) &&
-         ::CreateDirectoryW(abs_path.c_str(), nullptr) == TRUE;
+  if (!MakeDirectoriesW(parent, mode)) {
+    return false;
+  }
+  if (::CreateDirectoryW(abs_path.c_str(), nullptr) == TRUE) {
+    return true;
+  }
+  // Another client may have created the directory since the check above, as
+  // the POSIX implementation also allows.
+  return GetLastError() == ERROR_ALREADY_EXISTS && IsDirectoryW(abs_path);
 }
 
 bool MakeDirectories(const string& path, unsigned int mode) {
