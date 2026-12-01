@@ -130,7 +130,7 @@ jobs:
           label="${TAG/-/ }"
           root=()
           if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
-          bazel "${root[@]}" build -c opt --stamp --embed_label="$label" \
+          bazel "${root[@]}" build --keep_going -c opt --stamp --embed_label="$label" \
             ${{ matrix.flags }} ${{ matrix.target }}
           mkdir -p out
           cp "bazel-bin/src/${{ matrix.out }}" "out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
