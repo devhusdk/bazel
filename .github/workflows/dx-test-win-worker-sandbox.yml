@@ -25,10 +25,11 @@ jobs:
         working-directory: .github/repro/ws
         env:
           MSYS_NO_PATHCONV: "1"
+          USE_BAZEL_VERSION: "9.3.3"
         run: |
           bazel --output_user_root=C:/b version
           set +e
-          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker \
+          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker --noworker_multiplex \
             --worker_verbose --sandbox_debug --verbose_failures //lib
           rc=$?
           ob="$(bazel --output_user_root=C:/b info output_base | tr -d '\r')"
