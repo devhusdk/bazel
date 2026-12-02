@@ -708,8 +708,7 @@ public final class ModCommand implements BlazeCommand {
       // A repo retrieved from the remote repo contents cache may not be on disk yet, but buildozer
       // is executed directly rather than read through Bazel's file system.
       try {
-        remoteFs.ensureMaterialized(
-            modTidyValue.buildozerRepo(), /* location= */ null, env.getReporter());
+        remoteFs.ensureMaterialized(modTidyValue.buildozerRepo(), /* requester= */ null);
       } catch (InterruptedException e) {
         String errorMessage = "mod command interrupted: " + e.getMessage();
         env.getReporter().handle(Event.error(errorMessage));
