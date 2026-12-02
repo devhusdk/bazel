@@ -96,6 +96,8 @@ public enum ProfilerTask {
   WASM_LOAD("load WebAssembly module"),
   WASM_EXEC("execute WebAssembly function"),
 
+  REPOSITORY_CACHE_GC_WAIT("blocked on repository cache GC", Threshold.TEN_MILLIS),
+
   UNKNOWN("Unknown event");
 
   private static class Threshold {
