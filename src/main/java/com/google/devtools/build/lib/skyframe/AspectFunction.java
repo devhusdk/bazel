@@ -887,9 +887,11 @@ final class AspectFunction implements SkyFunction {
       Preconditions.checkState(aliasChain.get(1).equals(nextTarget.getOriginalLabel()));
     }
 
+    // Use the key that nextTarget was computed under. A label and configuration alone default to
+    // applying the rule transition, which is wrong if nextTarget is already in its final
+    // configuration and the transition is not idempotent.
     AspectKey actualKey =
-        buildAliasAspectKey(
-            originalKey, nextTarget.getOriginalLabel(), nextTarget.getConfigurationKey());
+        buildAliasAspectKey(originalKey, ConfiguredTargetKey.fromConfiguredTarget(nextTarget));
 
     return createAliasAspect(
         env, targetAndConfiguration.getTarget(), originalKey, aspect, actualKey, transitiveState);
@@ -926,18 +928,13 @@ final class AspectFunction implements SkyFunction {
   }
 
   private static AspectKey buildAliasAspectKey(
-      AspectKey originalKey, Label aliasLabel, BuildConfigurationKey configurationKey) {
+      AspectKey originalKey, ConfiguredTargetKey actualTargetKey) {
     ImmutableList<AspectKey> aliasedBaseKeys =
         originalKey.getBaseKeys().stream()
-            .map(baseKey -> buildAliasAspectKey(baseKey, aliasLabel, configurationKey))
+            .map(baseKey -> buildAliasAspectKey(baseKey, actualTargetKey))
             .collect(toImmutableList());
     return AspectKeyCreator.createAspectKey(
-        originalKey.getAspectDescriptor(),
-        aliasedBaseKeys,
-        ConfiguredTargetKey.builder()
-            .setLabel(aliasLabel)
-            .setConfigurationKey(configurationKey)
-            .build());
+        originalKey.getAspectDescriptor(), aliasedBaseKeys, actualTargetKey);
   }
 
   @Nullable

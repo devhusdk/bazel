@@ -4431,6 +4431,71 @@ public class StarlarkIntegrationTest extends BuildViewTestCase {
     assertThat(aspectKey.getLabel().toString()).isEqualTo("//test:test");
   }
 
+  @Test
+  public void topLevelAspectOnAliasOfTargetWithNonIdempotentRuleTransition() throws Exception {
+    scratch.file(
+        "test/aspect.bzl",
+        """
+        def _impl(target, ctx):
+           return []
+        MyAspect = aspect(implementation=_impl)
+        """);
+
+    scratch.overwriteFile(
+        "tools/allowlists/function_transition_allowlist/BUILD",
+        """
+        package_group(
+            name = 'function_transition_allowlist',
+            packages = [
+                '//test/...',
+            ],
+        )
+        """);
+
+    scratch.file(
+        "test/rules.bzl",
+        """
+        def _transition_impl(settings, attr):
+          return {'//command_line_option:foo': settings['//command_line_option:foo'] + 'meow'}
+        my_transition = transition(
+          implementation = _transition_impl,
+          inputs = ['//command_line_option:foo'],
+          outputs = ['//command_line_option:foo'],
+        )
+        def _rule_impl(ctx):
+          return []
+        my_rule = rule(
+          implementation = _rule_impl,
+          cfg = my_transition,
+        )
+        """);
+
+    scratch.file(
+        "test/BUILD",
+        """
+        load('//test:rules.bzl', 'my_rule')
+        my_rule(name = 'test')
+        alias(name = 'alias', actual = ':test')
+        """);
+
+    useConfiguration("--foo=meow");
+
+    // The aspect follows the alias to //test:test, which is already in its final configuration.
+    // Applying the rule transition again would put it in another configuration than the target.
+    AnalysisResult analysisResult =
+        update(
+            ImmutableList.of("//test:alias"),
+            ImmutableList.of("test/aspect.bzl%MyAspect"),
+            /* keepGoing= */ true,
+            /* loadingPhaseThreads= */ 1,
+            /* doAnalysis= */ true,
+            new EventBus());
+    assertThat(analysisResult.hasError()).isFalse();
+    AspectKey aspectKey = getOnlyElement(analysisResult.getAspectsMap().keySet());
+    assertThat(aspectKey.getAspectClass().getName()).isEqualTo("//test:aspect.bzl%MyAspect");
+    assertThat(aspectKey.getLabel().toString()).isEqualTo("//test:alias");
+  }
+
   // Regression test for b/295156684.
   @Test
   public void testLabelConstructorFailsInBuildFile() throws Exception {
