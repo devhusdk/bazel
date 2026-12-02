@@ -564,46 +564,4 @@ function test_contents_cache_not_allowed_in_main_repo() {
   fi
 }
 
-function test_garbage_collection() {
-  local -r cas_dir="$repo_cache_dir/content_addressable/sha256"
-
-  mkdir -p a
-  touch a/BUILD
-
-  # Populate the repository cache with some fake entries totalling 4 MB in size.
-  create_file_with_size_and_mtime "$cas_dir/$(printf '1%.0s' {1..64})/file" 1M "202401010100"
-  create_file_with_size_and_mtime "$cas_dir/$(printf '2%.0s' {1..64})/file" 1M "202401010200"
-  create_file_with_size_and_mtime "$cas_dir/$(printf '3%.0s' {1..64})/file" 1M "202401010300"
-  create_file_with_size_and_mtime "$cas_dir/$(printf '4%.0s' {1..64})/file" 1M "202401010400"
-  # The repo contents cache has its own garbage collection and must be left
-  # alone.
-  create_file_with_size_and_mtime "$repo_cache_dir/contents/foo/bar" 1M "202401010000"
-
-  # Run a build and request an immediate garbage collection.
-  # Note that this build doesn't write anything to the repository cache.
-  bazel build --repository_cache="$repo_cache_dir" \
-    --experimental_repository_cache_gc_max_size=2M \
-    --experimental_repository_cache_gc_idle_delay=0 \
-    //a:BUILD >& $TEST_log || fail "Expected build to succeed"
-
-  # Give the idle task a bit of time to run.
-  sleep 1
-
-  # Expect the two oldest entries to have been deleted to reduce size to 2 MB.
-  assert_not_exists "$cas_dir/$(printf '1%.0s' {1..64})/file"
-  assert_not_exists "$cas_dir/$(printf '2%.0s' {1..64})/file"
-  assert_exists "$cas_dir/$(printf '3%.0s' {1..64})/file"
-  assert_exists "$cas_dir/$(printf '4%.0s' {1..64})/file"
-  assert_exists "$repo_cache_dir/contents/foo/bar"
-}
-
-function create_file_with_size_and_mtime() {
-  local -r path=$1
-  local -r size=$2
-  local -r mtime=$3
-  mkdir -p "$(dirname "$path")"
-  dd if=/dev/zero of="$path" bs="$size" count=1
-  touch -t "$mtime" "$path"
-}
-
 run_suite "repository cache tests"

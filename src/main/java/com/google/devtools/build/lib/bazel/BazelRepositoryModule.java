@@ -84,7 +84,6 @@ import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.remote.RemoteExternalOverlayFileSystem;
-import com.google.devtools.build.lib.remote.disk.DiskCacheGarbageCollectorIdleTask;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
@@ -331,18 +330,6 @@ public class BazelRepositoryModule extends BlazeModule {
                 .getServerDirectories()
                 .getOutputUserRoot()
                 .getRelative(DEFAULT_CACHE_LOCATION));
-      }
-      if (repositoryCache.getDownloadCache().isEnabled()) {
-        var gcIdleTask =
-            DiskCacheGarbageCollectorIdleTask.create(
-                "Repository cache garbage collector",
-                repositoryCache.getDownloadCache().getPath(),
-                repoOptions.repositoryCacheGcMaxSize,
-                repoOptions.repositoryCacheGcMaxAge,
-                repoOptions.repositoryCacheGcIdleDelay);
-        if (gcIdleTask != null) {
-          env.addIdleTask(gcIdleTask);
-        }
       }
       // Note that the repo contents cache stuff has to happen _after_ the repo cache stuff, because
       // the specific settings about the repo contents cache might overwrite the repo cache

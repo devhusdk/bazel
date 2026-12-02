@@ -33,7 +33,6 @@ import javax.annotation.Nullable;
 public final class DiskCacheGarbageCollectorIdleTask implements IdleTask {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
-  private final String displayName;
   private final Duration delay;
   private final DiskCacheGarbageCollector gc;
 
@@ -42,9 +41,7 @@ public final class DiskCacheGarbageCollectorIdleTask implements IdleTask {
           Math.max(4, Runtime.getRuntime().availableProcessors()),
           new ThreadFactoryBuilder().setNameFormat("disk-cache-gc-%d").build());
 
-  private DiskCacheGarbageCollectorIdleTask(
-      String displayName, Duration delay, DiskCacheGarbageCollector gc) {
-    this.displayName = displayName;
+  private DiskCacheGarbageCollectorIdleTask(Duration delay, DiskCacheGarbageCollector gc) {
     this.delay = delay;
     this.gc = gc;
   }
@@ -63,43 +60,28 @@ public final class DiskCacheGarbageCollectorIdleTask implements IdleTask {
     if (remoteOptions.diskCache == null || remoteOptions.diskCache.isEmpty()) {
       return null;
     }
-    return create(
-        "Disk cache garbage collector",
-        workingDirectory.getRelative(remoteOptions.diskCache),
-        remoteOptions.diskCacheGcMaxSize,
-        remoteOptions.diskCacheGcMaxAge,
-        remoteOptions.diskCacheGcIdleDelay);
-  }
-
-  /**
-   * Creates a new {@link DiskCacheGarbageCollectorIdleTask} for an arbitrary cache directory laid
-   * out like the disk cache, i.e., one in which every file is an independent entry whose mtime is
-   * updated on use.
-   *
-   * @param displayName the name of the idle task
-   * @param root the root directory of the cache
-   * @param maxSizeBytes the maximum total size in bytes, or zero for no size limit
-   * @param maxAge the maximum age of cache entries, or zero for no age limit
-   * @param delay the idle delay before garbage collection runs
-   * @return the idle task, or null if garbage collection is disabled
-   */
-  @Nullable
-  public static DiskCacheGarbageCollectorIdleTask create(
-      String displayName, Path root, long maxSizeBytes, Duration maxAge, Duration delay) {
-    Optional<Long> maxSizeBytesOpt =
-        maxSizeBytes > 0 ? Optional.of(maxSizeBytes) : Optional.empty();
-    Optional<Duration> maxAgeOpt = maxAge.isZero() ? Optional.empty() : Optional.of(maxAge);
-    if (maxSizeBytesOpt.isEmpty() && maxAgeOpt.isEmpty()) {
+    Optional<Long> maxSizeBytes = Optional.empty();
+    if (remoteOptions.diskCacheGcMaxSize > 0) {
+      maxSizeBytes = Optional.of(remoteOptions.diskCacheGcMaxSize);
+    }
+    Optional<Duration> maxAge = Optional.empty();
+    if (!remoteOptions.diskCacheGcMaxAge.isZero()) {
+      maxAge = Optional.of(remoteOptions.diskCacheGcMaxAge);
+    }
+    Duration delay = remoteOptions.diskCacheGcIdleDelay;
+    if (maxSizeBytes.isEmpty() && maxAge.isEmpty()) {
       return null;
     }
-    var policy = new CollectionPolicy(maxSizeBytesOpt, maxAgeOpt);
-    var gc = new DiskCacheGarbageCollector(root, executorService, policy);
-    return new DiskCacheGarbageCollectorIdleTask(displayName, delay, gc);
+    var policy = new CollectionPolicy(maxSizeBytes, maxAge);
+    var gc =
+        new DiskCacheGarbageCollector(
+            workingDirectory.getRelative(remoteOptions.diskCache), executorService, policy);
+    return new DiskCacheGarbageCollectorIdleTask(delay, gc);
   }
 
   @Override
   public String displayName() {
-    return displayName;
+    return "Disk cache garbage collector";
   }
 
   @VisibleForTesting
