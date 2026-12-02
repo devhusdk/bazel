@@ -52,6 +52,7 @@ import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.exec.SpawnRunner;
+import com.google.devtools.build.lib.remote.Retrier.CircuitBreakerException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext.CachePolicy;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
@@ -67,6 +68,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.protobuf.ByteString;
+import io.grpc.Status;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -74,6 +76,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.SortedMap;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.annotation.Nullable;
 
 /**
@@ -139,6 +142,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private final Action baseAction;
   private final Digest commandDigest;
 
+  /**
+   * Set once a lookup or upload finds the remote cache unreachable. From then on, lookups are
+   * treated as misses and uploads are skipped, so that every repo fetched in this command doesn't
+   * wait for {@code --remote_timeout} again. A new instance is created for every command, so the
+   * next command tries the remote cache again.
+   */
+  private final AtomicBoolean unreachable = new AtomicBoolean();
+
   public RemoteRepoContentsCacheImpl(
       BlazeDirectories directories,
       CombinedCache cache,
@@ -174,7 +185,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       String predeclaredInputHash,
       ExtendedEventHandler reporter)
       throws InterruptedException {
-    if (!(fetchedRepoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem)) {
+    if (!(fetchedRepoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem)
+        || unreachable.get()) {
       return;
     }
     var context = buildContext(repoName, CacheOp.UPLOAD);
@@ -222,8 +234,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     } catch (ExecException | IOException e) {
       reporter.handle(
           Event.warn(
-              "Failed to upload repo contents to remote cache for repo %s: %s"
-                  .formatted(repoName, maybeGetStackTrace(e))));
+              "Failed to upload repo contents to remote cache for repo %s: %s%s"
+                  .formatted(repoName, maybeGetStackTrace(e), maybeMarkUnreachable(e))));
     }
   }
 
@@ -234,12 +246,15 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       String predeclaredInputHash,
       SkyFunction.Environment env)
       throws IOException, InterruptedException {
+    if (unreachable.get()) {
+      return false;
+    }
     try {
       return doLookupCache(repoName, repoDir, predeclaredInputHash, env);
     } catch (IOException e) {
       throw new IOException(
-          "Failed to look up repo %s in the remote repo contents cache: %s"
-              .formatted(repoName, maybeGetStackTrace(e)),
+          "Failed to look up repo %s in the remote repo contents cache: %s%s"
+              .formatted(repoName, maybeGetStackTrace(e), maybeMarkUnreachable(e)),
           e);
     }
   }
@@ -612,6 +627,34 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         cache.downloadBlob(context, actionResult.getStdoutDigest()),
         stdout -> StringUnsafe.newInstance(stdout, StringUnsafe.LATIN1),
         directExecutor());
+  }
+
+  /**
+   * Stops using the remote cache for the rest of the command if the given failure shows that it is
+   * unreachable and returns a note to append to the warning about the failure, if this call was
+   * the one that stopped it.
+   */
+  private String maybeMarkUnreachable(Exception e) {
+    if (isUnreachable(e) && unreachable.compareAndSet(false, true)) {
+      return "\nThe remote cache is unreachable, not using the remote repo contents cache for the"
+          + " rest of this command.";
+    }
+    return "";
+  }
+
+  private static boolean isUnreachable(Throwable e) {
+    if (e instanceof CircuitBreakerException
+        || RemoteRetrierUtils.causedByStatus(e, Status.Code.UNAVAILABLE)
+        || RemoteRetrierUtils.causedByStatus(e, Status.Code.DEADLINE_EXCEEDED)) {
+      return true;
+    }
+    // BulkTransferException reports the failures of its transfers as suppressed exceptions.
+    for (Throwable suppressed : e.getSuppressed()) {
+      if (isUnreachable(suppressed)) {
+        return true;
+      }
+    }
+    return e.getCause() != null && isUnreachable(e.getCause());
   }
 
   private String maybeGetStackTrace(Exception e) {
