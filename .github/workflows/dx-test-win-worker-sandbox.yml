@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sandbox: [worker_sandboxing, noworker_sandboxing]
+        sandbox: [worker_sandboxing]
         symlinks: [nowindows_enable_symlinks]
         jdk: [remotejdk_25]
         ws: [scala]
@@ -32,7 +32,7 @@ jobs:
         run: |
           bazel --output_user_root=C:/b --${{ matrix.symlinks }} version
           set +e
-          bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Scalac=worker \
+          bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Scalac=worker --worker_max_instances=Scalac=1 \
             --tool_java_runtime_version=${{ matrix.jdk }} --java_runtime_version=${{ matrix.jdk }} \
             --worker_verbose --sandbox_debug --verbose_failures --keep_going --jobs=4 //...
           rc=$?

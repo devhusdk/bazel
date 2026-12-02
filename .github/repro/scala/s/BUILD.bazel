@@ -3,4 +3,4 @@ load("@rules_scala//scala:scala.bzl", "scala_library")
 [scala_library(
     name = "s%d" % i,
     srcs = ["S.scala"],
-) for i in range(3)]
+) for i in range(8)]
