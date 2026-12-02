@@ -29,12 +29,14 @@ jobs:
         run: |
           bazel --output_user_root=C:/b version
           set +e
-          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker --noworker_multiplex \
-            --worker_verbose --sandbox_debug --verbose_failures //lib
+          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --noworker_multiplex \
+            --worker_verbose --sandbox_debug --verbose_failures --keep_going //lib //probe
           rc=$?
           ob="$(bazel --output_user_root=C:/b info output_base | tr -d '\r')"
           echo "=== worker logs"
           for f in "$ob"/bazel-workers/*.log; do echo "--- $f"; cat "$f"; done
           echo "=== sandbox tree"
-          find "$ob"/bazel-workers -maxdepth 7 | head -200
+          find "$ob"/bazel-workers -maxdepth 4 | head -100
+          echo "=== hs_err"
+          find "$ob" "$TEMP" -name 'hs_err_pid*.log' 2>/dev/null | while read -r f; do echo "--- $f"; head -60 "$f"; done
           exit $rc
