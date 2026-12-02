@@ -7,4 +7,6 @@ java_binary(
     main_class = "probe.ProbeWorker",
 )
 
+exports_files(["ProbeWorker.java"])
+
 [probe(name = "probe%d" % i) for i in range(4)]

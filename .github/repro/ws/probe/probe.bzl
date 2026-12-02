@@ -7,7 +7,7 @@ def _probe_impl(ctx):
     args.use_param_file("@%s", use_always = True)
     args.set_param_file_format("multiline")
     ctx.actions.run(
-        executable = ctx.executable._worker,
+        executable = ctx.executable.worker,
         arguments = [args],
         outputs = [out],
         mnemonic = "Probe",
@@ -21,7 +21,7 @@ def _probe_impl(ctx):
 probe = rule(
     implementation = _probe_impl,
     attrs = {
-        "_worker": attr.label(
+        "worker": attr.label(
             default = "//probe:worker",
             executable = True,
             cfg = "exec",
