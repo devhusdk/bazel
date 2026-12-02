@@ -228,6 +228,19 @@ sh_test(
 )
 
 sh_test(
+    name = "bazel_java_no_cc_toolchain_test",
+    srcs = ["bazel_java_no_cc_toolchain_test.sh"],
+    data = [
+        ":test-deps",
+        "@bazel_tools//tools/bash/runfiles",
+    ],
+    tags = [
+        # bzlmod usage requires network
+        "requires-network",
+    ],
+)
+
+sh_test(
     name = "bazel_java_test_defaults",
     srcs = ["bazel_java_test_defaults.sh"],
     data = [
