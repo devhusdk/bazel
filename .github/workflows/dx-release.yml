@@ -124,10 +124,7 @@ jobs:
         include:
           - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
           - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
-          # macos-15 arm64 runners often aren't acquired at all ("not acquired by Runner of type
-          # hosted even after multiple attempts"); macos-26 arm64 has capacity. The binary still
-          # targets older macOS through --macos_minimum_os in .bazelrc.
-          - {platform: darwin-arm64, os: macos-26, target: "//src:bazel", out: bazel}
+          - {platform: darwin-arm64, os: macos-15, target: "//src:bazel", out: bazel}
           - {platform: darwin-x86_64, os: macos-15-intel, target: "//src:bazel", out: bazel}
           - {platform: windows-x86_64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w", ext: .exe}
           - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe}
