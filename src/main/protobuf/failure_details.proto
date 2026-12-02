@@ -263,6 +263,7 @@ message ExternalRepository {
     UNKNOWN_REGISTRY = 6 [(metadata) = { exit_code: 2 }];
     SYMLINKING_FAILED = 7 [(metadata) = { exit_code: 2 }];
     INVALID_REGISTRY_URL = 9 [(metadata) = { exit_code: 2 }];
+    REPOSITORY_CACHE_LOCK_FAILURE = 10 [(metadata) = { exit_code: 36 }];
   }
   Code code = 1;
   // Additional data could include external repository names.
