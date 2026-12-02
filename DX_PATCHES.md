@@ -1,10 +1,10 @@
-Patched Bazel 9.3.3 for rules_dx. Bazelisk: put `devhusdk/<tag>` in `.bazelversion`.
+Patched Bazel 9.4.0 for rules_dx. Bazelisk: put `devhusdk/<tag>` in `.bazelversion`.
 
-The build label is `9.3.3 dx.N` (space, not dash): Bazel's `bazel_compatibility` check and
-`bazel_features` then treat it as release 9.3.3. A `-dx.N` suffix would make `bazel_features`
-consider it a prerelease that sorts below 9.3.3.
+The build label is `9.4.0 dx.N` (space, not dash): Bazel's `bazel_compatibility` check and
+`bazel_features` then treat it as release 9.4.0. A `-dx.N` suffix would make `bazel_features`
+consider it a prerelease that sorts below 9.4.0.
 
-Base: tag 9.3.3 with the `release-9.4.0` branch merged in (all `[9.4.0]` cherry-picks).
+Base: the upstream `release-9.4.0` branch.
 
 On top:
 
@@ -30,3 +30,20 @@ On top:
   Bazel without these patches fails fast with an unknown-option error.
 - Windows client: `MakeDirectories` tolerates another client creating the same directory at the
   same time, like the POSIX client does (fixes `MakeDirectories(c:\bz) failed: (error: 183)`).
+- Repo rules and module extensions retry deleting their working directory (Windows locks).
+- Windows: fix params file quoting for MSVC (#31570); don't hang on compilation actions.
+- Run without the repo contents cache if its lock can't be acquired; stop using the remote repo
+  contents cache once the remote cache is unreachable; treat local repo contents cache entries
+  without contents as misses.
+- Don't crash when rewinding is asked to recover a lost repo file; guard symlink action targets
+  against rewinding (#32517).
+- Propagate analysis failures of toolchains with `--allow_analysis_failures`.
+- Use the actual target's key when an aspect follows an alias.
+- Remote downloader: check the blob digest before reading it, and use its own circuit breaker.
+- Retry replacing `server_info.rawproto` when access is denied.
+- Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files.
+- Don't request discovered scheduling dependencies individually.
+- Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads).
+- Only fetch `@local_config_winsdk` when a resource compiler is needed (#33062).
+- Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
+  #31744, #33045, #33074.

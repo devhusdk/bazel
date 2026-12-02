@@ -1,17 +1,17 @@
-# Builds, tests and publishes the devhusdk patched Bazel (9.3.3 plus fixes, see DX_PATCHES.md).
-# The build label is "9.3.3 dx.N", not the tag: bazel_features reads any dash suffix as a
-# prerelease below 9.3.3 and ignores everything after a space.
+# Builds, tests and publishes the devhusdk patched Bazel (9.4.0 plus fixes, see DX_PATCHES.md).
+# The build label is "9.4.0 dx.N", not the tag: bazel_features reads any dash suffix as a
+# prerelease below 9.4.0 and ignores everything after a space.
 # Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
 # with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
 name: dx release
 
 on:
   push:
-    branches: [dx-9.3.3]
+    branches: [dx-9.4.0]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, e.g. 9.3.3-dx.1; the build label replaces the first dash with a space"
+        description: "Release tag, e.g. 9.4.0-dx.1; the build label replaces the first dash with a space"
         required: true
       label:
         description: "Build label to embed; empty means the tag with its first dash replaced by a space"
@@ -30,9 +30,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TAG: ${{ inputs.tag || '9.3.3-dx.0' }}
+  TAG: ${{ inputs.tag || '9.4.0-dx.0' }}
   # Version parsers (protobuf's proto_bazel_features) split the label on dots, so a label with a
-  # suffix such as "9.3.3 dx.1" is rejected; pass label=9.3.3 to embed the bare base version.
+  # suffix such as "9.4.0 dx.1" is rejected; pass label=9.4.0 to embed the bare base version.
   LABEL_INPUT: ${{ inputs.label }}
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
@@ -158,7 +158,7 @@ jobs:
           "$bin" --ignore_all_rc_files version | tr -d "\r" | tee version.txt
           grep -Fx "Build label: ${LABEL_INPUT:-${TAG/-/ }}" version.txt
           mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
-          echo 'module(name = "compat", bazel_compatibility = [">=9.3.3"])' > MODULE.bazel
+          echo 'module(name = "compat", bazel_compatibility = [">=9.4.0"])' > MODULE.bazel
           "$bin" --ignore_all_rc_files mod graph
           "$bin" --ignore_all_rc_files test --test_output=errors @bazel_tools//tools/jdk:proguard_allowlister_test
       - uses: actions/upload-artifact@v4
@@ -181,6 +181,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          # Only the binaries: failed test jobs also upload testlogs-* artifacts, which would
+          # otherwise be merged into dist/ and published.
+          pattern: bazel-*
           path: dist
           merge-multiple: true
       - name: Checksums
