@@ -11,6 +11,8 @@ default_java_toolchain(
     jacocorunner = None,  # avoid remote_java_tools dependency
     java_runtime = "@local_jdk//:jdk",
     javabuilder = ["//src/java_tools/buildjar:bootstrap_VanillaJavaBuilder_deploy.jar"],
+    # Build it from source: the prebuilt default would need a download, and bootstrapping is offline.
+    proguard_allowlister = "@bazel_tools//tools/jdk:proguard_allowlister_cc_bin",
     jvm_opts = [
         # Prevent "Could not reserve enough space for object heap" errors on Windows.
         "-Xmx512m",

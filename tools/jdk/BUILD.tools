@@ -138,8 +138,24 @@ alias(
     actual = ":proguard_allowlister",
 )
 
-cc_binary(
+# The default proguard_allowlister of rules_java's java_toolchain, so it is analyzed
+# for the execution platform of every Java compilation. Use a prebuilt binary where
+# java_tools has one so that Java-only builds don't need a C++ toolchain, like
+# rules_java does for one_version and singlejar.
+alias(
     name = "proguard_allowlister",
+    actual = select({
+        "//src/conditions:darwin_arm64": "@remote_proguard_allowlister_darwin_arm64//:proguard_allowlister",
+        "//src/conditions:darwin_x86_64": "@remote_proguard_allowlister_darwin_x86_64//:proguard_allowlister",
+        "//src/conditions:linux_aarch64": "@remote_proguard_allowlister_linux_aarch64//:proguard_allowlister",
+        "//src/conditions:linux_x86_64": "@remote_proguard_allowlister_linux//:proguard_allowlister",
+        "//src/conditions:windows": "@remote_proguard_allowlister_windows//:proguard_allowlister",
+        "//conditions:default": ":proguard_allowlister_cc_bin",
+    }),
+)
+
+cc_binary(
+    name = "proguard_allowlister_cc_bin",
     srcs = [
         "proguard_allowlister.cc",
         "proguard_allowlister_lib.cc",
