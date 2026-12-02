@@ -1,0 +1,39 @@
+# Test-only workflow: runs a regression test with and without a fix. Never publishes anything.
+name: dx test only
+on:
+  push:
+    branches: ["dx-test-only/**"]
+permissions:
+  contents: read
+env:
+  BASE: 4d85b9ef8bd88ea958f2205bbe2af970b90730cc
+  TARGETS: "//src/test/py/bazel:remote_repo_contents_cache_rewinding_test"
+  FILTER: "RemoteRepoContentsCacheRewindingTest.testLostRemoteFile_actionInputWithRewinding RemoteRepoContentsCacheRewindingTest.testLostRemoteFile_actionInputWithRewinding_retried RemoteRepoContentsCacheRewindingTest.testLostRemoteFile_remoteExecutionUpload"
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed, unfixed]
+    name: test (${{ matrix.variant }})
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Revert the fix in src/main
+        if: matrix.variant == 'unfixed'
+        run: git checkout "$BASE" -- src/main && git status --short
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: bazel test --test_output=all --verbose_failures --test_filter="$FILTER" $TARGETS
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-${{ matrix.variant }}
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
