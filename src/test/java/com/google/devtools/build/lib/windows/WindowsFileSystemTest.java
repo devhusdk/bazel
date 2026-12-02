@@ -305,6 +305,7 @@ public class WindowsFileSystemTest {
     assertThat(targetPath.getParentDirectory().exists()).isTrue();
     assertThat(targetPath.getParentDirectory().isDirectory()).isTrue();
     FileSystemUtils.writeContentAsLatin1(targetPath, "hello");
+    targetPath.setLastModifiedTime(1_000_000_000_000L);
 
     linkPath.createSymbolicLink(targetPath, targetType);
 
@@ -314,6 +315,9 @@ public class WindowsFileSystemTest {
     } else {
       assertThat(linkPath.isSymbolicLink()).isFalse();
       assertThrows(NotASymlinkException.class, () -> linkPath.readSymbolicLink());
+      // The copy keeps the modification time of its source.
+      assertThat(linkPath.stat(Symlinks.NOFOLLOW).getLastModifiedTime())
+          .isEqualTo(1_000_000_000_000L);
     }
     assertThat(linkPath.exists()).isTrue();
     assertThat(linkPath.isFile()).isTrue();

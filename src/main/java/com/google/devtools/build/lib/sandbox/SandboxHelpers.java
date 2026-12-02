@@ -425,6 +425,11 @@ public final class SandboxHelpers {
         if (SYMLINK.equals(dirent.getType())
             && absPath.readSymbolicLink().equals(targetPath.get())) {
           inputsToCreate.remove(pathRelativeToWorkDir);
+        } else if (FILE.equals(dirent.getType()) && isUnchangedCopy(absPath, targetPath.get())) {
+          // Without symlink support (the default on Windows), inputs are staged as copies. Keep a
+          // copy that still matches its source: a persistent worker may hold it open, and Windows
+          // does not allow deleting an open file.
+          inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (DIRECTORY.equals(dirent.getType())) {
           if (treeDeleter == null) {
             // TODO(bazel-team): Use async tree deleter for workers too
@@ -466,6 +471,22 @@ public final class SandboxHelpers {
       return LabelConstants.EXPERIMENTAL_EXTERNAL_PATH_PREFIX.getRelative(
           absPath.relativeTo(execroot));
     }
+  }
+
+  /**
+   * Returns whether {@code copy} is a copy of the file {@code target} that is still up to date, that
+   * is, it has the same size and modification time. The copies that the Windows file system makes
+   * in place of symlinks keep the modification time of their source.
+   */
+  private static boolean isUnchangedCopy(Path copy, PathFragment target) throws IOException {
+    FileStatus targetStat =
+        copy.getParentDirectory().getRelative(target).statIfFound(Symlinks.FOLLOW);
+    if (targetStat == null || !targetStat.isFile()) {
+      return false;
+    }
+    FileStatus copyStat = copy.stat(Symlinks.NOFOLLOW);
+    return copyStat.getSize() == targetStat.getSize()
+        && copyStat.getLastModifiedTime() == targetStat.getLastModifiedTime();
   }
 
   /**
