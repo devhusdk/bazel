@@ -5336,6 +5336,33 @@ public class StarlarkCcCommonTest extends BuildViewTestCase {
   }
 
   @Test
+  public void testDotfileDynamicLibraryIsAnalysisError() throws Exception {
+    // rules_cc treats a dotfile such as ".swift-version" as having no extension and accepts it, but
+    // the solib symlink builtin does not. That must be a normal analysis error, not a crash.
+    setUpCcLinkingContextTest();
+    scratch.file(
+        "foo/BUILD",
+        """
+        load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+        load("//tools/build_defs/cc:rule.bzl", "crule")
+
+        cc_binary(
+            name = "bin",
+            deps = [":a"],
+        )
+
+        crule(
+            name = "a",
+            dynamic_library = ".swift-version",
+        )
+        """);
+    AssertionError e = assertThrows(AssertionError.class, () -> getConfiguredTarget("//foo:bin"));
+    assertThat(e)
+        .hasMessageThat()
+        .contains("Library '.swift-version' does not match expected filetype");
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   public void testCcOutputsMerging() throws Exception {
     setupCcOutputsTest();

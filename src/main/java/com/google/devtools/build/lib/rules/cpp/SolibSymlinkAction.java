@@ -50,6 +50,8 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import javax.annotation.Nullable;
+import net.starlark.java.eval.EvalException;
+import net.starlark.java.eval.Starlark;
 
 /**
  * Creates mangled symlinks in the solib directory for all shared libraries. For shared libraries
@@ -160,7 +162,8 @@ public final class SolibSymlinkAction extends AbstractAction {
       String solibDir,
       final Artifact library,
       boolean preserveName,
-      boolean prefixConsumer) {
+      boolean prefixConsumer)
+      throws EvalException {
     PathFragment mangledName =
         getMangledName(
             actionConstructionContext.getOwner().getLabel(),
@@ -190,11 +193,12 @@ public final class SolibSymlinkAction extends AbstractAction {
       ActionConstructionContext actionConstructionContext,
       String solibDir,
       final Artifact library,
-      PathFragment path) {
-    Preconditions.checkArgument(Link.SHARED_LIBRARY_FILETYPES.matches(library.getFilename()));
-    Preconditions.checkArgument(Link.SHARED_LIBRARY_FILETYPES.matches(path.getBaseName()));
-    Preconditions.checkArgument(
-        !library.getRootRelativePath().getPathString().startsWith("_solib_"));
+      PathFragment path)
+      throws EvalException {
+    checkLibrary(library);
+    if (!Link.SHARED_LIBRARY_FILETYPES.matches(path.getBaseName())) {
+      throw Starlark.errorf("Symlink path '%s' does not match expected filetype", path);
+    }
 
     PathFragment solibDirPath = PathFragment.create(solibDir);
     PathFragment linkName = solibDirPath.getRelative(path);
@@ -210,7 +214,8 @@ public final class SolibSymlinkAction extends AbstractAction {
       RuleContext ruleContext,
       Artifact library,
       String toolchainProvidedSolibDir,
-      String solibDirOverride) {
+      String solibDirOverride)
+      throws EvalException {
     PathFragment solibDir =
         PathFragment.create(
             solibDirOverride != null ? solibDirOverride : toolchainProvidedSolibDir);
@@ -228,13 +233,9 @@ public final class SolibSymlinkAction extends AbstractAction {
   private static Artifact getDynamicLibrarySymlinkInternal(
       ActionConstructionContext actionConstructionContext,
       Artifact library,
-      PathFragment symlinkName) {
-    Preconditions.checkArgument(
-        Link.SHARED_LIBRARY_FILETYPES.matches(library.getFilename()),
-        "Library '%s' does not match expected filetype",
-        library.getFilename());
-    Preconditions.checkArgument(
-        !library.getRootRelativePath().getPathString().startsWith("_solib_"));
+      PathFragment symlinkName)
+      throws EvalException {
+    checkLibrary(library);
 
     // Ignore libraries that are already represented by the symlinks.
     ArtifactRoot root = actionConstructionContext.getBinDirectory();
@@ -242,6 +243,21 @@ public final class SolibSymlinkAction extends AbstractAction {
     actionConstructionContext.registerAction(
         new SolibSymlinkAction(actionConstructionContext.getActionOwner(), library, symlink));
     return symlink;
+  }
+
+  /**
+   * Checks a library that comes from Starlark. These are user errors, so they must be evaluation
+   * errors and not crash Bazel. For example, rules_cc accepts a dotfile such as ".version" as a
+   * file without an extension, but it is not a shared library.
+   */
+  private static void checkLibrary(Artifact library) throws EvalException {
+    if (!Link.SHARED_LIBRARY_FILETYPES.matches(library.getFilename())) {
+      throw Starlark.errorf(
+          "Library '%s' does not match expected filetype", library.getFilename());
+    }
+    if (library.getRootRelativePath().getPathString().startsWith("_solib_")) {
+      throw Starlark.errorf("Library '%s' is already a solib symlink", library.getExecPathString());
+    }
   }
 
   @VisibleForTesting public static final int MAX_FILENAME_LENGTH = 255;
