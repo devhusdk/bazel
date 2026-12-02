@@ -16,6 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         sandbox: [worker_sandboxing, noworker_sandboxing]
+        symlinks: [nowindows_enable_symlinks, windows_enable_symlinks]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -27,12 +28,12 @@ jobs:
           MSYS_NO_PATHCONV: "1"
           USE_BAZEL_VERSION: "9.3.3"
         run: |
-          bazel --output_user_root=C:/b version
+          bazel --output_user_root=C:/b --${{ matrix.symlinks }} version
           set +e
-          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --noworker_multiplex \
-            --worker_verbose --sandbox_debug --verbose_failures --keep_going //lib //probe
+          bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --noworker_multiplex \
+            --worker_verbose --sandbox_debug --verbose_failures --keep_going --jobs=4 //lib/... //probe/...
           rc=$?
-          ob="$(bazel --output_user_root=C:/b info output_base | tr -d '\r')"
+          ob="$(bazel --output_user_root=C:/b --${{ matrix.symlinks }} info output_base | tr -d '\r')"
           echo "=== worker logs"
           for f in "$ob"/bazel-workers/*.log; do echo "--- $f"; cat "$f"; done
           echo "=== sandbox tree"

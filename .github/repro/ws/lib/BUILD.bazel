@@ -4,3 +4,9 @@ java_library(
     name = "lib",
     srcs = ["Lib.java"],
 )
+
+[java_library(
+    name = "lib%d" % i,
+    srcs = ["Lib.java"],
+    deps = [":lib"],
+) for i in range(4)]

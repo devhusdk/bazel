@@ -7,4 +7,4 @@ java_binary(
     main_class = "probe.ProbeWorker",
 )
 
-probe(name = "probe")
+[probe(name = "probe%d" % i) for i in range(4)]
