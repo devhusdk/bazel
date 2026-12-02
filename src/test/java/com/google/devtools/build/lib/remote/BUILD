@@ -195,6 +195,8 @@ java_library(
         "@googleapis//google/rpc:rpc_java_proto",
         "@maven//:com_google_testparameterinjector_test_parameter_injector",
         "@maven//:org_openjdk_jol_jol_core",
+        "@remoteapis//:build_bazel_remote_asset_v1_remote_asset_java_grpc",
+        "@remoteapis//:build_bazel_remote_asset_v1_remote_asset_java_proto",
         "@remoteapis//:build_bazel_remote_execution_v2_remote_execution_java_grpc",
         "@remoteapis//:build_bazel_remote_execution_v2_remote_execution_java_proto",
         "@remoteapis//:build_bazel_semver_semver_java_proto",
