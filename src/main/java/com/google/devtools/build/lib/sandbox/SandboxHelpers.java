@@ -290,6 +290,37 @@ public final class SandboxHelpers {
       TreeDeleter treeDeleter,
       @Nullable SandboxContents sandboxContents)
       throws IOException, InterruptedException {
+    cleanExisting(
+        root,
+        inputs,
+        inputsToCreate,
+        dirsToCreate,
+        workDir,
+        treeDeleter,
+        sandboxContents,
+        /* workerFiles= */ ImmutableSet.of());
+  }
+
+  /**
+   * Like {@link #cleanExisting(Path, SandboxInputs, Set, Set, Path, TreeDeleter, SandboxContents)},
+   * but also keeps a regular file staged for one of the persistent worker's own {@code workerFiles}
+   * if it is still an unchanged copy of its input.
+   *
+   * <p>Without symlink support (the default on Windows), inputs are staged as copies, and the
+   * running worker holds its own files (its executable, the JDK's DLLs, its jars) open. Windows does
+   * not allow deleting an open file. The worker files cannot change while the worker lives, since
+   * their digests are part of the worker key. Other inputs are always deleted and copied again.
+   */
+  public static void cleanExisting(
+      Path root,
+      SandboxInputs inputs,
+      Set<PathFragment> inputsToCreate,
+      Set<PathFragment> dirsToCreate,
+      Path workDir,
+      TreeDeleter treeDeleter,
+      @Nullable SandboxContents sandboxContents,
+      Set<PathFragment> workerFiles)
+      throws IOException, InterruptedException {
     Path inaccessibleHelperDir = workDir.getRelative(INACCESSIBLE_HELPER_DIR);
     // Setting the permissions is necessary when we are using an asynchronous tree deleter in order
     // to move the directory first. This is not necessary for a synchronous tree deleter because the
@@ -315,7 +346,14 @@ public final class SandboxHelpers {
     }
     if (sandboxContents == null) {
       cleanRecursively(
-          root, inputs, inputsToCreate, dirsToCreate, workDir, prefixDirs, treeDeleter);
+          root,
+          inputs,
+          inputsToCreate,
+          dirsToCreate,
+          workDir,
+          prefixDirs,
+          treeDeleter,
+          workerFiles);
     } else {
       cleanRecursivelyWithInMemoryContents(
           root,
@@ -399,7 +437,8 @@ public final class SandboxHelpers {
       Set<PathFragment> dirsToCreate,
       Path workDir,
       Set<PathFragment> prefixDirs,
-      @Nullable TreeDeleter treeDeleter)
+      @Nullable TreeDeleter treeDeleter,
+      Set<PathFragment> workerFiles)
       throws IOException, InterruptedException {
     Path execroot = workDir.getParentDirectory();
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
@@ -425,10 +464,10 @@ public final class SandboxHelpers {
         if (SYMLINK.equals(dirent.getType())
             && absPath.readSymbolicLink().equals(targetPath.get())) {
           inputsToCreate.remove(pathRelativeToWorkDir);
-        } else if (FILE.equals(dirent.getType()) && isUnchangedCopy(absPath, targetPath.get())) {
-          // Without symlink support (the default on Windows), inputs are staged as copies. Keep a
-          // copy that still matches its source: a persistent worker may hold it open, and Windows
-          // does not allow deleting an open file.
+        } else if (FILE.equals(dirent.getType())
+            && workerFiles.contains(pathRelativeToWorkDir)
+            && isUnchangedCopy(absPath, targetPath.get())) {
+          // A copy of a worker file that the running worker may hold open; see cleanExisting.
           inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (DIRECTORY.equals(dirent.getType())) {
           if (treeDeleter == null) {
@@ -444,7 +483,14 @@ public final class SandboxHelpers {
         if (dirsToCreate.contains(pathRelativeToWorkDir)
             || prefixDirs.contains(pathRelativeToWorkDir)) {
           cleanRecursively(
-              absPath, inputs, inputsToCreate, dirsToCreate, workDir, prefixDirs, treeDeleter);
+              absPath,
+              inputs,
+              inputsToCreate,
+              dirsToCreate,
+              workDir,
+              prefixDirs,
+              treeDeleter,
+              workerFiles);
           dirsToCreate.remove(pathRelativeToWorkDir);
         } else {
           if (treeDeleter == null) {

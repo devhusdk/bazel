@@ -90,7 +90,8 @@ final class WorkerExecRoot {
         dirsToCreate,
         workDir,
         treeDeleter,
-        sandboxContents);
+        sandboxContents,
+        workerFiles);
 
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
