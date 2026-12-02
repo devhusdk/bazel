@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.net.InetAddresses;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.runtime.BlazeCommandResult;
@@ -55,6 +56,7 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.util.io.CommandExtensionReporter;
 import com.google.devtools.build.lib.util.io.OutErr;
+import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.common.options.InvocationPolicyParser;
@@ -75,6 +77,8 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
@@ -310,6 +314,7 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
   private static final String REQUEST_COOKIE_FILE = "request_cookie";
   private static final String RESPONSE_COOKIE_FILE = "response_cookie";
   private static final String SERVER_INFO_FILE = "server_info.rawproto";
+  private static final Duration RENAME_RETRY_TIMEOUT = Duration.ofSeconds(5);
 
 
   private final CommandManager commandManager;
@@ -511,7 +516,11 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
             .setRequestCookie(requestCookie)
             .setResponseCookie(responseCookie)
             .build();
+    writeServerInfoFile(info);
+  }
 
+  @VisibleForTesting
+  void writeServerInfoFile(ServerInfo info) throws AbruptExitException {
     // Write then mv so the user never sees incomplete contents.
     Path serverInfoTmpFile = serverDirectory.getChild(SERVER_INFO_FILE + ".tmp");
     try {
@@ -519,10 +528,34 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
         info.writeTo(out);
       }
       Path serverInfoFile = serverDirectory.getChild(SERVER_INFO_FILE);
-      serverInfoTmpFile.renameTo(serverInfoFile);
+      renameWithRetries(serverInfoTmpFile, serverInfoFile);
       shutdownHooks.deleteAtExit(serverInfoFile);
     } catch (IOException e) {
       throw createFilesystemFailureException("Failed to write server info file", e);
+    }
+  }
+
+  /**
+   * Renames {@code from} to {@code to}, retrying for a short while if access is denied. On Windows,
+   * a client that reads the old server info file keeps it open, and replacing an open file fails
+   * with "Permission denied" until the client closes it.
+   */
+  private static void renameWithRetries(Path from, Path to) throws IOException {
+    Instant deadline = Instant.now().plus(RENAME_RETRY_TIMEOUT);
+    for (int attempts = 1; ; attempts++) {
+      try {
+        from.renameTo(to);
+        if (attempts > 1) {
+          logger.atInfo().log("Renaming %s took %d attempts.", from, attempts);
+        }
+        return;
+      } catch (FileAccessException e) {
+        if (Instant.now().isAfter(deadline)) {
+          throw e;
+        }
+        // The server is starting up and nothing can interrupt it yet, so don't handle interrupts.
+        Uninterruptibles.sleepUninterruptibly(Duration.ofMillis(Math.min(100, attempts * 10L)));
+      }
     }
   }
 
