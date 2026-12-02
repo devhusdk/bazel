@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionExecutionException;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
+import com.google.devtools.build.lib.actions.util.DummyExecutor;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.DefaultInfo;
@@ -40,6 +41,7 @@ import com.google.devtools.build.lib.analysis.util.DummyTestFragment;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.collect.nestedset.Depset;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.packages.semantics.BuildLanguageOptions;
 import com.google.devtools.build.lib.packages.util.Crosstool.CcToolchainConfig;
 import com.google.devtools.build.lib.packages.util.MockCcSupport;
 import com.google.devtools.build.lib.rules.cpp.CcLinkingContext.LinkerInput;
@@ -49,6 +51,7 @@ import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.util.FileType;
 import com.google.devtools.build.lib.util.StringUtil;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.common.options.OptionsParser;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
@@ -2787,5 +2790,52 @@ public class CcLibraryConfiguredTargetTest extends BuildViewTestCase {
     Artifact forcedInput = getSourceArtifact("foo/forced.def");
     assertThat(action.getInputs().toList()).contains(forcedInput);
     assertThat(action.getIncludeScannerSources()).contains(forcedInput);
+  }
+
+  /**
+   * ActionExecutionFunction only avoids requesting each discovered input individually if the
+   * discovered inputs contain the scheduling dependencies of the action as a nested set.
+   */
+  @Test
+  public void testDiscoveredInputsWithoutIncludeScanningContainSchedulingDependencies()
+      throws Exception {
+    AnalysisMock.get().ccSupport().setupCcToolchainConfig(mockToolsConfig);
+    scratch.file(
+        "foo/BUILD",
+        """
+        load("@rules_cc//cc:cc_library.bzl", "cc_library")
+        cc_library(
+            name = 'foo',
+            srcs = ['foo.cc'],
+            hdrs = ['foo.h'],
+            deps = [':dep'],
+        )
+        cc_library(
+            name = 'dep',
+            hdrs = ['dep1.h', 'dep2.h'],
+        )
+        """);
+
+    CppCompileAction action = getCppCompileAction("//foo:foo");
+    NestedSet<Artifact> schedulingDependencies = action.getSchedulingDependencies();
+    assertThat(artifactsToStrings(schedulingDependencies))
+        .containsAtLeast("src foo/foo.h", "src foo/dep1.h", "src foo/dep2.h");
+    // A flat set would be shallowly equal to a flattened copy of itself.
+    assertThat(schedulingDependencies.getNonLeaves()).isNotEmpty();
+
+    // CppCompileAction.discoverInputs reads BuildLanguageOptions on this fork.
+    DummyExecutor executor =
+        new DummyExecutor(
+            /* fileSystem= */ null,
+            /* inputDir= */ null,
+            OptionsParser.builder().optionsClasses(BuildLanguageOptions.class).build());
+    NestedSet<Artifact> discoveredInputs =
+        action.discoverInputs(ActionsTestUtil.createContext(executor, reporter));
+
+    boolean containsSchedulingDependencies = discoveredInputs.shallowEquals(schedulingDependencies);
+    for (NestedSet<Artifact> nonLeaf : discoveredInputs.getNonLeaves()) {
+      containsSchedulingDependencies |= nonLeaf.shallowEquals(schedulingDependencies);
+    }
+    assertThat(containsSchedulingDependencies).isTrue();
   }
 }
