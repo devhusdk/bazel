@@ -1,0 +1,10 @@
+module(name = "repro_scala")
+
+bazel_dep(name = "rules_java", version = "9.1.0")
+bazel_dep(name = "rules_scala", version = "7.4.1")
+
+scala_config = use_extension("@rules_scala//scala/extensions:config.bzl", "scala_config")
+scala_config.settings(scala_version = "2.13.18")
+
+scala_deps = use_extension("@rules_scala//scala/extensions:deps.bzl", "scala_deps")
+scala_deps.scala()

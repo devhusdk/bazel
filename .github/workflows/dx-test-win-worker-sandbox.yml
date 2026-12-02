@@ -18,22 +18,23 @@ jobs:
         sandbox: [worker_sandboxing, noworker_sandboxing]
         symlinks: [nowindows_enable_symlinks]
         jdk: [remotejdk_25]
+        ws: [ws, scala]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Build
         shell: bash
-        working-directory: .github/repro/ws
+        working-directory: .github/repro/${{ matrix.ws }}
         env:
           MSYS_NO_PATHCONV: "1"
           USE_BAZEL_VERSION: "9.3.3"
         run: |
           bazel --output_user_root=C:/b --${{ matrix.symlinks }} version
           set +e
-          bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --noworker_multiplex \
+          bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --strategy=Scalac=worker --noworker_multiplex \
             --tool_java_runtime_version=${{ matrix.jdk }} --java_runtime_version=${{ matrix.jdk }} \
-            --worker_verbose --sandbox_debug --verbose_failures --keep_going --jobs=4 //probe/long/...
+            --worker_verbose --sandbox_debug --verbose_failures --keep_going --jobs=4 //...
           rc=$?
           ob="$(bazel --output_user_root=C:/b --${{ matrix.symlinks }} info output_base | tr -d '\r')"
           echo "=== worker logs"
