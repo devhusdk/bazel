@@ -344,4 +344,44 @@ public class WorkerExecRootTest {
     assertThat(FileSystemUtils.readContent(workDir.getRelative("input.txt"), ISO_8859_1))
         .isEqualTo("new");
   }
+
+  @Test
+  public void keepsUnchangedCopiesOfInputsWithKnownDigest() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
+            .addWorkerFile("worker.exe")
+            .addAndCreateInputFile("lib.jar", "lib.jar", "lib")
+            .addAndCreateInputFile("app.jar", "app.jar", "old");
+    WorkerExecRoot workerExecRoot = new WorkerExecRoot(workDir, ImmutableList.of(), false);
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+
+    // The worker holds a classpath jar of the previous request open, as Scalac does.
+    fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
+    // Another input changes without changing its size or modification time.
+    Path appJar = execRoot.getRelative("app.jar");
+    long modificationTime = appJar.getLastModifiedTime();
+    FileSystemUtils.writeContentAsLatin1(appJar, "new");
+    appJar.setLastModifiedTime(modificationTime);
+
+    // Like the action's input metadata, report the current digests of the inputs.
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper
+            .getSandboxInputs()
+            .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("lib.jar"), ISO_8859_1))
+        .isEqualTo("lib");
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("app.jar"), ISO_8859_1))
+        .isEqualTo("new");
+  }
 }

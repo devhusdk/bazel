@@ -58,6 +58,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -303,13 +304,18 @@ public final class SandboxHelpers {
 
   /**
    * Like {@link #cleanExisting(Path, SandboxInputs, Set, Set, Path, TreeDeleter, SandboxContents)},
-   * but also keeps a regular file staged for one of the persistent worker's own {@code workerFiles}
-   * if it is still an unchanged copy of its input.
+   * but also keeps a regular file staged for an input if it is still an unchanged copy of it.
    *
    * <p>Without symlink support (the default on Windows), inputs are staged as copies, and the
-   * running worker holds its own files (its executable, the JDK's DLLs, its jars) open. Windows does
-   * not allow deleting an open file. The worker files cannot change while the worker lives, since
-   * their digests are part of the worker key. Other inputs are always deleted and copied again.
+   * running worker holds files open: its own files (its executable, the JDK's DLLs, its jars) and
+   * often the previous request's inputs (e.g. classpath jars that a compiler caches). Windows does
+   * not allow deleting an open file, so an unchanged copy must be kept rather than recopied.
+   *
+   * <p>The persistent worker's own {@code workerFiles} cannot change while the worker lives, since
+   * their digests are part of the worker key, so a copy of one is kept if its size and modification
+   * time match its source. A copy of any other input is kept only if its digest matches the input's
+   * digest from {@link SandboxInputs#getInputDigest}; without that digest it is deleted and copied
+   * again.
    */
   public static void cleanExisting(
       Path root,
@@ -465,9 +471,10 @@ public final class SandboxHelpers {
             && absPath.readSymbolicLink().equals(targetPath.get())) {
           inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (FILE.equals(dirent.getType())
-            && workerFiles.contains(pathRelativeToWorkDir)
-            && isUnchangedCopy(absPath, targetPath.get())) {
-          // A copy of a worker file that the running worker may hold open; see cleanExisting.
+            && (workerFiles.contains(pathRelativeToWorkDir)
+                ? isUnchangedCopy(absPath, targetPath.get())
+                : hasDigest(absPath, inputs.getInputDigest(pathRelativeToWorkDir)))) {
+          // An unchanged copy that the running worker may hold open; see cleanExisting.
           inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (DIRECTORY.equals(dirent.getType())) {
           if (treeDeleter == null) {
@@ -533,6 +540,11 @@ public final class SandboxHelpers {
     FileStatus copyStat = copy.stat(Symlinks.NOFOLLOW);
     return copyStat.getSize() == targetStat.getSize()
         && copyStat.getLastModifiedTime() == targetStat.getLastModifiedTime();
+  }
+
+  /** Returns whether {@code digest} is known and is the digest of the regular file {@code path}. */
+  private static boolean hasDigest(Path path, @Nullable byte[] digest) throws IOException {
+    return digest != null && digest.length > 0 && Arrays.equals(path.getDigest(), digest);
   }
 
   /**
@@ -682,6 +694,15 @@ public final class SandboxHelpers {
     private final Map<PathFragment, Path> files;
     private final Map<VirtualActionInput, byte[]> virtualInputs;
     private final Map<PathFragment, PathFragment> symlinks;
+    private final InputDigests inputDigests;
+
+    /** Looks up the expected digest of an input, keyed like {@link #getFiles}. */
+    @FunctionalInterface
+    public interface InputDigests {
+      /** Returns the input's digest, or null if it isn't known. */
+      @Nullable
+      byte[] get(PathFragment input) throws IOException;
+    }
 
     private static final SandboxInputs EMPTY_INPUTS =
         new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of());
@@ -690,9 +711,32 @@ public final class SandboxHelpers {
         Map<PathFragment, Path> files,
         Map<VirtualActionInput, byte[]> virtualInputs,
         Map<PathFragment, PathFragment> symlinks) {
+      this(files, virtualInputs, symlinks, input -> null);
+    }
+
+    private SandboxInputs(
+        Map<PathFragment, Path> files,
+        Map<VirtualActionInput, byte[]> virtualInputs,
+        Map<PathFragment, PathFragment> symlinks,
+        InputDigests inputDigests) {
       this.files = files;
       this.virtualInputs = virtualInputs;
       this.symlinks = symlinks;
+      this.inputDigests = inputDigests;
+    }
+
+    /**
+     * Returns a copy of these inputs whose {@link #getInputDigest} uses {@code inputDigests}. This
+     * lets an existing sandbox keep unchanged copies of inputs; see {@link SandboxHelpers#cleanExisting}.
+     */
+    public SandboxInputs withInputDigests(InputDigests inputDigests) {
+      return new SandboxInputs(files, virtualInputs, symlinks, inputDigests);
+    }
+
+    /** Returns the expected digest of the input at {@code input}, or null if it isn't known. */
+    @Nullable
+    public byte[] getInputDigest(PathFragment input) throws IOException {
+      return inputDigests.get(input);
     }
 
     public static SandboxInputs getEmptyInputs() {
@@ -719,7 +763,8 @@ public final class SandboxHelpers {
       return new SandboxInputs(
           Maps.filterKeys(files, allowed::contains),
           ImmutableMap.of(),
-          Maps.filterKeys(symlinks, allowed::contains));
+          Maps.filterKeys(symlinks, allowed::contains),
+          inputDigests);
     }
 
     @Override
