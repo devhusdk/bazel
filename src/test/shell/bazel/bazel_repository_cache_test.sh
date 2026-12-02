@@ -570,16 +570,6 @@ function test_garbage_collection() {
   mkdir -p a
   touch a/BUILD
 
-  # Unlike the disk cache, the build itself stores files (such as registry
-  # files and archives) in the repository cache. Let it do so first, so that
-  # their size can be accounted for in the limit below.
-  bazel build --repository_cache="$repo_cache_dir" //a:BUILD >& $TEST_log \
-    || fail "Expected build to succeed"
-  local cached_bytes=0
-  if [[ -d "$cas_dir" ]]; then
-    cached_bytes=$(find "$cas_dir" -type f -exec cat {} + | wc -c)
-  fi
-
   # Populate the repository cache with some fake entries totalling 4 MB in size.
   create_file_with_size_and_mtime "$cas_dir/$(printf '1%.0s' {1..64})/file" 1M "202401010100"
   create_file_with_size_and_mtime "$cas_dir/$(printf '2%.0s' {1..64})/file" 1M "202401010200"
@@ -589,11 +579,10 @@ function test_garbage_collection() {
   # alone.
   create_file_with_size_and_mtime "$repo_cache_dir/contents/foo/bar" 1M "202401010000"
 
-  # Run a build and request an immediate garbage collection. The files stored by
-  # the first build are newer than the fake entries and are reused rather than
-  # stored again, so the limit leaves room for them plus 2 MB of fake entries.
+  # Run a build and request an immediate garbage collection.
+  # Note that this build doesn't write anything to the repository cache.
   bazel build --repository_cache="$repo_cache_dir" \
-    --experimental_repository_cache_gc_max_size=$((cached_bytes + 2 * 1024 * 1024)) \
+    --experimental_repository_cache_gc_max_size=2M \
     --experimental_repository_cache_gc_idle_delay=0 \
     //a:BUILD >& $TEST_log || fail "Expected build to succeed"
 
