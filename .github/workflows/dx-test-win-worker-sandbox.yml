@@ -1,0 +1,39 @@
+# Test-only branch: reproduce JVM workers failing in the Windows worker sandbox on stock Bazel.
+name: dx test win worker sandbox
+
+on:
+  push:
+    branches: [dx-test-only/win-worker-sandbox]
+
+permissions:
+  contents: read
+
+jobs:
+  repro:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sandbox: [worker_sandboxing, noworker_sandboxing]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        working-directory: .github/repro/ws
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          bazel --output_user_root=C:/b version
+          set +e
+          bazel --output_user_root=C:/b build --${{ matrix.sandbox }} --strategy=Javac=worker \
+            --worker_verbose --sandbox_debug --verbose_failures //lib
+          rc=$?
+          ob="$(bazel --output_user_root=C:/b info output_base | tr -d '\r')"
+          echo "=== worker logs"
+          for f in "$ob"/bazel-workers/*.log; do echo "--- $f"; cat "$f"; done
+          echo "=== sandbox tree"
+          find "$ob"/bazel-workers -maxdepth 7 | head -200
+          exit $rc
