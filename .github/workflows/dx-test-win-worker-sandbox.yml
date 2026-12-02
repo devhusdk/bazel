@@ -15,8 +15,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sandbox: [worker_sandboxing, noworker_sandboxing]
-        symlinks: [nowindows_enable_symlinks, windows_enable_symlinks]
+        sandbox: [worker_sandboxing]
+        symlinks: [nowindows_enable_symlinks]
+        jdk: [remotejdk_11, remotejdk_21, remotejdk_25]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -31,6 +32,7 @@ jobs:
           bazel --output_user_root=C:/b --${{ matrix.symlinks }} version
           set +e
           bazel --output_user_root=C:/b --${{ matrix.symlinks }} build --${{ matrix.sandbox }} --strategy=Javac=worker --strategy=Probe=worker --noworker_multiplex \
+            --tool_java_runtime_version=${{ matrix.jdk }} --java_runtime_version=${{ matrix.jdk }} \
             --worker_verbose --sandbox_debug --verbose_failures --keep_going --jobs=4 //lib/... //probe/...
           rc=$?
           ob="$(bazel --output_user_root=C:/b --${{ matrix.symlinks }} info output_base | tr -d '\r')"
