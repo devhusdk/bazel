@@ -274,14 +274,48 @@ public class WorkerExecRootTest {
     }
   }
 
-  @Test
-  public void keepsUnchangedCopiesOfInputs() throws Exception {
-    CopyingFileSystem fileSystem = new CopyingFileSystem();
+  /** Sets up {@code execRoot} and {@code workDir} on {@code fileSystem}. */
+  private void setupTestDirs(FileSystem fileSystem) throws IOException {
     Path testRoot = fileSystem.getPath(TestUtils.tmpDir());
     execRoot = testRoot.getRelative("workspace");
     execRoot.createDirectoryAndParents();
     workDir = execRoot.getRelative("sandbox/execroot/__main__");
     workDir.createDirectoryAndParents();
+  }
+
+  @Test
+  public void keepsUnchangedCopiesOfWorkerFiles() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
+            .addWorkerFile("worker.exe");
+    WorkerExecRoot workerExecRoot = new WorkerExecRoot(workDir, ImmutableList.of(), false);
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+    assertThat(workDir.getRelative("worker.exe").isSymbolicLink()).isFalse();
+
+    // The running worker holds its own executable open.
+    fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
+
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
+        .isEqualTo("worker");
+  }
+
+  @Test
+  public void recopiesChangedInputWithSameSizeAndModificationTime() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
             .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
@@ -293,13 +327,13 @@ public class WorkerExecRootTest {
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
         new SynchronousTreeDeleter());
-    assertThat(workDir.getRelative("worker.exe").isSymbolicLink()).isFalse();
 
-    // The running worker holds its own executable open, and an input changes between requests.
-    fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
+    // Change an input without changing its size or modification time, as extracting an archive
+    // with fixed timestamps does.
     Path input = execRoot.getRelative("input.txt");
+    long modificationTime = input.getLastModifiedTime();
     FileSystemUtils.writeContentAsLatin1(input, "new");
-    input.setLastModifiedTime(input.getLastModifiedTime() + 1000);
+    input.setLastModifiedTime(modificationTime);
 
     workerExecRoot.createFileSystem(
         sandboxHelper.getWorkerFiles(),
@@ -307,8 +341,6 @@ public class WorkerExecRootTest {
         sandboxHelper.getSandboxOutputs(),
         new SynchronousTreeDeleter());
 
-    assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
-        .isEqualTo("worker");
     assertThat(FileSystemUtils.readContent(workDir.getRelative("input.txt"), ISO_8859_1))
         .isEqualTo("new");
   }
