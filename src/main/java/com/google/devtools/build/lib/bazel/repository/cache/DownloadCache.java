@@ -133,15 +133,8 @@ public class DownloadCache {
 
   boolean hasCanonicalId(String cacheKey, KeyType keyType, String canonicalId) {
     Preconditions.checkState(isEnabled());
-    return keyType
-        .getCachePath(path)
-        .getChild(cacheKey)
-        .getChild(ID_PREFIX + hashCanonicalId(keyType, canonicalId))
-        .exists();
-  }
-
-  private static String hashCanonicalId(KeyType keyType, String canonicalId) {
-    return keyType.newHasher().putString(canonicalId, UTF_8).hash().toString();
+    String idHash = keyType.newHasher().putString(canonicalId, UTF_8).hash().toString();
+    return keyType.getCachePath(path).getChild(cacheKey).getChild(ID_PREFIX + idHash).exists();
   }
 
   /**
@@ -275,8 +268,8 @@ public class DownloadCache {
     FileSystemUtils.renameToleratingConcurrentCreation(tmpName, cacheValue);
 
     if (!Strings.isNullOrEmpty(canonicalId)) {
-      FileSystemUtils.touchFile(
-          cacheEntry.getRelative(ID_PREFIX + hashCanonicalId(keyType, canonicalId)));
+      String idHash = keyType.newHasher().putBytes(canonicalId.getBytes(UTF_8)).hash().toString();
+      FileSystemUtils.touchFile(cacheEntry.getRelative(ID_PREFIX + idHash));
     }
   }
 
