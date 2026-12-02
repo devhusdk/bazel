@@ -19,6 +19,7 @@ java_library(
         "DownloadCache.java",
         "LocalRepoContentsCache.java",
         "RepositoryCache.java",
+        "RepositoryCacheGarbageCollector.java",
     ],
     deps = [
         "//src/main/java/com/google/devtools/build/lib/server:idle_task",
@@ -30,6 +31,10 @@ java_library(
         "//third_party/java/guava:hash",
         "//third_party/java/guava:io",
         "//third_party/java/jsr305_annotations",
+        "//src/main/java/com/google/devtools/build/lib/vfs/bazel",
+        "//third_party:flogger",
+        "//third_party:guava",
+        "//third_party:jsr305",
     ],
 )
 
