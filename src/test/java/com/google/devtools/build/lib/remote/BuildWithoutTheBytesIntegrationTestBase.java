@@ -1513,6 +1513,8 @@ public abstract class BuildWithoutTheBytesIntegrationTestBase extends BuildInteg
   @Test
   public void emptyTreeAndSymlinkToItFromSameAction_treeMissing(@TestParameter boolean linkFirst)
       throws Exception {
+    // Disable on Windows since MSYS `ln -s` copies the directory instead of creating a symlink.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
     write(
         "a/defs.bzl",
         """
