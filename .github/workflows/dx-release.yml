@@ -33,7 +33,7 @@ env:
   TAG: ${{ inputs.tag || '9.3.3-dx.0' }}
   # Version parsers (protobuf's proto_bazel_features) split the label on dots, so a label with a
   # suffix such as "9.3.3 dx.1" is rejected; pass label=9.3.3 to embed the bare base version.
-  LABEL: ${{ inputs.label || replace(inputs.tag || '9.3.3-dx.0', '-', ' ') }}
+  LABEL_INPUT: ${{ inputs.label }}
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
 
@@ -142,7 +142,7 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          label="$LABEL"
+          label="${LABEL_INPUT:-${TAG/-/ }}"
           root=()
           if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
           bazel "${root[@]}" build --keep_going -c opt --stamp --embed_label="$label" \
@@ -156,7 +156,7 @@ jobs:
           bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
           chmod +x "$bin"
           "$bin" --ignore_all_rc_files version | tr -d "\r" | tee version.txt
-          grep -Fx "Build label: $LABEL" version.txt
+          grep -Fx "Build label: ${LABEL_INPUT:-${TAG/-/ }}" version.txt
           mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
           echo 'module(name = "compat", bazel_compatibility = [">=9.3.3"])' > MODULE.bazel
           "$bin" --ignore_all_rc_files mod graph
