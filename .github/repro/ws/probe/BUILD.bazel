@@ -1,0 +1,12 @@
+load("@rules_java//java:java_binary.bzl", "java_binary")
+load(":probe.bzl", "probe")
+
+java_binary(
+    name = "worker",
+    srcs = ["ProbeWorker.java"],
+    main_class = "probe.ProbeWorker",
+)
+
+exports_files(["ProbeWorker.java"])
+
+[probe(name = "probe%d" % i) for i in range(4)]

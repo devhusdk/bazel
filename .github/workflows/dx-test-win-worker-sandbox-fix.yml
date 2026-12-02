@@ -1,0 +1,66 @@
+# Test-only branch: check the Windows worker sandbox fix with and without the change under src/main.
+name: dx test win worker sandbox fix
+
+on:
+  push:
+    branches: [dx-test-only/win-worker-sandbox-fix]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fixed, unfixed]
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 6
+      - name: Install MSYS2 tools
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Drop the fix
+        if: matrix.variant == 'unfixed'
+        shell: bash
+        run: git checkout 94f4125b -- src/main && git status --short
+      - name: Unit tests
+        shell: bash
+        run: >-
+          bazel --output_user_root=C:/b test --test_output=errors --keep_going
+          --verbose_failures --copt=-w --host_copt=-w --jobs=4
+          --test_filter='WorkerExecRootTest|WindowsFileSystemTest'
+          //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+          //src/test/java/com/google/devtools/build/lib/windows:windows-tests
+      - name: Build Bazel
+        if: always()
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          bazel --output_user_root=C:/b build --copt=-w --host_copt=-w --jobs=4 //src:bazel.exe
+          cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/bz.exe"
+      - name: Repro with the built Bazel
+        if: always()
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          bz="$RUNNER_TEMP/bz.exe"
+          rc=0
+          cd .github/repro/ws
+          "$bz" --output_user_root=C:/r build --worker_sandboxing --noworker_multiplex \
+            --strategy=Javac=worker --worker_max_instances=1 --worker_verbose --verbose_failures \
+            --keep_going --jobs=4 //lib/... //probe:all || rc=1
+          cd ../scala
+          "$bz" --output_user_root=C:/r build --worker_sandboxing --strategy=Scalac=worker \
+            --worker_max_instances=Scalac=1 --worker_verbose --verbose_failures \
+            --keep_going --jobs=4 //... || rc=1
+          exit $rc

@@ -1,0 +1,12 @@
+load("@rules_java//java:java_library.bzl", "java_library")
+
+java_library(
+    name = "lib",
+    srcs = ["Lib.java"],
+)
+
+[java_library(
+    name = "lib%d" % i,
+    srcs = ["Lib.java"],
+    deps = [":lib"],
+) for i in range(4)]
