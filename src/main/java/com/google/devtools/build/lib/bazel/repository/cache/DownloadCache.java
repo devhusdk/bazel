@@ -192,6 +192,10 @@ public class DownloadCache {
     Path cacheEntry = keyType.getCachePath(path).getRelative(cacheKey);
     Path cacheValue = cacheEntry.getRelative(DEFAULT_CACHE_FILENAME);
 
+    if (!Strings.isNullOrEmpty(canonicalId) && !hasCanonicalId(cacheKey, keyType, canonicalId)) {
+      return null;
+    }
+
     try {
       assertFileChecksum(cacheKey, cacheValue, keyType);
     } catch (IOException e) {
@@ -204,14 +208,10 @@ public class DownloadCache {
               + " and try again.");
     }
 
-    if (!Strings.isNullOrEmpty(canonicalId)) {
-      if (!hasCanonicalId(cacheKey, keyType, canonicalId)) {
-        return null;
-      }
-    }
-
     try {
-      FileSystemUtils.touchFile(cacheValue);
+      // Unlike FileSystemUtils#touchFile, this doesn't recreate the file if it was deleted
+      // concurrently.
+      cacheValue.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
     } catch (IOException e) {
       // Ignore, because the cache might be on a read-only volume.
     }
@@ -245,6 +245,8 @@ public class DownloadCache {
     Path tmpName = cacheEntry.getRelative(TMP_PREFIX + UUID.randomUUID());
     cacheEntry.createDirectoryAndParents();
     fileWriter.writeTo(tmpName);
+    // Copying may preserve the mtime of the source, but the mtime of an entry is its last use.
+    tmpName.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
     FileSystemUtils.renameToleratingConcurrentCreation(tmpName, cacheValue);
 
     if (!Strings.isNullOrEmpty(canonicalId)) {
