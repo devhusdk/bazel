@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
@@ -23,9 +24,12 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.util.HashSet;
+import java.util.Set;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -207,5 +211,75 @@ public class WorkerExecRootTest {
     assertThat(
             FileSystemUtils.readContent(workDir.getRelative("some_file"), Charset.defaultCharset()))
         .isEmpty();
+  }
+
+  /**
+   * A file system that, like Windows without symlink support, stages copies instead of symlinks and
+   * cannot delete files that a running process holds open.
+   */
+  private static final class CopyingFileSystem extends InMemoryFileSystem {
+    private final Set<PathFragment> openFiles = new HashSet<>();
+
+    CopyingFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public void createSymbolicLink(
+        PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
+        throws IOException {
+      PathFragment target = linkPath.getParentDirectory().getRelative(targetFragment);
+      Path link = getPath(linkPath);
+      FileSystemUtils.copyFile(getPath(target), link);
+      link.setLastModifiedTimeNanos(getPath(target).getLastModifiedTimeNanos());
+    }
+
+    @Override
+    public boolean delete(PathFragment path) throws IOException {
+      if (openFiles.contains(path)) {
+        throw new IOException(path + " (Permission denied)");
+      }
+      return super.delete(path);
+    }
+  }
+
+  @Test
+  public void keepsUnchangedCopiesOfInputs() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    Path testRoot = fileSystem.getPath(TestUtils.tmpDir());
+    execRoot = testRoot.getRelative("workspace");
+    execRoot.createDirectoryAndParents();
+    workDir = execRoot.getRelative("sandbox/execroot/__main__");
+    workDir.createDirectoryAndParents();
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
+            .addWorkerFile("worker.exe")
+            .addAndCreateInputFile("input.txt", "input.txt", "old");
+    WorkerExecRoot workerExecRoot =
+        new WorkerExecRoot(workDir, execRoot, ImmutableList.of(), false);
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+    assertThat(workDir.getRelative("worker.exe").isSymbolicLink()).isFalse();
+
+    // The running worker holds its own executable open, and an input changes between requests.
+    fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
+    Path input = execRoot.getRelative("input.txt");
+    FileSystemUtils.writeContentAsLatin1(input, "new");
+    input.setLastModifiedTimeNanos(input.getLastModifiedTimeNanos() + 1_000_000_000L);
+
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
+        .isEqualTo("worker");
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("input.txt"), ISO_8859_1))
+        .isEqualTo("new");
   }
 }
