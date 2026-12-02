@@ -22,6 +22,9 @@ On top:
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
 - `proguard_allowlister` in C++, accepts leading whitespace (#32999).
+- `@bazel_tools//tools/jdk:proguard_allowlister` uses the prebuilt binaries of java_tools v23.0
+  where they exist, so Java-only builds don't need a C++ toolchain for the execution platform
+  (#32316, #32318). Remove once the bundled rules_java selects the prebuilt itself.
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
 - `--rules_dx_requires_patched_bazel`: a no-op common option. rules_dx's rc files set it, so a
   Bazel without these patches fails fast with an unknown-option error.

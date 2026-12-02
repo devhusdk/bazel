@@ -474,6 +474,16 @@ local_repository(
 remote_coverage_tools_extension = use_extension("//tools/test:extensions.bzl", "remote_coverage_tools_extension")
 use_repo(remote_coverage_tools_extension, "remote_coverage_tools")
 
+proguard_allowlister_extension = use_extension("//tools/jdk:extensions.bzl", "proguard_allowlister_extension")
+use_repo(
+    proguard_allowlister_extension,
+    "remote_proguard_allowlister_darwin_arm64",
+    "remote_proguard_allowlister_darwin_x86_64",
+    "remote_proguard_allowlister_linux",
+    "remote_proguard_allowlister_linux_aarch64",
+    "remote_proguard_allowlister_windows",
+)
+
 # =========================================
 # Register platforms & toolchains
 # =========================================
