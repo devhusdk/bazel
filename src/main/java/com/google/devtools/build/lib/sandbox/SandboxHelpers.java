@@ -311,10 +311,10 @@ public final class SandboxHelpers {
    * often the previous request's inputs (e.g. classpath jars that a compiler caches). Windows does
    * not allow deleting an open file, so an unchanged copy must be kept rather than recopied.
    *
-   * <p>The persistent worker's own {@code workerFiles} cannot change while the worker lives, since
-   * their digests are part of the worker key, so a copy of one is kept if its size and modification
-   * time match its source. A copy of any other input is kept only if its digest matches the input's
-   * digest from {@link SandboxInputs#getInputDigest}; without that digest it is deleted and copied
+   * <p>A copy is kept if its digest matches the input's digest from {@link
+   * SandboxInputs#getInputDigest}. The persistent worker's own {@code workerFiles} cannot change
+   * while the worker lives, since their digests are part of the worker key, so a copy of one is also
+   * kept if its size and modification time match its source. Any other copy is deleted and copied
    * again.
    */
   public static void cleanExisting(
@@ -369,7 +369,8 @@ public final class SandboxHelpers {
           workDir,
           prefixDirs,
           treeDeleter,
-          sandboxContents);
+          sandboxContents,
+          workerFiles);
     }
   }
 
@@ -385,7 +386,8 @@ public final class SandboxHelpers {
       Path workDir,
       Set<PathFragment> prefixDirs,
       TreeDeleter treeDeleter,
-      SandboxContents stashContents)
+      SandboxContents stashContents,
+      Set<PathFragment> workerFiles)
       throws IOException, InterruptedException {
     Path execroot = workDir.getParentDirectory();
     Preconditions.checkNotNull(stashContents);
@@ -402,6 +404,14 @@ public final class SandboxHelpers {
               ? inputs.getFiles().containsKey(pathRelativeToWorkDir)
                   && inputs.getFiles().get(pathRelativeToWorkDir) == null
               : targetPath.isPresent() && dirent.getValue().equals(targetPath.get());
+      if (shouldKeep
+          && dirent.getValue() != null
+          && !absPath.getFileSystem().supportsSymbolicLinksNatively(absPath.asFragment())
+          && absPath.isFile(Symlinks.NOFOLLOW)) {
+        // The input was staged as a copy, whose source may have changed; see cleanExisting.
+        shouldKeep =
+            isUnchangedCopy(absPath, pathRelativeToWorkDir, targetPath.get(), inputs, workerFiles);
+      }
       if (shouldKeep) {
         Preconditions.checkState(inputsToCreate.remove(pathRelativeToWorkDir));
       } else {
@@ -424,7 +434,8 @@ public final class SandboxHelpers {
             workDir,
             prefixDirs,
             treeDeleter,
-            dirent.getValue());
+            dirent.getValue(),
+            workerFiles);
         dirsToCreate.remove(pathRelativeToWorkDir);
       } else {
         treeDeleter.deleteTree(absPath);
@@ -471,9 +482,8 @@ public final class SandboxHelpers {
             && absPath.readSymbolicLink().equals(targetPath.get())) {
           inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (FILE.equals(dirent.getType())
-            && (workerFiles.contains(pathRelativeToWorkDir)
-                ? isUnchangedCopy(absPath, targetPath.get())
-                : hasDigest(absPath, inputs.getInputDigest(pathRelativeToWorkDir)))) {
+            && isUnchangedCopy(
+                absPath, pathRelativeToWorkDir, targetPath.get(), inputs, workerFiles)) {
           // An unchanged copy that the running worker may hold open; see cleanExisting.
           inputsToCreate.remove(pathRelativeToWorkDir);
         } else if (DIRECTORY.equals(dirent.getType())) {
@@ -527,11 +537,28 @@ public final class SandboxHelpers {
   }
 
   /**
-   * Returns whether {@code copy} is a copy of the file {@code target} that is still up to date, that
-   * is, it has the same size and modification time. The copies that the Windows file system makes
-   * in place of symlinks keep the modification time of their source.
+   * Returns whether the regular file {@code copy}, staged for the input {@code input} whose source is
+   * {@code target}, is still an unchanged copy of that input; see {@link #cleanExisting(Path,
+   * SandboxInputs, Set, Set, Path, TreeDeleter, SandboxContents, Set)}.
    */
-  private static boolean isUnchangedCopy(Path copy, PathFragment target) throws IOException {
+  private static boolean isUnchangedCopy(
+      Path copy,
+      PathFragment input,
+      PathFragment target,
+      SandboxInputs inputs,
+      Set<PathFragment> workerFiles)
+      throws IOException {
+    return (workerFiles.contains(input) && hasSameSizeAndModificationTime(copy, target))
+        || hasDigest(copy, inputs.getInputDigest(input));
+  }
+
+  /**
+   * Returns whether {@code copy} has the same size and modification time as the file {@code
+   * target}. The copies that the Windows file system makes in place of symlinks keep the
+   * modification time of their source.
+   */
+  private static boolean hasSameSizeAndModificationTime(Path copy, PathFragment target)
+      throws IOException {
     FileStatus targetStat =
         copy.getParentDirectory().getRelative(target).statIfFound(Symlinks.FOLLOW);
     if (targetStat == null || !targetStat.isFile()) {
@@ -1010,8 +1037,11 @@ public final class SandboxHelpers {
             stashContents.dirMap().remove(dirent.getName());
           }
         } else if (dirent.getType().equals(FILE)) {
+          // A file mapped to a symlink target is an input staged as a copy, which
+          // cleanRecursivelyWithInMemoryContents checks before keeping it.
           if (stashContents.fileMap().containsKey(dirent.getName())
-              && stashContents.fileMap().get(dirent.getName()) == null
+              && (stashContents.fileMap().get(dirent.getName()) == null
+                  || !absPath.getFileSystem().supportsSymbolicLinksNatively(absPath.asFragment()))
               && absPath.stat().getLastChangeTime() <= timestamp) {
             filesAndSymlinksToKeep.add(dirent.getName());
           } else {
