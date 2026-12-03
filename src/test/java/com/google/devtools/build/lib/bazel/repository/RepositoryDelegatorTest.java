@@ -245,6 +245,10 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     RepoMetadataRequirements.REQUIRE_REPO_EXTENSION_METADATA.set(
         differencer, RequireRepoExtensionMetadataMode.FALSE);
     BazelLockFileFunction.LOCKFILE_MODE.set(differencer, LockfileMode.UPDATE);
+    BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE.set(
+        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
+    BazelLockFileFunction.HIDDEN_LOCKFILE_STATE.set(
+        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
   }
 
   @Test

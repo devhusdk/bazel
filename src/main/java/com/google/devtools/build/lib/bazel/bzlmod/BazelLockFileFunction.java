@@ -17,7 +17,6 @@ package com.google.devtools.build.lib.bazel.bzlmod;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
-import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.LockfileMode;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.profiler.Profiler;
@@ -25,10 +24,12 @@ import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.server.FailureDetails.ExternalDeps.Code;
 import com.google.devtools.build.lib.skyframe.PrecomputedValue.Precomputed;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
@@ -37,6 +38,7 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.gson.JsonSyntaxException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -49,6 +51,51 @@ import javax.annotation.Nullable;
 public class BazelLockFileFunction implements SkyFunction {
 
   public static final Precomputed<LockfileMode> LOCKFILE_MODE = new Precomputed<>("lockfile_mode");
+
+  /** The state of the workspace lockfile, injected before each command. */
+  public static final Precomputed<LockfileState> WORKSPACE_LOCKFILE_STATE =
+      new Precomputed<>("workspace_lockfile_state");
+
+  /** The state of the hidden lockfile in the output base, injected before each command. */
+  public static final Precomputed<LockfileState> HIDDEN_LOCKFILE_STATE =
+      new Precomputed<>("hidden_lockfile_state");
+
+  /**
+   * The on-disk state of a lockfile, used to detect changes to it.
+   *
+   * <p>The lockfile values depend on this instead of the lockfile's {@code FileValue} so that
+   * Bazel's own writes to the lockfiles at the end of a command don't invalidate their dependents
+   * on the next command: every module extension depends on the lockfiles, so such an invalidation
+   * marks most of the graph as dirty. See {@link OwnLockfileWrites}.
+   */
+  public record LockfileState(long size, long lastModifiedTime, long lastChangeTime, long nodeId) {
+    public static final LockfileState NONEXISTENT = new LockfileState(-1, -1, -1, -1);
+
+    private static final AtomicLong statFailures = new AtomicLong();
+
+    /** Reads the state of the lockfile in the given directory, which may be null. */
+    public static LockfileState read(@Nullable Path root) {
+      if (root == null) {
+        return NONEXISTENT;
+      }
+      try {
+        FileStatus status =
+            root.getRelative(LabelConstants.MODULE_LOCKFILE_NAME).statIfFound(Symlinks.FOLLOW);
+        if (status == null) {
+          return NONEXISTENT;
+        }
+        return new LockfileState(
+            status.getSize(),
+            status.getLastModifiedTime(),
+            status.getLastChangeTime(),
+            status.getNodeId());
+      } catch (IOException e) {
+        // Return a state that differs from every other one so that the lockfile is read again,
+        // which reports the error if it persists.
+        return new LockfileState(-2, -2, -2, statFailures.incrementAndGet());
+      }
+    }
+  }
 
   private static final Pattern LOCKFILE_VERSION_PATTERN =
       Pattern.compile("\"lockFileVersion\":\\s*(\\d+)");
@@ -78,8 +125,8 @@ public class BazelLockFileFunction implements SkyFunction {
             Root.fromPath(forHiddenLockfile ? outputBase : rootDirectory),
             LabelConstants.MODULE_LOCKFILE_NAME);
 
-    // Add dependency on the lockfile to recognize changes to it
-    if (env.getValue(FileValue.key(lockfilePath)) == null) {
+    // Add dependency on the lockfile's state to recognize changes to it.
+    if ((forHiddenLockfile ? HIDDEN_LOCKFILE_STATE : WORKSPACE_LOCKFILE_STATE).get(env) == null) {
       return null;
     }
 
