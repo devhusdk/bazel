@@ -17,7 +17,8 @@ On top:
 - Create the parent directory of a prefetched output symlink (#32451, #33003, #33004).
 - Materialize buildozer before running it in `bazel mod tidy` (#32997, #32998).
 - Avoid false-positive normalization in `OsPathPolicy.needsToNormalize` (#32601, #32931).
-- Garbage collection for the repository cache (#33000).
+- Garbage collection for the repository cache (#33000); lookups and stores no longer recreate or
+  age entries.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
@@ -44,6 +45,8 @@ On top:
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files.
 - Don't request discovered scheduling dependencies individually.
 - Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads).
+- Windows worker sandbox: keep unchanged input and worker-file copies (checked by digest)
+  instead of deleting and copying them again for every request.
 - Only fetch `@local_config_winsdk` when a resource compiler is needed (#33062).
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074.
