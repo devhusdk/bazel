@@ -1,6 +1,7 @@
 # Builds, tests and publishes the devhusdk patched Bazel (9.4.0 plus fixes, see DX_PATCHES.md).
-# The build label is "9.4.0 dx.N", not the tag: bazel_features reads any dash suffix as a
-# prerelease below 9.4.0 and ignores everything after a space.
+# The build label is "9.4.0 dx.N" for tag 9.4.0-dxN, never the bare base version, so every fork
+# binary identifies itself: bazel_features reads a dash suffix as a prerelease below 9.4.0 and
+# ignores everything after a space.
 # Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
 # with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
 name: dx release
@@ -11,12 +12,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, e.g. 9.4.0-dx.1; the build label replaces the first dash with a space"
+        description: "Release tag 9.4.0-dxN (or 9.4.0-dx.N); the build label is 9.4.0 dx.N"
         required: true
-      label:
-        description: "Build label to embed; empty means the tag with its first dash replaced by a space"
-        required: false
-        default: ""
       publish:
         description: "Create the GitHub release, or replace the assets of an existing one"
         type: boolean
@@ -30,10 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TAG: ${{ inputs.tag || '9.4.0-dx.0' }}
-  # Version parsers (protobuf's proto_bazel_features) split the label on dots, so a label with a
-  # suffix such as "9.4.0 dx.1" is rejected; pass label=9.4.0 to embed the bare base version.
-  LABEL_INPUT: ${{ inputs.label }}
+  TAG: ${{ inputs.tag || '9.4.0-dx0' }}
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
 
@@ -142,7 +136,12 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          label="${LABEL_INPUT:-${TAG/-/ }}"
+          if [[ ! "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-dx\.?([0-9]+)$ ]]; then
+            echo "tag '$TAG' is not of the form 9.4.0-dxN" >&2
+            exit 1
+          fi
+          label="${BASH_REMATCH[1]} dx.${BASH_REMATCH[2]}"
+          echo "LABEL=$label" >> "$GITHUB_ENV"
           root=()
           if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
           bazel "${root[@]}" build --keep_going -c opt --stamp --embed_label="$label" \
@@ -156,7 +155,7 @@ jobs:
           bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
           chmod +x "$bin"
           "$bin" --ignore_all_rc_files version | tr -d "\r" | tee version.txt
-          grep -Fx "Build label: ${LABEL_INPUT:-${TAG/-/ }}" version.txt
+          grep -Fx "Build label: $LABEL" version.txt
           mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
           echo 'module(name = "compat", bazel_compatibility = [">=9.4.0"])' > MODULE.bazel
           "$bin" --ignore_all_rc_files mod graph

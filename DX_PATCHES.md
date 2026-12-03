@@ -1,8 +1,9 @@
 Patched Bazel 9.4.0 for rules_dx. Bazelisk: put `devhusdk/<tag>` in `.bazelversion`.
 
-The build label is `9.4.0 dx.N` (space, not dash): Bazel's `bazel_compatibility` check and
-`bazel_features` then treat it as release 9.4.0. A `-dx.N` suffix would make `bazel_features`
-consider it a prerelease that sorts below 9.4.0.
+The build label of release `9.4.0-dxN` is `9.4.0 dx.N` (space, not dash): Bazel's
+`bazel_compatibility` check and `bazel_features` then treat it as release 9.4.0. A `-dx.N` suffix
+would make `bazel_features` consider it a prerelease that sorts below 9.4.0. (9.4.0-dx1 shipped
+with the bare label `9.4.0`.)
 
 Base: the upstream `release-9.4.0` branch.
 
