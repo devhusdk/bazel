@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.bazel.repository.cache;
 
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -31,6 +32,7 @@ import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.FileSystemLock;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
@@ -464,6 +466,9 @@ public class DownloadCacheTest {
 
   @Test
   public void testAcquireSharedLockInterruptedWhileWaiting() throws Exception {
+    // On Windows, a blocking FileChannel.lock waits in LockFileEx, which neither an interrupt nor
+    // closing the channel wakes up, so the waiter would never return.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
     Path cachePath = TestUtils.createUniqueTmpDir(null);
     downloadCache.setPath(cachePath);
     Path lockPath = cachePath.getChild(DownloadCache.LOCK_PATH);
