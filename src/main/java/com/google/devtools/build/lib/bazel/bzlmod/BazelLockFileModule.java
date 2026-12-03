@@ -48,6 +48,8 @@ public class BazelLockFileModule extends BlazeModule {
 
   private CommandEnvironment env;
 
+  private final OwnLockfileWrites ownLockfileWrites = new OwnLockfileWrites();
+
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private static final ImmutableSet<LockfileMode> ENABLED_IN_MODES =
@@ -56,6 +58,11 @@ public class BazelLockFileModule extends BlazeModule {
   @Override
   public void beforeCommand(CommandEnvironment env) {
     this.env = env;
+  }
+
+  /** Returns the tracker of this module's own writes to the lockfiles. */
+  public OwnLockfileWrites getOwnLockfileWrites() {
+    return ownLockfileWrites;
   }
 
   @Override
@@ -101,6 +108,10 @@ public class BazelLockFileModule extends BlazeModule {
     if (oldHiddenLockfile == null) {
       oldHiddenLockfile = BazelLockFileValue.EMPTY_LOCKFILE;
     }
+    // Skyframe may still hold the contents from before a previous write by this server.
+    oldLockfile = ownLockfileWrites.currentContents(BazelLockFileValue.KEY, oldLockfile);
+    oldHiddenLockfile =
+        ownLockfileWrites.currentContents(BazelLockFileValue.HIDDEN_KEY, oldHiddenLockfile);
 
     // All nodes corresponding to module extensions that have been evaluated in the current build
     // are done at this point. Look up entries by eval keys to record results even if validation
@@ -145,12 +156,13 @@ public class BazelLockFileModule extends BlazeModule {
     var relevantHiddenFactsVersions =
         filterRelevantFactsVersions(combinedHiddenFactsVersions, relevantHiddenFacts);
 
+    final BazelLockFileValue oldLockfileFinal = oldLockfile;
     Thread updateLockfile =
         Thread.startVirtualThread(
             () -> {
               var notReproducibleExtensionInfos =
                   combineModuleExtensions(
-                      oldLockfile.getModuleExtensions(),
+                      oldLockfileFinal.getModuleExtensions(),
                       newExtensionInfos,
                       /* hasUsages= */ depGraphValue.getExtensionUsagesTable()::containsRow,
                       /* reproducible= */ false);
@@ -183,8 +195,12 @@ public class BazelLockFileModule extends BlazeModule {
               // will be marked as dirty on the next build, which breaks commands such as `bazel
               // config` that rely on
               // com.google.devtools.build.skyframe.MemoizingEvaluator#getDoneValues.
-              if (!newLockfile.equals(oldLockfile)) {
-                updateLockfile(workspaceRoot, newLockfile);
+              if (!newLockfile.equals(oldLockfileFinal)) {
+                ownLockfileWrites.recordWrite(
+                    BazelLockFileValue.KEY,
+                    workspaceRoot,
+                    newLockfile,
+                    updateLockfile(workspaceRoot, newLockfile));
               }
             });
 
@@ -209,7 +225,11 @@ public class BazelLockFileModule extends BlazeModule {
                       .build();
 
               if (!newHiddenLockfile.equals(oldHiddenLockfileFinal)) {
-                updateLockfile(outputBase, newHiddenLockfile);
+                ownLockfileWrites.recordWrite(
+                    BazelLockFileValue.HIDDEN_KEY,
+                    outputBase,
+                    newHiddenLockfile,
+                    updateLockfile(outputBase, newHiddenLockfile));
               }
             });
 
@@ -331,9 +351,10 @@ public class BazelLockFileModule extends BlazeModule {
    *
    * @param lockfileRoot Root under which the lockfile is located
    * @param updatedLockfile The updated lockfile data to save
+   * @return whether the lockfile was written successfully
    */
   @VisibleForTesting
-  static void updateLockfile(Path lockfileRoot, BazelLockFileValue updatedLockfile) {
+  static boolean updateLockfile(Path lockfileRoot, BazelLockFileValue updatedLockfile) {
     RootedPath lockfilePath =
         RootedPath.toRootedPath(Root.fromPath(lockfileRoot), LabelConstants.MODULE_LOCKFILE_NAME);
     try (var outputStream = lockfilePath.asPath().getOutputStream();
@@ -352,6 +373,8 @@ public class BazelLockFileModule extends BlazeModule {
     } catch (IOException e) {
       logger.atSevere().withCause(e).log(
           "Error while updating MODULE.bazel.lock file: %s", e.getMessage());
+      return false;
     }
+    return true;
   }
 }
