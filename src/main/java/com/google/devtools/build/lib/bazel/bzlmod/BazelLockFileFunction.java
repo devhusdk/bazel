@@ -105,10 +105,17 @@ public class BazelLockFileFunction implements SkyFunction {
 
   private final Path rootDirectory;
   private final Path outputBase;
+  private final OwnLockfileWrites ownLockfileWrites;
 
   public BazelLockFileFunction(Path rootDirectory, Path outputBase) {
+    this(rootDirectory, outputBase, new OwnLockfileWrites());
+  }
+
+  public BazelLockFileFunction(
+      Path rootDirectory, Path outputBase, OwnLockfileWrites ownLockfileWrites) {
     this.rootDirectory = rootDirectory;
     this.outputBase = outputBase;
+    this.ownLockfileWrites = ownLockfileWrites;
   }
 
   @Override
@@ -127,6 +134,13 @@ public class BazelLockFileFunction implements SkyFunction {
 
     // Add dependency on the lockfile's state to recognize changes to it.
     if ((forHiddenLockfile ? HIDDEN_LOCKFILE_STATE : WORKSPACE_LOCKFILE_STATE).get(env) == null) {
+      return null;
+    }
+    // While a write by this server is recorded, the injected state is the one from before the
+    // write, but the file read below has the written contents. If the write is dropped, the file
+    // must be read again even if it is back to the injected state, e.g. because this server
+    // created it and it has since been deleted.
+    if (!ownLockfileWrites.dependOnGenerationIfWritten(env, skyKey)) {
       return null;
     }
 

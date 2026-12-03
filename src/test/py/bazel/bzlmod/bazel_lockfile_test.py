@@ -135,7 +135,13 @@ class BazelLockfileTest(test_base.TestBase):
           }
     self.fail('no build metrics in ' + bep_file)
 
-  def testOwnLockfileWritesDoNotInvalidateSkyframe(self):
+  def _setUpLockfileExtensions(self):
+    """Sets up three extensions and returns targets that evaluate all of them.
+
+    ext1 and ext3 are not reproducible and thus recorded in the workspace
+    lockfile, ext2 is reproducible and recorded in the hidden lockfile. ext3
+    prints a message whenever it's evaluated.
+    """
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -174,15 +180,21 @@ class BazelLockfileTest(test_base.TestBase):
             'ext3 = module_extension(implementation=_ext3_impl)',
         ],
     )
-    targets = ['@hello1//:all', '@hello2//:all', '@hello3//:all']
+    return ['@hello1//:all', '@hello2//:all', '@hello3//:all']
 
+  def _readLockfile(self):
+    with open(self.Path('MODULE.bazel.lock'), 'r') as f:
+      return json.loads(f.read())
+
+  def testOwnLockfileWritesDoNotInvalidateSkyframe(self):
+    targets = self._setUpLockfileExtensions()
     self.RunBazel(['build', '@hello1//:all'])
     # Evaluate more extensions, which makes Bazel write both lockfiles at the
     # end of the command.
     self.RunBazel(['build'] + targets)
-    with open(self.Path('MODULE.bazel.lock'), 'r') as f:
-      lockfile = json.loads(f.read())
-    self.assertIn('//:extension.bzl%ext3', lockfile['moduleExtensions'])
+    self.assertIn(
+        '//:extension.bzl%ext3', self._readLockfile()['moduleExtensions']
+    )
     with open(self.hidden_lockfile, 'r') as f:
       hidden_lockfile = json.loads(f.read())
     self.assertIn('//:extension.bzl%ext2', hidden_lockfile['moduleExtensions'])
@@ -202,18 +214,80 @@ class BazelLockfileTest(test_base.TestBase):
         self.hidden_lockfile.stat().st_mtime_ns, hidden_lockfile_mtime
     )
 
-    # A user edit to the lockfile is still picked up.
+  def testEditingLockfileAfterOwnWriteInvalidates(self):
+    targets = self._setUpLockfileExtensions()
+    self.RunBazel(['build', '@hello1//:all'])
+    self.RunBazel(['build'] + targets)
+    lockfile = self._readLockfile()
+    self.assertIn('//:extension.bzl%ext3', lockfile['moduleExtensions'])
+
     del lockfile['moduleExtensions']['//:extension.bzl%ext3']
     with open(self.Path('MODULE.bazel.lock'), 'w') as f:
       f.write(json.dumps(lockfile, indent=2) + '\n')
+    bep_file = self.Path('bep.json')
     _, _, stderr = self.RunBazel(
         ['build', '--build_event_json_file=' + bep_file] + targets
     )
     self.assertIn('BAZEL_LOCK_FILE', self._dirtiedSkyFunctions(bep_file))
     self.assertIn('evaluating ext3', ''.join(stderr))
-    with open(self.Path('MODULE.bazel.lock'), 'r') as f:
-      lockfile = json.loads(f.read())
-    self.assertIn('//:extension.bzl%ext3', lockfile['moduleExtensions'])
+    self.assertIn(
+        '//:extension.bzl%ext3', self._readLockfile()['moduleExtensions']
+    )
+
+  def testDeletingLockfileAfterOwnWriteInvalidates(self):
+    targets = self._setUpLockfileExtensions()
+    # The lockfile doesn't exist before Bazel writes it.
+    self.assertFalse(os.path.exists(self.Path('MODULE.bazel.lock')))
+
+    for _ in range(2):
+      self.RunBazel(['build'] + targets)
+      self.assertIn(
+          '//:extension.bzl%ext3', self._readLockfile()['moduleExtensions']
+      )
+      # Changing the mode re-evaluates the extensions, which now read the
+      # results Bazel wrote to the lockfile.
+      _, _, stderr = self.RunBazel(
+          ['build', '--lockfile_mode=error'] + targets
+      )
+      self.assertNotIn('evaluating ext3', ''.join(stderr))
+
+      # Deleting the lockfile takes it back to the state it had before Bazel
+      # wrote it, but its readers must not keep using the written contents. As
+      # with a fresh server, either the registry hashes or the extension results
+      # are reported as missing, depending on which is checked first.
+      os.remove(self.Path('MODULE.bazel.lock'))
+      exit_code, _, stderr = self.RunBazel(
+          ['build', '--lockfile_mode=error'] + targets, allow_failure=True
+      )
+      self.AssertNotExitCode(exit_code, 0, stderr)
+      self.assertRegex(
+          ''.join(stderr),
+          'Missing checksum for registry file|does not exist in the lockfile',
+      )
+
+  def testLockfileModeOffIgnoresOwnLockfileWrite(self):
+    self.ScratchFile(
+        'MODULE.bazel', ['bazel_dep(name = "aaa", version = "1.0")']
+    )
+    self.ScratchFile('BUILD', ['filegroup(name = "hello")'])
+    # Records the hash of aaa's source.json, which update mode takes as proof
+    # that aaa@1.0 isn't yanked.
+    self.RunBazel(['build', '--nobuild', '//:all'])
+    self.assertIn(
+        self.main_registry.getURL() + '/modules/aaa/1.0/source.json',
+        self._readLockfile()['registryFileHashes'],
+    )
+
+    self.main_registry.addMetadata('aaa', yanked_versions={'1.0': 'dodgy'})
+    exit_code, _, stderr = self.RunBazel(
+        ['build', '--nobuild', '--lockfile_mode=off', '//:all'],
+        allow_failure=True,
+    )
+    self.AssertNotExitCode(exit_code, 0, stderr)
+    self.assertIn(
+        'Yanked version detected in your resolved dependency graph: aaa@1.0',
+        '\n'.join(stderr),
+    )
 
   def testChangeModuleInRegistryWithoutLockfile(self):
     # Add module 'sss' to the registry with dep on 'aaa'

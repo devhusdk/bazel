@@ -94,7 +94,14 @@ public class RegistryFunction implements SkyFunction {
     if (lockfile == null) {
       return null;
     }
-    lockfile = ownLockfileWrites.currentContents(BazelLockFileValue.KEY, lockfile);
+    if (lockfileMode != LockfileMode.OFF) {
+      // The lockfile value is empty in this mode, which must not be replaced by the contents of
+      // an earlier write.
+      lockfile = ownLockfileWrites.currentContents(env, BazelLockFileValue.KEY, lockfile);
+      if (lockfile == null) {
+        return null;
+      }
+    }
 
     RegistryKey key = (RegistryKey) skyKey.argument();
     String url = key.url().replace("%workspace%", workspaceRoot.getPathString());

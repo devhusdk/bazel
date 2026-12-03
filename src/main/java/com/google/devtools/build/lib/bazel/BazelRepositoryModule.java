@@ -170,6 +170,8 @@ public class BazelRepositoryModule extends BlazeModule {
   private OwnLockfileWrites ownLockfileWrites = new OwnLockfileWrites();
   private LockfileState workspaceLockfileState = LockfileState.NONEXISTENT;
   private LockfileState hiddenLockfileState = LockfileState.NONEXISTENT;
+  private long workspaceLockfileGeneration = 0;
+  private long hiddenLockfileGeneration = 0;
 
   private Optional<Path> vendorDirectory = Optional.empty();
   private List<String> allowedYankedVersions = ImmutableList.of();
@@ -264,7 +266,8 @@ public class BazelRepositoryModule extends BlazeModule {
         .addSkyFunction(SkyFunctions.BAZEL_DEP_GRAPH, new BazelDepGraphFunction())
         .addSkyFunction(
             SkyFunctions.BAZEL_LOCK_FILE,
-            new BazelLockFileFunction(directories.getWorkspace(), directories.getOutputBase()))
+            new BazelLockFileFunction(
+                directories.getWorkspace(), directories.getOutputBase(), ownLockfileWrites))
         .addSkyFunction(SkyFunctions.BAZEL_FETCH_ALL, new BazelFetchAllFunction())
         .addSkyFunction(SkyFunctions.BAZEL_MOD_TIDY, new BazelModTidyFunction())
         .addSkyFunction(SkyFunctions.BAZEL_MODULE_INSPECTION, new BazelModuleInspectorFunction())
@@ -313,6 +316,8 @@ public class BazelRepositoryModule extends BlazeModule {
         ownLockfileWrites.stateToInject(BazelLockFileValue.KEY, env.getWorkspace());
     hiddenLockfileState =
         ownLockfileWrites.stateToInject(BazelLockFileValue.HIDDEN_KEY, env.getOutputBase());
+    workspaceLockfileGeneration = ownLockfileWrites.generation(BazelLockFileValue.KEY);
+    hiddenLockfileGeneration = ownLockfileWrites.generation(BazelLockFileValue.HIDDEN_KEY);
     PackageOptions pkgOptions = env.getOptions().getOptions(PackageOptions.class);
     fetchDisabled = pkgOptions != null && !pkgOptions.fetch;
 
@@ -936,6 +941,10 @@ public class BazelRepositoryModule extends BlazeModule {
         PrecomputedValue.injected(
             BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE, workspaceLockfileState),
         PrecomputedValue.injected(BazelLockFileFunction.HIDDEN_LOCKFILE_STATE, hiddenLockfileState),
+        PrecomputedValue.injected(
+            OwnLockfileWrites.WORKSPACE_LOCKFILE_GENERATION, workspaceLockfileGeneration),
+        PrecomputedValue.injected(
+            OwnLockfileWrites.HIDDEN_LOCKFILE_GENERATION, hiddenLockfileGeneration),
         PrecomputedValue.injected(RepositoryDirectoryValue.IS_VENDOR_COMMAND, false),
         PrecomputedValue.injected(RepositoryDirectoryValue.VENDOR_DIRECTORY, vendorDirectory),
         PrecomputedValue.injected(

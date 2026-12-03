@@ -205,9 +205,12 @@ public class SingleExtensionEvalFunction implements SkyFunction {
         return null;
       }
       workspaceLockfile =
-          ownLockfileWrites.currentContents(BazelLockFileValue.KEY, workspaceLockfile);
+          ownLockfileWrites.currentContents(env, BazelLockFileValue.KEY, workspaceLockfile);
       hiddenLockfile =
-          ownLockfileWrites.currentContents(BazelLockFileValue.HIDDEN_KEY, hiddenLockfile);
+          ownLockfileWrites.currentContents(env, BazelLockFileValue.HIDDEN_KEY, hiddenLockfile);
+      if (workspaceLockfile == null || hiddenLockfile == null) {
+        return null;
+      }
       // The facts recorded by the most recent actual evaluation of the extension, if there is
       // such a record at the current facts_version. Unlike the workspace lockfile, the hidden
       // lockfile is not subject to manual edits or merges, so this can be compared against the
