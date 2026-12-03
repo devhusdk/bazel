@@ -54,6 +54,8 @@ jobs:
             targets: >-
               //src/test/py/bazel:remote_repo_contents_cache_test
               //src/test/py/bazel:mod_command_test
+              //src/test/py/bazel:bazel_lockfile_test
+              //src/test/py/bazel:bazel_yanked_versions_test
               //src/test/shell/bazel:bazel_repository_cache_test
     name: test-linux (${{ matrix.group.name }})
     steps:
