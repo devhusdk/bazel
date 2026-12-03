@@ -158,6 +158,10 @@ public class BazelDepGraphFunctionTest extends FoundationTestCase {
     BazelModuleResolutionFunction.BAZEL_COMPATIBILITY_MODE.set(
         differencer, BazelCompatibilityMode.ERROR);
     BazelLockFileFunction.LOCKFILE_MODE.set(differencer, LockfileMode.UPDATE);
+    BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE.set(
+        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
+    BazelLockFileFunction.HIDDEN_LOCKFILE_STATE.set(
+        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
     YankedVersionsUtil.ALLOWED_YANKED_VERSIONS.set(differencer, ImmutableList.of());
   }
 
