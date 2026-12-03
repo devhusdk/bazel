@@ -2508,8 +2508,9 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
 
     # Build the other target: fails due to the lost input
     _, _, stderr = self.RunBazel(['build', '@my_repo//sub:sub'])
-    # The restart recovers @my_repo. @platforms isn't reevaluated since Bazel's
-    # own lockfile write doesn't invalidate the module extensions.
+    # The restart recovers @my_repo. A second one for @platforms isn't needed
+    # since Bazel's own lockfile write no longer invalidates the repos that
+    # were already evaluated.
     self.assertEqual(
         1,
         stderr.count(
