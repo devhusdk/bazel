@@ -48,6 +48,8 @@ On top:
   instead of deleting and copying them again for every request.
 - Only fetch `@local_config_winsdk` when a resource compiler is needed (#33062).
 - Bazel's own writes to `MODULE.bazel.lock` and the hidden lockfile no longer mark module
-  extensions and their dependents dirty on the next command (#33135).
+  extensions and their dependents dirty on the next command (#33135). With
+  `--lockfile_mode=refresh`, registries are still refetched when such a write changes the
+  registry file hashes or selected yanked versions.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136.
