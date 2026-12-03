@@ -66,7 +66,6 @@ public class SingleExtensionEvalFunction implements SkyFunction {
   private final BlazeDirectories directories;
   private final Supplier<ImmutableMap<String, String>> repoEnvSupplier;
   private final Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier;
-  private final OwnLockfileWrites ownLockfileWrites;
 
   private double timeoutScaling = 1.0;
   @Nullable private ProcessWrapper processWrapper = null;
@@ -77,18 +76,9 @@ public class SingleExtensionEvalFunction implements SkyFunction {
       BlazeDirectories directories,
       Supplier<ImmutableMap<String, String>> repoEnvSupplier,
       Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier) {
-    this(directories, repoEnvSupplier, nonstrictRepoEnvSupplier, new OwnLockfileWrites());
-  }
-
-  public SingleExtensionEvalFunction(
-      BlazeDirectories directories,
-      Supplier<ImmutableMap<String, String>> repoEnvSupplier,
-      Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier,
-      OwnLockfileWrites ownLockfileWrites) {
     this.directories = directories;
     this.repoEnvSupplier = repoEnvSupplier;
     this.nonstrictRepoEnvSupplier = nonstrictRepoEnvSupplier;
-    this.ownLockfileWrites = ownLockfileWrites;
   }
 
   public void setDownloadManager(DownloadManager downloadManager) {
@@ -204,10 +194,6 @@ public class SingleExtensionEvalFunction implements SkyFunction {
       if (workspaceLockfile == null || hiddenLockfile == null) {
         return null;
       }
-      workspaceLockfile =
-          ownLockfileWrites.currentContents(BazelLockFileValue.KEY, workspaceLockfile);
-      hiddenLockfile =
-          ownLockfileWrites.currentContents(BazelLockFileValue.HIDDEN_KEY, hiddenLockfile);
       // The facts recorded by the most recent actual evaluation of the extension, if there is
       // such a record at the current facts_version. Unlike the workspace lockfile, the hidden
       // lockfile is not subject to manual edits or merges, so this can be compared against the

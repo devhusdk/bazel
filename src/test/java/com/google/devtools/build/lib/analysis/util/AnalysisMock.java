@@ -241,13 +241,7 @@ public abstract class AnalysisMock extends LoadingMock {
         PrecomputedValue.injected(
             RepoMetadataRequirements.REQUIRE_REPO_EXTENSION_METADATA,
             RepositoryOptions.RequireRepoExtensionMetadataMode.FALSE),
-        PrecomputedValue.injected(BazelLockFileFunction.LOCKFILE_MODE, LockfileMode.UPDATE),
-        PrecomputedValue.injected(
-            BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE,
-            BazelLockFileFunction.LockfileState.NONEXISTENT),
-        PrecomputedValue.injected(
-            BazelLockFileFunction.HIDDEN_LOCKFILE_STATE,
-            BazelLockFileFunction.LockfileState.NONEXISTENT));
+        PrecomputedValue.injected(BazelLockFileFunction.LOCKFILE_MODE, LockfileMode.UPDATE));
   }
 
   /** Returns the built-in modules. */

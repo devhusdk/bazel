@@ -283,13 +283,7 @@ public class PrepareDepsOfPatternsFunctionTest extends BuildViewTestCase {
         PrecomputedValue.injected(YankedVersionsUtil.ALLOWED_YANKED_VERSIONS, ImmutableList.of()),
         PrecomputedValue.injected(
             BazelModuleResolutionFunction.BAZEL_COMPATIBILITY_MODE, BazelCompatibilityMode.ERROR),
-        PrecomputedValue.injected(BazelLockFileFunction.LOCKFILE_MODE, LockfileMode.UPDATE),
-        PrecomputedValue.injected(
-            BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE,
-            BazelLockFileFunction.LockfileState.NONEXISTENT),
-        PrecomputedValue.injected(
-            BazelLockFileFunction.HIDDEN_LOCKFILE_STATE,
-            BazelLockFileFunction.LockfileState.NONEXISTENT));
+        PrecomputedValue.injected(BazelLockFileFunction.LOCKFILE_MODE, LockfileMode.UPDATE));
   }
 
   // Helpers:

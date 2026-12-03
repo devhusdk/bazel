@@ -66,17 +66,10 @@ public class RegistryFunction implements SkyFunction {
 
   private final RegistryFactory registryFactory;
   private final Path workspaceRoot;
-  private final OwnLockfileWrites ownLockfileWrites;
 
   public RegistryFunction(RegistryFactory registryFactory, Path workspaceRoot) {
-    this(registryFactory, workspaceRoot, new OwnLockfileWrites());
-  }
-
-  public RegistryFunction(
-      RegistryFactory registryFactory, Path workspaceRoot, OwnLockfileWrites ownLockfileWrites) {
     this.registryFactory = registryFactory;
     this.workspaceRoot = workspaceRoot;
-    this.ownLockfileWrites = ownLockfileWrites;
   }
 
   @Override
@@ -94,7 +87,6 @@ public class RegistryFunction implements SkyFunction {
     if (lockfile == null) {
       return null;
     }
-    lockfile = ownLockfileWrites.currentContents(BazelLockFileValue.KEY, lockfile);
 
     RegistryKey key = (RegistryKey) skyKey.argument();
     String url = key.url().replace("%workspace%", workspaceRoot.getPathString());

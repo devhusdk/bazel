@@ -216,10 +216,6 @@ public class DiscoveryTest extends FoundationTestCase {
     ModuleFileFunction.MODULE_OVERRIDES.set(differencer, ImmutableMap.of());
     YankedVersionsUtil.ALLOWED_YANKED_VERSIONS.set(differencer, ImmutableList.of());
     BazelLockFileFunction.LOCKFILE_MODE.set(differencer, LockfileMode.UPDATE);
-    BazelLockFileFunction.WORKSPACE_LOCKFILE_STATE.set(
-        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
-    BazelLockFileFunction.HIDDEN_LOCKFILE_STATE.set(
-        differencer, BazelLockFileFunction.LockfileState.NONEXISTENT);
     RegistryFunction.MODULE_MIRRORS.set(differencer, ImmutableMap.of());
     RegistryFunction.WATCHED_REGISTRIES.set(differencer, ImmutableSet.of());
   }
