@@ -313,9 +313,9 @@ public final class SandboxHelpers {
    *
    * <p>A copy is kept if its digest matches the input's digest from {@link
    * SandboxInputs#getInputDigest}. The persistent worker's own {@code workerFiles} cannot change
-   * while the worker lives, since their digests are part of the worker key, so a copy of one is also
-   * kept if its size and modification time match its source. Any other copy is deleted and copied
-   * again.
+   * while the worker lives, since their digests are part of the worker key, so a copy of one is
+   * also kept if its size and modification time match its source. Any other copy is deleted and
+   * copied again.
    */
   public static void cleanExisting(
       Path root,
@@ -537,8 +537,8 @@ public final class SandboxHelpers {
   }
 
   /**
-   * Returns whether the regular file {@code copy}, staged for the input {@code input} whose source is
-   * {@code target}, is still an unchanged copy of that input; see {@link #cleanExisting(Path,
+   * Returns whether the regular file {@code copy}, staged for the input {@code input} whose source
+   * is {@code target}, is still an unchanged copy of that input; see {@link #cleanExisting(Path,
    * SandboxInputs, Set, Set, Path, TreeDeleter, SandboxContents, Set)}.
    */
   private static boolean isUnchangedCopy(
@@ -754,7 +754,8 @@ public final class SandboxHelpers {
 
     /**
      * Returns a copy of these inputs whose {@link #getInputDigest} uses {@code inputDigests}. This
-     * lets an existing sandbox keep unchanged copies of inputs; see {@link SandboxHelpers#cleanExisting}.
+     * lets an existing sandbox keep unchanged copies of inputs; see {@link
+     * SandboxHelpers#cleanExisting}.
      */
     public SandboxInputs withInputDigests(InputDigests inputDigests) {
       return new SandboxInputs(files, virtualInputs, symlinks, inputDigests);
