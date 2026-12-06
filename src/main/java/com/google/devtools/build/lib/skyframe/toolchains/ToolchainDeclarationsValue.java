@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import javax.annotation.Nullable;
 
 /**
  * The registered toolchain declarations, in order of precedence, analyzed as far as possible
@@ -50,17 +51,24 @@ public record ToolchainDeclarationsValue(
     requireNonNull(configIndependentToolchains, "configIndependentToolchains");
   }
 
-  // Values are compared by identity so that every configuration observes the declared toolchains of
-  // the latest analysis: the equality of DeclaredToolchainInfo doesn't cover everything that
-  // affects toolchain resolution, such as the default value of a constraint setting.
+  // Values with analyzed declarations are compared by identity so that every configuration
+  // observes the declared toolchains of the latest analysis: the equality of DeclaredToolchainInfo
+  // doesn't cover everything that affects toolchain resolution, such as the default value of a
+  // constraint setting.
   @Override
   public boolean equals(Object other) {
-    return this == other;
+    return this == other
+        || (other instanceof ToolchainDeclarationsValue that
+            && configIndependentToolchains.isEmpty()
+            && that.configIndependentToolchains.isEmpty()
+            && labels.equals(that.labels));
   }
 
   @Override
   public int hashCode() {
-    return System.identityHashCode(this);
+    return configIndependentToolchains.isEmpty()
+        ? labels.hashCode()
+        : System.identityHashCode(this);
   }
 
   /**
@@ -69,10 +77,11 @@ public record ToolchainDeclarationsValue(
    * @param extraToolchains the value of {@code --extra_toolchains}, in the order given on the
    *     command line
    * @param noConfigOptions the options of the no-config configuration in which the declarations are
-   *     analyzed
+   *     analyzed, or {@code null} if {@code --experimental_analyze_toolchain_declarations_once} is
+   *     disabled and all declarations are analyzed in each target configuration
    */
   @AutoCodec
-  public record Key(ImmutableList<String> extraToolchains, BuildOptions noConfigOptions)
+  public record Key(ImmutableList<String> extraToolchains, @Nullable BuildOptions noConfigOptions)
       implements SkyKey {
     private static final SkyKeyInterner<Key> interner = SkyKey.newInterner();
 
@@ -82,11 +91,11 @@ public record ToolchainDeclarationsValue(
     @Deprecated
     public Key {
       requireNonNull(extraToolchains, "extraToolchains");
-      requireNonNull(noConfigOptions, "noConfigOptions");
     }
 
     @AutoCodec.Instantiator
-    public static Key create(ImmutableList<String> extraToolchains, BuildOptions noConfigOptions) {
+    public static Key create(
+        ImmutableList<String> extraToolchains, @Nullable BuildOptions noConfigOptions) {
       return interner.intern(new Key(extraToolchains, noConfigOptions));
     }
 

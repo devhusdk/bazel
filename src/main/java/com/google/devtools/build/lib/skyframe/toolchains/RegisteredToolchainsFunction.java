@@ -102,14 +102,18 @@ public class RegisteredToolchainsFunction implements SkyFunction {
 
     // Expand the registered toolchains and get the configuration-independent declarations. This
     // is shared by all configurations with the same --extra_toolchains and no-config configuration.
+    PlatformConfiguration platformConfiguration =
+        configuration.getFragment(PlatformConfiguration.class);
     ToolchainDeclarationsValue declarations;
     try {
       declarations =
           (ToolchainDeclarationsValue)
               env.getValueOrThrow(
                   ToolchainDeclarationsValue.Key.create(
-                      configuration.getFragment(PlatformConfiguration.class).getExtraToolchains(),
-                      CommonOptions.noConfigOptions(configuration.getOptions())),
+                      platformConfiguration.getExtraToolchains(),
+                      platformConfiguration.analyzeToolchainDeclarationsOnce()
+                          ? CommonOptions.noConfigOptions(configuration.getOptions())
+                          : null),
                   InvalidToolchainLabelException.class);
     } catch (InvalidToolchainLabelException e) {
       throw new RegisteredToolchainsFunctionException(e, Transience.PERSISTENT);

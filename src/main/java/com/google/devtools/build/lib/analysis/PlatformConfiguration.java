@@ -36,6 +36,7 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
   private final Label targetPlatform;
   private final ImmutableList<String> extraToolchains;
   private final RegexFilter toolchainResolutionDebugRegexFilter;
+  private final boolean analyzeToolchainDeclarationsOnce;
 
   public PlatformConfiguration(BuildOptions options) {
     this(options.get(PlatformOptions.class));
@@ -47,6 +48,7 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
     this.targetPlatform = platformOptions.computeTargetPlatform();
     this.extraToolchains = ImmutableList.copyOf(platformOptions.extraToolchains);
     this.toolchainResolutionDebugRegexFilter = platformOptions.toolchainResolutionDebug;
+    this.analyzeToolchainDeclarationsOnce = platformOptions.analyzeToolchainDeclarationsOnce;
   }
 
   @Override
@@ -96,6 +98,14 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
    */
   public ImmutableList<String> getExtraToolchains() {
     return extraToolchains;
+  }
+
+  /**
+   * Whether toolchain declarations that don't depend on the target configuration are analyzed once
+   * without a configuration.
+   */
+  public boolean analyzeToolchainDeclarationsOnce() {
+    return analyzeToolchainDeclarationsOnce;
   }
 
   /**

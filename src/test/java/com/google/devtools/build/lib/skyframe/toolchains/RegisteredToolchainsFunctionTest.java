@@ -1117,6 +1117,7 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
     useConfiguration(
         ImmutableList.<String>builder()
             .add("--extra_toolchains=//extra:extra_toolchain")
+            .add("--experimental_analyze_toolchain_declarations_once")
             .add(flags)
             .build()
             .toArray(String[]::new));
@@ -1243,6 +1244,32 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
   }
 
   @Test
+  public void analyzeToolchainDeclarationsOnceDisabled_toolchainAnalyzedPerConfiguration()
+      throws Exception {
+    writeOptimizedToolchain(
+        """
+        toolchain_type = "//toolchain:test_toolchain",
+        target_settings = [":optimized"],
+        """);
+
+    for (String compilationMode : ImmutableList.of("opt", "fastbuild")) {
+      useConfiguration(
+          "--extra_toolchains=//extra:extra_toolchain",
+          "--noexperimental_analyze_toolchain_declarations_once",
+          "-c",
+          compilationMode);
+      SkyKey key =
+          RegisteredToolchainsValue.key(targetConfigKey, testToolchainTypeLabel, /* debug= */ false);
+      EvaluationResult<RegisteredToolchainsValue> result = requestToolchainsFromSkyframe(key);
+      assertThatEvaluationResult(result).hasNoError();
+      assertThat(getKnownConfigurations("//extra:extra_toolchain")).contains(targetConfigKey);
+    }
+
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).doesNotContain(noConfigKey());
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).hasSize(2);
+  }
+
+  @Test
   public void targetSettings_select_toolchainAnalyzedPerConfiguration() throws Exception {
     writeOptimizedToolchain(
         """
@@ -1339,7 +1366,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = ":type_alias",
         target_compatible_with = ["//does_not_exist:value"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =

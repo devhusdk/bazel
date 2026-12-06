@@ -125,6 +125,10 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
           new InvalidToolchainLabelException(e), Transience.PERSISTENT);
     }
 
+    if (key.noConfigOptions() == null) {
+      return new ToolchainDeclarationsValue(toolchainLabels.asList(), ImmutableMap.of());
+    }
+
     ImmutableSet<Label> configIndependentLabels =
         findConfigIndependentDeclarations(env, toolchainLabels);
     if (configIndependentLabels == null) {

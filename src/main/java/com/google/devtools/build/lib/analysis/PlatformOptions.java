@@ -129,6 +129,20 @@ public class PlatformOptions extends FragmentOptions {
               + "useful to experts in toolchain resolution.")
   public RegexFilter toolchainResolutionDebug;
 
+  @Option(
+      name = "experimental_analyze_toolchain_declarations_once",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If enabled, registered toolchain declarations that don't depend on the target
+          configuration are analyzed once without a configuration instead of once per
+          configuration.
+          """)
+  public boolean analyzeToolchainDeclarationsOnce;
+
 
   @Option(
       name = "incompatible_use_toolchain_resolution_for_java_rules",
