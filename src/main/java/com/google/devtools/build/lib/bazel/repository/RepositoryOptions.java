@@ -138,6 +138,21 @@ public class RepositoryOptions extends OptionsBase {
   public Duration repoContentsCacheGcMaxAge;
 
   @Option(
+      name = "repo_contents_cache_gc_max_size",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = ByteSizeConverter.class,
+      help =
+          """
+          Specifies the maximum size of the repo contents cache. After the entries that are too old
+          or duplicated have been garbage collected, the least recently used entries are garbage
+          collected until the cache is at most this size. Entries a running server uses are kept,
+          so the cache can stay larger. If set to zero, the size is not limited.
+          """)
+  public long repoContentsCacheGcMaxSize;
+
+  @Option(
       name = "repo_contents_cache_gc_idle_delay",
       defaultValue = "5m",
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,

@@ -18,6 +18,10 @@ On top:
 - Avoid false-positive normalization in `OsPathPolicy.needsToNormalize` (#32601, #32931).
 - Garbage collection for the repository cache (#33000); lookups and stores no longer recreate or
   age entries.
+- Garbage collection of the repo contents cache deletes entries no live server uses, instead of
+  taking a global lock that every server holds while it runs (#33172), and
+  `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used
+  entries first (#33173). Entries of the old layout are collected as well.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
@@ -52,4 +56,4 @@ On top:
   `--lockfile_mode=refresh`, registries are still refetched when such a write changes the
   registry file hashes or selected yanked versions.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
-  #31744, #33045, #33074, #33136.
+  #31744, #33045, #33074, #33136, #33172, #33173.
