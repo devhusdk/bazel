@@ -50,9 +50,13 @@ jobs:
             targets: >-
               --test_filter=com.google.devtools.build.lib.runtime.CommonCommandOptionsTest
               //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
-          - name: integration
+          # Apart from integration, whose remote repo contents cache test already runs for
+          # about 10 minutes of the 15 it is allowed on a loaded runner.
+          - name: repo-contents-cache
             targets: >-
               //src/test/py/bazel:repo_contents_cache_test
+          - name: integration
+            targets: >-
               //src/test/py/bazel:remote_repo_contents_cache_test
               //src/test/py/bazel:mod_command_test
               //src/test/py/bazel:bazel_lockfile_test
