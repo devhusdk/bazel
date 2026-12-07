@@ -99,7 +99,7 @@ public class CoreOptions extends FragmentOptions implements Cloneable {
       defaultValue = "@_builtins//:common/builtin_exec_platforms.bzl%bazel_exec_transition",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
-      metadataTags = {OptionMetadataTag.EXPERIMENTAL, OptionMetadataTag.NON_CONFIGURABLE},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
       help =
           """
           If set to `//some:label:my.bzl%my_transition`, uses my_transition for `cfg = "exec"`

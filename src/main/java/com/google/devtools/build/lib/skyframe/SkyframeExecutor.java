@@ -1555,8 +1555,8 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
    * with it the {@code -exec-ST-<hash>} of every exec configuration) doesn't depend on the command
    * line.
    *
-   * <p>Only flags that select the exec transition itself are copied. Starlark transitions can't
-   * change them, so they hold the same value in every exec configuration of a build.
+   * <p>Only the flag itself and {@code --experimental_exec_config} are copied, so that the
+   * baseline uses the same exec transition as the exec configurations it is compared against.
    */
   private static BuildOptions staticExecBaselineSource(BuildOptions buildOptions) {
     BuildOptions defaults =
