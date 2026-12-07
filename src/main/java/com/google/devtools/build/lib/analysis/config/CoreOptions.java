@@ -99,7 +99,7 @@ public class CoreOptions extends FragmentOptions implements Cloneable {
       defaultValue = "@_builtins//:common/builtin_exec_platforms.bzl%bazel_exec_transition",
       documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
-      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL, OptionMetadataTag.NON_CONFIGURABLE},
       help =
           """
           If set to `//some:label:my.bzl%my_transition`, uses my_transition for `cfg = "exec"`
@@ -158,6 +158,22 @@ public class CoreOptions extends FragmentOptions implements Cloneable {
           "If true, don't propagate starlark flags to the exec transition at default; only"
               + " propagate starlark flags specified in `--experimental_propagate_custom_flag`.")
   public boolean excludeStarlarkFlagsFromExecConfig;
+
+  @Option(
+      name = "experimental_static_exec_baseline",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.UNDOCUMENTED,
+      effectTags = {OptionEffectTag.AFFECTS_OUTPUTS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL, OptionMetadataTag.NON_CONFIGURABLE},
+      help =
+          """
+          If true, the baseline that exec configurations' output directory names are computed
+          against is the exec transition applied to default options instead of to the top-level
+          options. Then an exec configuration gets the same `-exec-ST-<hash>` output directory
+          regardless of the command line it was reached from, so e.g. `--host_copt` changes don't
+          move tools whose transitions reset it.
+          """)
+  public boolean staticExecBaseline;
 
   @Option(
       name = "experimental_platform_in_output_dir",
