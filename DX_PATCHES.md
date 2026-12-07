@@ -65,5 +65,13 @@ On top:
   `--experimental_analyze_toolchain_declarations_once` (default off) analyzes native `toolchain`
   targets that don't depend on the configuration once without a configuration instead of once
   per configuration (#31301).
+- `--experimental_static_exec_baseline` (default off): exec configurations' `-exec-ST-<hash>` is
+  computed against the exec transition applied to default options instead of to the top-level
+  options, so the same exec configuration gets the same output directory whatever the command
+  line, e.g. with or without `--host_copt` when the tool's transition resets it
+  (bazelbuild/bazel#28989). `--experimental_exec_config` is now non-configurable.
+- `cc_common.get_memory_inefficient_command_line`, `get_environment_variables` and
+  `get_tool_for_action` apply the path mapper when called from a `map_each` callback, and
+  `get_memory_inefficient_command_line` takes an optional `expander` (#30789).
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
-  #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301.
+  #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789.
