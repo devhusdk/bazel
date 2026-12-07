@@ -55,16 +55,15 @@ On top:
   extensions and their dependents dirty on the next command (#33135). With
   `--lockfile_mode=refresh`, registries are still refetched when such a write changes the
   registry file hashes or selected yanked versions.
-- Toolchain resolution (one line per upstream PR, with the flag that enables it):
-  - https://github.com/bazelbuild/bazel/pull/31046: one registered toolchains value per
-    requested toolchain type, skipping native declarations of other types. No flag.
-  - https://github.com/bazelbuild/bazel/pull/31309: propagate analysis phase flags to the
-    no-config configuration. No flag.
-  - https://github.com/bazelbuild/bazel/pull/31592: expand registered toolchains once per
-    `--extra_toolchains` instead of per configuration. No flag.
-  - https://github.com/bazelbuild/bazel/pull/31301: evaluate `target_settings` during toolchain
-    resolution (no flag; `target_settings` is no longer a dependency of `toolchain`) and analyze
-    configuration-independent toolchain declarations once, behind
-    `--experimental_analyze_toolchain_declarations_once` (default off).
+- Toolchain resolution only analyzes the registered toolchains of the requested toolchain type,
+  skipping native `toolchain` declarations of other types (#31046).
+- Propagate analysis phase flags such as `--check_visibility` to the no-config configuration
+  (#31309; its Skycache codec commit has no counterpart in 9.4.0) and expand the registered
+  toolchains once per `--extra_toolchains` instead of once per configuration (#31592).
+- `target_settings` of a `toolchain` are no longer its dependencies but are evaluated in the
+  target configuration during toolchain resolution, and
+  `--experimental_analyze_toolchain_declarations_once` (default off) analyzes native `toolchain`
+  targets that don't depend on the configuration once without a configuration instead of once
+  per configuration (#31301).
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
-  #31744, #33045, #33074, #33136, #33172, #33173.
+  #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301.
