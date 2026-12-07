@@ -17,6 +17,8 @@ package com.google.devtools.build.lib.rules.platform;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
+import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider.MatchResult.InError;
+import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider.MatchResult.Match;
 import com.google.devtools.build.lib.analysis.platform.ConstraintSettingInfo;
 import com.google.devtools.build.lib.analysis.platform.ConstraintValueInfo;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
@@ -117,9 +119,7 @@ public class ToolchainTest extends BuildViewTestCase {
         .isEqualTo(Label.parseCanonicalUnchecked("//toolchain:toolchain1"));
   }
 
-  @Test
-  public void testToolchain_targetSetting() throws Exception {
-    useConfiguration("--compilation_mode=opt");
+  private void writeToolchainWithTargetSetting() throws Exception {
     scratch.file(
         "toolchain/toolchain_def.bzl",
         """
@@ -160,7 +160,9 @@ public class ToolchainTest extends BuildViewTestCase {
             data = "foo",
         )
         """);
+  }
 
+  private DeclaredToolchainInfo getToolchainWithTargetSetting() throws Exception {
     ConfiguredTarget target = getConfiguredTarget("//toolchain:toolchain1");
     DeclaredToolchainInfo provider = PlatformProviderUtils.declaredToolchainInfo(target);
 
@@ -169,13 +171,53 @@ public class ToolchainTest extends BuildViewTestCase {
     assertThat(provider.toolchainType())
         .isEqualTo(
             ToolchainTypeInfo.create(Label.parseCanonicalUnchecked("//toolchain:demo_toolchain")));
-    // Target settings are evaluated during toolchain resolution, not by the toolchain itself.
     assertThat(provider.targetSettings())
         .containsExactly(Label.parseCanonicalUnchecked("//toolchain:optimised"));
     assertThat(provider.resolvedToolchainLabel())
         .isEqualTo(Label.parseCanonicalUnchecked("//toolchain:toolchain_def1"));
     assertThat(provider.targetLabel())
         .isEqualTo(Label.parseCanonicalUnchecked("//toolchain:toolchain1"));
+    return provider;
+  }
+
+  @Test
+  public void testToolchain_targetSetting_matching() throws Exception {
+    useConfiguration("--compilation_mode=opt");
+    writeToolchainWithTargetSetting();
+
+    DeclaredToolchainInfo provider = getToolchainWithTargetSetting();
+
+    // Ensure target settings completely matches (and not just vacuously e.g. if somehow empty)
+    assertThat(provider.analyzedTargetSettings()).hasSize(1);
+    assertThat(provider.analyzedTargetSettings().stream().allMatch(x -> x.result() instanceof Match))
+        .isTrue();
+    assertThat(
+            provider.analyzedTargetSettings().stream().anyMatch(x -> x.result() instanceof InError))
+        .isFalse();
+  }
+
+  @Test
+  public void testToolchain_targetSetting_nonmatching() throws Exception {
+    useConfiguration("--compilation_mode=fastbuild");
+    writeToolchainWithTargetSetting();
+
+    DeclaredToolchainInfo provider = getToolchainWithTargetSetting();
+
+    assertThat(provider.analyzedTargetSettings()).hasSize(1);
+    assertThat(provider.analyzedTargetSettings().stream().anyMatch(x -> x.result() instanceof Match))
+        .isFalse();
+  }
+
+  @Test
+  public void testToolchain_targetSetting_analyzeToolchainDeclarationsOnce() throws Exception {
+    useConfiguration(
+        "--compilation_mode=opt", "--experimental_analyze_toolchain_declarations_once");
+    writeToolchainWithTargetSetting();
+
+    DeclaredToolchainInfo provider = getToolchainWithTargetSetting();
+
+    // Target settings are evaluated during toolchain resolution, not by the toolchain itself.
+    assertThat(provider.analyzedTargetSettings()).isEmpty();
   }
 
   @Test

@@ -137,7 +137,9 @@ public class PlatformOptions extends FragmentOptions {
       metadataTags = {OptionMetadataTag.EXPERIMENTAL},
       help =
           """
-          If enabled, registered toolchain declarations that don't depend on the target
+          If enabled, the target_settings of a toolchain are analyzed and evaluated in the target
+          configuration during toolchain resolution instead of being dependencies of the
+          toolchain, and registered toolchain declarations that don't depend on the target
           configuration are analyzed once without a configuration instead of once per
           configuration.
           """)

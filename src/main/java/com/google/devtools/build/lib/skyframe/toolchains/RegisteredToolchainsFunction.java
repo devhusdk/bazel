@@ -77,9 +77,11 @@ import javax.annotation.Nullable;
  * {@link SkyFunction} that returns all registered toolchains available for toolchain resolution in
  * a given target configuration.
  *
- * <p>Most toolchain declarations are analyzed once without a configuration by {@link
- * ToolchainDeclarationsFunction}. This function only analyzes the remaining declarations and the
- * {@code target_settings} of all declarations in the target configuration.
+ * <p>With {@code --experimental_analyze_toolchain_declarations_once}, most toolchain declarations
+ * are analyzed once without a configuration by {@link ToolchainDeclarationsFunction}. This function
+ * then only analyzes the remaining declarations and the {@code target_settings} of all declarations
+ * in the target configuration. Without it, all declarations are analyzed in the target
+ * configuration, with their {@code target_settings} as dependencies.
  */
 public class RegisteredToolchainsFunction implements SkyFunction {
 
@@ -104,6 +106,7 @@ public class RegisteredToolchainsFunction implements SkyFunction {
     // is shared by all configurations with the same --extra_toolchains and no-config configuration.
     PlatformConfiguration platformConfiguration =
         configuration.getFragment(PlatformConfiguration.class);
+    boolean analyzeDeclarationsOnce = platformConfiguration.analyzeToolchainDeclarationsOnce();
     ToolchainDeclarationsValue declarations;
     try {
       declarations =
@@ -111,7 +114,7 @@ public class RegisteredToolchainsFunction implements SkyFunction {
               env.getValueOrThrow(
                   ToolchainDeclarationsValue.Key.create(
                       platformConfiguration.getExtraToolchains(),
-                      platformConfiguration.analyzeToolchainDeclarationsOnce()
+                      analyzeDeclarationsOnce
                           ? CommonOptions.noConfigOptions(configuration.getOptions())
                           : null),
                   InvalidToolchainLabelException.class);
@@ -157,20 +160,23 @@ public class RegisteredToolchainsFunction implements SkyFunction {
             .filter(Objects::nonNull)
             .collect(toImmutableList());
 
-    // Analyze the target settings in this configuration. These are typically shared by many
-    // toolchains.
-    Map<Label, ConfiguredTargetAndData> targetSettings =
-        analyzeTargetSettings(env, key.getConfigurationKey(), registeredToolchains);
-    // The target settings are validated as if they were dependencies of the toolchain, which
-    // requires the toolchain's rule.
-    SkyframeLookupResult toolchainPackages =
-        env.getValuesAndExceptions(
-            registeredToolchains.stream()
-                .filter(toolchain -> !toolchain.targetSettings().isEmpty())
-                .map(toolchain -> toolchain.targetLabel().getPackageIdentifier())
-                .collect(toImmutableSet()));
-    if (targetSettings == null || env.valuesMissing()) {
-      return null;
+    Map<Label, ConfiguredTargetAndData> targetSettings = null;
+    SkyframeLookupResult toolchainPackages = null;
+    if (analyzeDeclarationsOnce) {
+      // Analyze the target settings in this configuration. These are typically shared by many
+      // toolchains.
+      targetSettings = analyzeTargetSettings(env, key.getConfigurationKey(), registeredToolchains);
+      // The target settings are validated as if they were dependencies of the toolchain, which
+      // requires the toolchain's rule.
+      toolchainPackages =
+          env.getValuesAndExceptions(
+              registeredToolchains.stream()
+                  .filter(toolchain -> !toolchain.targetSettings().isEmpty())
+                  .map(toolchain -> toolchain.targetLabel().getPackageIdentifier())
+                  .collect(toImmutableSet()));
+      if (targetSettings == null || env.valuesMissing()) {
+        return null;
+      }
     }
 
     // Check which toolchains are valid according to their configuration.
@@ -185,10 +191,14 @@ public class RegisteredToolchainsFunction implements SkyFunction {
                     rejectedToolchains.put(
                         toolchain.toolchainType().typeLabel(), toolchain.targetLabel(), message)
                 : null;
+        // Without --experimental_analyze_toolchain_declarations_once, the target settings have been
+        // analyzed and validated as dependencies of the toolchain in its configuration.
         if (ConfigMatchingUtil.validate(
             toolchain.targetLabel(),
-            validateTargetSettings(
-                toolchain, configuration, targetSettings, toolchainPackages, env.getListener()),
+            analyzeDeclarationsOnce
+                ? validateTargetSettings(
+                    toolchain, configuration, targetSettings, toolchainPackages, env.getListener())
+                : toolchain.analyzedTargetSettings(),
             errorHandler,
             ToolchainRule.TARGET_SETTING_ATTR)) {
           validToolchains.add(toolchain);

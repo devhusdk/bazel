@@ -14,6 +14,8 @@
 
 package com.google.devtools.build.lib.rules.platform;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionConflictException;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
@@ -23,6 +25,7 @@ import com.google.devtools.build.lib.analysis.RuleConfiguredTargetBuilder;
 import com.google.devtools.build.lib.analysis.RuleConfiguredTargetFactory;
 import com.google.devtools.build.lib.analysis.RuleContext;
 import com.google.devtools.build.lib.analysis.RunfilesProvider;
+import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider;
 import com.google.devtools.build.lib.analysis.platform.ConstraintValueInfo;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
 import com.google.devtools.build.lib.analysis.platform.PlatformProviderUtils;
@@ -52,6 +55,10 @@ public class Toolchain implements RuleConfiguredTargetFactory {
             ruleContext.getPrerequisites(ToolchainRule.TARGET_COMPATIBLE_WITH_ATTR));
     List<Label> targetSettings =
         ruleContext.attributes().get(ToolchainRule.TARGET_SETTING_ATTR, BuildType.NODEP_LABEL_LIST);
+    ImmutableList<ConfigMatchingProvider> analyzedTargetSettings =
+        ruleContext.getPrerequisites(ToolchainRule.TARGET_SETTING_DEPS_ATTR).stream()
+            .map(target -> target.getProvider(ConfigMatchingProvider.class))
+            .collect(toImmutableList());
     Label resolvedToolchainLabel =
         ruleContext.attributes().get(ToolchainRule.TOOLCHAIN_ATTR, BuildType.NODEP_LABEL);
     boolean targetToExecConstraints =
@@ -72,6 +79,7 @@ public class Toolchain implements RuleConfiguredTargetFactory {
           DeclaredToolchainInfo.builder()
               .toolchainType(toolchainType)
               .addTargetSettings(targetSettings)
+              .addAnalyzedTargetSettings(analyzedTargetSettings)
               .resolvedToolchainLabel(resolvedToolchainLabel)
               .targetLabel(ruleContext.getLabel());
       if (targetToExecConstraints) {

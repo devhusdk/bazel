@@ -18,6 +18,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProvider;
+import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -37,8 +38,12 @@ import javax.annotation.Nullable;
  *     the constraints of the target platform instead of {@code execConstraints} and {@code
  *     targetConstraints}, which are empty in this case.
  * @param targetSettings The labels of the {@code config_setting}s that the target configuration
- *     needs to satisfy. These are evaluated in each target configuration during toolchain
- *     resolution.
+ *     needs to satisfy.
+ * @param analyzedTargetSettings The {@code target_settings} analyzed as dependencies of the {@code
+ *     toolchain} target in its configuration, unless {@code
+ *     --experimental_analyze_toolchain_declarations_once} is set or the target has no
+ *     configuration. Otherwise this is empty and toolchain resolution analyzes and evaluates {@code
+ *     targetSettings} in each target configuration.
  * @param targetLabel The label of the {@code toolchain} target itself.
  * @param resolvedToolchainLabel The label of the toolchain to resolve for use in toolchain-aware
  *     rules.
@@ -50,6 +55,7 @@ public record DeclaredToolchainInfo(
     ConstraintCollection targetConstraints,
     boolean hasTargetToExecConstraints,
     ImmutableList<Label> targetSettings,
+    ImmutableList<ConfigMatchingProvider> analyzedTargetSettings,
     Label targetLabel,
     Label resolvedToolchainLabel)
     implements TransitiveInfoProvider {
@@ -58,6 +64,7 @@ public record DeclaredToolchainInfo(
     requireNonNull(execConstraints, "execConstraints");
     requireNonNull(targetConstraints, "targetConstraints");
     requireNonNull(targetSettings, "targetSettings");
+    requireNonNull(analyzedTargetSettings, "analyzedTargetSettings");
     requireNonNull(targetLabel, "targetLabel");
     requireNonNull(resolvedToolchainLabel, "resolvedToolchainLabel");
   }
@@ -78,6 +85,8 @@ public record DeclaredToolchainInfo(
     private final ConstraintCollection.Builder execConstraints = ConstraintCollection.builder();
     private final ConstraintCollection.Builder targetConstraints = ConstraintCollection.builder();
     private final ImmutableList.Builder<Label> targetSettings = new ImmutableList.Builder<>();
+    private final ImmutableList.Builder<ConfigMatchingProvider> analyzedTargetSettings =
+        new ImmutableList.Builder<>();
     private Label targetLabel;
     private Label resolvedToolchainLabel;
 
@@ -117,6 +126,13 @@ public record DeclaredToolchainInfo(
     @CanIgnoreReturnValue
     public Builder addTargetSettings(Iterable<Label> targetSettings) {
       this.targetSettings.addAll(targetSettings);
+      return this;
+    }
+
+    @CanIgnoreReturnValue
+    public Builder addAnalyzedTargetSettings(
+        Iterable<ConfigMatchingProvider> analyzedTargetSettings) {
+      this.analyzedTargetSettings.addAll(analyzedTargetSettings);
       return this;
     }
 
@@ -163,6 +179,7 @@ public record DeclaredToolchainInfo(
           targetConstraints,
           /* hasTargetToExecConstraints= */ false,
           targetSettings.build(),
+          analyzedTargetSettings.build(),
           targetLabel,
           resolvedToolchainLabel);
     }
@@ -174,6 +191,7 @@ public record DeclaredToolchainInfo(
           EMPTY_CONSTRAINTS,
           /* hasTargetToExecConstraints= */ true,
           targetSettings.build(),
+          analyzedTargetSettings.build(),
           targetLabel,
           resolvedToolchainLabel);
     }

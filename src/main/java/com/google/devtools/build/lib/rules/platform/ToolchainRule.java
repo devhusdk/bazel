@@ -17,17 +17,22 @@ package com.google.devtools.build.lib.rules.platform;
 import static com.google.devtools.build.lib.packages.Attribute.attr;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.analysis.BaseRuleClasses;
+import com.google.devtools.build.lib.analysis.PlatformConfiguration;
 import com.google.devtools.build.lib.analysis.RuleDefinition;
 import com.google.devtools.build.lib.analysis.RuleDefinitionEnvironment;
 import com.google.devtools.build.lib.analysis.platform.ConstraintValueInfo;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
 import com.google.devtools.build.lib.analysis.platform.ToolchainTypeInfo;
+import com.google.devtools.build.lib.packages.Attribute.LabelListLateBoundDefault;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.RuleClass;
 import com.google.devtools.build.lib.packages.RuleClass.ToolchainResolutionMode;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.packages.Types;
+import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
+import com.google.devtools.build.lib.skyframe.serialization.autocodec.SerializationConstant;
 import com.google.devtools.build.lib.util.FileTypeSet;
 
 /** Rule definition for {@link Toolchain}. */
@@ -37,9 +42,30 @@ public class ToolchainRule implements RuleDefinition {
   public static final String EXEC_COMPATIBLE_WITH_ATTR = "exec_compatible_with";
   public static final String TARGET_COMPATIBLE_WITH_ATTR = "target_compatible_with";
   public static final String TARGET_SETTING_ATTR = "target_settings";
+  public static final String TARGET_SETTING_DEPS_ATTR = ":target_settings_deps";
   public static final String TOOLCHAIN_ATTR = "toolchain";
   public static final String USE_TARGET_PLATFORM_CONSTRAINTS_ATTR =
       "use_target_platform_constraints";
+
+  /**
+   * The {@code target_settings} as dependencies of the toolchain, analyzed in its configuration,
+   * unless {@code --experimental_analyze_toolchain_declarations_once} is set. In that case toolchain
+   * resolution analyzes and evaluates them in each target configuration instead, which lets
+   * toolchains without other configuration-dependent attributes be analyzed once without a
+   * configuration. In the no-config configuration, which lacks {@link PlatformConfiguration}, this
+   * resolves to no dependencies.
+   */
+  @SerializationConstant @VisibleForSerialization
+  static final LabelListLateBoundDefault<PlatformConfiguration> TARGET_SETTING_DEPS =
+      LabelListLateBoundDefault.fromTargetConfiguration(
+          PlatformConfiguration.class,
+          (rule, attributes, platformConfiguration) ->
+              platformConfiguration.analyzeToolchainDeclarationsOnce()
+                  ? ImmutableList.of()
+                  // target_settings isn't a dependency attribute, so it doesn't reject duplicates.
+                  : ImmutableSet.copyOf(
+                          attributes.get(TARGET_SETTING_ATTR, BuildType.NODEP_LABEL_LIST))
+                      .asList());
 
   @Override
   public RuleClass build(RuleClass.Builder builder, RuleDefinitionEnvironment env) {
@@ -98,9 +124,16 @@ public class ToolchainRule implements RuleDefinition {
         in order for this toolchain to be selected during toolchain resolution.
         <!-- #END_BLAZE_RULE.ATTRIBUTE --> */
         // This is not a dependency so that the toolchain declaration can be analyzed independently
-        // of the target configuration. The settings are instead analyzed, validated and evaluated
-        // in each target configuration during toolchain resolution.
+        // of the target configuration. Depending on
+        // --experimental_analyze_toolchain_declarations_once, the settings are either dependencies
+        // through TARGET_SETTING_DEPS_ATTR or analyzed, validated and evaluated in each target
+        // configuration during toolchain resolution.
         .add(attr(TARGET_SETTING_ATTR, BuildType.NODEP_LABEL_LIST))
+        .add(
+            attr(TARGET_SETTING_DEPS_ATTR, BuildType.LABEL_LIST)
+                .allowedRuleClasses("config_setting")
+                .allowedFileTypes(FileTypeSet.NO_FILE)
+                .value(TARGET_SETTING_DEPS))
         /* <!-- #BLAZE_RULE(toolchain).ATTRIBUTE(toolchain) -->
         The target representing the actual tool or tool suite that is made available when this
         toolchain is selected.

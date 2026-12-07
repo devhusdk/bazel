@@ -56,15 +56,17 @@ On top:
   `--lockfile_mode=refresh`, registries are still refetched when such a write changes the
   registry file hashes or selected yanked versions.
 - Toolchain resolution only analyzes the registered toolchains of the requested toolchain type,
-  skipping native `toolchain` declarations of other types (#31046).
+  skipping native `toolchain` declarations of other types (bazelbuild/bazel#31046). Drop once a
+  Bazel release carries it.
 - Propagate analysis phase flags such as `--check_visibility` to the no-config configuration
   (#31309; its Skycache codec commit has no counterpart in 9.4.0) and expand the registered
   toolchains once per `--extra_toolchains` instead of once per configuration (#31592).
-- `target_settings` of a `toolchain` are no longer its dependencies but are evaluated in the
-  target configuration during toolchain resolution, and
-  `--experimental_analyze_toolchain_declarations_once` (default off) analyzes native `toolchain`
-  targets that don't depend on the configuration once without a configuration instead of once
-  per configuration (#31301).
+- `--experimental_analyze_toolchain_declarations_once` (default off): the `target_settings` of a
+  `toolchain` are evaluated in the target configuration during toolchain resolution instead of
+  being its dependencies, and native `toolchain` targets that don't depend on the configuration
+  are analyzed once without a configuration instead of once per configuration (#31301). With the
+  flag off, `target_settings` are dependencies analyzed in the toolchain's configuration, as in
+  9.4.0-dx7 (9.4.0-dx8 evaluated them in the target configuration regardless of the flag).
 - `--experimental_static_exec_baseline` (default off): exec configurations' `-exec-ST-<hash>` is
   computed against the exec transition applied to default options instead of to the top-level
   options, so the same exec configuration gets the same output directory whatever the command

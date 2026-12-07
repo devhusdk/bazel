@@ -940,6 +940,44 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
 
   @Test
   public void testRegisteredToolchains_targetSetting_featureFlag() throws Exception {
+    writeFeatureFlagToolchain();
+
+    // Need this so the feature flag is actually gone from the configuration of the toolchain.
+    useConfiguration("--enforce_transitive_configs_for_config_feature_flag");
+    SkyKey toolchainsKey =
+        RegisteredToolchainsValue.key(targetConfigKey, testToolchainTypeLabel, /* debug= */ false);
+    EvaluationResult<RegisteredToolchainsValue> result =
+        requestToolchainsFromSkyframe(toolchainsKey);
+    assertThatEvaluationResult(result)
+        .hasErrorEntryForKeyThat(toolchainsKey)
+        .hasExceptionThat()
+        .hasMessageThat()
+        .contains(
+            "Unrecoverable errors resolving config_setting associated with"
+                + " //extra:extra_toolchain: For config_setting flagged: Feature flag"
+                + " //extra:flag was accessed in a configuration it is not present in.");
+  }
+
+  @Test
+  public void testRegisteredToolchains_targetSetting_featureFlag_analyzeDeclarationsOnce()
+      throws Exception {
+    writeFeatureFlagToolchain();
+
+    // Target settings are evaluated in the target configuration, just like select() conditions,
+    // so they aren't affected by the trimming of feature flags on dependency edges.
+    useConfiguration(
+        "--enforce_transitive_configs_for_config_feature_flag",
+        "--experimental_analyze_toolchain_declarations_once");
+    SkyKey toolchainsKey =
+        RegisteredToolchainsValue.key(targetConfigKey, testToolchainTypeLabel, /* debug= */ false);
+    EvaluationResult<RegisteredToolchainsValue> result =
+        requestToolchainsFromSkyframe(toolchainsKey);
+    assertThatEvaluationResult(result).hasNoError();
+    assertToolchainLabels(result.get(toolchainsKey))
+        .contains(Label.parseCanonicalUnchecked("//extra:extra_toolchain_impl"));
+  }
+
+  private void writeFeatureFlagToolchain() throws Exception {
     // Add an extra toolchain with a target_setting
     scratch.file(
         "extra/BUILD",
@@ -983,17 +1021,6 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         """
         register_toolchains("//toolchain:toolchain_1", "//extra:extra_toolchain")
         """);
-
-    // Target settings are evaluated in the target configuration, just like select() conditions,
-    // so they aren't affected by the trimming of feature flags on dependency edges.
-    useConfiguration("--enforce_transitive_configs_for_config_feature_flag");
-    SkyKey toolchainsKey =
-        RegisteredToolchainsValue.key(targetConfigKey, testToolchainTypeLabel, /* debug= */ false);
-    EvaluationResult<RegisteredToolchainsValue> result =
-        requestToolchainsFromSkyframe(toolchainsKey);
-    assertThatEvaluationResult(result).hasNoError();
-    assertToolchainLabels(result.get(toolchainsKey))
-        .contains(Label.parseCanonicalUnchecked("//extra:extra_toolchain_impl"));
   }
 
   @Test
@@ -1389,7 +1416,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = [":does_not_exist"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
@@ -1410,7 +1439,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = [":invalid"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
@@ -1430,7 +1461,10 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = [":invalid"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain", "--allow_analysis_failures");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--allow_analysis_failures",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
@@ -1448,7 +1482,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = [":not_a_setting"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
@@ -1457,6 +1493,23 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
     assertContainsEvent(
         "in target_settings attribute of toolchain rule //extra:extra_toolchain: filegroup rule"
             + " '//extra:not_a_setting' is misplaced here (expected config_setting)");
+  }
+
+  @Test
+  public void targetSettings_notAConfigSetting_dependency() throws Exception {
+    writeOptimizedToolchain(
+        """
+        toolchain_type = "//toolchain:test_toolchain",
+        target_settings = [":not_a_setting"],
+        """);
+    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    reporter.removeHandler(failFastHandler);
+
+    SkyKey key =
+        RegisteredToolchainsValue.key(targetConfigKey, testToolchainTypeLabel, /* debug= */ false);
+    assertThatEvaluationResult(requestToolchainsFromSkyframe(key)).hasErrorEntryForKeyThat(key);
+    assertContainsEvent(
+        "filegroup rule '//extra:not_a_setting' is misplaced here (expected config_setting)");
   }
 
   @Test
@@ -1475,7 +1528,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = ["//private:optimized"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
@@ -1503,7 +1558,9 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
         toolchain_type = "//toolchain:test_toolchain",
         target_settings = ["//testonly:optimized"],
         """);
-    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    useConfiguration(
+        "--extra_toolchains=//extra:extra_toolchain",
+        "--experimental_analyze_toolchain_declarations_once");
     reporter.removeHandler(failFastHandler);
 
     SkyKey key =
