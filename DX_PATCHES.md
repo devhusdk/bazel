@@ -43,6 +43,7 @@ Cherry-picked as they are; drop each once a release carries it.
 - Hand Skyframe's dirty keys to the evaluator when all of them are deleted (#32506).
 - Keep no `Depset`s in computed template substitutions (#32895).
 - Reuse the maps of a finished Skyframe evaluation (#32870).
+- Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
