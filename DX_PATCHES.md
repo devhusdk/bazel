@@ -44,6 +44,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Keep no `Depset`s in computed template substitutions (#32895).
 - Reuse the maps of a finished Skyframe evaluation (#32870).
 - Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
+- Intern the sets of transitive packages (#32896). Adapted: the base's sets have no owner, so the
+  method is called `internSet` and doesn't check for one.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
