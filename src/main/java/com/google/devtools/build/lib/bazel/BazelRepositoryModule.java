@@ -151,6 +151,7 @@ public class BazelRepositoryModule extends BlazeModule {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private boolean warnedAboutRepositoryCacheLock = false;
+  private long repoContentsCacheGcMaxSize = 0;
   private ImmutableMap<String, PathFragment> overrides = ImmutableMap.of();
   private ImmutableMap<String, PathFragment> injections = ImmutableMap.of();
   private ImmutableMap<String, ModuleOverride> moduleOverrides = ImmutableMap.of();
@@ -300,6 +301,8 @@ public class BazelRepositoryModule extends BlazeModule {
 
   @Override
   public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+    // Set first: afterCommand uses it even if this method exits early.
+    clock = env.getClock();
     DownloadManager downloadManager =
         new DownloadManager(
             repositoryCache.getDownloadCache(),
@@ -498,6 +501,7 @@ public class BazelRepositoryModule extends BlazeModule {
         }
       }
       if (repositoryCache.getRepoContentsCache().isEnabled()) {
+        repoContentsCacheGcMaxSize = repoOptions.repoContentsCacheGcMaxSize;
         env.addIdleTask(
             repositoryCache
                 .getRepoContentsCache()
@@ -772,7 +776,6 @@ public class BazelRepositoryModule extends BlazeModule {
       repositoryFetchFunction.setRemoteRepoContentsCache(remoteRepoContentsCache);
       singleExtensionEvalFunction.setRepositoryRemoteExecutor(remoteExecutor);
 
-      clock = env.getClock();
       try {
         var lastRegistryInvalidationValue =
             (PrecomputedValue)
@@ -890,7 +893,8 @@ public class BazelRepositoryModule extends BlazeModule {
       }
     }
     // The lock isn't held if beforeCommand rejected the repo contents cache path.
-    if (repositoryCache.getRepoContentsCache().holdsSharedLock()) {
+    boolean usedRepoContentsCache = repositoryCache.getRepoContentsCache().holdsSharedLock();
+    if (usedRepoContentsCache) {
       try {
         repositoryCache.getRepoContentsCache().releaseSharedLock();
       } catch (IOException e) {
@@ -906,8 +910,28 @@ public class BazelRepositoryModule extends BlazeModule {
         }
       }
     }
+    if (usedRepoContentsCache && !repositoryCache.getRepoContentsCache().holdsSharedLock()) {
+      enforceRepoContentsCacheMaxSize();
+    }
     if (error != null) {
       throw error;
+    }
+  }
+
+  /**
+   * Limits the size of the repo contents cache at the end of a command, since a server that runs
+   * commands back to back, or is shut down right after one, never runs the garbage collection idle
+   * task.
+   */
+  private void enforceRepoContentsCacheMaxSize() {
+    try {
+      repositoryCache
+          .getRepoContentsCache()
+          .enforceMaxSizeIfDue(repoContentsCacheGcMaxSize, clock.now());
+    } catch (IOException e) {
+      logger.atWarning().withCause(e).log("Could not limit the size of the repo contents cache");
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
   }
 

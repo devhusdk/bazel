@@ -148,7 +148,8 @@ public class RepositoryOptions extends OptionsBase {
           Specifies the maximum size of the repo contents cache. After the entries that are too old
           or duplicated have been garbage collected, the least recently used entries are garbage
           collected until the cache is at most this size. Entries a running server uses are kept,
-          so the cache can stay larger. If set to zero, the size is not limited.
+          so the cache can stay larger. The limit is also enforced at the end of a command if no
+          server has done so for an hour. If set to zero, the size is not limited.
           """)
   public long repoContentsCacheGcMaxSize;
 

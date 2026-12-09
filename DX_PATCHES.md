@@ -21,7 +21,9 @@ On top:
 - Garbage collection of the repo contents cache deletes entries no live server uses, instead of
   taking a global lock that every server holds while it runs (#33172), and
   `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used
-  entries first (#33173). Entries of the old layout are collected as well.
+  entries first (#33173). Entries of the old layout are collected as well, and count toward the
+  size limit, which servers that are never idle also enforce at the end of a command, at most
+  once an hour.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
