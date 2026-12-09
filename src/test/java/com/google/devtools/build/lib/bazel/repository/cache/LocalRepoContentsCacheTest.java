@@ -31,8 +31,10 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -375,5 +377,165 @@ public final class LocalRepoContentsCacheTest {
     // The vanished entry is not counted, so one more must go to fit the limit.
     assertThat(kept.exists()).isFalse();
     assertThat(newest.exists()).isTrue();
+  }
+
+  private static Path addSizedOldLayoutEntry(
+      Path cachePath, String name, int size, long mtimeMillis) throws IOException {
+    var repo = addOldLayoutEntry(cachePath, name, mtimeMillis);
+    FileSystemUtils.writeContent(repo.getRelative("data"), new byte[size]);
+    return repo;
+  }
+
+  @Test
+  public void gc_maxSizeCountsAndDeletesOldLayoutEntries() throws Exception {
+    var cachePath = newCachePath();
+    var old = addSizedOldLayoutEntry(cachePath, "old", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+
+    assertThat(old.exists()).isFalse();
+    assertThat(old.getParentDirectory().getRelative("old.recorded_inputs").exists()).isFalse();
+    assertThat(middle.exists()).isTrue();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_maxSizeDeletesOldLayoutEntriesInLeastRecentlyUsedOrder() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var recentOld = addSizedOldLayoutEntry(cachePath, "recent", 1000, 300);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(recentOld.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_maxSizeLeavesOutOldLayoutEntriesWhileAnOldServerRunsACommand() throws Exception {
+    var cachePath = newCachePath();
+    var old = addSizedOldLayoutEntry(cachePath, "old", 1000, 100);
+    var oldest = addSizedRepo(cachePath, "a", 1000, 200);
+    var middle = addSizedRepo(cachePath, "b", 1000, 300);
+    var newest = addSizedRepo(cachePath, "c", 1000, 400);
+
+    try (var command =
+        ExternalFileSystemLock.getShared(cachePath.getRelative(LocalRepoContentsCache.LOCK_PATH))) {
+      newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+    }
+
+    // The old entry can't be deleted, and no newer entry is deleted in its place.
+    assertThat(old.exists()).isTrue();
+    assertThat(old.getParentDirectory().getRelative("old.recorded_inputs").exists()).isTrue();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_maxSizeKeepsAnOldLayoutEntryUsedSinceItWasMeasured() throws Exception {
+    var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    var touched = addSizedOldLayoutEntry(cachePath, "touched", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    var touchedInputs =
+        touched.getParentDirectory().getChild("touched.recorded_inputs").asFragment();
+    var reads = new AtomicInteger();
+    // An old server uses the entry after it was measured.
+    doAnswer(
+            invocation -> {
+              if (invocation.getArgument(0).equals(touchedInputs) && reads.incrementAndGet() > 1) {
+                return 150L;
+              }
+              return invocation.callRealMethod();
+            })
+        .when(fileSystem)
+        .getLastModifiedTime(any(), anyBoolean());
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+
+    assertThat(touched.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_limitsTheSizeWithoutTheIdleTask() throws Exception {
+    var cachePath = newCachePath();
+    var old = addSizedOldLayoutEntry(cachePath, "old", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    newCache(cachePath).enforceMaxSizeIfDue(1500, Instant.now());
+
+    assertThat(old.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_measuresAtMostOncePerInterval() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    var now = Instant.now();
+    cache.enforceMaxSizeIfDue(1500, now);
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "b", 1000, 200);
+
+    cache.enforceMaxSizeIfDue(1500, now);
+
+    assertThat(oldest.exists()).isTrue();
+
+    cache.enforceMaxSizeIfDue(
+        1500, now.plus(LocalRepoContentsCache.SIZE_CHECK_INTERVAL).plusSeconds(60));
+
+    assertThat(oldest.exists()).isFalse();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_waitsAfterTheIdleTaskLimitedTheSize() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    cache.createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "b", 1000, 200);
+
+    cache.enforceMaxSizeIfDue(1500, Instant.now());
+
+    assertThat(oldest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_keepsEntriesInUse() throws Exception {
+    var cachePath = newCachePath();
+    var oldestInUse = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    try (var usedByServer =
+        ExternalFileSystemLock.getShared(root(cachePath).getRelative("a/repo.lock"))) {
+      newCache(cachePath).enforceMaxSizeIfDue(2500, Instant.now());
+    }
+
+    assertThat(oldestInUse.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_doesNothingWithoutMaxSize() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+
+    newCache(cachePath).enforceMaxSizeIfDue(0, Instant.now());
+
+    assertThat(repo.exists()).isTrue();
   }
 }
