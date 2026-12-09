@@ -306,6 +306,7 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             // A rare (only?) case of a flag named "--experimental_..." that isn't
             // actually experimental.
             .filter(o -> !o.getKey().equals("experimental_deps_ok"))
+            .filter(o -> !o.getKey().equals("allow_analysis_failures"))
             .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
 
     // Verify all "--experimental_*" options also have the EXPERIMENTAL metadata tag.
@@ -353,6 +354,29 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
     }
 
     assertThat(unpreservedOptions.build()).isEmpty();
+  }
+
+  /**
+   * Analysis tests only expect failures of the target under test, so tools built for the
+   * execution platform don't need a separate configuration per expect_failure analysis test.
+   */
+  @Test
+  public void allowAnalysisFailuresResetInExec() throws Exception {
+    PatchTransition transition = getExecTransition(EXECUTION_PLATFORM);
+    BuildOptions options =
+        BuildOptions.of(
+            targetConfig.getOptions().getFragmentClasses(),
+            "--allow_analysis_failures",
+            "--platforms=//platform:target");
+    options.get(CoreOptions.class).starlarkExecConfig =
+        targetConfig.getOptions().get(CoreOptions.class).starlarkExecConfig;
+
+    BuildOptions result =
+        transition.patch(
+            new BuildOptionsView(options, transition.requiresOptionFragments()),
+            new StoredEventHandler());
+
+    assertThat(result.get(CoreOptions.class).allowAnalysisFailures).isFalse();
   }
 
   @Test
