@@ -46,6 +46,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
               //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
+              //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkRuleTransitionProviderTest
           - name: options
             targets: >-
               --test_filter=com.google.devtools.build.lib.runtime.CommonCommandOptionsTest

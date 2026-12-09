@@ -75,5 +75,7 @@ On top:
 - `cc_common.get_memory_inefficient_command_line`, `get_environment_variables` and
   `get_tool_for_action` apply the path mapper when called from a `map_each` callback, and
   `get_memory_inefficient_command_line` takes an optional `expander` (#30789).
+- Starlark transitions may set `--experimental_generate_llvm_lcov`, so rules can build runtime
+  libraries without LLVM coverage instrumentation.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789.
