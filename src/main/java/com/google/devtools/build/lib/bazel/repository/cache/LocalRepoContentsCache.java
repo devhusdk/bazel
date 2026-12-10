@@ -737,12 +737,13 @@ public final class LocalRepoContentsCache {
     if (usedEntries.containsKey(lockPath)) {
       return false;
     }
+    boolean existed;
     try (var lock = FileSystemLock.tryGet(lockPath, LockMode.EXCLUSIVE)) {
       // Another server may have deleted the entry between listing it and getting the lock.
       if (!recordedInputsFile.exists() || !stillGarbage.test(recordedInputsFile)) {
         return false;
       }
-      boolean existed = recordedInputsFile.delete();
+      existed = recordedInputsFile.delete();
       try {
         moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
       } catch (FileNotFoundException e) {
@@ -751,11 +752,12 @@ public final class LocalRepoContentsCache {
       // Deleted while the lock is held: a server that opened the old file and gets the lock later
       // finds the recorded inputs file gone.
       lockPath.delete();
-      deleteIfEmpty(recordedInputsFile.getParentDirectory());
-      return existed;
     } catch (LockAlreadyHeldException e) {
       return false;
     }
+    // After the lock is closed: on Windows the open lock file keeps the directory non-empty.
+    deleteIfEmpty(recordedInputsFile.getParentDirectory());
+    return existed;
   }
 
   /**
