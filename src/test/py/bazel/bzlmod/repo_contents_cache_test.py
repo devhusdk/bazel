@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import tempfile
 import time
 
@@ -101,6 +102,11 @@ class RepoContentsCacheTest(test_base.TestBase):
         return
       time.sleep(0.5)
     self.fail('entries of exited servers still in the cache after 5 seconds')
+
+  def makeWritable(self, path):
+    # Moving a directory to another parent directory requires write permission
+    # on it on Unix.
+    os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR)
 
   def sleepUntilCacheEmpty(self):
     for _ in range(10):
@@ -746,6 +752,88 @@ class RepoContentsCacheTest(test_base.TestBase):
     with open(os.path.join(workspace, 'bazel-bin/out.txt'), 'r') as f:
       self.assertEqual(f.read(), 'hello world5\n')
 
+  def testCachedRepoIsReadOnly(self):
+    if not self.IsWindows() and os.geteuid() == 0:
+      self.skipTest('root can write to read-only files')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("sub/data", "data")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    repo_dir = self.repoDir('my_repo')
+    self.assertRepoCached(repo_dir)
+    contents_dir = os.path.realpath(repo_dir)
+
+    # Writes through the symlink into the cache fail instead of changing the
+    # repo for every workspace that uses the cache.
+    with self.assertRaises(PermissionError):
+      open(os.path.join(repo_dir, 'BUILD'), 'a').close()
+    with self.assertRaises(PermissionError):
+      open(os.path.join(repo_dir, 'sub/data'), 'w').close()
+    # Windows has no read-only directories.
+    if not self.IsWindows():
+      with self.assertRaises(PermissionError):
+        open(os.path.join(repo_dir, 'sub/new_file'), 'w').close()
+
+    # GC deletes the read-only entry once no server uses it.
+    self.RunBazel(['shutdown'])
+    self.collectWithAnotherServer()
+    for _ in range(10):
+      if not os.path.exists(contents_dir) and not os.listdir(
+          os.path.join(self.repo_contents_cache, 'v2', '_trash')
+      ):
+        return
+      time.sleep(0.5)
+    self.fail('read-only cache entry %s not deleted' % contents_dir)
+
+  def testVendorCachedRepoIsWritable(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertRepoCached(self.repoDir('my_repo'))
+
+    self.RunBazel(['vendor', '--vendor_dir=vendor', '--repo=@my_repo'])
+
+    # Vendored repos may be edited, even if they were copied from the cache.
+    (vendored_repo,) = [
+        d
+        for d in os.listdir(os.path.join(self._test_cwd, 'vendor'))
+        if d.endswith('my_repo')
+    ]
+    with open(
+        os.path.join(self._test_cwd, 'vendor', vendored_repo, 'BUILD'), 'a'
+    ) as f:
+      f.write('# edited\n')
+
   def testCacheEntryContentsDeleted(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -776,6 +864,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertTrue(os.path.exists(contents_dir + '.recorded_inputs'))
     # Avoid access denied on Windows due to files being read-only by moving to
     # a different location instead.
+    self.makeWritable(contents_dir)
     os.rename(contents_dir, self.ScratchDir('deleted_entry') + '/contents')
 
     # The missing entry is a cache miss in the running server.
@@ -788,6 +877,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     # And in a fresh server.
     contents_dir = os.path.realpath(repo_dir)
     self.RunBazel(['shutdown'])
+    self.makeWritable(contents_dir)
     os.rename(contents_dir, self.ScratchDir('deleted_entry_again') + '/contents')
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     self.assertIn('JUST FETCHED', '\n'.join(stderr))

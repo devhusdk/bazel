@@ -118,6 +118,9 @@ public class VendorManager {
         // this step fails or is interrupted, because the marker file under external is gone anyway.
         if (isCached) {
           FileSystemUtils.copyTreesBelow(repoUnderExternal.resolveSymbolicLinks(), repoUnderVendor);
+          // The copy keeps the read-only permissions of the cache entry, but users may edit
+          // vendored repos.
+          LocalRepoContentsCache.setTreeWritable(repoUnderVendor, true);
         } else {
           try {
             repoUnderExternal.renameTo(repoUnderVendor);

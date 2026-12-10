@@ -840,7 +840,7 @@ function test_repo_contents_cache_under_hermetic_tmp {
   # contained in the output base.
   # Not declared local so that it is still bound when the EXIT trap runs.
   repo_contents_cache=$(mktemp -d /tmp/repo_contents_cache.XXXXXX)
-  trap 'rm -rf ${repo_contents_cache}' EXIT
+  trap 'chmod -R u+w ${repo_contents_cache}; rm -rf ${repo_contents_cache}' EXIT
 
   cat > repo.bzl <<'EOF'
 def _cached_repo_impl(rctx):

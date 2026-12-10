@@ -59,6 +59,9 @@ import javax.annotation.Nullable;
  * UUID.recorded_inputs>}. The file {@code UUID.recorded_inputs} contains the recorded inputs and
  * their values of a cached repo, and the directory {@code UUID} contains the cached repo contents.
  *
+ * <p>The contents of a cached repo are read-only, since every workspace that uses the cache
+ * shares them.
+ *
  * <p>On a cache hit (that is, the predeclared inputs hash matches, and recorded inputs are
  * up-to-date), the recorded inputs file has its mtime updated. Cached repos whose recorded inputs
  * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
@@ -329,6 +332,10 @@ public final class LocalRepoContentsCache {
       cacheRepoDir.createDirectoryAndParents();
       FileSystemUtils.moveTreesBelow(fetchedRepoDir, cacheRepoDir);
     }
+    // The entry is shared by all workspaces using this cache and is never verified on reuse, so
+    // guard it against accidental writes through the symlink to it, for example by editing a copy
+    // that `cp -r` made of the symlink. Do this before the marker file makes the entry visible.
+    setTreeWritable(cacheRepoDir, false);
     temporaryMarker.renameTo(cacheRecordedInputsFile);
     // Set up a symlink at the original fetched repo dir path.
     fetchedRepoDir.deleteTree();
@@ -343,6 +350,33 @@ public final class LocalRepoContentsCache {
       // The name is a fresh UUID, so nobody else can hold this lock.
       throw new IOException(e);
     }
+  }
+
+  /**
+   * Makes the files and directories below and including {@code dir} writable or read-only. Symlinks
+   * are left alone, since changing their permissions would change those of their targets.
+   */
+  public static void setTreeWritable(Path dir, boolean writable) throws IOException {
+    for (Dirent dirent : dir.readdir(Symlinks.NOFOLLOW)) {
+      Path child = dir.getChild(dirent.getName());
+      switch (dirent.getType()) {
+        case DIRECTORY -> setTreeWritable(child, writable);
+        case FILE -> child.setWritable(writable);
+        case SYMLINK, UNKNOWN -> {}
+      }
+    }
+    dir.setWritable(writable);
+  }
+
+  /** Moves the contents directory of a cache entry, or another trash entry, to the trash. */
+  private static void moveToTrash(Path path, Path trashDir) throws IOException {
+    // Moving a directory to another parent directory updates its ".." entry, which requires write
+    // permission on Unix.
+    if (!path.isWritable()) {
+      path.setWritable(true);
+    }
+    // Use a UUID to avoid clashes.
+    path.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
   }
 
   public void acquireSharedLock() throws IOException, InterruptedException {
@@ -523,7 +557,7 @@ public final class LocalRepoContentsCache {
     try (var lock = FileSystemLock.tryGet(oldLock, LockMode.EXCLUSIVE)) {
       if (oldTrash.isDirectory()) {
         for (Path trashEntry : oldTrash.getDirectoryEntries()) {
-          trashEntry.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+          moveToTrash(trashEntry, trashDir);
         }
       }
     } catch (LockAlreadyHeldException e) {
@@ -541,9 +575,7 @@ public final class LocalRepoContentsCache {
       throws IOException {
     boolean existed = recordedInputsFile.delete();
     try {
-      CandidateRepo.fromRecordedInputsFile(recordedInputsFile)
-          .contentsDir
-          .renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+      moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
     } catch (FileNotFoundException e) {
       // The entry had no contents.
     }
@@ -570,8 +602,7 @@ public final class LocalRepoContentsCache {
       boolean existed = recordedInputsFile.delete();
       var repoDir = CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir;
       try {
-        // Use a UUID to avoid clashes.
-        repoDir.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+        moveToTrash(repoDir, trashDir);
       } catch (FileNotFoundException e) {
         existed = false;
       }

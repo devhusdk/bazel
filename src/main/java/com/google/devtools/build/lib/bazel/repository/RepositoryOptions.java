@@ -121,6 +121,7 @@ public class RepositoryOptions extends OptionsBase {
           contents cache to be disabled, otherwise the default of `{--repository_cache}/contents`
           is used. Note that this means setting `--repository_cache=` would by default disable the
           repo contents cache as well, unless `--repo_contents_cache={some_path}` is also set.
+          The files and directories of cached repos are read-only.
           """)
   public PathFragment repoContentsCache;
 

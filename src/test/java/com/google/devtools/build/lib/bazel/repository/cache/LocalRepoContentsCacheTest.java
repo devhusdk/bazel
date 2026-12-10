@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.bazel.repository.cache;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
@@ -23,6 +24,7 @@ import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.FileSystemLock;
 import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
@@ -42,6 +44,78 @@ import org.junit.runners.JUnit4;
 /** Tests for {@link LocalRepoContentsCache}. */
 @RunWith(JUnit4.class)
 public final class LocalRepoContentsCacheTest {
+  private static Path createFetchedRepo(Path outputBase) throws IOException {
+    Path repoDir = outputBase.getRelative("external/repo");
+    repoDir.getRelative("sub").createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(repoDir.getChild("BUILD"), "");
+    FileSystemUtils.writeContentAsLatin1(repoDir.getRelative("sub/data"), "data");
+    Path tool = repoDir.getChild("tool.sh");
+    FileSystemUtils.writeContentAsLatin1(tool, "#!/bin/sh");
+    tool.setExecutable(true);
+    FileSystemUtils.writeContentAsLatin1(outputBase.getRelative("external/@repo.marker"), "inputs");
+    return repoDir;
+  }
+
+  @Test
+  public void moveToCache_makesEntryReadOnly() throws Exception {
+    Path tmpDir = TestUtils.createUniqueTmpDir(null);
+    var cache = new LocalRepoContentsCache();
+    cache.setPath(tmpDir.getChild("cache"));
+    Path repoDir = createFetchedRepo(tmpDir);
+
+    Path contentsDir =
+        cache.moveToCache("repo", repoDir, tmpDir.getRelative("external/@repo.marker"), "hash")
+            .contentsDir();
+
+    assertThat(repoDir.isSymbolicLink()).isTrue();
+    assertThat(contentsDir.getChild("BUILD").isWritable()).isFalse();
+    assertThat(contentsDir.getRelative("sub/data").isWritable()).isFalse();
+    assertThat(contentsDir.getChild("tool.sh").isWritable()).isFalse();
+    assertThat(contentsDir.getChild("tool.sh").isExecutable()).isTrue();
+    assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
+    // Windows has no read-only directories.
+    if (OS.getCurrent() != OS.WINDOWS) {
+      assertThat(contentsDir.isWritable()).isFalse();
+      assertThat(contentsDir.getChild("sub").isWritable()).isFalse();
+    }
+  }
+
+  @Test
+  public void moveToCache_leavesSymlinkTargetsWritable() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    Path tmpDir = TestUtils.createUniqueTmpDir(null);
+    var cache = new LocalRepoContentsCache();
+    cache.setPath(tmpDir.getChild("cache"));
+    Path repoDir = createFetchedRepo(tmpDir);
+    Path outside = tmpDir.getChild("outside");
+    FileSystemUtils.writeContentAsLatin1(outside, "outside");
+    repoDir.getChild("link").createSymbolicLink(outside);
+
+    Path contentsDir =
+        cache.moveToCache("repo", repoDir, tmpDir.getRelative("external/@repo.marker"), "hash")
+            .contentsDir();
+
+    assertThat(contentsDir.getChild("link").isSymbolicLink()).isTrue();
+    assertThat(outside.isWritable()).isTrue();
+  }
+
+  @Test
+  public void setTreeWritable_makesReadOnlyTreeWritable() throws Exception {
+    // Windows has no read-only directories, and JavaIoFileSystem fails to make one writable.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    Path tmpDir = TestUtils.createUniqueTmpDir(null);
+    Path repoDir = createFetchedRepo(tmpDir);
+    LocalRepoContentsCache.setTreeWritable(repoDir, false);
+
+    LocalRepoContentsCache.setTreeWritable(repoDir, true);
+
+    assertThat(repoDir.isWritable()).isTrue();
+    assertThat(repoDir.getChild("sub").isWritable()).isTrue();
+    assertThat(repoDir.getRelative("sub/data").isWritable()).isTrue();
+    assertThat(repoDir.getChild("tool.sh").isExecutable()).isTrue();
+  }
+
   @Test
   public void gc_preservesMarkerCreatedAfterUnlocking() throws Exception {
     var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));
@@ -190,6 +264,31 @@ public final class LocalRepoContentsCacheTest {
     FileSystemUtils.writeContentAsLatin1(inputs, "inputs " + name);
     inputs.setLastModifiedTime(mtimeMillis);
     return repo;
+  }
+
+  @Test
+  public void gc_deletesReadOnlyEntries() throws Exception {
+    // JavaIoFileSystem doesn't delete read-only files on Windows, unlike WindowsFileSystem.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    var cachePath = newCachePath();
+    var repo = addRepo(cachePath, "first", "repo");
+    LocalRepoContentsCache.setTreeWritable(repo, false);
+    var old = addOldLayoutEntry(cachePath, "old", 1);
+    FileSystemUtils.writeContentAsLatin1(old.getRelative("data"), "data");
+    LocalRepoContentsCache.setTreeWritable(old, false);
+    var oldTrash = cachePath.getRelative(LocalRepoContentsCache.TRASH_PATH);
+    var oldTrashEntry = oldTrash.getRelative("leftover");
+    oldTrashEntry.createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(oldTrashEntry.getRelative("data"), "data");
+    LocalRepoContentsCache.setTreeWritable(oldTrashEntry, false);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(repo.exists()).isFalse();
+    assertThat(old.exists()).isFalse();
+    assertThat(oldTrash.getDirectoryEntries()).isEmpty();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
   }
 
   @Test
