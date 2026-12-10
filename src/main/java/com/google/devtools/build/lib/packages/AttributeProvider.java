@@ -202,6 +202,8 @@ public class AttributeProvider {
     Interner<ImmutableList<?>> listInterner = targetDefinitionContext.getListInterner();
     boolean simplifyUnconditionalSelects =
         targetDefinitionContext.simplifyUnconditionalSelectsInRuleAttrs();
+    boolean unconditionalSelectNoneUsesAttrDefault =
+        targetDefinitionContext.unconditionalSelectNoneUsesAttrDefault();
     BitSet definedAttrIndices = new BitSet();
     for (T attributeAccessor : attributeValues.getAttributeAccessors()) {
       String attributeName = attributeValues.getName(attributeAccessor);
@@ -260,14 +262,16 @@ public class AttributeProvider {
                   attributeValue,
                   labelConverter,
                   listInterner,
-                  simplifyUnconditionalSelects);
+                  simplifyUnconditionalSelects,
+                  unconditionalSelectNoneUsesAttrDefault);
         } catch (ConversionException e) {
           ruleOrMacroInstance.reportError(
               String.format("%s: %s", ruleOrMacroInstance.getLabel(), e.getMessage()),
               targetDefinitionContext);
           continue;
         }
-        // Ignore select({"//conditions:default": None}) values for attr types with null default.
+        // Ignore select({"//conditions:default": None}) values that convertFromBuildLangType left
+        // unset, so that the attribute's default value applies.
         if (nativeAttributeValue == null) {
           continue;
         }

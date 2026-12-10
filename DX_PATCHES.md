@@ -90,6 +90,9 @@ One commit per PR, its head adapted to the base where needed.
   reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
   file system (#31446), don't add repos whose root is a symlink (from #31452).
 - Create the parent directory of a prefetched output symlink (#33004, fixes #33003).
+- Add `--incompatible_unconditional_select_none_uses_attr_default`, off by default: an attribute set
+  to `select({"//conditions:default": None})` then gets its own default, not the one of its type
+  (#33327, fixes #33305).
 - Link runfiles directories that aren't on disk yet with junctions on Windows (#31423, closed as
   stale), and replace the links that earlier versions made with the wrong type.
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
