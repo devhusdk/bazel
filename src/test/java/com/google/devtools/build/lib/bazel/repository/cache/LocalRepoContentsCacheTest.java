@@ -24,6 +24,8 @@ import static org.mockito.Mockito.spy;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.server.IdleTask;
+import com.google.devtools.build.lib.server.IdleTaskException;
 import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.FileSystemLock;
@@ -43,6 +45,7 @@ import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -890,5 +893,143 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
     assertThat(otherOldest.exists()).isTrue();
     assertThat(otherNewest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_removesTheDirectoryOfAHashWhoseLastEntryItDeletes() throws Exception {
+    var cachePath = newCachePath();
+    var old = addRepo(cachePath, "first", "old");
+    var kept = addRepo(cachePath, "second", "kept");
+    kept.getParentDirectory()
+        .getChild("kept" + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .setLastModifiedTime(Path.NOW_SENTINEL_TIME);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(old.getParentDirectory().exists()).isFalse();
+    assertThat(kept.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_removesEmptyDirectoriesThatEarlierCollectionsLeftBehind() throws Exception {
+    var cachePath = newCachePath();
+    var empty = root(cachePath).getChild("empty");
+    empty.createDirectoryAndParents();
+    // A server found the entry deleted after creating its lock file.
+    var withOrphanLock = root(cachePath).getChild("orphan-lock");
+    withOrphanLock.createDirectoryAndParents();
+    FileSystemUtils.touchFile(withOrphanLock.getChild("gone.lock"));
+    withOrphanLock.getChild("gone.lock").setLastModifiedTime(1);
+    // A server is about to move a repo into the cache.
+    var withNewLock = root(cachePath).getChild("new-lock");
+    withNewLock.createDirectoryAndParents();
+    FileSystemUtils.touchFile(withNewLock.getChild("new.lock"));
+    var used = addRepo(cachePath, "used", "repo");
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(empty.exists()).isFalse();
+    assertThat(withOrphanLock.exists()).isFalse();
+    assertThat(withNewLock.getChild("new.lock").exists()).isTrue();
+    assertThat(used.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_toleratesAHashDirectoryRemovedByAnotherGc() throws Exception {
+    var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    var removed = root(cachePath).getChild("removed");
+    removed.createDirectoryAndParents();
+    var old = addRepo(cachePath, "second", "old");
+    // Another server's GC removes the empty directory after this one listed it.
+    doAnswer(
+            invocation -> {
+              if (invocation.getArgument(0).equals(removed.asFragment())) {
+                removed.delete();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(fileSystem)
+        .getDirectoryEntries(any());
+
+    newCache(cachePath).createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(old.getParentDirectory().exists()).isFalse();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_removesTheDirectoryOfAHashWhoseLastEntryItDeletes()
+      throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+
+    enforceMaxSizeIfDue(newCache(cachePath), 1500, Instant.now());
+
+    assertThat(oldest.getParentDirectory().exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_toleratesAHashDirectoryRemovedByAnotherGc() throws Exception {
+    var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    var removed = root(cachePath).getChild("removed");
+    removed.createDirectoryAndParents();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+    // Another server's GC removes the empty directory after this one listed it.
+    doAnswer(
+            invocation -> {
+              if (invocation.getArgument(0).equals(removed.asFragment())) {
+                removed.delete();
+              }
+              return invocation.callRealMethod();
+            })
+        .when(fileSystem)
+        .getDirectoryEntries(any());
+
+    enforceMaxSizeIfDue(newCache(cachePath), 1500, Instant.now());
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void moveToCache_createsTheEntryDirectoryAgainIfAnotherGcRemovesIt() throws Exception {
+    var removals = new AtomicInteger();
+    var otherServerGc = new AtomicReference<IdleTask>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createDirectoryAndParents(PathFragment path) throws IOException {
+            super.createDirectoryAndParents(path);
+            // Another server's GC removes the entry directory right after each of the first two
+            // times it is created, the second of which is right before its lock file is.
+            if (path.getBaseName().equals("hash") && removals.get() < 2) {
+              try {
+                otherServerGc.get().run();
+              } catch (InterruptedException | IdleTaskException e) {
+                throw new IOException(e);
+              }
+              if (!getIoFile(path).exists()) {
+                removals.incrementAndGet();
+              }
+            }
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    Path repoDir = addFetchedRepo(outputBase);
+    otherServerGc.set(
+        newCache(outputBase.getChild("cache")).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO));
+    var cache = newCache(outputBase, /* readOnly= */ false);
+
+    var entry = moveToCache(cache, outputBase, new StoredEventHandler());
+
+    assertThat(removals.get()).isEqualTo(2);
+    assertThat(entry.recordedInputsFile().exists()).isTrue();
+    assertThat(repoDir.isSymbolicLink()).isTrue();
+    assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
   }
 }
