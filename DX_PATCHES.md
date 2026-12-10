@@ -28,6 +28,15 @@ On top:
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move
   is logged as a warning and left behind, without stopping the rest of the GC.
+- `--experimental_repo_contents_cache_read_only` (default off): the directories and files of a
+  repo moved into the repo contents cache are made read-only, so writes through
+  `external/<repo>` fail instead of changing the entry for every workspace. Copies of their files
+  are read-only too, so actions that copy an external source file and then modify the copy fail.
+  Files with more than one hard link stay writable. If marking fails, the entry stays writable
+  and a warning is printed. `bazel vendor` makes its copies writable. No effect on Windows. The
+  flag isn't part of the entry hash, so an entry marked read-only is served read-only to every
+  workspace sharing the cache, including those without the flag, and a Bazel without the GC fix
+  above, such as dx11, aborts its GC at each such entry.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).

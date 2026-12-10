@@ -14,12 +14,16 @@
 package com.google.devtools.build.lib.bazel.repository.cache;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
+import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.events.EventKind;
+import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.FileSystemLock;
@@ -35,6 +39,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -299,6 +304,191 @@ public final class LocalRepoContentsCacheTest {
     assertThat(entryDir.getRelative("recent.lock").exists()).isFalse();
     assertThat(lockedOrphan.exists()).isTrue();
     assertThat(used.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  /** Root can read and write files and directories regardless of their permissions. */
+  private static void assumeNotRoot() {
+    assumeFalse(System.getProperty("user.name").equals("root"));
+  }
+
+  private static Path entryLockPath(LocalRepoContentsCache.CandidateRepo entry) {
+    return entry.contentsDir().replaceName(entry.contentsDir().getBaseName() + ".lock");
+  }
+
+  /** Creates a fetched repo below {@code outputBase} with its marker file. */
+  private static Path addFetchedRepo(Path outputBase) throws IOException {
+    Path repoDir = outputBase.getRelative("external/repo");
+    repoDir.getRelative("sub").createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(repoDir.getChild("BUILD"), "");
+    FileSystemUtils.writeContentAsLatin1(repoDir.getRelative("sub/data"), "data");
+    Path tool = repoDir.getChild("tool.sh");
+    FileSystemUtils.writeContentAsLatin1(tool, "#!/bin/sh");
+    tool.setExecutable(true);
+    FileSystemUtils.writeContentAsLatin1(outputBase.getRelative("external/@repo.marker"), "inputs");
+    return repoDir;
+  }
+
+  private static LocalRepoContentsCache newCache(Path outputBase, boolean readOnly) {
+    var cache = newCache(outputBase.getChild("cache"));
+    cache.setReadOnly(readOnly);
+    return cache;
+  }
+
+  private static LocalRepoContentsCache.CandidateRepo moveToCache(
+      LocalRepoContentsCache cache, Path outputBase, StoredEventHandler eventHandler)
+      throws IOException {
+    return cache.moveToCache(
+        "repo",
+        outputBase.getRelative("external/repo"),
+        outputBase.getRelative("external/@repo.marker"),
+        "hash",
+        eventHandler);
+  }
+
+  @Test
+  public void moveToCache_readOnly_makesEntryReadOnly() throws Exception {
+    // Windows has no link counts, so entries stay writable there.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    Path repoDir = addFetchedRepo(outputBase);
+    var eventHandler = new StoredEventHandler();
+
+    Path contentsDir =
+        moveToCache(newCache(outputBase, /* readOnly= */ true), outputBase, eventHandler)
+            .contentsDir();
+
+    assertThat(eventHandler.getEvents()).isEmpty();
+    assertThat(repoDir.isSymbolicLink()).isTrue();
+    assertThat(contentsDir.isWritable()).isFalse();
+    assertThat(contentsDir.getChild("sub").isWritable()).isFalse();
+    assertThat(contentsDir.getChild("BUILD").isWritable()).isFalse();
+    assertThat(contentsDir.getRelative("sub/data").isWritable()).isFalse();
+    assertThat(contentsDir.getChild("tool.sh").isWritable()).isFalse();
+    assertThat(contentsDir.getChild("tool.sh").isExecutable()).isTrue();
+    assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
+  }
+
+  @Test
+  public void moveToCache_notReadOnly_leavesEntryWritable() throws Exception {
+    Path outputBase = newCachePath();
+    addFetchedRepo(outputBase);
+
+    Path contentsDir =
+        moveToCache(
+                newCache(outputBase, /* readOnly= */ false), outputBase, new StoredEventHandler())
+            .contentsDir();
+
+    assertThat(contentsDir.isWritable()).isTrue();
+    assertThat(contentsDir.getRelative("sub/data").isWritable()).isTrue();
+  }
+
+  @Test
+  public void moveToCache_readOnly_leavesSymlinkTargetsWritable() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    Path outputBase = newCachePath();
+    Path repoDir = addFetchedRepo(outputBase);
+    Path outside = outputBase.getChild("outside");
+    FileSystemUtils.writeContentAsLatin1(outside, "outside");
+    repoDir.getChild("link").createSymbolicLink(outside);
+
+    Path contentsDir =
+        moveToCache(
+                newCache(outputBase, /* readOnly= */ true), outputBase, new StoredEventHandler())
+            .contentsDir();
+
+    assertThat(contentsDir.getChild("link").isSymbolicLink()).isTrue();
+    assertThat(outside.isWritable()).isTrue();
+  }
+
+  @Test
+  public void moveToCache_readOnly_leavesHardlinkedFilesWritable() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    Path repoDir = addFetchedRepo(outputBase);
+    // As linked from the repository cache by --experimental_repository_cache_hardlinks.
+    Path downloadCacheFile = outputBase.getChild("download_cache_file");
+    FileSystemUtils.writeContentAsLatin1(downloadCacheFile, "downloaded");
+    downloadCacheFile.createHardLink(repoDir.getChild("downloaded"));
+
+    Path contentsDir =
+        moveToCache(
+                newCache(outputBase, /* readOnly= */ true), outputBase, new StoredEventHandler())
+            .contentsDir();
+
+    assertThat(downloadCacheFile.isWritable()).isTrue();
+    assertThat(contentsDir.getChild("downloaded").isWritable()).isTrue();
+    assertThat(FileSystemUtils.readContentAsLatin1(contentsDir.getChild("downloaded")))
+        .isEqualTo("downloaded".toCharArray());
+    assertThat(contentsDir.getChild("BUILD").isWritable()).isFalse();
+  }
+
+  @Test
+  public void moveToCache_readOnlyFails_leavesEntryWritableAndWarns() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    // Lists directories in name order, so that the other files are made read-only before the
+    // unreadable directory is reached.
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+            return ImmutableList.sortedCopyOf(super.getDirectoryEntries(path));
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    Path repoDir = addFetchedRepo(outputBase);
+    Path unreadable = repoDir.getChild("z_unreadable");
+    unreadable.createDirectory();
+    unreadable.chmod(0300);
+    var eventHandler = new StoredEventHandler();
+
+    var entry = moveToCache(newCache(outputBase, /* readOnly= */ true), outputBase, eventHandler);
+
+    Path contentsDir = entry.contentsDir();
+    assertThat(entry.recordedInputsFile().exists()).isTrue();
+    assertThat(repoDir.isSymbolicLink()).isTrue();
+    assertThat(contentsDir.isWritable()).isTrue();
+    assertThat(contentsDir.getChild("sub").isWritable()).isTrue();
+    assertThat(contentsDir.getChild("BUILD").isWritable()).isTrue();
+    assertThat(contentsDir.getRelative("sub/data").isWritable()).isTrue();
+    assertThat(contentsDir.getChild("tool.sh").isWritable()).isTrue();
+    assertThat(eventHandler.getEvents()).hasSize(1);
+    assertThat(eventHandler.getEvents().get(0).getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(eventHandler.getEvents().get(0).getMessage()).contains("It stays writable.");
+    contentsDir.getChild("z_unreadable").chmod(0700);
+  }
+
+  @Test
+  public void gc_deletesReadOnlyEntryThatAnOlderGcFailedToDelete() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ true);
+    var entry = moveToCache(cache, outputBase, new StoredEventHandler());
+    Path contentsDir = entry.contentsDir();
+    Path cachePath = outputBase.getChild("cache");
+    // The repo switches to another entry, which releases this one, as when the server exits.
+    var other = addRepo(cachePath, "other", "other");
+    assertThat(cache.useEntry("repo", candidate(cache, "other", other))).isTrue();
+    // A GC that doesn't make the directory writable first deletes the recorded inputs file, and
+    // then fails to move the directory to the trash, at least on Linux.
+    entry.recordedInputsFile().delete();
+    if (OS.getCurrent() == OS.LINUX) {
+      Path trashDir = root(cachePath).getChild(LocalRepoContentsCache.TRASH_PATH);
+      assertThrows(IOException.class, () -> contentsDir.renameTo(trashDir.getChild("old-gc")));
+    }
+    contentsDir.setLastModifiedTime(1);
+
+    cache.createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(contentsDir.exists()).isFalse();
+    assertThat(entryLockPath(entry).exists()).isFalse();
     assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
         .isEmpty();
   }
