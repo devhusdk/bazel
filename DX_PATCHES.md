@@ -26,7 +26,8 @@ On top:
   once an hour.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
-  recorded inputs file once they are an hour old and their entry lock is free.
+  recorded inputs file once they are an hour old and their entry lock is free. One it can't move
+  is logged as a warning and left behind, without stopping the rest of the GC.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).

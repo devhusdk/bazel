@@ -304,6 +304,43 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_continuesPastAnOrphanItCannotMove() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                // As for a directory owned by another user, which can't be made writable.
+                if (sourcePath.getBaseName().equals("stuck")) {
+                  throw new IOException(sourcePath + " (Permission denied)");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    var stuck = root(cachePath).getRelative("first/stuck");
+    stuck.createDirectoryAndParents();
+    stuck.setLastModifiedTime(1);
+    var orphan = root(cachePath).getRelative("second/orphan");
+    orphan.createDirectoryAndParents();
+    orphan.setLastModifiedTime(1);
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+    var leftover =
+        root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getRelative("gc-leftover");
+    leftover.createDirectoryAndParents();
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    assertThat(stuck.exists()).isTrue();
+    assertThat(orphan.exists()).isFalse();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
   public void gc_keepsOldLayoutEntriesWithoutMaxAge() throws Exception {
     var cachePath = newCachePath();
     var old = addOldLayoutEntry(cachePath, "old", 1);
