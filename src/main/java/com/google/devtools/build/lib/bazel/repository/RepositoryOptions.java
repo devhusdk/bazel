@@ -140,6 +140,25 @@ public abstract class RepositoryOptions extends OptionsBase {
   public abstract Duration getRepoContentsCacheGcMaxAge();
 
   @Option(
+      name = "repo_contents_cache_gc_max_size",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = ByteSizeConverter.class,
+      help =
+          """
+          Specifies the maximum size of the repo contents cache. After the entries that are too old
+          or duplicated have been garbage collected, the least recently used entries are garbage
+          collected until the cache is at most this size. Entries a running command uses are kept,
+          so the cache can stay larger. The size is the total apparent size of the files in the
+          entries, so files hard-linked into an entry, for example with
+          --experimental_repository_cache_hardlinks, count in full even though they take no extra
+          disk space. Entries left by Bazel versions that use the previous layout of the cache are
+          not counted. If set to zero, the size is not limited.
+          """)
+  public abstract long getRepoContentsCacheGcMaxSize();
+
+  @Option(
       name = "repo_contents_cache_gc_idle_delay",
       defaultValue = "5m",
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
