@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
@@ -77,6 +78,7 @@ import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.Reposito
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.RequireRepoExtensionMetadataMode;
 import com.google.devtools.build.lib.bazel.repository.RepositoryUtils;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache;
+import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache;
 import com.google.devtools.build.lib.bazel.repository.cache.RepositoryCache;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
 import com.google.devtools.build.lib.bazel.repository.downloader.UrlRewriter;
@@ -152,6 +154,10 @@ public class BazelRepositoryModule extends BlazeModule {
 
   private boolean warnedAboutRepositoryCacheLock = false;
   private long repoContentsCacheGcMaxSize = 0;
+
+  /** The thread enforcing the size limit of the repo contents cache, if one was started. */
+  @Nullable private Thread repoContentsCacheSizeLimiter;
+
   private ImmutableMap<String, PathFragment> overrides = ImmutableMap.of();
   private ImmutableMap<String, PathFragment> injections = ImmutableMap.of();
   private ImmutableMap<String, ModuleOverride> moduleOverrides = ImmutableMap.of();
@@ -911,7 +917,7 @@ public class BazelRepositoryModule extends BlazeModule {
         }
       }
     }
-    if (usedRepoContentsCache && !repositoryCache.getRepoContentsCache().holdsSharedLock()) {
+    if (usedRepoContentsCache) {
       enforceRepoContentsCacheMaxSize();
     }
     if (error != null) {
@@ -922,17 +928,49 @@ public class BazelRepositoryModule extends BlazeModule {
   /**
    * Limits the size of the repo contents cache at the end of a command, since a server that runs
    * commands back to back, or is shut down right after one, never runs the garbage collection idle
-   * task.
+   * task. Measuring the cache can take many seconds, so it runs on a thread of its own rather than
+   * delay the result of the command, and may overlap with the next command.
    */
   private void enforceRepoContentsCacheMaxSize() {
+    if (repoContentsCacheSizeLimiter != null && repoContentsCacheSizeLimiter.isAlive()) {
+      return;
+    }
+    LocalRepoContentsCache.MaxSizeEnforcement enforcement;
     try {
-      repositoryCache
-          .getRepoContentsCache()
-          .enforceMaxSizeIfDue(repoContentsCacheGcMaxSize, clock.now());
+      enforcement =
+          repositoryCache
+              .getRepoContentsCache()
+              .claimMaxSizeEnforcementIfDue(repoContentsCacheGcMaxSize, clock.now());
     } catch (IOException e) {
       logger.atWarning().withCause(e).log("Could not limit the size of the repo contents cache");
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
+      return;
+    }
+    if (enforcement == null) {
+      return;
+    }
+    repoContentsCacheSizeLimiter =
+        Thread.ofPlatform()
+            .name("repo-contents-cache-size-limit")
+            .daemon()
+            .start(
+                () -> {
+                  try {
+                    enforcement.run();
+                  } catch (IOException e) {
+                    logger.atWarning().withCause(e).log(
+                        "Could not limit the size of the repo contents cache");
+                  } catch (InterruptedException e) {
+                    // The thread ends here.
+                  }
+                });
+  }
+
+  @Override
+  public void blazeShutdown() {
+    // Let a server that is shut down right after a command still limit the size, as the result of
+    // that command has been returned already.
+    if (repoContentsCacheSizeLimiter != null) {
+      Uninterruptibles.joinUninterruptibly(repoContentsCacheSizeLimiter);
     }
   }
 

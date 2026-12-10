@@ -23,7 +23,7 @@ On top:
   `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used
   entries first (#33173). Entries of the old layout are collected as well, and count toward the
   size limit, which servers that are never idle also enforce at the end of a command, at most
-  once an hour.
+  once an hour, on a background thread that shutdown waits for.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move

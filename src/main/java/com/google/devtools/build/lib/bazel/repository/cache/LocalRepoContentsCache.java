@@ -50,6 +50,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
@@ -171,6 +172,14 @@ public final class LocalRepoContentsCache {
 
   /** The lock file of the entry each repo of this process currently links. */
   private final Map<String, Path> entryOfRepo = new HashMap<>();
+
+  /**
+   * Held by the garbage collection of this process, which runs on the idle task's thread or, for
+   * the size limit at the end of a command, on a thread of its own. The JVM does not allow
+   * overlapping locks on a file, so the two must not lock the old layout's {@link #LOCK_PATH} or
+   * empty the trash at the same time.
+   */
+  private final ReentrantLock collecting = new ReentrantLock();
 
   public void setPath(@Nullable Path path) {
     this.path = path;
@@ -503,12 +512,15 @@ public final class LocalRepoContentsCache {
 
       @Override
       public void run() throws InterruptedException, IdleTaskException {
+        collecting.lockInterruptibly();
         try {
           Preconditions.checkState(path != null);
           runGc(maxAge, maxSize);
           emptyTrash();
         } catch (IOException e) {
           throw new IdleTaskException(e);
+        } finally {
+          collecting.unlock();
         }
       }
     };
@@ -568,36 +580,59 @@ public final class LocalRepoContentsCache {
     }
     if (maxSize > 0) {
       FileSystemUtils.touchFile(root.getChild(SIZE_CHECK_STAMP));
-      deleteLeastRecentlyUsed(maxSize, trashDir);
+      deleteLeastRecentlyUsed(path, root, maxSize, trashDir);
     }
   }
 
+  /** Deletes least recently used entries; see {@link #claimMaxSizeEnforcementIfDue}. */
+  @FunctionalInterface
+  public interface MaxSizeEnforcement {
+    void run() throws InterruptedException, IOException;
+  }
+
   /**
-   * Deletes the least recently used entries while the cache is larger than {@code maxSize}, unless
-   * a server already did so in the last {@link #SIZE_CHECK_INTERVAL}. Meant for the end of a
-   * command: a server that is never idle long enough to run {@link #createGcIdleTask}, such as one
-   * running commands back to back or shut down after a command, would otherwise never limit the
-   * size. Must not be called while this process holds the shared lock.
+   * Claims the enforcement of {@code maxSize} at the end of a command, unless a server already did
+   * so in the last {@link #SIZE_CHECK_INTERVAL}. A server that is never idle long enough to run
+   * {@link #createGcIdleTask}, such as one running commands back to back or shut down after a
+   * command, would otherwise never limit the size. This only looks at one file.
    *
-   * @param maxSize the maximum size in bytes of the cache; if zero, nothing is done
+   * <p>The returned enforcement measures the whole cache, which can take many seconds, so the
+   * caller runs it off the command thread rather than delay the command's result. It may run while
+   * this process runs further commands: it works on the cache of the current {@link #getPath} even
+   * if a later command changes it, keeps the entries this process uses, and doesn't take {@link
+   * #LOCK_PATH}, which this process holds during a command.
+   *
+   * @param maxSize the maximum size in bytes of the cache
+   * @return the enforcement to run, or null if it isn't due or {@code maxSize} is zero
    */
-  public void enforceMaxSizeIfDue(long maxSize, Instant now)
-      throws InterruptedException, IOException {
+  @Nullable
+  public MaxSizeEnforcement claimMaxSizeEnforcementIfDue(long maxSize, Instant now)
+      throws IOException {
     Preconditions.checkState(path != null);
-    Preconditions.checkState(sharedLock == null, "this process holds the shared lock");
     if (maxSize <= 0) {
-      return;
+      return null;
     }
-    root.createDirectoryAndParents();
-    Path stamp = root.getChild(SIZE_CHECK_STAMP);
+    Path cachePath = path;
+    Path cacheRoot = root;
+    cacheRoot.createDirectoryAndParents();
+    Path stamp = cacheRoot.getChild(SIZE_CHECK_STAMP);
     if (Instant.ofEpochMilli(getLastModifiedTimeOrZero(stamp))
         .isAfter(now.minus(SIZE_CHECK_INTERVAL))) {
-      return;
+      return null;
     }
     // Touched first, so that the servers finishing a command meanwhile don't measure as well.
     FileSystemUtils.touchFile(stamp);
-    deleteLeastRecentlyUsed(maxSize, ensureTrashDir());
-    emptyTrash();
+    Path trashDir = ensureTrashDir();
+    return () -> {
+      collecting.lockInterruptibly();
+      try {
+        deleteLeastRecentlyUsed(cachePath, cacheRoot, maxSize, trashDir);
+        // What else is in the trash needs the exclusive LOCK_PATH; the idle task deletes it.
+        deleteCollectedTrash(trashDir);
+      } finally {
+        collecting.unlock();
+      }
+    };
   }
 
   /**
@@ -798,12 +833,15 @@ public final class LocalRepoContentsCache {
    * maxSize} bytes. An entry that a server uses, or that was used since it was measured, is kept,
    * and so is one that another GC deleted meanwhile. Entries of the old layout are only deleted
    * while no server of that layout runs a command, as in {@link #collectOldLayout}.
+   *
+   * @param cachePath the cache path, which holds the entries of the old layout
+   * @param cacheRoot {@code cachePath} plus {@link #LAYOUT_DIR}
    */
-  private void deleteLeastRecentlyUsed(long maxSize, Path trashDir)
+  private void deleteLeastRecentlyUsed(Path cachePath, Path cacheRoot, long maxSize, Path trashDir)
       throws InterruptedException, IOException {
     var entries = new ArrayList<SizedEntry>();
-    long oldLayoutLeft = measureEntries(path, true, entries);
-    long total = measureEntries(root, false, entries) + oldLayoutLeft;
+    long oldLayoutLeft = measureEntries(cachePath, true, entries);
+    long total = measureEntries(cacheRoot, false, entries) + oldLayoutLeft;
     entries.sort(comparingLong(SizedEntry::mtimeNanos));
     boolean oldLayoutBusy = false;
     for (SizedEntry entry : entries) {
@@ -817,7 +855,8 @@ public final class LocalRepoContentsCache {
       if (!entry.oldLayout()) {
         deleted = deleteEntry(entry.recordedInputsFile(), trashDir, file -> entry.unchanged());
       } else if (!oldLayoutBusy) {
-        try (var lock = FileSystemLock.tryGet(path.getChild(LOCK_PATH), LockMode.EXCLUSIVE)) {
+        try (var lock =
+            FileSystemLock.tryGet(cachePath.getChild(LOCK_PATH), LockMode.EXCLUSIVE)) {
           deleted = entry.unchanged() && deleteOldLayoutEntry(entry.recordedInputsFile(), trashDir);
         } catch (LockAlreadyHeldException e) {
           // A server of the old layout is running a command, so its entries stay until the next
@@ -890,15 +929,7 @@ public final class LocalRepoContentsCache {
 
   private void emptyTrash() throws InterruptedException, IOException {
     Path trashDir = root.getChild(TRASH_PATH);
-    // What garbage collection put in the trash can go without a lock.
-    for (Path trashEntry : trashDir.getDirectoryEntries()) {
-      if (trashEntry.getBaseName().startsWith(GC_TRASH_PREFIX)) {
-        if (Thread.interrupted()) {
-          throw new InterruptedException();
-        }
-        trashEntry.deleteTree();
-      }
-    }
+    deleteCollectedTrash(trashDir);
     // Another server may stage the marker file of a repo in the trash dir while moving the repo
     // into the cache, which only requires the shared lock. Trash entries have unique names, so
     // deleting only those listed under the exclusive lock leaves such a marker file alone. The
@@ -915,6 +946,18 @@ public final class LocalRepoContentsCache {
         throw new InterruptedException();
       }
       trashEntry.deleteTree();
+    }
+  }
+
+  /** Deletes what garbage collection put in the trash, which can go without a lock. */
+  private static void deleteCollectedTrash(Path trashDir) throws InterruptedException, IOException {
+    for (Path trashEntry : trashDir.getDirectoryEntries()) {
+      if (trashEntry.getBaseName().startsWith(GC_TRASH_PREFIX)) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+        trashEntry.deleteTree();
+      }
     }
   }
 
