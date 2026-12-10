@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.bazel.repository.cache;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
@@ -23,11 +24,13 @@ import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.FileSystemLock;
 import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Duration;
@@ -222,6 +225,119 @@ public final class LocalRepoContentsCacheTest {
 
     assertThat(old.exists()).isTrue();
     assertThat(old.getParentDirectory().getRelative("old.recorded_inputs").exists()).isTrue();
+  }
+
+  /** Makes {@code dir} and the directories and files below it read-only, as a repo rule may. */
+  private static void setTreeReadOnly(Path dir) throws IOException {
+    for (Path child : dir.getDirectoryEntries()) {
+      if (child.isDirectory(Symlinks.NOFOLLOW)) {
+        setTreeReadOnly(child);
+      } else {
+        child.setWritable(false);
+      }
+    }
+    dir.setWritable(false);
+  }
+
+  @Test
+  public void gc_deletesReadOnlyEntries() throws Exception {
+    // JavaIoFileSystem doesn't delete read-only files on Windows, unlike WindowsFileSystem.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    var cachePath = newCachePath();
+    var repo = addRepo(cachePath, "first", "repo");
+    repo.getRelative("sub").createDirectory();
+    setTreeReadOnly(repo);
+    var old = addOldLayoutEntry(cachePath, "old", 1);
+    FileSystemUtils.writeContentAsLatin1(old.getRelative("data"), "data");
+    setTreeReadOnly(old);
+    var oldTrash = cachePath.getRelative(LocalRepoContentsCache.TRASH_PATH);
+    var oldTrashEntry = oldTrash.getRelative("leftover");
+    oldTrashEntry.createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(oldTrashEntry.getRelative("data"), "data");
+    setTreeReadOnly(oldTrashEntry);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(repo.exists()).isFalse();
+    assertThat(old.exists()).isFalse();
+    assertThat(oldTrash.getDirectoryEntries()).isEmpty();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void gc_deletesOldContentsWithoutRecordedInputs() throws Exception {
+    var cachePath = newCachePath();
+    var entryDir = root(cachePath).getRelative("first");
+    // Left behind by a GC that deleted the recorded inputs file but failed to move the read-only
+    // directory to the trash.
+    var orphan = entryDir.getRelative("orphan");
+    orphan.getRelative("sub").createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(orphan.getRelative("sub/data"), "data");
+    if (OS.getCurrent() != OS.WINDOWS) {
+      setTreeReadOnly(orphan);
+    }
+    // JavaIoFileSystem reports the mtime as the ctime.
+    orphan.setLastModifiedTime(1);
+    // Too recent to be sure that no server is still moving it into the cache.
+    var recentOrphan = entryDir.getRelative("recent");
+    recentOrphan.createDirectoryAndParents();
+    // A server that is moving the repo into the cache holds the lock.
+    var lockedOrphan = entryDir.getRelative("locked");
+    lockedOrphan.createDirectoryAndParents();
+    lockedOrphan.setLastModifiedTime(1);
+    var used = addRepo(cachePath, "first", "used");
+    used.setLastModifiedTime(1);
+
+    try (var movingServer = ExternalFileSystemLock.getShared(entryDir.getRelative("locked.lock"))) {
+      newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+    }
+
+    assertThat(orphan.exists()).isFalse();
+    assertThat(entryDir.getRelative("orphan.lock").exists()).isFalse();
+    assertThat(recentOrphan.exists()).isTrue();
+    assertThat(entryDir.getRelative("recent.lock").exists()).isFalse();
+    assertThat(lockedOrphan.exists()).isTrue();
+    assertThat(used.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void gc_continuesPastAnOrphanItCannotMove() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                // As for a directory owned by another user, which can't be made writable.
+                if (sourcePath.getBaseName().equals("stuck")) {
+                  throw new IOException(sourcePath + " (Permission denied)");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    var stuck = root(cachePath).getRelative("first/stuck");
+    stuck.createDirectoryAndParents();
+    stuck.setLastModifiedTime(1);
+    var orphan = root(cachePath).getRelative("second/orphan");
+    orphan.createDirectoryAndParents();
+    orphan.setLastModifiedTime(1);
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+    var leftover =
+        root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getRelative("gc-leftover");
+    leftover.createDirectoryAndParents();
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    assertThat(stuck.exists()).isTrue();
+    assertThat(orphan.exists()).isFalse();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
   }
 
   @Test
