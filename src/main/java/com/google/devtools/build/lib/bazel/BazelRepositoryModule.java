@@ -956,7 +956,7 @@ public class BazelRepositoryModule extends BlazeModule {
                 () -> {
                   try {
                     enforcement.run();
-                  } catch (IOException e) {
+                  } catch (IOException | RuntimeException e) {
                     logger.atWarning().withCause(e).log(
                         "Could not limit the size of the repo contents cache");
                   } catch (InterruptedException e) {
