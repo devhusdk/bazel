@@ -343,6 +343,7 @@ public class BazelRepositoryModule extends BlazeModule {
       }
 
       repositoryCache.getDownloadCache().setHardlink(repoOptions.useHardlinks);
+      repositoryCache.getRepoContentsCache().setReadOnly(repoOptions.repoContentsCacheReadOnly);
       if (repoOptions.experimentalScaleTimeouts > 0.0) {
         repositoryFetchFunction.setTimeoutScaling(repoOptions.experimentalScaleTimeouts);
         singleExtensionEvalFunction.setTimeoutScaling(repoOptions.experimentalScaleTimeouts);

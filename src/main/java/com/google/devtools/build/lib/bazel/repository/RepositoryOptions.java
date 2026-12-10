@@ -167,6 +167,26 @@ public class RepositoryOptions extends OptionsBase {
   public Duration repoContentsCacheGcIdleDelay;
 
   @Option(
+      name = "experimental_repo_contents_cache_read_only",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If set, the directories and files of repos added to the repo contents cache are made
+          read-only, so that writes through `external/<repo>` fail instead of changing the cached
+          repo for every workspace that uses the cache. Copies of their files are read-only as
+          well, so actions that copy a source file of such a repo and then modify the copy fail.
+          Files with more than one hard link, such as those linked from the repository cache with
+          `--experimental_repository_cache_hardlinks`, stay writable. Has no effect on Windows.
+          The flag is not part of the cache key: a repo made read-only is read-only for every
+          workspace that shares the cache, including those that don't set this flag, and older
+          Bazel versions that share it, such as 9.4.0-dx11, fail their garbage collection at it.
+          """)
+  public boolean repoContentsCacheReadOnly;
+
+  @Option(
       name = "registry",
       defaultValue = "null",
       allowMultiple = true,

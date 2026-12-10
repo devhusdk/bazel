@@ -367,7 +367,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     repositoryName.getName(),
                     repoRoot,
                     digestWriter.markerPath,
-                    digestWriter.predeclaredInputHash);
+                    digestWriter.predeclaredInputHash,
+                    env.getListener());
           } catch (IOException e) {
             throw new RepositoryFunctionException(
                 new IOException(
