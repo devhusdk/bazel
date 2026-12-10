@@ -17,7 +17,9 @@ On top:
 - Materialize buildozer before running it in `bazel mod tidy` (#32997, #32998).
 - Avoid false-positive normalization in `OsPathPolicy.needsToNormalize` (#32601, #32931).
 - Garbage collection for the repository cache (#33000); lookups and stores no longer recreate or
-  age entries.
+  age entries. It skips only the entries in use, which reads and stores lock through
+  `<hash>.lock`, instead of the whole pass while any server runs a command (#33322, #33323). A
+  dx14 or older server doesn't take the entry locks, so a lookup of it can race this GC.
 - Garbage collection of the repo contents cache deletes entries no live server uses, instead of
   taking a global lock that every server holds while it runs (#33172), and
   `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used
@@ -102,4 +104,4 @@ On top:
   accepted. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
-  #33253, #33254, #33304.
+  #33253, #33254, #33304, #33323.
