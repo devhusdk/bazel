@@ -64,7 +64,8 @@ import javax.annotation.Nullable;
  * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
  * least recently used ones while the cache is larger than {@code
  * --repo_contents_cache_gc_max_size}. The entries of the old layout (see {@link #LAYOUT_DIR}) count
- * toward that size, since Bazels without the layout may still add to them.
+ * toward that size, since Bazels without the layout may still add to them. Contents directories
+ * without a recorded inputs file are garbage collected too.
  *
  * <p>A server that links an entry into its external directory holds a shared lock on the entry's
  * lock file {@code UUID.lock} until it exits, since the repo may be read at any later command.
@@ -103,8 +104,13 @@ public final class LocalRepoContentsCache {
    */
   private static final String GC_TRASH_PREFIX = "gc-";
 
-  /** The age after which a lock file without an entry is garbage. */
-  private static final Duration ORPHAN_LOCK_MIN_AGE = Duration.ofHours(1);
+  /**
+   * The age after which a lock file or a contents directory without a recorded inputs file is
+   * garbage. Such a directory is left behind when a server dies while moving a repo into the cache,
+   * or when garbage collection fails to move it to the trash after deleting its recorded inputs
+   * file.
+   */
+  private static final Duration ORPHAN_MIN_AGE = Duration.ofHours(1);
 
   /**
    * The directory below the cache path that holds everything this class manages. A server without
@@ -446,6 +452,7 @@ public final class LocalRepoContentsCache {
           // Deleted by another server.
         }
       }
+      deleteOrphanedContents(entryDir, trashDir);
       deleteOrphanLocks(entryDir);
     }
     if (!maxAge.isZero()) {
@@ -523,7 +530,7 @@ public final class LocalRepoContentsCache {
     try (var lock = FileSystemLock.tryGet(oldLock, LockMode.EXCLUSIVE)) {
       if (oldTrash.isDirectory()) {
         for (Path trashEntry : oldTrash.getDirectoryEntries()) {
-          trashEntry.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+          moveToTrash(trashEntry, trashDir);
         }
       }
     } catch (LockAlreadyHeldException e) {
@@ -541,9 +548,7 @@ public final class LocalRepoContentsCache {
       throws IOException {
     boolean existed = recordedInputsFile.delete();
     try {
-      CandidateRepo.fromRecordedInputsFile(recordedInputsFile)
-          .contentsDir
-          .renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+      moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
     } catch (FileNotFoundException e) {
       // The entry had no contents.
     }
@@ -568,10 +573,8 @@ public final class LocalRepoContentsCache {
         return false;
       }
       boolean existed = recordedInputsFile.delete();
-      var repoDir = CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir;
       try {
-        // Use a UUID to avoid clashes.
-        repoDir.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+        moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
       } catch (FileNotFoundException e) {
         existed = false;
       }
@@ -582,6 +585,64 @@ public final class LocalRepoContentsCache {
     } catch (LockAlreadyHeldException e) {
       return false;
     }
+  }
+
+  /**
+   * Moves the contents directories below {@code entryDir} that have no recorded inputs file to the
+   * trash, once they haven't changed for {@link #ORPHAN_MIN_AGE}. Such a directory is only touched
+   * while holding the exclusive lock of its entry, which a server moving a repo into the cache
+   * holds from before the directory appears.
+   */
+  private synchronized void deleteOrphanedContents(Path entryDir, Path trashDir)
+      throws InterruptedException, IOException {
+    Instant cutoff = Instant.now().minus(ORPHAN_MIN_AGE);
+    for (Dirent dirent : entryDir.readdir(Symlinks.NOFOLLOW)) {
+      Path recordedInputsFile = entryDir.getChild(dirent.getName() + RECORDED_INPUTS_SUFFIX);
+      if (dirent.getType() != Dirent.Type.DIRECTORY || recordedInputsFile.exists()) {
+        continue;
+      }
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      Path contentsDir = entryDir.getChild(dirent.getName());
+      FileStatus status = contentsDir.statIfFound(Symlinks.NOFOLLOW);
+      // Moving a repo into the cache renames its directory, which updates the ctime but not the
+      // mtime. Checked before locking, so that no lock file is created for a recent directory.
+      if (status == null
+          || Instant.ofEpochMilli(
+                  Math.max(status.getLastModifiedTime(), status.getLastChangeTime()))
+              .isAfter(cutoff)) {
+        continue;
+      }
+      Path lockPath = entryLockPath(recordedInputsFile);
+      if (usedEntries.containsKey(lockPath)) {
+        continue;
+      }
+      try (var lock = FileSystemLock.tryGet(lockPath, LockMode.EXCLUSIVE)) {
+        // The entry may have been completed or deleted between listing it and getting the lock.
+        if (recordedInputsFile.exists() || !contentsDir.exists(Symlinks.NOFOLLOW)) {
+          continue;
+        }
+        moveToTrash(contentsDir, trashDir);
+        lockPath.delete();
+      } catch (LockAlreadyHeldException e) {
+        // A server is moving the repo into the cache.
+      }
+    }
+  }
+
+  /**
+   * Moves a contents directory, or an entry of the old layout's trash, to the trash. Deleting the
+   * trash handles read-only directories below it.
+   */
+  private static void moveToTrash(Path path, Path trashDir) throws IOException {
+    // Moving a directory to another parent directory updates its ".." entry, which requires write
+    // permission on it on Unix, and a repo rule can leave the root of its repo read-only.
+    if (path.isDirectory(Symlinks.NOFOLLOW) && !path.isWritable()) {
+      path.setWritable(true);
+    }
+    // Use a UUID to avoid clashes.
+    path.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
   }
 
   /**
@@ -599,7 +660,7 @@ public final class LocalRepoContentsCache {
                       + RECORDED_INPUTS_SUFFIX)
               .exists()
           || Instant.ofEpochMilli(getLastModifiedTimeOrZero(file))
-              .isAfter(Instant.now().minus(ORPHAN_LOCK_MIN_AGE))) {
+              .isAfter(Instant.now().minus(ORPHAN_MIN_AGE))) {
         continue;
       }
       try (var lock = FileSystemLock.tryGet(file, LockMode.EXCLUSIVE)) {
