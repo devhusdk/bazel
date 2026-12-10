@@ -94,6 +94,8 @@ On top:
   libraries without LLVM coverage instrumentation.
 - The exec transition resets `--allow_analysis_failures` instead of copying it, so tools of
   `expect_failure` analysis tests share the regular exec configuration.
+- A `select()` branch set to `None` takes the attribute's default without being checked against
+  its `values`, like an unset attribute; concatenations are still checked (#33303, #33304).
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
-  #33253, #33254.
+  #33253, #33254, #33304.

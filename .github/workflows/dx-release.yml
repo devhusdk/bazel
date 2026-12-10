@@ -49,6 +49,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkRuleTransitionProviderTest
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
               //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
+              //src/test/java/com/google/devtools/build/lib/analysis:ConfigurableAttributesTest
           - name: options
             targets: >-
               --test_filter=com.google.devtools.build.lib.runtime.CommonCommandOptionsTest
