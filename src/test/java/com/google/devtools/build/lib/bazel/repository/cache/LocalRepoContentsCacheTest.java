@@ -770,6 +770,15 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
   }
 
+  /** Claims the enforcement of the size limit at the end of a command, and runs it if due. */
+  private static void enforceMaxSizeIfDue(LocalRepoContentsCache cache, long maxSize, Instant now)
+      throws Exception {
+    var enforcement = cache.claimMaxSizeEnforcementIfDue(maxSize, now);
+    if (enforcement != null) {
+      enforcement.run();
+    }
+  }
+
   @Test
   public void enforceMaxSizeIfDue_limitsTheSizeWithoutTheIdleTask() throws Exception {
     var cachePath = newCachePath();
@@ -777,7 +786,7 @@ public final class LocalRepoContentsCacheTest {
     var middle = addSizedRepo(cachePath, "b", 1000, 200);
     var newest = addSizedRepo(cachePath, "c", 1000, 300);
 
-    newCache(cachePath).enforceMaxSizeIfDue(1500, Instant.now());
+    enforceMaxSizeIfDue(newCache(cachePath), 1500, Instant.now());
 
     assertThat(old.exists()).isFalse();
     assertThat(middle.exists()).isFalse();
@@ -791,16 +800,14 @@ public final class LocalRepoContentsCacheTest {
     var cachePath = newCachePath();
     var cache = newCache(cachePath);
     var now = Instant.now();
-    cache.enforceMaxSizeIfDue(1500, now);
+    enforceMaxSizeIfDue(cache, 1500, now);
     var oldest = addSizedRepo(cachePath, "a", 1000, 100);
     addSizedRepo(cachePath, "b", 1000, 200);
 
-    cache.enforceMaxSizeIfDue(1500, now);
+    assertThat(cache.claimMaxSizeEnforcementIfDue(1500, now)).isNull();
 
-    assertThat(oldest.exists()).isTrue();
-
-    cache.enforceMaxSizeIfDue(
-        1500, now.plus(LocalRepoContentsCache.SIZE_CHECK_INTERVAL).plusSeconds(60));
+    enforceMaxSizeIfDue(
+        cache, 1500, now.plus(LocalRepoContentsCache.SIZE_CHECK_INTERVAL).plusSeconds(60));
 
     assertThat(oldest.exists()).isFalse();
   }
@@ -810,12 +817,10 @@ public final class LocalRepoContentsCacheTest {
     var cachePath = newCachePath();
     var cache = newCache(cachePath);
     cache.createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
-    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "a", 1000, 100);
     addSizedRepo(cachePath, "b", 1000, 200);
 
-    cache.enforceMaxSizeIfDue(1500, Instant.now());
-
-    assertThat(oldest.exists()).isTrue();
+    assertThat(cache.claimMaxSizeEnforcementIfDue(1500, Instant.now())).isNull();
   }
 
   @Test
@@ -827,7 +832,7 @@ public final class LocalRepoContentsCacheTest {
 
     try (var usedByServer =
         ExternalFileSystemLock.getShared(root(cachePath).getRelative("a/repo.lock"))) {
-      newCache(cachePath).enforceMaxSizeIfDue(2500, Instant.now());
+      enforceMaxSizeIfDue(newCache(cachePath), 2500, Instant.now());
     }
 
     assertThat(oldestInUse.exists()).isTrue();
@@ -838,10 +843,52 @@ public final class LocalRepoContentsCacheTest {
   @Test
   public void enforceMaxSizeIfDue_doesNothingWithoutMaxSize() throws Exception {
     var cachePath = newCachePath();
-    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "a", 1000, 100);
 
-    newCache(cachePath).enforceMaxSizeIfDue(0, Instant.now());
+    assertThat(newCache(cachePath).claimMaxSizeEnforcementIfDue(0, Instant.now())).isNull();
+  }
 
-    assertThat(repo.exists()).isTrue();
+  @Test
+  public void enforceMaxSizeIfDue_runsWhileThisProcessRunsTheNextCommand() throws Exception {
+    var cachePath = newCachePath();
+    var oldestInUse = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    var cache = newCache(cachePath);
+    var enforcement = cache.claimMaxSizeEnforcementIfDue(2500, Instant.now());
+    // The next command has started and uses the oldest entry.
+    cache.acquireSharedLock();
+    assertThat(cache.useEntry("repo", candidate(cache, "a", oldestInUse))).isTrue();
+
+    enforcement.run();
+
+    assertThat(cache.holdsSharedLock()).isTrue();
+    assertThat(oldestInUse.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+    cache.releaseSharedLock();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_limitsTheCacheOfTheCommandThatClaimedIt() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+    var otherCachePath = newCachePath();
+    var otherOldest = addSizedRepo(otherCachePath, "a", 1000, 100);
+    var otherNewest = addSizedRepo(otherCachePath, "b", 1000, 200);
+    var cache = newCache(cachePath);
+    var enforcement = cache.claimMaxSizeEnforcementIfDue(1500, Instant.now());
+    // The next command uses another cache.
+    cache.setPath(otherCachePath);
+
+    enforcement.run();
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(otherOldest.exists()).isTrue();
+    assertThat(otherNewest.exists()).isTrue();
   }
 }
