@@ -39,6 +39,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -72,7 +73,8 @@ import javax.annotation.Nullable;
  * least recently used ones while the cache is larger than {@code
  * --repo_contents_cache_gc_max_size}. The entries of the old layout (see {@link #LAYOUT_DIR}) count
  * toward that size, since Bazels without the layout may still add to them. Contents directories
- * without a recorded inputs file are garbage collected too.
+ * without a recorded inputs file are garbage collected too, and so are the directories of
+ * predeclared inputs hashes that no longer have any entry.
  *
  * <p>A server that links an entry into its external directory holds a shared lock on the entry's
  * lock file {@code UUID.lock} until it exits, since the repo may be read at any later command.
@@ -123,6 +125,12 @@ public final class LocalRepoContentsCache {
    * file.
    */
   private static final Duration ORPHAN_MIN_AGE = Duration.ofHours(1);
+
+  /**
+   * How often a server moving a repo into the cache tries to create the lock file of the new entry,
+   * which fails if garbage collection removes the empty entry directory just before.
+   */
+  private static final int NEW_ENTRY_LOCK_ATTEMPTS = 3;
 
   /**
    * The directory below the cache path that holds everything this class manages. A server without
@@ -354,7 +362,8 @@ public final class LocalRepoContentsCache {
 
     cacheRepoDir.deleteTree();
     cacheRepoDir.getParentDirectory().createDirectoryAndParents();
-    // The entry is used by this process from the moment it becomes visible.
+    // The entry is used by this process from the moment it becomes visible. From then on, its lock
+    // file also keeps garbage collection from removing the entry directory as empty.
     useNewEntry(repoName, entryLockPath(cacheRecordedInputsFile));
     // Move the fetched marker file to a temp location, so that if following operations fail, both
     // the fetched repo and the cache locations are considered out-of-date.
@@ -462,11 +471,22 @@ public final class LocalRepoContentsCache {
   }
 
   private synchronized void useNewEntry(String repoName, Path lockPath) throws IOException {
-    try {
-      claim(repoName, lockPath, new UsedEntry(FileSystemLock.tryGet(lockPath, LockMode.SHARED)));
-    } catch (LockAlreadyHeldException e) {
-      // The name is a fresh UUID, so nobody else can hold this lock.
-      throw new IOException(e);
+    for (int attempt = 1; ; attempt++) {
+      try {
+        // Creates the entry directory again if it is missing.
+        claim(repoName, lockPath, new UsedEntry(FileSystemLock.tryGet(lockPath, LockMode.SHARED)));
+        return;
+      } catch (LockAlreadyHeldException e) {
+        // The name is a fresh UUID, so nobody else can hold this lock.
+        throw new IOException(e);
+      } catch (NoSuchFileException e) {
+        // Garbage collection removed the entry directory, which is empty until the lock file is
+        // created, between creating it and creating the lock file. Losing that race again needs
+        // another collection to reach the directory in the same short window.
+        if (attempt == NEW_ENTRY_LOCK_ATTEMPTS) {
+          throw e;
+        }
+      }
     }
   }
 
@@ -542,38 +562,45 @@ public final class LocalRepoContentsCache {
         throw new InterruptedException();
       }
       Path entryDir = root.getChild(dirent.getName());
-      // Sort all recorded input files by descending mtime, so that deduplication keeps around the
-      // most recent entry.
-      var recordedInputsFiles =
-          entryDir.getDirectoryEntries().stream()
-              .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
-              .sorted(comparingLong(LocalRepoContentsCache::getLastModifiedTimeOrZero).reversed())
-              .collect(toImmutableList());
-      var seen = new HashSet<HashCode>();
-      for (Path recordedInputsFile : recordedInputsFiles) {
-        if (Thread.interrupted()) {
-          throw new InterruptedException();
-        }
-
-        // In addition to deleting old entries, also remove identical entries. These may be
-        // created when multiple Bazel servers fetch the same repo at the same time. The servers
-        // that have their referenced entry deleted will roll over to the next entry on the next
-        // build.
-        //
-        // Another server may collect garbage at the same time and delete the entry from under us,
-        // in which case there is nothing left to do for it.
-        try {
-          if (Instant.ofEpochMilli(recordedInputsFile.getLastModifiedTime())
-                  .isBefore(cutoff)
-              || !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)))) {
-            deleteEntry(recordedInputsFile, trashDir, file -> true);
+      try {
+        // Sort all recorded input files by descending mtime, so that deduplication keeps around the
+        // most recent entry.
+        var recordedInputsFiles =
+            entryDir.getDirectoryEntries().stream()
+                .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
+                .sorted(comparingLong(LocalRepoContentsCache::getLastModifiedTimeOrZero).reversed())
+                .collect(toImmutableList());
+        var seen = new HashSet<HashCode>();
+        for (Path recordedInputsFile : recordedInputsFiles) {
+          if (Thread.interrupted()) {
+            throw new InterruptedException();
           }
-        } catch (FileNotFoundException e) {
-          // Deleted by another server.
+
+          // In addition to deleting old entries, also remove identical entries. These may be
+          // created when multiple Bazel servers fetch the same repo at the same time. The servers
+          // that have their referenced entry deleted will roll over to the next entry on the next
+          // build.
+          //
+          // Another server may collect garbage at the same time and delete the entry from under us,
+          // in which case there is nothing left to do for it.
+          try {
+            if (Instant.ofEpochMilli(recordedInputsFile.getLastModifiedTime())
+                    .isBefore(cutoff)
+                || !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)))) {
+              deleteEntry(recordedInputsFile, trashDir, file -> true);
+            }
+          } catch (FileNotFoundException e) {
+            // Deleted by another server.
+          }
         }
+        deleteOrphanedContents(entryDir, now.minus(ORPHAN_MIN_AGE), trashDir);
+        deleteOrphanLocks(entryDir, now.minus(ORPHAN_MIN_AGE));
+      } catch (FileNotFoundException e) {
+        // Removed as empty by this or another collection after deleting its last entry.
+        continue;
       }
-      deleteOrphanedContents(entryDir, now.minus(ORPHAN_MIN_AGE), trashDir);
-      deleteOrphanLocks(entryDir, now.minus(ORPHAN_MIN_AGE));
+      // Also removes the directories that collections without this step left behind.
+      deleteIfEmpty(entryDir);
     }
     if (!maxAge.isZero()) {
       collectOldLayout(cutoff, trashDir);
@@ -724,6 +751,7 @@ public final class LocalRepoContentsCache {
       // Deleted while the lock is held: a server that opened the old file and gets the lock later
       // finds the recorded inputs file gone.
       lockPath.delete();
+      deleteIfEmpty(recordedInputsFile.getParentDirectory());
       return existed;
     } catch (LockAlreadyHeldException e) {
       return false;
@@ -778,6 +806,24 @@ public final class LocalRepoContentsCache {
         logger.atWarning().withCause(e).log(
             "Could not delete orphaned repo contents cache directory %s", contentsDir);
       }
+    }
+  }
+
+  /**
+   * Removes the directory of a predeclared inputs hash if it is empty, as it is once its last entry
+   * is deleted. Left behind, such directories pile up, one per predeclared inputs hash ever
+   * cached, and every later collection lists and walks them all.
+   *
+   * <p>Removing a directory fails if it isn't empty, so this never removes an entry. A server
+   * moving a repo into the cache creates the directory and then the entry's lock file in it, and
+   * creates both again if the directory was removed in between; see {@link #useNewEntry}. A server
+   * using an existing entry treats a missing directory as a cache miss.
+   */
+  private static void deleteIfEmpty(Path entryDir) {
+    try {
+      entryDir.delete();
+    } catch (IOException e) {
+      // Not empty, which is what to expect for most directories.
     }
   }
 
@@ -886,7 +932,14 @@ public final class LocalRepoContentsCache {
           || dirent.getName().equals(LAYOUT_DIR)) {
         continue;
       }
-      for (Path file : dir.getChild(dirent.getName()).getDirectoryEntries()) {
+      Collection<Path> files;
+      try {
+        files = dir.getChild(dirent.getName()).getDirectoryEntries();
+      } catch (FileNotFoundException e) {
+        // Removed as empty by another collection.
+        continue;
+      }
+      for (Path file : files) {
         if (!file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX)) {
           continue;
         }
