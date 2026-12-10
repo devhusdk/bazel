@@ -40,6 +40,7 @@ import com.google.devtools.build.lib.starlarkbuildapi.StarlarkSubruleApi;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
 /**
@@ -268,7 +269,12 @@ public abstract class CommonPrerequisiteValidator implements PrerequisiteValidat
           prerequisite, state.getOwnerDefinitionLocation(), checkExperimental)) {
         // Failed. Validate with respect to the target anyway, for backwards compatibility.
         // TODO(bazel-team): When can this fallback be removed?
-        if (!isVisibleToConsumer(prerequisite, rule, checkExperimental, state.delegatedThrough)) {
+        if (!isVisibleToConsumer(
+            prerequisite,
+            rule,
+            checkExperimental,
+            /* delegateSelectKeys= */ false,
+            state.delegatedThrough)) {
           // True failure. In the error message, always suggest making the prerequisite visible from
           // the definition, not the target.
           context.ruleError(generateVisibilityConflictMessage(state));
@@ -276,7 +282,22 @@ public abstract class CommonPrerequisiteValidator implements PrerequisiteValidat
       }
     } else {
       // Normal case: Validate with respect to the target, only.
-      if (!isVisibleToConsumer(prerequisite, rule, checkExperimental, state.delegatedThrough)) {
+      boolean isConfigCondition = attrName.equals(RuleClass.CONFIG_SETTING_DEPS_ATTRIBUTE);
+      if (!isVisibleToConsumer(
+              prerequisite,
+              rule,
+              checkExperimental,
+              isConfigCondition,
+              state.delegatedThrough)
+          // A select() key passed to a macro used to be checked against the consumer only. Keep
+          // accepting the keys that passed that check.
+          && !(isConfigCondition
+              && isVisibleToConsumer(
+                  prerequisite,
+                  rule,
+                  checkExperimental,
+                  /* delegateSelectKeys= */ false,
+                  new ArrayList<>()))) {
         context.ruleError(generateVisibilityConflictMessage(state));
       }
     }
@@ -311,11 +332,16 @@ public abstract class CommonPrerequisiteValidator implements PrerequisiteValidat
    * usage of the prerequisite was not really by the given declaration but rather its parent. In
    * this case, the symbolic macro is appended to {@code delegatedThrough}. This process can repeat
    * recursively.
+   *
+   * <p>If {@code delegateSelectKeys} is true, a {@code select()} key passed to the symbolic macro
+   * counts as taking in the label too. Only {@code config_setting} edges set it, so other edges
+   * don't pay for scanning the keys.
    */
   private boolean isVisibleToConsumer(
       ConfiguredTargetAndData prerequisite,
       RuleOrMacroInstance consumer,
       boolean checkExperimental,
+      boolean delegateSelectKeys,
       List<MacroInstance> delegatedThrough) {
     @Nullable MacroInstance declaringMacro = consumer.getDeclaringMacro();
 
@@ -326,12 +352,20 @@ public abstract class CommonPrerequisiteValidator implements PrerequisiteValidat
       // Don't conflate an alias with its target.
       Label prereqLabel = AliasProvider.getDependencyLabel(prerequisite.getConfiguredTarget());
       boolean[] declaringMacroWasGivenPrereqByCaller = {false};
-      declaringMacro.visitExplicitAttributeLabels(
-          label -> declaringMacroWasGivenPrereqByCaller[0] |= label.equals(prereqLabel));
+      Consumer<Label> matchPrereq =
+          label -> declaringMacroWasGivenPrereqByCaller[0] |= label.equals(prereqLabel);
+      declaringMacro.visitExplicitAttributeLabels(matchPrereq);
+      if (!declaringMacroWasGivenPrereqByCaller[0] && delegateSelectKeys) {
+        declaringMacro.visitExplicitSelectKeys(matchPrereq);
+      }
       if (declaringMacroWasGivenPrereqByCaller[0]) {
         delegatedThrough.add(declaringMacro);
         return isVisibleToConsumer(
-            prerequisite, declaringMacro, checkExperimental, delegatedThrough);
+            prerequisite,
+            declaringMacro,
+            checkExperimental,
+            delegateSelectKeys,
+            delegatedThrough);
       }
     }
 
