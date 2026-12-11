@@ -33,6 +33,7 @@ Cherry-picked as they are; drop each once a release carries it.
 - Keep the real paths of files in cached repos stable (#32446), which reverts the base's #32391.
 - Expand registered toolchains once instead of per configuration (#31592).
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
+- Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
