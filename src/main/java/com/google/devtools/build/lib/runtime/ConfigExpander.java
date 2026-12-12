@@ -126,7 +126,8 @@ final class ConfigExpander {
           rcFileNotesConsumer.accept(
               String.format(
                   "Ignored as unsupported by '%s': %s",
-                  currentCommand, Joiner.on(' ').join(ignoredArgs)));
+                  currentCommand,
+                  Joiner.on(' ').join(SafeRequestLogging.redactArguments(ignoredArgs))));
         }
       }
     }
@@ -152,7 +153,8 @@ final class ConfigExpander {
         rcFileNotesConsumer.accept(
             String.format(
                 "Ignored as unsupported by '%s': %s",
-                currentCommand, Joiner.on(' ').join(ignoredArgs)));
+                currentCommand,
+                Joiner.on(' ').join(SafeRequestLogging.redactArguments(ignoredArgs))));
       }
     }
 
@@ -242,7 +244,9 @@ final class ConfigExpander {
         rcFileNotesConsumer.accept(
             String.format(
                 "Found applicable config definition %s in file %s: %s",
-                configDef, rcArgs.getRcFile(), String.join(" ", rcArgs.getArgs())));
+                configDef,
+                rcArgs.getRcFile(),
+                String.join(" ", SafeRequestLogging.redactArguments(rcArgs.getArgs()))));
 
         // For each arg in the rcARgs chunk, we first check if it is a config, and if so, expand
         // it in place. We avoid cycles by tracking the parents of this config.
