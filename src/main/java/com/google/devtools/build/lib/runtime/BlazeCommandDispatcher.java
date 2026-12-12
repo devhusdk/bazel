@@ -601,7 +601,9 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
                 String logMessage =
                     String.format(
                         "Reading 'startup' options from %s: %s",
-                        lastBlazerc, String.join(", ", accumulatedStartupOptions));
+                        lastBlazerc,
+                        String.join(
+                            ", ", SafeRequestLogging.redactArguments(accumulatedStartupOptions)));
                 reporter.handle(Event.info(logMessage));
                 accumulatedStartupOptions = new ArrayList<>();
               }
@@ -615,7 +617,9 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
               String logMessage =
                   String.format(
                       "Reading 'startup' options from %s: %s",
-                      lastBlazerc, String.join(", ", accumulatedStartupOptions));
+                      lastBlazerc,
+                      String.join(
+                          ", ", SafeRequestLogging.redactArguments(accumulatedStartupOptions)));
               reporter.handle(Event.info(logMessage));
             }
           }
