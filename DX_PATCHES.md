@@ -102,6 +102,7 @@ On top:
   delegation like a label passed as an attribute value: it is checked against the caller, not
   only the macro's package. Keys that pass the old check against the consumer are still
   accepted. Not filed upstream yet.
+- `--announce_rc` redacts the values of credential flags such as `--remote_header` (#33372, #33373).
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
-  #33253, #33254, #33304, #33323.
+  #33253, #33254, #33304, #33323, #33373.
