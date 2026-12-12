@@ -41,6 +41,7 @@ jobs:
           - name: java
             targets: >-
               //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+              //src/test/java/com/google/devtools/build/lib/remote/disk:disk
               //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
               //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests

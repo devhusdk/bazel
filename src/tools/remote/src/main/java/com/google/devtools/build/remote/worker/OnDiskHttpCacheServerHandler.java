@@ -23,6 +23,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import javax.annotation.Nullable;
 
 /** A simple HTTP REST disk cache used during test. */
@@ -71,6 +72,11 @@ public class OnDiskHttpCacheServerHandler extends AbstractHttpCacheServerHandler
       throw new IOException("Invalid uri: " + uri);
     }
 
-    diskCache.saveFile(digest, store, new ByteArrayInputStream(content));
+    try {
+      diskCache.saveFile(digest, store, new ByteArrayInputStream(content));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("Interrupted while writing " + uri);
+    }
   }
 }

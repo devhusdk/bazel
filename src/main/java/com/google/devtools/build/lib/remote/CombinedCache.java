@@ -640,11 +640,7 @@ public class CombinedCache extends AbstractReferenceCounted {
               download,
               (unused) -> {
                 try {
-                  // Fsync temp before we rename it to avoid data loss in the case of machine
-                  // crashes (the OS may reorder the writes and the rename).
-                  tempOut.syncIfPossible();
-                  tempOut.close();
-                  diskCacheClient.captureFile(tempPath, digest, Store.CAS);
+                  diskCacheClient.captureFile(tempOut, tempPath, digest, Store.CAS);
                 } catch (IOException e) {
                   return immediateFailedFuture(e);
                 }
@@ -656,7 +652,9 @@ public class CombinedCache extends AbstractReferenceCounted {
                     e -> remoteCacheClient.downloadBlob(context, digest, out),
                     directExecutor());
               },
-              directExecutor()),
+              // captureFile may wait for a disk cache write permit, which must not block the
+              // thread that completed the download.
+              virtualThreadExecutor),
           tempPath,
           tempOut);
     }

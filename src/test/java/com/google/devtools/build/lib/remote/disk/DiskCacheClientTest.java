@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote.disk;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.remote.util.Utils.getFromFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeNotNull;
 
@@ -47,12 +48,14 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.Message;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -205,6 +208,147 @@ public class DiskCacheClientTest {
     var unused = getFromFuture(client.uploadBlob(digest, blob));
 
     assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("existing contents");
+    assertThat(path.getLastModifiedTime()).isNotEqualTo(0);
+  }
+
+  @Test
+  public void uploadBlob_whenWritePermitsExhausted_waitsForAPermit() throws Exception {
+    DiskCacheClient client =
+        new DiskCacheClient(
+            root,
+            DIGEST_UTIL,
+            /* checkActionResultIntegrity= */ true,
+            /* maxConcurrentWrites= */ 2);
+    var writing = new AtomicInteger();
+    var maxWriting = new AtomicInteger();
+    var twoWriting = new CountDownLatch(2);
+    var thirdWriting = new CountDownLatch(3);
+    var release = new CountDownLatch(1);
+    var uploads = new ArrayList<Future<Void>>();
+    for (String contents : ImmutableList.of("a", "b", "c")) {
+      uploads.add(
+          client.uploadBlob(
+              getDigest(contents),
+              () ->
+                  new InputStream() {
+                    private boolean done;
+
+                    @Override
+                    public int read() throws IOException {
+                      if (done) {
+                        return -1;
+                      }
+                      done = true;
+                      maxWriting.accumulateAndGet(writing.incrementAndGet(), Math::max);
+                      twoWriting.countDown();
+                      thirdWriting.countDown();
+                      try {
+                        release.await();
+                      } catch (InterruptedException e) {
+                        throw new IOException(e);
+                      }
+                      writing.decrementAndGet();
+                      return contents.charAt(0);
+                    }
+                  }));
+    }
+
+    assertThat(twoWriting.await(10, SECONDS)).isTrue();
+    assertThat(thirdWriting.await(1, SECONDS)).isFalse();
+    release.countDown();
+    for (var upload : uploads) {
+      var unused = getFromFuture(upload);
+    }
+
+    assertThat(maxWriting.get()).isEqualTo(2);
+    for (String contents : ImmutableList.of("a", "b", "c")) {
+      assertThat(FileSystemUtils.readContent(getCasPath(getDigest(contents)), UTF_8))
+          .isEqualTo(contents);
+    }
+    client.close();
+  }
+
+  @Test
+  public void captureFile_whenWritePermitsExhausted_waitsForAPermit() throws Exception {
+    DiskCacheClient client =
+        new DiskCacheClient(
+            root,
+            DIGEST_UTIL,
+            /* checkActionResultIntegrity= */ true,
+            /* maxConcurrentWrites= */ 1);
+    var writing = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var upload =
+        client.uploadBlob(
+            getDigest("a"),
+            () ->
+                new InputStream() {
+                  private boolean done;
+
+                  @Override
+                  public int read() throws IOException {
+                    if (done) {
+                      return -1;
+                    }
+                    done = true;
+                    writing.countDown();
+                    try {
+                      release.await();
+                    } catch (InterruptedException e) {
+                      throw new IOException(e);
+                    }
+                    return 'a';
+                  }
+                });
+    assertThat(writing.await(10, SECONDS)).isTrue();
+    Digest digest = getDigest("contents");
+    Path temp = client.getTempPath();
+    var out = new LazyFileOutputStream(temp);
+    out.write("contents".getBytes(UTF_8));
+    var captured = new CountDownLatch(1);
+    try (var executor = Executors.newSingleThreadExecutor()) {
+      var capture =
+          executor.submit(
+              () -> {
+                client.captureFile(out, temp, digest, Store.CAS);
+                captured.countDown();
+                return null;
+              });
+
+      assertThat(captured.await(1, SECONDS)).isFalse();
+      release.countDown();
+      capture.get();
+    }
+    var unused = getFromFuture(upload);
+
+    assertThat(FileSystemUtils.readContent(getCasPath(digest), UTF_8)).isEqualTo("contents");
+    client.close();
+  }
+
+  @Test
+  public void captureFile_whenMissing_movesFileIntoCas() throws Exception {
+    Digest digest = getDigest("contents");
+    Path temp = client.getTempPath();
+    var out = new LazyFileOutputStream(temp);
+    out.write("contents".getBytes(UTF_8));
+
+    client.captureFile(out, temp, digest, Store.CAS);
+
+    assertThat(FileSystemUtils.readContent(getCasPath(digest), UTF_8)).isEqualTo("contents");
+    assertThat(temp.exists()).isFalse();
+  }
+
+  @Test
+  public void captureFile_whenPresent_deletesFileAndUpdatesMtime() throws Exception {
+    Digest digest = getDigest("contents");
+    Path path = populateCas(digest, "contents");
+    Path temp = client.getTempPath();
+    var out = new LazyFileOutputStream(temp);
+    out.write("contents".getBytes(UTF_8));
+
+    client.captureFile(out, temp, digest, Store.CAS);
+
+    assertThat(temp.exists()).isFalse();
     assertThat(path.getLastModifiedTime()).isNotEqualTo(0);
   }
 
