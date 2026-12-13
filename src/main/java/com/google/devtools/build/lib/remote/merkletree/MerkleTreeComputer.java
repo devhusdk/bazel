@@ -56,6 +56,7 @@ import com.google.devtools.build.lib.actions.Artifact.RunfilesArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
 import com.google.devtools.build.lib.actions.Artifact.UnresolvedSymlinkArtifact;
 import com.google.devtools.build.lib.actions.ArtifactPathResolver;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
@@ -190,6 +191,13 @@ public final class MerkleTreeComputer {
   private final TaskDeduplicator<InFlightCacheKey, InFlightAttributes, MerkleTree.RootOnly>
       inFlightComputations = new TaskDeduplicator<>();
   private final AtomicLong inFlightComputationSequence = new AtomicLong();
+  // Cache keys retain file metadata, so bound them by input count and the command lifetime.
+  private final Cache<ExternalSubtreeKey, MerkleTree.RootOnly> externalSubtreeCache =
+      Caffeine.newBuilder()
+          .maximumWeight(8_000_000)
+          .<ExternalSubtreeKey, MerkleTree.RootOnly>weigher(
+              (key, root) -> 1 + key.inputs.length / 2)
+          .build();
 
   public MerkleTreeComputer(
       DigestUtil digestUtil,
@@ -384,9 +392,26 @@ public final class MerkleTreeComputer {
                         comparing(
                             input -> pathMapper.map(input.getExecPath()), HIERARCHICAL_COMPARATOR),
                         concat(spawn.getInputFiles().flatten(), outputDirectories));
+                List<ActionInput> inputsToBuild = allInputs;
+                if (blobPolicy == BlobPolicy.DISCARD
+                    && toolInputs.isEmpty()
+                    && scrubber == null
+                    && spawn.getPathMapper().isNoop()) {
+                  try {
+                    inputsToBuild =
+                        collapseExternalSubtrees(
+                            allInputs,
+                            spawnExecutionContext.getInputMetadataProvider(),
+                            spawnExecutionContext.getPathResolver());
+                  } catch (IOException e) {
+                    throw new WrappedException(e);
+                  } catch (InterruptedException e) {
+                    throw new WrappedException(e);
+                  }
+                }
                 return build(
                     Lists.transform(
-                        allInputs, input -> entry(pathMapper.map(input.getExecPath()), input)),
+                        inputsToBuild, input -> entry(pathMapper.map(input.getExecPath()), input)),
                     toolInputs::contains,
                     scrubber != null ? scrubber.forSpawn(spawn) : null,
                     spawnExecutionContext.getInputMetadataProvider(),
@@ -399,6 +424,152 @@ public final class MerkleTreeComputer {
       e.getLostArtifacts(spawnExecutionContext.getInputMetadataProvider()::getInput)
           .throwIfNotEmpty();
       throw e;
+    }
+  }
+
+  /** Paths compare by value, while immutable file metadata compares by identity. */
+  private static final class ExternalSubtreeKey {
+    private final PathFragment directory;
+    private final Object[] inputs;
+    private final int hash;
+
+    ExternalSubtreeKey(PathFragment directory, Object[] inputs) {
+      this.directory = directory;
+      this.inputs = inputs;
+      int hash = directory.hashCode();
+      for (int i = 0; i < inputs.length; i += 2) {
+        hash = 31 * (31 * hash + inputs[i].hashCode()) + System.identityHashCode(inputs[i + 1]);
+      }
+      this.hash = hash;
+    }
+
+    @Override
+    public int hashCode() {
+      return hash;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (!(obj instanceof ExternalSubtreeKey other)
+          || hash != other.hash
+          || !directory.equals(other.directory)
+          || inputs.length != other.inputs.length) {
+        return false;
+      }
+      for (int i = 0; i < inputs.length; i += 2) {
+        if (!inputs[i].equals(other.inputs[i]) || inputs[i + 1] != other.inputs[i + 1]) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  /** Reuses repository source trees shared by spawns that only need their input root digest. */
+  private List<ActionInput> collapseExternalSubtrees(
+      List<ActionInput> sortedInputs,
+      InputMetadataProvider metadataProvider,
+      ArtifactPathResolver pathResolver)
+      throws IOException, InterruptedException {
+    List<ActionInput> collapsed = null;
+    for (int start = 0; start < sortedInputs.size(); ) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      var path = sortedInputs.get(start).getExecPath();
+      if (path.segmentCount() < 3 || !path.getSegment(0).equals("external")) {
+        if (collapsed != null) {
+          collapsed.add(sortedInputs.get(start));
+        }
+        start++;
+        continue;
+      }
+      var directory = path.subFragment(0, 2);
+      int end = start + 1;
+      while (end < sortedInputs.size()
+          && sortedInputs.get(end).getExecPath().startsWith(directory)) {
+        end++;
+      }
+      var inputs = sortedInputs.subList(start, end);
+      var sourceArtifactMetadata = new SourceArtifactMetadata(inputs.size());
+      var key = externalSubtreeKey(directory, inputs, metadataProvider, sourceArtifactMetadata);
+      if (key == null) {
+        if (collapsed != null) {
+          collapsed.addAll(inputs);
+        }
+      } else {
+        var root = externalSubtreeCache.getIfPresent(key);
+        if (root == null) {
+          root =
+              buildWithPrecomputedSubTrees(
+                      ImmutableMap.of(),
+                      Lists.transform(
+                          inputs, input -> entry(input.getExecPath().relativeTo(directory), input)),
+                      alwaysFalse(),
+                      /* spawnScrubber= */ null,
+                      metadataProvider,
+                      sourceArtifactMetadata,
+                      pathResolver,
+                      BlobPolicy.DISCARD)
+                  .root();
+          externalSubtreeCache.put(key, root);
+        }
+        if (collapsed == null) {
+          collapsed = new ArrayList<>(sortedInputs.size());
+          collapsed.addAll(sortedInputs.subList(0, start));
+        }
+        collapsed.add(new PrecomputedDirectory(directory, root));
+      }
+      start = end;
+    }
+    return collapsed != null ? collapsed : sortedInputs;
+  }
+
+  @Nullable
+  private static ExternalSubtreeKey externalSubtreeKey(
+      PathFragment directory,
+      List<ActionInput> inputs,
+      InputMetadataProvider metadataProvider,
+      SourceArtifactMetadata sourceArtifactMetadata)
+      throws IOException, InterruptedException {
+    var refs = new Object[2 * inputs.size()];
+    for (int i = 0; i < inputs.size(); i++) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      if (!(inputs.get(i) instanceof Artifact artifact) || !artifact.isSourceArtifact()) {
+        return null;
+      }
+      FileArtifactValue metadata = metadataProvider.getInputMetadata(artifact);
+      if (metadata == null
+          || metadata.getType() != FileStateType.REGULAR_FILE
+          || metadata.getDigest() == null) {
+        return null;
+      }
+      sourceArtifactMetadata.put(i, metadata);
+      refs[2 * i] = artifact.getExecPath();
+      refs[2 * i + 1] = metadata;
+    }
+    return new ExternalSubtreeKey(directory, refs);
+  }
+
+  private static final class PrecomputedDirectory extends BasicActionInput {
+    private final PathFragment path;
+    private final MerkleTree.RootOnly root;
+
+    PrecomputedDirectory(PathFragment path, MerkleTree.RootOnly root) {
+      this.path = path;
+      this.root = root;
+    }
+
+    @Override
+    public PathFragment getExecPath() {
+      return path;
+    }
+
+    @Override
+    public String getExecPathString() {
+      return path.getPathString();
     }
   }
 
@@ -527,11 +698,13 @@ public final class MerkleTreeComputer {
       ArtifactPathResolver artifactPathResolver,
       @Nullable RemoteActionExecutionContext remoteActionExecutionContext,
       BlobPolicy blobPolicy) {
+    var sourceArtifactMetadata = new SourceArtifactMetadata(sortedInputs.size());
     return transform(
         precomputeSubTrees(
             sortedInputs,
             isToolInput,
             metadataProvider,
+            sourceArtifactMetadata,
             artifactPathResolver,
             remoteActionExecutionContext,
             blobPolicy),
@@ -543,6 +716,7 @@ public final class MerkleTreeComputer {
                 isToolInput,
                 spawnScrubber,
                 metadataProvider,
+                sourceArtifactMetadata,
                 artifactPathResolver,
                 blobPolicy);
           } catch (IOException e) {
@@ -561,6 +735,7 @@ public final class MerkleTreeComputer {
       Predicate<PathFragment> isToolInput,
       @Nullable SpawnScrubber spawnScrubber,
       InputMetadataProvider metadataProvider,
+      SourceArtifactMetadata sourceArtifactMetadata,
       ArtifactPathResolver artifactPathResolver,
       BlobPolicy blobPolicy)
       throws IOException, InterruptedException {
@@ -581,7 +756,9 @@ public final class MerkleTreeComputer {
     PathFragment currentParent = PathFragment.EMPTY_FRAGMENT;
     PathFragment lastSourceDirPath = null;
     Map.Entry<PathFragment, ? extends ActionInput> lastEntry = null;
+    int index = -1;
     for (var entry : Iterables.concat(sortedInputs, END_OF_INPUTS_SENTINEL)) {
+      index++;
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
@@ -691,11 +868,14 @@ public final class MerkleTreeComputer {
           inputFiles++;
         }
         case Artifact fileOrSourceDirectory -> {
-          var metadata =
-              checkNotNull(
-                  metadataProvider.getInputMetadata(fileOrSourceDirectory),
-                  "missing metadata: %s",
-                  fileOrSourceDirectory);
+          var metadata = sourceArtifactMetadata.get(index);
+          if (metadata == null) {
+            metadata =
+                checkNotNull(
+                    metadataProvider.getInputMetadata(fileOrSourceDirectory),
+                    "missing metadata: %s",
+                    fileOrSourceDirectory);
+          }
           if (metadata.getType() == FileStateType.DIRECTORY) {
             var subTreeRoot =
                 Preconditions.checkNotNull(
@@ -745,6 +925,12 @@ public final class MerkleTreeComputer {
           inputFiles++;
           inputBytes += digest.getSizeBytes();
         }
+        case PrecomputedDirectory directory -> {
+          var root = directory.root;
+          currentDirectory.addDirectoriesBuilder().setName(name).setDigest(root.digest());
+          inputFiles += root.inputFiles();
+          inputBytes += root.inputBytes();
+        }
         case EmptyInputDirectory ignored ->
             currentDirectory.addDirectoriesBuilder().setName(name).setDigest(emptyDigest);
         case null -> {
@@ -782,6 +968,7 @@ public final class MerkleTreeComputer {
           Collection<? extends Map.Entry<PathFragment, ? extends ActionInput>> sortedInputs,
           Predicate<PathFragment> isToolInput,
           InputMetadataProvider metadataProvider,
+          SourceArtifactMetadata sourceArtifactMetadata,
           ArtifactPathResolver artifactPathResolver,
           RemoteActionExecutionContext remoteActionExecutionContext,
           BlobPolicy blobPolicy) {
@@ -789,14 +976,18 @@ public final class MerkleTreeComputer {
         new ArrayList<
             ListenableFuture<
                 Map.Entry<Map.Entry<PathFragment, ? extends ActionInput>, MerkleTree.RootOnly>>>();
+    int index = -1;
     try {
       for (var entry : sortedInputs) {
+        index++;
         var future =
             maybeCacheSubtree(
                 entry.getValue(),
+                index,
                 entry.getKey(),
                 isToolInput,
                 metadataProvider,
+                sourceArtifactMetadata,
                 artifactPathResolver,
                 remoteActionExecutionContext,
                 blobPolicy);
@@ -881,9 +1072,11 @@ public final class MerkleTreeComputer {
   @Nullable
   private ListenableFuture<MerkleTree.RootOnly> maybeCacheSubtree(
       @Nullable ActionInput input,
+      int index,
       PathFragment mappedExecPath,
       Predicate<PathFragment> isToolInput,
       InputMetadataProvider metadataProvider,
+      SourceArtifactMetadata sourceArtifactMetadata,
       ArtifactPathResolver artifactPathResolver,
       @Nullable RemoteActionExecutionContext remoteActionExecutionContext,
       BlobPolicy blobPolicy)
@@ -912,6 +1105,9 @@ public final class MerkleTreeComputer {
         var metadata =
             checkNotNull(
                 metadataProvider.getInputMetadata(artifact), "missing metadata: %s", artifact);
+        // Whether a source artifact is a directory is only known from its metadata. Keep the
+        // metadata so that the tree doesn't have to be built with a second lookup per source file.
+        sourceArtifactMetadata.put(index, metadata);
         if (metadata.getType() != FileStateType.DIRECTORY) {
           yield null;
         }
@@ -1009,6 +1205,35 @@ public final class MerkleTreeComputer {
         artifactPathResolver,
         remoteActionExecutionContext,
         blobPolicy);
+  }
+
+  /**
+   * The metadata of the source artifacts among a sorted collection of inputs, by the position of
+   * the artifact in iteration order.
+   *
+   * <p>Not thread-safe: it is filled before the first read.
+   */
+  private static final class SourceArtifactMetadata {
+    private final int inputCount;
+    // Allocated when the first source artifact is seen. This is one reference per input, which is
+    // as much as the sorted collection of inputs itself and released as soon as the tree is built.
+    @Nullable private FileArtifactValue[] metadataByIndex;
+
+    SourceArtifactMetadata(int inputCount) {
+      this.inputCount = inputCount;
+    }
+
+    void put(int index, FileArtifactValue metadata) {
+      if (metadataByIndex == null) {
+        metadataByIndex = new FileArtifactValue[inputCount];
+      }
+      metadataByIndex[index] = metadata;
+    }
+
+    @Nullable
+    FileArtifactValue get(int index) {
+      return metadataByIndex == null ? null : metadataByIndex[index];
+    }
   }
 
   private interface SortedInputsSupplier {
