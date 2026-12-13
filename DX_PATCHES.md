@@ -105,6 +105,13 @@ On top:
 - `--announce_rc` redacts the values of credential flags such as `--remote_header` (#33372, #33373).
 - At most 2 disk cache writes per core run at once, so a cold disk cache no longer stalls the
   disk with hundreds of concurrent fsyncs and renames. Not filed upstream yet.
+- Merkle trees for remote cache lookups: cache checks no longer wait on input uploads (#32772),
+  source artifact metadata is looked up once per input (#32679), and the subtrees of external
+  repos are reused across spawns (#33353). Subtrees of tree artifacts and source directories are
+  also found by content, so unchanged ones are reused when their metadata is recreated; source
+  directories with equal metadata no longer share a computation. Source directory files are
+  digested in parallel, and Merkle tree threads run at high priority (honored on Windows), so
+  local actions can't starve them.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373.
