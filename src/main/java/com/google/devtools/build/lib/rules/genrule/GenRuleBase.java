@@ -187,9 +187,10 @@ public abstract class GenRuleBase implements RuleConfiguredTargetFactory {
         break;
       case BASH:
       default:
-        PathFragment shExecutable =
-            ShToolchain.getPathForPlatform(
-                ruleContext.getConfiguration(), ruleContext.getExecutionPlatform());
+        ShToolchain.Shell shell =
+            ShToolchain.getShell(ruleContext, ruleContext.getExecutionPlatform());
+        PathFragment shExecutable = shell.executable();
+        inputs.addTransitive(shell.inputs());
         constructor =
             CommandHelper.buildBashCommandConstructor(
                 executionInfo, shExecutable, ".genrule_script.sh");

@@ -128,9 +128,9 @@ public final class ExtraActionSpec implements TransitiveInfoProvider {
             + actionToShadow.getKey(
                 owningRule.getActionKeyContext(), /* inputMetadataProvider= */ null);
 
-    PathFragment shExecutable =
-        ShToolchain.getPathForPlatform(
-            owningRule.getConfiguration(), owningRule.getExecutionPlatform());
+    ShToolchain.Shell shell = ShToolchain.getShell(owningRule, owningRule.getExecutionPlatform());
+    PathFragment shExecutable = shell.executable();
+    extraActionInputs.addTransitive(shell.inputs());
     BashCommandConstructor constructor =
         CommandHelper.buildBashCommandConstructor(
             executionInfo, shExecutable, "." + actionUniquifier + ".extra_action_script.sh");

@@ -1177,8 +1177,9 @@ public final class StarlarkRuleContext
     // TODO(b/234923262): Take exec_group into consideration instead of using the default
     // exec_group.
     PlatformInfo executionPlatform = ruleContext.getExecutionPlatform();
-    PathFragment shExecutable =
-        ShToolchain.getPathForPlatform(ruleContext.getConfiguration(), executionPlatform);
+    ShToolchain.Shell shell = ShToolchain.getShell(ruleContext, executionPlatform);
+    PathFragment shExecutable = shell.executable();
+    inputs.addAll(shell.inputs().toList());
 
     BashCommandConstructor constructor =
         CommandHelper.buildBashCommandConstructor(

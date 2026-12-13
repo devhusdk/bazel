@@ -632,10 +632,9 @@ public class StarlarkActionFactory implements StarlarkActionFactoryApi {
           ImmutableMap.copyOf(TargetUtils.getExecutionInfo(ruleContext.getRule()));
       String helperScriptSuffix = String.format(".run_shell_%d.sh", runShellOutputCounter++);
       PlatformInfo executionPlatform = getExecutionPlatform(execGroupUnchecked, ruleContext);
-      PathFragment shExecutable =
-          ShToolchain.getPathForPlatform(
-              ruleContext.getConfiguration(),
-              getExecutionPlatform(execGroupUnchecked, ruleContext));
+      ShToolchain.Shell shell = ShToolchain.getShell(ruleContext, executionPlatform);
+      PathFragment shExecutable = shell.executable();
+      builder.addTransitiveInputs(shell.inputs());
       BashCommandConstructor constructor =
           CommandHelper.buildBashCommandConstructor(
               executionInfo, shExecutable, helperScriptSuffix);

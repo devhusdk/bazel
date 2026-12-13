@@ -112,6 +112,10 @@ On top:
   directories with equal metadata no longer share a computation. Source directory files are
   digested in parallel, and Merkle tree threads run at high priority (honored on Windows), so
   local actions can't starve them.
+- `--shell_executable_target=<label>`: the label's executable is the shell of genrules,
+  `run_shell`, `resolve_command` and extra actions, with its files and default runfiles as
+  inputs, so the shell path in the key is an exec path and the shell is part of the key
+  (#33402). Test actions and `bazel run` keep `--shell_executable`.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373.

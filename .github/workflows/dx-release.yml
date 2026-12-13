@@ -51,6 +51,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkRuleTransitionProviderTest
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
               //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
+              //src/test/java/com/google/devtools/build/lib/analysis:ShellConfigurationTest
               //src/test/java/com/google/devtools/build/lib/analysis:ConfigurableAttributesTest
               //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
               //src/test/java/com/google/devtools/build/lib/analysis:SymbolicMacroTest
