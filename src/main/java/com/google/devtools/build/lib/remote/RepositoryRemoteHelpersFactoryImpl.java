@@ -18,6 +18,8 @@ import com.google.devtools.build.lib.remote.common.RemoteExecutionClient;
 import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteHelpersFactory;
+import java.time.Duration;
+import java.util.concurrent.ScheduledExecutorService;
 import javax.annotation.Nullable;
 
 /** Factory for {@link RemoteRepositoryRemoteExecutor} and {@link RemoteRepoContentsCacheImpl}. */
@@ -35,6 +37,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
   private final boolean uploadLocalResults;
   private final boolean verboseFailures;
   private final boolean canFindMissingBlobs;
+  private final Duration remoteTimeout;
+  private final ScheduledExecutorService timeoutScheduler;
 
   RepositoryRemoteHelpersFactoryImpl(
       BlazeDirectories directories,
@@ -47,7 +51,9 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
       boolean acceptCached,
       boolean uploadLocalResults,
       boolean verboseFailures,
-      boolean canFindMissingBlobs) {
+      boolean canFindMissingBlobs,
+      Duration remoteTimeout,
+      ScheduledExecutorService timeoutScheduler) {
     this.directories = directories;
     this.cache = cache;
     this.remoteExecutor = remoteExecutor;
@@ -59,6 +65,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
     this.uploadLocalResults = uploadLocalResults;
     this.verboseFailures = verboseFailures;
     this.canFindMissingBlobs = canFindMissingBlobs;
+    this.remoteTimeout = remoteTimeout;
+    this.timeoutScheduler = timeoutScheduler;
   }
 
   @Nullable
@@ -89,6 +97,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
         acceptCached,
         uploadLocalResults,
         verboseFailures,
-        canFindMissingBlobs);
+        canFindMissingBlobs,
+        remoteTimeout,
+        timeoutScheduler);
   }
 }

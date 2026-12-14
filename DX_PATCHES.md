@@ -16,6 +16,9 @@ On top:
   date, `--remote_cache_ttl` hasn't passed and the cache options are unchanged. Commands after
   `--nokeep_state_after_build` no longer wait for several round trips per repo. In-memory repos
   are dropped when the remote cache, instance name, remote executor or disk cache changes.
+- Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
+  is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
+  skipped for the rest of the command, with a single warning.
 - Treat remote repo contents cache hits with lost files as misses, fixes "Missing digest"
   (#30218, #33001).
 - Create the parent directory of a prefetched output symlink (#32451, #33003, #33004).
