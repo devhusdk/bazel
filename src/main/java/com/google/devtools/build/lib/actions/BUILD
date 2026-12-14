@@ -526,6 +526,7 @@ java_library(
     ],
     deps = [
         ":actions",
+        ":execution_requirements",
         ":localhost_capacity",
         "//src/main/java/com/google/devtools/build/lib/clock",
         "//src/main/java/com/google/devtools/build/lib/concurrent",

@@ -140,8 +140,12 @@ On top:
   Upstream: #33405, #33406, #33411, #33412.
 - On Windows, worker sandboxes stage existing regular input files as hard links, or as copies
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
-  through symlinks failed to start their JVM ("Unable to load ...\\lib\\modules") while the same
+  through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
   JDK ran from the hard links of `hardlink-sandbox`. Not filed upstream yet.
+- Spawns with the `low-local-priority` execution requirement wait for local resources behind
+  every other local spawn; a slot that no regular request fits still goes to them. rules_dx sets
+  it on lint mnemonics with `--modify_execution_info`, so critical path compiles don't queue
+  behind leaf lint actions. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412.
