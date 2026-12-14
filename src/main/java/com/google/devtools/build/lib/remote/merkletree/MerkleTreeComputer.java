@@ -198,8 +198,8 @@ public final class MerkleTreeComputer {
   // Keyed on a value that describes the contents of the subtree and compares by value. This finds
   // the subtree of an aggregate input whose metadata is equal to, but not the same instance as, the
   // one used by an earlier computation, e.g. a tree artifact with unchanged contents whose
-  // generating action reran or a source directory whose metadata was recreated. Unlike weak keys,
-  // these keys don't track the lifetime of the metadata, so the cache is bounded.
+  // generating action reran or a tracked source directory whose metadata was recreated. Unlike weak
+  // keys, these keys don't track the lifetime of the metadata, so the cache is bounded.
   private static final Cache<ContentKey, MerkleTree.RootOnly> persistentContentSubTreeCache =
       Caffeine.newBuilder().maximumSize(100_000).build();
 
@@ -306,8 +306,13 @@ public final class MerkleTreeComputer {
   private record ContentKey(Object content, boolean isTool) {}
 
   /**
-   * Describes the contents of a source directory. Directory metadata alone doesn't, as it may only
-   * consist of a modification time that is shared by different directories.
+   * The in-flight key of a source directory and, if its metadata has a digest, its content key.
+   *
+   * <p>With source directory tracking, the metadata of a source directory has a digest of the
+   * relative path and digest of every file below it, which is all that its subtree consists of.
+   * Without tracking, the metadata only consists of a modification time. Unrelated directories may
+   * share it, hence the exec path, and the contents of a directory may change without changing it,
+   * e.g. when a file is edited in place, so it can't find a subtree by value.
    */
   private record SourceDirectoryKey(PathFragment execPath, FileArtifactValue metadata) {}
 
@@ -1094,9 +1099,11 @@ public final class MerkleTreeComputer {
         if (metadata.getType() != FileStateType.DIRECTORY) {
           yield null;
         }
+        var sourceDirectoryKey = new SourceDirectoryKey(artifact.getExecPath(), metadata);
         yield computeIfAbsent(
             metadata,
-            new SourceDirectoryKey(artifact.getExecPath(), metadata),
+            sourceDirectoryKey,
+            metadata.getDigest() != null ? sourceDirectoryKey : null,
             // Source artifacts are not path mapped.
             /* unmappedExecPath= */ null,
             () -> explodeAndDigestDirectory(artifact, artifactPathResolver),
@@ -1141,6 +1148,7 @@ public final class MerkleTreeComputer {
         // key, but hashes and compares in constant time, whereas RunfilesArtifactValue does so in
         // time linear in the size of the runfiles tree.
         runfilesArtifactValue.getMetadata(),
+        runfilesArtifactValue.getMetadata(),
         // The runfiles metadata fingerprints files with constant metadata by path only, so it
         // doesn't describe their contents.
         /* contentKey= */ null,
@@ -1175,11 +1183,13 @@ public final class MerkleTreeComputer {
                     treeArtifactValue.getChildren().first().getParentRelativePath()));
     // mappedExecPath and isToolInput must not be used below as they aren't part of the cache key -
     // use isTool instead.
+    var contentKey = treeContentKey(treeArtifactValue);
     return computeIfAbsent(
         // This must not be replaced by treeArtifactValue.getMetadata() as the latter returns a new
         // instance on every call and is thus unusable as an identity-compared weak key.
         treeArtifactValue,
-        treeContentKey(treeArtifactValue),
+        contentKey != null ? contentKey : treeArtifactValue,
+        contentKey,
         unmappedExecPath,
         () ->
             Lists.transform(
@@ -1249,20 +1259,22 @@ public final class MerkleTreeComputer {
   /**
    * Performs a cached computation of the sub-Merkle tree for the given aggregate input.
    *
-   * @param cacheKey a value that fully describes the contents of the aggregate input and is
-   *     retained for as long as those contents are current. The persistent caches use it as a weak
-   *     and thus identity-compared key, which only works if it is a retained instance. The
-   *     in-flight cache compares it by value, so among the eligible values prefer the one with the
-   *     cheapest {@link #hashCode} and {@link #equals}.
-   * @param contentKey a value that describes the contents of the aggregate input and compares by
-   *     value, or null if there is none. It is used for the in-flight cache instead of {@code
-   *     cacheKey} and to find the subtree in {@link #persistentContentSubTreeCache}.
+   * @param cacheKey a value that is retained for as long as the contents of the aggregate input are
+   *     current. The persistent caches use it as a weak and thus identity-compared key, which only
+   *     works if it is a retained instance.
+   * @param inFlightKey a value that fully describes the contents of the aggregate input while it is
+   *     being computed. The in-flight cache compares it by value, so among the eligible values
+   *     prefer the one with the cheapest {@link #hashCode} and {@link #equals}.
+   * @param contentKey a value that describes the contents of the aggregate input whenever it is
+   *     equal and compares by value, or null if there is none. It finds the subtree in {@link
+   *     #persistentContentSubTreeCache}.
    * @param unmappedExecPath the exec path of the aggregate input before path mapping to be added to
    *     the cache key, null if this aggregate input is not subject to path mapping or the metadata
    *     already includes the path
    */
   private ListenableFuture<MerkleTree.RootOnly> computeIfAbsent(
       Object cacheKey,
+      Object inFlightKey,
       @Nullable Object contentKey,
       @Nullable PathFragment unmappedExecPath,
       SortedInputsSupplier sortedInputsSupplier,
@@ -1299,10 +1311,7 @@ public final class MerkleTreeComputer {
     // relevant for the uncommon no-DISCARD case.
     var key =
         new InFlightCacheKey(
-            contentKey != null ? contentKey : cacheKey,
-            isTool,
-            uploadBlobs,
-            uploadBlobs ? unmappedExecPath : null);
+            inFlightKey, isTool, uploadBlobs, uploadBlobs ? unmappedExecPath : null);
     AsyncCallable<MerkleTree.RootOnly> buildMerkleTreeTask =
         () -> {
           // A concurrent computation may have completed and populated the persistent cache after

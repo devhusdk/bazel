@@ -480,7 +480,7 @@ public class MerkleTreeComputerTest {
   }
 
   @Test
-  public void sourceDirectorySubtree_reusedForEqualMetadataByLaterBuild() throws Exception {
+  public void trackedSourceDirectorySubtree_reusedForEqualMetadataByLaterBuild() throws Exception {
     var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
     var sourceDirectory =
         ActionsTestUtil.createArtifactWithExecPath(
@@ -494,7 +494,8 @@ public class MerkleTreeComputerTest {
     for (int i = 0; i < 2; i++) {
       // Each build sees a new but equal value, as when the metadata was recreated.
       var fakeFileCache = new FakeActionInputFileCache();
-      fakeFileCache.put(sourceDirectory, FileArtifactValue.createForDirectoryWithMtime(1234));
+      fakeFileCache.put(
+          sourceDirectory, FileArtifactValue.createForDirectoryWithHash(new byte[] {1, 2, 3}));
       var unused =
           createMerkleTreeComputer(uploader)
               .buildForSpawn(
@@ -507,6 +508,26 @@ public class MerkleTreeComputerTest {
     }
 
     assertThat(uploader.ensureInputsPresentCount.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void untrackedSourceDirectory_editedWithEqualMtime_getsNewSubtree() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var directory =
+        ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create("edited_dir"));
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+
+    for (var content : ImmutableList.of("old content", "new content")) {
+      // Each build sees new metadata with the same mtime, as when a file was edited in place.
+      var metadata = new FakeActionInputFileCache();
+      var file = createSourceFile(metadata, "edited_dir/file", content);
+      metadata.put(directory, FileArtifactValue.createForDirectoryWithMtime(1234));
+      var directorySpawn = new SpawnBuilder().withInputs(directory).build();
+      var fileSpawn = new SpawnBuilder().withInputs(file).build();
+
+      assertThat(buildDiscarded(computer, directorySpawn, metadata))
+          .isEqualTo(buildDiscarded(computer, fileSpawn, metadata));
+    }
   }
 
   @Test
