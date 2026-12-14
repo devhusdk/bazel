@@ -41,7 +41,8 @@ public final class ShToolchain {
   /**
    * Returns the shell for a shell action of the rule: the executable of {@code
    * --shell_executable_target} with its files and default runfiles as inputs if the rule depends
-   * on it, else the path {@link #getPathForPlatform} returns, with no inputs.
+   * on it and it is compatible with the rule's execution platform, else the path {@link
+   * #getPathForPlatform} returns, with no inputs.
    */
   public static Shell getShell(RuleContext ruleContext, @Nullable PlatformInfo platformInfo) {
     Shell fromPath =
@@ -52,7 +53,7 @@ public final class ShToolchain {
         ruleContext.isAttrDefined(SHELL_EXECUTABLE_TARGET_ATTR, BuildType.LABEL)
             ? ruleContext.getPrerequisite(SHELL_EXECUTABLE_TARGET_ATTR)
             : null;
-    if (target == null) {
+    if (target == null || target.get(IncompatiblePlatformProvider.PROVIDER) != null) {
       return fromPath;
     }
     FilesToRunProvider filesToRun = target.getProvider(FilesToRunProvider.class);
