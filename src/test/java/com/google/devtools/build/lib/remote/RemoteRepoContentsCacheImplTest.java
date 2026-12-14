@@ -14,9 +14,11 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -49,6 +51,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -59,10 +62,13 @@ import org.junit.runners.JUnit4;
 public final class RemoteRepoContentsCacheImplTest {
   private static final PathFragment EXTERNAL_ROOT = PathFragment.create("/output/external");
 
-  /** A remote cache that fails every request with the given status and counts the requests. */
+  /**
+   * A remote cache that counts the requests and, once a failure status is set, fails every request
+   * with it.
+   */
   private static final class FailingCacheClient extends InMemoryCacheClient {
     private final AtomicInteger requests = new AtomicInteger();
-    private volatile Status.Code failure;
+    @Nullable private volatile Status.Code failure;
 
     @Override
     public ListenableFuture<ActionResult> downloadActionResult(
@@ -71,14 +77,16 @@ public final class RemoteRepoContentsCacheImplTest {
         boolean inlineOutErr,
         Set<String> inlineOutputFiles) {
       requests.incrementAndGet();
-      return fail();
+      return failure == null
+          ? super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles)
+          : fail();
     }
 
     @Override
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
-      return fail();
+      return failure == null ? super.uploadBlobImpl(context, digest, blob) : fail();
     }
 
     private <T> ListenableFuture<T> fail() {
@@ -92,6 +100,8 @@ public final class RemoteRepoContentsCacheImplTest {
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private final FailingCacheClient cacheClient = new FailingCacheClient();
   private final StoredEventHandler events = new StoredEventHandler();
+  private final AbstractActionInputPrefetcher prefetcher =
+      mock(AbstractActionInputPrefetcher.class);
   private RemoteExternalOverlayFileSystem overlay;
   private RemoteRepoContentsCacheImpl repoContentsCache;
   private SkyFunction.Environment env;
@@ -100,15 +110,24 @@ public final class RemoteRepoContentsCacheImplTest {
   public void setUp() throws Exception {
     var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
     overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenReturn(immediateVoidFuture());
+    startCommand(Duration.ofMinutes(1), "cache");
+    env = mock(SkyFunction.Environment.class);
+    when(env.getListener()).thenReturn(events);
+  }
+
+  private void startCommand(Duration remoteCacheTtl, String cacheId) {
     var cache = new InMemoryCombinedCache(cacheClient, digestUtil);
     overlay.beforeCommand(
         cache,
-        mock(AbstractActionInputPrefetcher.class),
+        prefetcher,
         new Reporter(new EventBus()),
         "build-request",
         "command",
         () -> mock(MemoizingEvaluator.class),
-        Duration.ofMinutes(1));
+        remoteCacheTtl,
+        cacheId);
     var directories =
         new BlazeDirectories(
             new ServerDirectories(
@@ -126,8 +145,11 @@ public final class RemoteRepoContentsCacheImplTest {
             /* uploadLocalResults= */ true,
             /* verboseFailures= */ false,
             /* canFindMissingBlobs= */ true);
-    env = mock(SkyFunction.Environment.class);
-    when(env.getListener()).thenReturn(events);
+  }
+
+  private void restartCommand(Duration remoteCacheTtl, String cacheId) {
+    overlay.afterCommand();
+    startCommand(remoteCacheTtl, cacheId);
   }
 
   @After
@@ -175,6 +197,59 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(e).hasMessageThat().doesNotContain("not using the remote repo contents cache");
     assertThrows(IOException.class, () -> lookup("second"));
     assertThat(cacheClient.requests.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void lookupCache_repoInMemoryFromEarlierCommand_skipsRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    restartCommand(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+  }
+
+  @Test
+  public void lookupCache_inMemoryRepoWithOtherPredeclaredInputs_asksRemoteCache()
+      throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    restartCommand(Duration.ofMinutes(1), "cache");
+
+    assertThat(
+            repoContentsCache.lookupCache(
+                RepositoryName.create("repo"), repoDir("repo"), "other-predeclared-hash", env))
+        .isFalse();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_inMemoryRepoPastRemoteCacheTtl_asksRemoteCache() throws Exception {
+    restartCommand(Duration.ZERO, "cache");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    restartCommand(Duration.ZERO, "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_inMemoryRepoFromOtherCache_asksRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    restartCommand(Duration.ofMinutes(1), "other-cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
   }
 
   private boolean lookup(String name) throws Exception {

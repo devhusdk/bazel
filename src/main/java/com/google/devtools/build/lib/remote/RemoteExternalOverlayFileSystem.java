@@ -100,6 +100,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   // As long as a repo name appears as a key in this map, the repo contents are available in
   // externalFs.
   private final ConcurrentHashMap<String, String> markerFileContents = new ConcurrentHashMap<>();
+  // The instant after which the remote cache may no longer hold the blobs of an in-memory repo.
+  private final ConcurrentHashMap<String, Instant> inMemoryRepoExpirations =
+      new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
 
   // Per-build information that is set in beforeCommand and cleared in afterCommand.
@@ -111,6 +114,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Nullable private Supplier<MemoizingEvaluator> evaluator;
   @Nullable private Duration remoteCacheTtl;
   @Nullable private ListeningExecutorService materializationExecutor;
+
+  // Identifies the cache that the in-memory repos were injected from.
+  @Nullable private String cacheId;
 
   public RemoteExternalOverlayFileSystem(PathFragment externalDirectory, FileSystem nativeFs) {
     super(nativeFs.getDigestFunction());
@@ -128,7 +134,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       String buildRequestId,
       String commandId,
       Supplier<MemoizingEvaluator> evaluator,
-      Duration remoteCacheTtl) {
+      Duration remoteCacheTtl,
+      String cacheId) {
     checkState(
         this.cache == null
             && this.inputPrefetcher == null
@@ -138,6 +145,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
             && this.evaluator == null
             && this.remoteCacheTtl == null
             && this.materializationExecutor == null);
+    // The blobs of in-memory repos are only known to exist in the cache they were injected from.
+    if (this.cacheId != null && !this.cacheId.equals(cacheId)) {
+      notifyNoCacheAvailable(evaluator.get());
+    }
+    this.cacheId = cacheId;
     this.cache = cache;
     this.inputPrefetcher = inputPrefetcher;
     this.reporter = reporter;
@@ -206,6 +218,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
     materializedRepos.remove(repoName);
     markerFileContents.remove(repoName);
+    inMemoryRepoExpirations.remove(repoName);
   }
 
   /** Invalidates the {@link SkyFunctions#REPOSITORY_DIRECTORY} nodes of the given repos. */
@@ -230,6 +243,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     deleteTree(repoDir);
     materializedRepos.remove(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
+    var expiration = Instant.now().plus(remoteCacheTtl);
     var childMap =
         remoteContents.getChildrenList().stream()
             .collect(
@@ -245,7 +259,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         childMap,
         filesToPrefetch::add,
         symlinksToPrefetch::add,
-        Instant.now().plus(remoteCacheTtl));
+        expiration);
     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
@@ -265,7 +279,28 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // Keep the marker file contents in memory so that it can be written out when the repo is
     // materialized. This doubles as a presence marker for the in-memory repo contents.
     markerFileContents.put(repo.getName(), markerFile);
+    inMemoryRepoExpirations.put(repo.getName(), expiration);
     return true;
+  }
+
+  /**
+   * Returns the marker file contents of the given repo if an earlier lookup injected it into memory
+   * and the remote cache still holds its blobs, or null otherwise.
+   *
+   * <p>This lets a command reuse the repo without asking the remote cache again after Skyframe
+   * dropped its state, e.g. with {@code --nokeep_state_after_build}.
+   */
+  @Nullable
+  public String getInMemoryMarkerFile(RepositoryName repo) {
+    var repoName = repo.getName();
+    var expiration = inMemoryRepoExpirations.get(repoName);
+    if (expiration == null
+        || !Instant.now().isBefore(expiration)
+        || materializedRepos.contains(repoName)
+        || !externalFs.getPath(externalDirectory.getChild(repoName)).exists()) {
+      return null;
+    }
+    return markerFileContents.get(repoName);
   }
 
   /**
@@ -453,6 +488,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     var markerFile = nativeFs.getPath(externalDirectory.getChild(repo.getMarkerFileName()));
     var markerFileSibling =
         nativeFs.getPath(externalDirectory.getChild(repo.getMarkerFileName() + ".tmp"));
+    inMemoryRepoExpirations.remove(repo.getName());
     FileSystemUtils.writeContentAsLatin1(
         markerFileSibling, markerFileContents.remove(repo.getName()));
     markerFileSibling.renameTo(markerFile);
@@ -650,6 +686,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         }
         materializedRepos.remove(repoName);
         markerFileContents.remove(repoName);
+        inMemoryRepoExpirations.remove(repoName);
       }
       // Fall back to the native file system if the repo has been materialized, deleted, or never
       // injected.
