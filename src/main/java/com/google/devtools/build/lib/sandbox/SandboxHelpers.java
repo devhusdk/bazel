@@ -45,10 +45,12 @@ import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Sandbox;
 import com.google.devtools.build.lib.server.FailureDetails.Sandbox.Code;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
@@ -406,7 +408,7 @@ public final class SandboxHelpers {
               : targetPath.isPresent() && dirent.getValue().equals(targetPath.get());
       if (shouldKeep
           && dirent.getValue() != null
-          && !absPath.getFileSystem().supportsSymbolicLinksNatively(absPath.asFragment())
+          && stagesInputFilesAsCopies(absPath)
           && absPath.isFile(Symlinks.NOFOLLOW)) {
         // The input was staged as a copy, whose source may have changed; see cleanExisting.
         shouldKeep =
@@ -533,6 +535,37 @@ public final class SandboxHelpers {
       // with the designated prefix, '../', so that it's still a valid relative path to workDir.
       return LabelConstants.EXPERIMENTAL_EXTERNAL_PATH_PREFIX.getRelative(
           absPath.relativeTo(execroot));
+    }
+  }
+
+  /**
+   * Returns whether a worker sandbox at {@code path} stages input files as copies or hard links
+   * rather than as symlinks; see {@link #stageInputFile}.
+   */
+  public static boolean stagesInputFilesAsCopies(Path path) {
+    return OS.getCurrent() == OS.WINDOWS
+        || !path.getFileSystem().supportsSymbolicLinksNatively(path.asFragment());
+  }
+
+  /**
+   * Stages the input file {@code target} at {@code link} in a worker sandbox.
+   *
+   * <p>On Windows an existing regular file is staged as a hard link, or as a copy that keeps its
+   * modification time if it can't be hard linked, even if symlinks are enabled: tools don't
+   * reliably read files through file symlinks there. A JVM whose {@code lib\modules} is a symlink
+   * fails to start with "Unable to load ...\lib\modules". Anything else is staged as a symlink.
+   */
+  public static void stageInputFile(Path link, Path target) throws IOException {
+    FileStatus stat = OS.getCurrent() == OS.WINDOWS ? target.statIfFound(Symlinks.FOLLOW) : null;
+    if (stat == null || !stat.isFile()) {
+      link.createSymbolicLink(target);
+      return;
+    }
+    Path source = target.resolveSymbolicLinks();
+    try {
+      source.createHardLink(link);
+    } catch (IOException e) {
+      FileSystemUtils.copyFile(source, link);
     }
   }
 
@@ -1042,7 +1075,7 @@ public final class SandboxHelpers {
           // cleanRecursivelyWithInMemoryContents checks before keeping it.
           if (stashContents.fileMap().containsKey(dirent.getName())
               && (stashContents.fileMap().get(dirent.getName()) == null
-                  || !absPath.getFileSystem().supportsSymbolicLinksNatively(absPath.asFragment()))
+                  || stagesInputFilesAsCopies(absPath))
               && absPath.stat().getLastChangeTime() <= timestamp) {
             filesAndSymlinksToKeep.add(dirent.getName());
           } else {

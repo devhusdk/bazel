@@ -122,6 +122,7 @@ jobs:
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
           //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
           //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
+          //src/test/java/com/google/devtools/build/lib/worker:WorkerExecRootJdkTest
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
