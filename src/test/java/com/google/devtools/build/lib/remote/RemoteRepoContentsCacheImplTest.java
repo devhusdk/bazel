@@ -24,10 +24,12 @@ import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.EventBus;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
@@ -50,6 +52,8 @@ import io.grpc.Status;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import org.junit.After;
@@ -69,6 +73,15 @@ public final class RemoteRepoContentsCacheImplTest {
   private static final class FailingCacheClient extends InMemoryCacheClient {
     private final AtomicInteger requests = new AtomicInteger();
     @Nullable private volatile Status.Code failure;
+    @Nullable private volatile SettableFuture<ImmutableSet<Digest>> unansweredFindMissingBlobs;
+
+    @Override
+    public ListenableFuture<ImmutableSet<Digest>> findMissingDigests(
+        RemoteActionExecutionContext context, Iterable<Digest> digests) {
+      requests.incrementAndGet();
+      var unanswered = unansweredFindMissingBlobs;
+      return unanswered == null ? super.findMissingDigests(context, digests) : unanswered;
+    }
 
     @Override
     public ListenableFuture<ActionResult> downloadActionResult(
@@ -100,6 +113,9 @@ public final class RemoteRepoContentsCacheImplTest {
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private final FailingCacheClient cacheClient = new FailingCacheClient();
   private final StoredEventHandler events = new StoredEventHandler();
+  private final ScheduledExecutorService timeoutScheduler =
+      Executors.newSingleThreadScheduledExecutor();
+  private Duration remoteTimeout = Duration.ofMinutes(1);
   private final AbstractActionInputPrefetcher prefetcher =
       mock(AbstractActionInputPrefetcher.class);
   private RemoteExternalOverlayFileSystem overlay;
@@ -144,7 +160,9 @@ public final class RemoteRepoContentsCacheImplTest {
             /* acceptCached= */ true,
             /* uploadLocalResults= */ true,
             /* verboseFailures= */ false,
-            /* canFindMissingBlobs= */ true);
+            /* canFindMissingBlobs= */ true,
+            remoteTimeout,
+            timeoutScheduler);
   }
 
   private void restartCommand(Duration remoteCacheTtl, String cacheId) {
@@ -155,6 +173,7 @@ public final class RemoteRepoContentsCacheImplTest {
   @After
   public void tearDown() {
     overlay.afterCommand();
+    timeoutScheduler.shutdownNow();
   }
 
   @Test
@@ -187,6 +206,26 @@ public final class RemoteRepoContentsCacheImplTest {
     upload("third");
     assertThat(cacheClient.requests.get()).isEqualTo(requests);
     assertThat(events.getEvents()).hasSize(1);
+  }
+
+  @Test
+  public void lookupCache_findMissingBlobsNeverAnswers_missAfterRemoteTimeout() throws Exception {
+    remoteTimeout = Duration.ofMillis(100);
+    restartCommand(Duration.ofMinutes(1), "cache");
+    repoDir("first").createDirectoryAndParents();
+    FileSystemUtils.writeContent(repoDir("first").getChild("data.txt"), UTF_8, "data");
+    upload("first");
+    var unanswered = SettableFuture.<ImmutableSet<Digest>>create();
+    cacheClient.unansweredFindMissingBlobs = unanswered;
+
+    var e = assertThrows(IOException.class, () -> lookup("first"));
+    assertThat(e).hasMessageThat().contains("DEADLINE_EXCEEDED");
+    assertThat(e).hasMessageThat().contains("not using the remote repo contents cache");
+    assertThat(unanswered.isCancelled()).isTrue();
+    int requests = cacheClient.requests.get();
+
+    assertThat(lookup("first")).isFalse();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
   }
 
   @Test
