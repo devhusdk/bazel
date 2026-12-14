@@ -75,7 +75,11 @@ public final class HardlinkSandboxedSpawnRunnerTest extends SandboxedSpawnRunner
   private static String[] copyCommand(String from, String to) {
     if (OS.getCurrent() == OS.WINDOWS) {
       return new String[] {
-        System.getenv("ComSpec"), "/c", "copy", from.replace('/', '\\'), to.replace('/', '\\')
+        System.getenv("SYSTEMROOT") + "\\System32\\cmd.exe",
+        "/c",
+        "copy",
+        from.replace('/', '\\'),
+        to.replace('/', '\\')
       };
     }
     return new String[] {"/bin/sh", "-c", "cp " + from + " " + to};
