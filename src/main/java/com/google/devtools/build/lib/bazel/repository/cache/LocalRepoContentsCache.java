@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -74,10 +75,13 @@ import javax.annotation.concurrent.GuardedBy;
  * their values of a cached repo, and the directory {@code UUID} contains the cached repo contents.
  *
  * <p>On a cache hit (that is, the predeclared inputs hash matches, and recorded inputs are
- * up-to-date), the recorded inputs file has its mtime updated. Cached repos whose recorded inputs
- * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
- * least recently used ones while the cache is larger than {@code
- * --repo_contents_cache_gc_max_size}, and contents directories that have no recorded inputs file.
+ * up-to-date) in a command that analyzes, the recorded inputs file has its mtime updated. Commands
+ * that only load packages, such as queries, load those of every {@code select()} branch, so their
+ * hits are updated only once a later command of the same server analyzes a target that depends on
+ * the repo (see {@link #refreshEntriesUsedBy}). Cached repos whose recorded inputs file is older
+ * than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the least
+ * recently used ones while the cache is larger than {@code --repo_contents_cache_gc_max_size}, and
+ * contents directories that have no recorded inputs file.
  *
  * <p>While a command runs, its server lists the entries it uses in a lease file in {@link
  * #LEASES_PATH} and holds an exclusive lock on the lease's lock file. Garbage collection skips the
@@ -225,6 +229,16 @@ public final class LocalRepoContentsCache {
     this.gcLockHoldTime = gcLockHoldTime;
   }
 
+  /** Whether the current command analyzes, which makes its cache hits update the entry's mtime. */
+  private volatile boolean commandAnalyzes = true;
+
+  /**
+   * The entries that repos of this server link after a cache hit in a command that doesn't
+   * analyze, and whose mtime no command has updated since. Neither the lease of a later command nor
+   * a reuse of the repo updates their mtime, only {@link #refreshEntriesUsedBy}.
+   */
+  private final Map<String, CandidateRepo> notRefreshedEntryOfRepo = new ConcurrentHashMap<>();
+
   public void setPath(@Nullable Path path) {
     this.path = path;
     this.root = path == null ? null : path.getChild(LAYOUT_DIR);
@@ -254,6 +268,11 @@ public final class LocalRepoContentsCache {
     return path != null;
   }
 
+  /** Sets whether the current command analyzes, see {@link #recordHit}. */
+  public void setCommandAnalyzes(boolean commandAnalyzes) {
+    this.commandAnalyzes = commandAnalyzes;
+  }
+
   /** A candidate repo in the repo contents cache for one predeclared input hash. */
   public record CandidateRepo(Path recordedInputsFile, Path contentsDir) {
     private static CandidateRepo fromRecordedInputsFile(Path recordedInputsFile) {
@@ -271,7 +290,7 @@ public final class LocalRepoContentsCache {
     }
 
     /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
-    public void touch() {
+    private void touch() {
       try {
         recordedInputsFile.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
       } catch (IOException e) {
@@ -318,7 +337,9 @@ public final class LocalRepoContentsCache {
   /**
    * Starts the lease of a command. It lists the entries in this cache that the repos of this server
    * linked in earlier commands, so that garbage collection keeps them while the command runs, and
-   * marks them as used, since Skyframe may reuse those repos without looking them up again.
+   * marks them as used, since Skyframe may reuse those repos without looking them up again. Entries
+   * that only commands without analysis got from the cache are left to {@link
+   * #refreshEntriesUsedBy}.
    */
   public synchronized void startCommand() throws IOException, InterruptedException {
     Preconditions.checkState(root != null);
@@ -328,9 +349,15 @@ public final class LocalRepoContentsCache {
     Path lockFile = leasesDir.getChild(id + LEASE_LOCK_SUFFIX);
     Path entriesFile = leasesDir.getChild(id + LEASE_ENTRIES_SUFFIX);
     Set<String> entries = new HashSet<>();
-    for (Path contentsDir : entryOfRepo.values()) {
+    Set<String> entriesToTouch = new HashSet<>();
+    for (var repoAndEntry : entryOfRepo.entrySet()) {
+      Path contentsDir = repoAndEntry.getValue();
       if (contentsDir.startsWith(root)) {
-        entries.add(contentsDir.relativeTo(root).getPathString());
+        String entry = contentsDir.relativeTo(root).getPathString();
+        entries.add(entry);
+        if (!notRefreshedEntryOfRepo.containsKey(repoAndEntry.getKey())) {
+          entriesToTouch.add(entry);
+        }
       }
     }
     try (var gcLock = FileSystemLock.get(root.getChild(LOCK_PATH), LockMode.SHARED)) {
@@ -349,7 +376,7 @@ public final class LocalRepoContentsCache {
       }
       lease = new Lease(id, lockFile, entriesFile, lock, entries);
     }
-    for (String entry : entries) {
+    for (String entry : entriesToTouch) {
       touchAtMostHourly(entryOf(entry));
     }
   }
@@ -416,18 +443,59 @@ public final class LocalRepoContentsCache {
 
   /**
    * Records that a repo of this server links the given cache entry, which the caller leased and
-   * either just created or {@linkplain CandidateRepo#touch touched}.
+   * just created.
    */
-  public void recordLink(String repoName, CandidateRepo candidate) {
+  private void recordLink(String repoName, CandidateRepo candidate) {
     entryOfRepo.put(repoName, candidate.contentsDir());
+    notRefreshedEntryOfRepo.remove(repoName);
     lastTouchNanos.put(candidate.contentsDir(), clock.nanoTime());
   }
+
+  /**
+   * Records that the repo {@code repoName} links the entry it got from a cache hit, which the
+   * caller leased. A command that analyzes updates the entry's mtime, which garbage collection goes
+   * by. Other commands leave that to {@link #refreshEntriesUsedBy}, since a query loads the repos of
+   * every {@code select()} branch, including those of other platforms.
+   */
+  public void recordHit(String repoName, CandidateRepo candidate) {
+    entryOfRepo.put(repoName, candidate.contentsDir());
+    if (commandAnalyzes) {
+      notRefreshedEntryOfRepo.remove(repoName);
+      candidate.touch();
+      lastTouchNanos.put(candidate.contentsDir(), clock.nanoTime());
+    } else {
+      notRefreshedEntryOfRepo.put(repoName, candidate);
+    }
+  }
+
+  /**
+   * Updates the mtime of the entries that only commands without analysis got from the cache, whose
+   * repo {@code usedByAnalysis} accepts. Called at the end of a command that analyzes, while its
+   * lease still keeps the entries, as its targets may depend on a repo that an earlier command of
+   * the same server already linked.
+   */
+  public void refreshEntriesUsedBy(Predicate<String> usedByAnalysis) {
+    notRefreshedEntryOfRepo
+        .entrySet()
+        .removeIf(
+            repoAndEntry -> {
+              if (!usedByAnalysis.test(repoAndEntry.getKey())) {
+                return false;
+              }
+              var candidate = repoAndEntry.getValue();
+              candidate.touch();
+              lastTouchNanos.put(candidate.contentsDir(), clock.nanoTime());
+              return true;
+            });
+  }
+
 
   /**
    * Forgets the entry a repo of this server linked, before the repo is set up again, so that later
    * commands don't lease an entry the repo no longer links.
    */
   public void forgetLink(String repoName) {
+    notRefreshedEntryOfRepo.remove(repoName);
     Path contentsDir = entryOfRepo.remove(repoName);
     if (contentsDir != null) {
       lastTouchNanos.remove(contentsDir);
@@ -512,8 +580,14 @@ public final class LocalRepoContentsCache {
         return LinkedEntry.UNUSABLE;
       }
     }
-    entryOfRepo.put(repoName, candidate.contentsDir());
-    touchAtMostHourly(candidate);
+    Path previous = entryOfRepo.put(repoName, contentsDir);
+    if (notRefreshedEntryOfRepo.containsKey(repoName)) {
+      // Left to refreshEntriesUsedBy.
+    } else if (commandAnalyzes || contentsDir.equals(previous)) {
+      touchAtMostHourly(candidate);
+    } else {
+      notRefreshedEntryOfRepo.put(repoName, candidate);
+    }
     return LinkedEntry.USABLE;
   }
 

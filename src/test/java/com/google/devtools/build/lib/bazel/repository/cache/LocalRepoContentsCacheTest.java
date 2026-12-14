@@ -653,7 +653,7 @@ public final class LocalRepoContentsCacheTest {
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
     assertThat(cache.useEntry(candidate)).isTrue();
-    cache.recordLink("repo", candidate);
+    cache.recordHit("repo", candidate);
     cache.endCommand();
 
     cache.startCommand();
@@ -678,7 +678,7 @@ public final class LocalRepoContentsCacheTest {
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
     assertThat(cache.useEntry(candidate)).isTrue();
-    cache.recordLink("repo", candidate);
+    cache.recordHit("repo", candidate);
     cache.endCommand();
 
     // As BazelRepositoryModule does when --repo_contents_cache is set: the default path first.
@@ -705,7 +705,7 @@ public final class LocalRepoContentsCacheTest {
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
     assertThat(cache.useEntry(candidate)).isTrue();
-    cache.recordLink("repo", candidate);
+    cache.recordHit("repo", candidate);
     cache.endCommand();
     // As RepositoryFetchFunction does before it sets up the repo again, for example by fetching it
     // without the cache.
@@ -1581,5 +1581,118 @@ public final class LocalRepoContentsCacheTest {
     assertThat(moving.exists()).isTrue();
     assertThat(sizeFile(moving).exists()).isTrue();
     assertTrashIsEmpty(root(cachePath));
+  }
+
+  // Not 1: NTFS stores timestamps in 100ns ticks, so 1ns would read back as 0.
+  private static final long OLD_MTIME_NANOS = Duration.ofSeconds(1).toNanos();
+
+  private static long recordedInputsMtime(CandidateRepo entry) throws IOException {
+    return entry.recordedInputsFile().getLastModifiedTimeNanos();
+  }
+
+  /** Adds an entry whose recorded inputs file is old and leases it, as a cache hit does. */
+  private static CandidateRepo useOldEntry(
+      LocalRepoContentsCache cache, Path cachePath, String hashLabel) throws Exception {
+    var repoDir = addRepo(cachePath, hashLabel, "repo");
+    var entry = candidate(cache, hashLabel, repoDir);
+    entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    assertThat(cache.useEntry(entry)).isTrue();
+    return entry;
+  }
+
+  @Test
+  public void recordHit_inACommandThatAnalyzes_refreshesTheEntry() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(true);
+    cache.startCommand();
+    CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
+
+    cache.recordHit("repo", entry);
+
+    assertThat(recordedInputsMtime(entry)).isGreaterThan(OLD_MTIME_NANOS);
+    cache.endCommand();
+  }
+
+  @Test
+  public void recordHit_inAQuery_refreshesOnlyTheEntriesOfReposThatAnalysisUses()
+      throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    // A query loads the repos of every select() branch.
+    cache.setCommandAnalyzes(false);
+    cache.startCommand();
+    CandidateRepo hostEntry = useOldEntry(cache, cachePath, "host");
+    CandidateRepo otherEntry = useOldEntry(cache, cachePath, "other");
+    cache.recordHit("host_tool", hostEntry);
+    cache.recordHit("other_tool", otherEntry);
+    cache.endCommand();
+
+    assertThat(recordedInputsMtime(hostEntry)).isEqualTo(OLD_MTIME_NANOS);
+    assertThat(recordedInputsMtime(otherEntry)).isEqualTo(OLD_MTIME_NANOS);
+
+    // A later build of the same server only analyzes targets that depend on host_tool. Its lease
+    // keeps both entries, but doesn't mark them as used.
+    cache.setCommandAnalyzes(true);
+    cache.startCommand();
+
+    assertThat(leasedEntries(cachePath))
+        .containsExactly(id("host", "repo"), id("other", "repo"));
+    assertThat(recordedInputsMtime(hostEntry)).isEqualTo(OLD_MTIME_NANOS);
+    assertThat(recordedInputsMtime(otherEntry)).isEqualTo(OLD_MTIME_NANOS);
+
+    cache.refreshEntriesUsedBy("host_tool"::equals);
+    cache.endCommand();
+
+    assertThat(recordedInputsMtime(hostEntry)).isGreaterThan(OLD_MTIME_NANOS);
+    assertThat(recordedInputsMtime(otherEntry)).isEqualTo(OLD_MTIME_NANOS);
+  }
+
+  @Test
+  public void refreshEntriesUsedBy_skipsAnEntryTheRepoNoLongerLinks() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    cache.startCommand();
+    CandidateRepo oldEntry = useOldEntry(cache, cachePath, "old");
+    CandidateRepo newEntry = useOldEntry(cache, cachePath, "new");
+
+    cache.recordHit("repo", oldEntry);
+    // The repo's inputs changed, so a later command links another entry.
+    cache.recordHit("repo", newEntry);
+    cache.refreshEntriesUsedBy(repoName -> true);
+    cache.endCommand();
+
+    assertThat(recordedInputsMtime(oldEntry)).isEqualTo(OLD_MTIME_NANOS);
+    assertThat(recordedInputsMtime(newEntry)).isGreaterThan(OLD_MTIME_NANOS);
+  }
+
+  @Test
+  public void useLinkedEntry_inAQuery_leavesTheEntryToRefreshEntriesUsedBy() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var inputs = used.replaceName(uuidOf("used") + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+    inputs.setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    var repoRoot = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("repo");
+    repoRoot.createSymbolicLink(used);
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    cache.startCommand();
+
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+
+    assertThat(inputs.getLastModifiedTimeNanos()).isEqualTo(OLD_MTIME_NANOS);
+
+    cache.setCommandAnalyzes(true);
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.USABLE);
+
+    assertThat(inputs.getLastModifiedTimeNanos()).isEqualTo(OLD_MTIME_NANOS);
+
+    cache.refreshEntriesUsedBy("repo"::equals);
+    cache.endCommand();
+
+    assertThat(inputs.getLastModifiedTimeNanos()).isGreaterThan(OLD_MTIME_NANOS);
   }
 }
