@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.sandbox;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.actions.Spawn;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -112,6 +113,11 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
         .add(sandboxExecRoot.getRelative(argv0).getPathFile().getPath())
         .addAll(arguments.subList(1, arguments.size()))
         .build();
+  }
+
+  @Override
+  public boolean canExec(Spawn spawn) {
+    return super.canExec(spawn) && Spawns.usesPathMapping(spawn);
   }
 
   @Override
