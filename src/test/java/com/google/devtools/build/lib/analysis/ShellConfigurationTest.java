@@ -183,6 +183,58 @@ public class ShellConfigurationTest extends BuildViewTestCase {
   }
 
   @Test
+  public void shellExecutableTargetIncompatibleWithTheExecutionPlatformKeepsTheShellPath()
+      throws Exception {
+    writeShellAndUsers();
+    scratch.file(
+        "windows/BUILD",
+        """
+        constraint_setting(name = "os")
+
+        constraint_value(
+            name = "windows",
+            constraint_setting = ":os",
+        )
+
+        filegroup(
+            name = "bash",
+            srcs = ["bash.exe"],
+            target_compatible_with = [":windows"],
+        )
+        """);
+    scratch.file(
+        "flag/defs.bzl",
+        """
+        def _impl(ctx):
+            return [config_common.FeatureFlagInfo(value = "on")]
+
+        feature_flag = rule(implementation = _impl)
+        """);
+    scratch.file(
+        "flag/BUILD",
+        """
+        load(":defs.bzl", "feature_flag")
+
+        feature_flag(name = "flag")
+
+        config_setting(
+            name = "on",
+            flag_values = {":flag": "on"},
+        )
+        """);
+    useConfiguration(
+        "--shell_executable=/bin/myshell", "--shell_executable_target=//windows:bash");
+
+    assertThat(getConfiguredTarget("//flag:on")).isNotNull();
+    for (String label : new String[] {"//pkg:gen", "//pkg:starlark"}) {
+      Action action = actionFor(label);
+      assertThat(((SpawnAction) action).getArguments().get(0)).isEqualTo("/bin/myshell");
+      assertThat(ActionsTestUtil.prettyArtifactNames(action.getInputs()))
+          .doesNotContain("windows/bash.exe");
+    }
+  }
+
+  @Test
   public void shellExecutableTargetMustBeExecutable() throws Exception {
     writeShellAndUsers();
     useConfiguration("--shell_executable_target=//shell:two_files");

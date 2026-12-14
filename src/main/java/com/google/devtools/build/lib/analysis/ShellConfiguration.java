@@ -117,8 +117,9 @@ public class ShellConfiguration extends Fragment {
             the rule's default execution group. Its executable replaces `--shell_executable` on
             those command lines, and its files and default runfiles become inputs of each such
             action, so the shell is part of the action key and is available to sandboxed and
-            remote execution. Rules in the package of this target, test actions and `bazel run`
-            keep using `--shell_executable`.
+            remote execution. Rules in the package of this target, rules whose execution
+            platform this target is incompatible with, test actions and `bazel run` keep using
+            `--shell_executable`.
             """)
     public Label shellExecutableTarget;
   }

@@ -127,7 +127,9 @@ On top:
   inputs, so the shell path in the key is an exec path and the shell is part of the key
   (#33402). Test actions and `bazel run` keep `--shell_executable`. Rules without toolchain
   resolution, such as build settings, don't depend on it, so an execution platform with
-  `required_settings` on a Starlark flag stays valid.
+  `required_settings` on a Starlark flag stays valid. A shell that is incompatible with the
+  rule's execution platform does not make the rule incompatible; the rule keeps
+  `--shell_executable`.
 - `--experimental_output_paths=strip` works on Windows. Path mapped spawns, which the local
   strategy can't run in the main execroot, fall through to a new `hardlink-sandbox` strategy
   (default strategies on Windows: `worker,local,hardlink-sandbox`) that runs them in an execroot
