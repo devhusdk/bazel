@@ -65,7 +65,8 @@ public final class RemoteExternalOverlayFileSystemTest {
         "build-request",
         "command",
         () -> mock(MemoizingEvaluator.class),
-        Duration.ofMinutes(1));
+        Duration.ofMinutes(1),
+        "cache");
     try {
       // The remote cache doesn't have the contents of the files.
       var repo = RepositoryName.create("repo");
@@ -122,7 +123,8 @@ public final class RemoteExternalOverlayFileSystemTest {
         "build-request",
         "command",
         () -> mock(MemoizingEvaluator.class),
-        Duration.ofMinutes(1));
+        Duration.ofMinutes(1),
+        "cache");
     try {
       var repo = RepositoryName.create("repo");
       var root = Directory.newBuilder();
@@ -175,7 +177,8 @@ public final class RemoteExternalOverlayFileSystemTest {
         "build-request",
         "command",
         () -> mock(MemoizingEvaluator.class),
-        Duration.ofMinutes(1));
+        Duration.ofMinutes(1),
+        "cache");
     try {
       var repo = RepositoryName.create("repo");
       assertThat(overlay.injectRemoteRepo(repo, Tree.getDefaultInstance(), "marker")).isTrue();
@@ -220,7 +223,8 @@ public final class RemoteExternalOverlayFileSystemTest {
         "build-request",
         "command",
         () -> mock(MemoizingEvaluator.class),
-        Duration.ofMinutes(1));
+        Duration.ofMinutes(1),
+        "cache");
     try {
       var repo = RepositoryName.create("repo");
       assertThat(overlay.injectRemoteRepo(repo, Tree.getDefaultInstance(), "marker")).isTrue();

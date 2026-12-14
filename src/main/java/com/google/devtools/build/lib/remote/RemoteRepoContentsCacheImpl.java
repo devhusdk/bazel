@@ -274,6 +274,21 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     if (!context.getReadCachePolicy().allowRemoteCache()) {
       return false;
     }
+    var inMemoryMarkerFile = remoteFs.getInMemoryMarkerFile(repoName);
+    if (inMemoryMarkerFile != null) {
+      var inMemoryRecordedInputs =
+          DigestWriter.readMarkerFile(inMemoryMarkerFile, predeclaredInputHash);
+      if (inMemoryRecordedInputs.isPresent()) {
+        var outdatedReason =
+            RepoRecordedInput.isAnyValueOutdated(env, directories, inMemoryRecordedInputs.get());
+        if (env.valuesMissing()) {
+          return false;
+        }
+        if (outdatedReason.isEmpty()) {
+          return true;
+        }
+      }
+    }
     var finalEntry = fetchFinalCacheEntry(env, context, predeclaredInputHash);
     if (env.valuesMissing() || finalEntry == null) {
       return false;

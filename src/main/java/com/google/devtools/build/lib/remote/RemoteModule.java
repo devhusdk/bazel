@@ -394,7 +394,13 @@ public final class RemoteModule extends BlazeModule {
           buildRequestId,
           invocationId,
           env.getSkyframeExecutor()::getEvaluator,
-          remoteOptions.remoteCacheTtl);
+          remoteOptions.remoteCacheTtl,
+          String.join(
+              "\n",
+              remoteOptions.remoteExecutor,
+              remoteOptions.remoteCache,
+              remoteOptions.remoteInstanceName,
+              String.valueOf(remoteOptions.diskCache)));
     }
   }
 

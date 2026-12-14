@@ -11,6 +11,11 @@ On top:
   into external repos, keep files in place while prefetching, only cache repos whose symlinks
   can be reproduced, don't cache repos whose root is a symlink (bazelbuild/bazel#31442,
   #31443, #31444, #31446, #31452).
+- A repo that the remote repo contents cache injected into memory is reused by later commands
+  on the same server without asking the remote cache again, while its recorded inputs are up to
+  date, `--remote_cache_ttl` hasn't passed and the cache options are unchanged. Commands after
+  `--nokeep_state_after_build` no longer wait for several round trips per repo. In-memory repos
+  are dropped when the remote cache, instance name, remote executor or disk cache changes.
 - Treat remote repo contents cache hits with lost files as misses, fixes "Missing digest"
   (#30218, #33001).
 - Create the parent directory of a prefetched output symlink (#32451, #33003, #33004).
