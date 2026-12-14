@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.exec.util.SpawnBuilder;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Worker.Code;
@@ -584,6 +585,59 @@ public final class ResourceManagerTest {
     assertThat(syncDynamicStandalone.getNumberWaiting()).isEqualTo(1);
     assertThat(manager.getWaitCount()).isEqualTo(0);
     syncDynamicStandalone.await(1, TimeUnit.SECONDS);
+  }
+
+  @Test
+  @SuppressWarnings("ThreadPriorityCheck")
+  public void testRelease_localBeforeEarlierLocalLow() throws Exception {
+    assertThat(manager.inUse()).isFalse();
+
+    TestThread thread1 =
+        new TestThread(
+            () -> {
+              ResourceHandle handle = acquire(700, 0, 0);
+              sync.await();
+              sync2.await();
+              release(handle);
+            });
+    thread1.start();
+    sync.await(1, TimeUnit.SECONDS);
+
+    CyclicBarrier syncLocalLow = startAcquireReleaseThread(ResourcePriority.LOCAL_LOW);
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+    CyclicBarrier syncLocal = startAcquireReleaseThread(ResourcePriority.LOCAL);
+    while (manager.getWaitCount() < 2) {
+      Thread.yield();
+    }
+
+    sync2.await();
+
+    while (syncLocal.getNumberWaiting() + syncLocalLow.getNumberWaiting() == 0) {
+      Thread.yield();
+    }
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+    assertThat(syncLocal.getNumberWaiting()).isEqualTo(1);
+    syncLocal.await(1, TimeUnit.SECONDS);
+
+    while (syncLocalLow.getNumberWaiting() == 0) {
+      Thread.yield();
+    }
+    assertThat(manager.getWaitCount()).isEqualTo(0);
+    syncLocalLow.await(1, TimeUnit.SECONDS);
+  }
+
+  @Test
+  public void testLocalPriority_lowLocalPriorityRequirement() {
+    assertThat(
+            ResourcePriority.local(
+                new SpawnBuilder("cmd")
+                    .withExecutionInfo(ExecutionRequirements.LOW_LOCAL_PRIORITY, "")
+                    .build()))
+        .isEqualTo(ResourcePriority.LOCAL_LOW);
+    assertThat(ResourcePriority.local(new SpawnBuilder("cmd").build()))
+        .isEqualTo(ResourcePriority.LOCAL);
   }
 
   @Test

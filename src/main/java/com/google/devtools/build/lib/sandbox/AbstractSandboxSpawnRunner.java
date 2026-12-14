@@ -109,7 +109,7 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
               spawn.getLocalResources(),
               context.speculating()
                   ? ResourcePriority.DYNAMIC_STANDALONE
-                  : ResourcePriority.LOCAL)) {
+                  : ResourcePriority.local(spawn))) {
         context.report(SpawnExecutingEvent.create(getName()));
         SandboxedSpawn sandbox = prepareSpawn(spawn, context);
         return runSpawn(spawn, sandbox, context);
