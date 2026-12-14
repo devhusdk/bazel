@@ -68,7 +68,10 @@ import javax.annotation.Nullable;
  * their values of a cached repo, and the directory {@code UUID} contains the cached repo contents.
  *
  * <p>On a cache hit (that is, the predeclared inputs hash matches, and recorded inputs are
- * up-to-date), the recorded inputs file has its mtime updated. Cached repos whose recorded inputs
+ * up-to-date) in a command that analyzes, the recorded inputs file has its mtime updated. Commands
+ * that only load packages, such as queries, load those of every {@code select()} branch, so their
+ * hits are updated only once a later command of the same server analyzes a target that depends on
+ * the repo (see {@link #refreshEntriesUsedBy}). Cached repos whose recorded inputs
  * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
  * least recently used ones while the cache is larger than {@code
  * --repo_contents_cache_gc_max_size}. The entries of the old layout (see {@link #LAYOUT_DIR}) count
@@ -181,6 +184,15 @@ public final class LocalRepoContentsCache {
   /** The lock file of the entry each repo of this process currently links. */
   private final Map<String, Path> entryOfRepo = new HashMap<>();
 
+  /** Whether the current command analyzes, which makes its cache hits update the entry's mtime. */
+  private boolean commandAnalyzes = true;
+
+  /**
+   * The entries that repos of this process link after a cache hit in a command that doesn't
+   * analyze, and whose mtime no command has updated since.
+   */
+  private final Map<String, CandidateRepo> notRefreshedEntryOfRepo = new HashMap<>();
+
   /**
    * Held by the garbage collection of this process, which runs on the idle task's thread or, for
    * the size limit at the end of a command, on a thread of its own. The JVM does not allow
@@ -197,6 +209,11 @@ public final class LocalRepoContentsCache {
   /** Sets whether repos moved into the cache from now on are made read-only. */
   public void setReadOnly(boolean readOnly) {
     this.readOnly = readOnly;
+  }
+
+  /** Sets whether the current command analyzes, see {@link #recordHit}. */
+  public synchronized void setCommandAnalyzes(boolean commandAnalyzes) {
+    this.commandAnalyzes = commandAnalyzes;
   }
 
   @Nullable
@@ -229,7 +246,7 @@ public final class LocalRepoContentsCache {
     }
 
     /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
-    public void touch() {
+    private void touch() {
       try {
         recordedInputsFile.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
       } catch (IOException e) {
@@ -309,6 +326,7 @@ public final class LocalRepoContentsCache {
 
   /** Makes {@code repoName} the user of the entry, and releases the entry it used before. */
   private void claim(String repoName, Path lockPath, UsedEntry used) {
+    notRefreshedEntryOfRepo.remove(repoName);
     usedEntries.putIfAbsent(lockPath, used);
     Path previous = entryOfRepo.put(repoName, lockPath);
     if (lockPath.equals(previous)) {
@@ -322,6 +340,38 @@ public final class LocalRepoContentsCache {
         closeQuietly(old.lock);
       }
     }
+  }
+
+  /**
+   * Records that the repo {@code repoName} links the entry it got from a cache hit, after {@link
+   * #useEntry}. A command that analyzes updates the entry's mtime, which garbage collection goes
+   * by. Other commands leave that to {@link #refreshEntriesUsedBy}, since a query loads the repos
+   * of every {@code select()} branch, including those of other platforms.
+   */
+  public synchronized void recordHit(String repoName, CandidateRepo entry) {
+    if (commandAnalyzes) {
+      entry.touch();
+    } else {
+      notRefreshedEntryOfRepo.put(repoName, entry);
+    }
+  }
+
+  /**
+   * Updates the mtime of the entries that only commands without analysis got from the cache, whose
+   * repo {@code usedByAnalysis} accepts. Called at the end of a command that analyzes, as its
+   * targets may depend on a repo that an earlier command of the same server already linked.
+   */
+  public synchronized void refreshEntriesUsedBy(Predicate<String> usedByAnalysis) {
+    notRefreshedEntryOfRepo
+        .entrySet()
+        .removeIf(
+            repoAndEntry -> {
+              if (!usedByAnalysis.test(repoAndEntry.getKey())) {
+                return false;
+              }
+              repoAndEntry.getValue().touch();
+              return true;
+            });
   }
 
   private static void closeQuietly(FileSystemLock lock) {

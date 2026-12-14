@@ -281,7 +281,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
                 == null) {
               return null;
             }
-            candidate.touch();
+            repoContentsCache.recordHit(repositoryName.getName(), candidate);
             return new Success(Root.fromPath(repoRoot), excludeRepoFromVendoring);
           }
           if (env.valuesMissing()) {
