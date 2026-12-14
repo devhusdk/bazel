@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.analysis.FilesToRunProvider;
 import com.google.devtools.build.lib.analysis.IncompatiblePlatformProvider;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.RunfilesProvider;
+import com.google.devtools.build.lib.analysis.ShToolchain;
 import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
 import com.google.devtools.build.lib.analysis.TransitiveDependencyState;
 import com.google.devtools.build.lib.analysis.TransitiveInfoProviderMapBuilder;
@@ -288,10 +289,12 @@ public class IncompatibleTargetChecker {
       return Optional.empty();
     }
 
-    // Find all the incompatible dependencies.
+    // Find all the incompatible dependencies. The --shell_executable_target dep is not one: a rule
+    // whose shell is incompatible with its execution platform keeps --shell_executable.
     ImmutableList<ConfiguredTarget> incompatibleDeps =
-        depValueMap.values().stream()
-            .map(ConfiguredTargetAndData::getConfiguredTarget)
+        depValueMap.entries().stream()
+            .filter(entry -> !isShellExecutableTarget(entry.getKey()))
+            .map(entry -> entry.getValue().getConfiguredTarget())
             .filter(
                 dep -> RuleContextConstraintSemantics.checkForIncompatibility(dep).isIncompatible())
             .collect(toImmutableList());
@@ -309,6 +312,11 @@ public class IncompatibleTargetChecker {
             IncompatiblePlatformProvider.incompatibleDueToTargets(platformLabel, incompatibleDeps),
             rule.getRuleClassObject().getRuleClassId(),
             transitiveState));
+  }
+
+  private static boolean isShellExecutableTarget(DependencyKind kind) {
+    return kind.getAttribute() != null
+        && kind.getAttribute().getName().equals(ShToolchain.SHELL_EXECUTABLE_TARGET_ATTR);
   }
 
   /** Thrown if this target is platform-incompatible with the current build. */
