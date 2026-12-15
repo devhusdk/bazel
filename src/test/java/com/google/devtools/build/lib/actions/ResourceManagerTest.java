@@ -444,7 +444,7 @@ public final class ResourceManagerTest {
         new TestThread(
             () -> {
               sync.await();
-              ResourceHandle handle = acquire(900, 0.5, 0); // Will be blocked by the main thread.
+              ResourceHandle handle = acquire(900, 0, 0); // Will be blocked by the main thread.
               validate(5);
               release(handle);
               sync.await();
@@ -457,11 +457,11 @@ public final class ResourceManagerTest {
               while (manager.getWaitCount() == 0) {
                 Thread.yield();
               }
-              ResourceHandle handle = acquire(100, 0.1, 0);
+              ResourceHandle handle = acquire(0, 0.1, 0);
               validate(2);
               release(handle);
               sync2.await();
-              handle = acquire(200, 0.5, 0);
+              handle = acquire(0, 0.5, 0);
               validate(4);
               sync2.await();
               release(handle);
@@ -494,13 +494,14 @@ public final class ResourceManagerTest {
     sync4.await(1, TimeUnit.SECONDS);
     validate(1);
 
-    // Start thread1, which will try to acquire 900 MB, 0.5 CPU, but can't, so it has to wait.
+    // Start thread1, which will try to acquire 900 MB, but can't, so it has to wait.
     thread1.start();
     sync.await(1, TimeUnit.SECONDS);
 
-    // Start thread2, which will successfully acquire and release 100 MB, 0.1 CPU.
+    // Start thread2, which will successfully acquire and release 0.1 CPU. Thread1 waits for RAM
+    // only, so it reserves no CPU.
     thread2.start();
-    // Signal thread2 to acquire 200 MB and 0.5 CPU, which will block.
+    // Signal thread2 to acquire 0.5 CPU, which will block.
     sync2.await(1, TimeUnit.SECONDS);
 
     // Waiting till both threads are locked.
@@ -525,6 +526,97 @@ public final class ResourceManagerTest {
     thread3.join();
     thread4.join();
 
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingRequest_laterRequestDoesNotTakeTheCpuItWaitsFor() throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 1000.0, ResourceSet.CPU, 4.0),
+            /* localTestCount= */ 4));
+    ResourceHandle held = acquire(0, 3, 0);
+
+    CountDownLatch largeAcquired = new CountDownLatch(1);
+    CountDownLatch largeRelease = new CountDownLatch(1);
+    TestThread large =
+        new TestThread(
+            () -> {
+              ResourceHandle handle = acquire(0, 2, 0);
+              largeAcquired.countDown();
+              largeRelease.await();
+              release(handle);
+            });
+    large.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    // One CPU is free, which a single CPU request would fit, but the large request waits for it.
+    TestThread small = new TestThread(() -> release(acquire(0, 1, 0)));
+    small.start();
+    AssertionError e = assertThrows(AssertionError.class, () -> small.joinAndAssertState(1000));
+    assertThat(e).hasCauseThat().hasMessageThat().contains("is still alive");
+
+    release(held);
+    assertThat(largeAcquired.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS))
+        .isTrue();
+    small.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+
+    largeRelease.countDown();
+    large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingRequest_laterRequestTakesWhatItIsNotShortOf() throws Exception {
+    ResourceHandle gpus = acquire(0, 0, ImmutableMap.of("gpu", 2.0), 0);
+
+    CountDownLatch gpuAcquired = new CountDownLatch(1);
+    TestThread gpuRequest =
+        new TestThread(
+            () -> {
+              ResourceHandle handle = acquire(0, 0.5, ImmutableMap.of("gpu", 1.0), 0);
+              gpuAcquired.countDown();
+              release(handle);
+            });
+    gpuRequest.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    TestThread cpuRequest = new TestThread(() -> release(acquire(100, 0.5, 0)));
+    cpuRequest.start();
+    cpuRequest.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(gpuAcquired.getCount()).isEqualTo(1);
+
+    release(gpus);
+    gpuRequest.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingLocalRequest_reservesAgainstLaterLocalLow() throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 1000.0, ResourceSet.CPU, 2.0),
+            /* localTestCount= */ 2));
+    ResourceHandle held = acquire(0, 1, 0);
+
+    TestThread large = new TestThread(() -> release(acquire(0, 2, 0)));
+    large.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    TestThread low = new TestThread(() -> release(acquire(0, 1, 0, ResourcePriority.LOCAL_LOW)));
+    low.start();
+    AssertionError e = assertThrows(AssertionError.class, () -> low.joinAndAssertState(1000));
+    assertThat(e).hasCauseThat().hasMessageThat().contains("is still alive");
+
+    release(held);
+    large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    low.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
     assertThat(manager.inUse()).isFalse();
   }
 
