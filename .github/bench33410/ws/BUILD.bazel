@@ -1,0 +1,14 @@
+load(":defs.bzl", "burn", "consumer", "tree")
+load(":params.bzl", "BURNS", "CONSUMERS", "FILES", "K", "WORK")
+
+# K trees of FILES files, each read by CONSUMERS actions. Their inputs never change, so after the
+# warm-up every one of them is a disk cache hit that needs a Merkle tree of a large tree artifact.
+[tree(name = "tree_%d" % i, seed = "seed_fixed.txt", files = FILES, content_id = "t%d" % i) for i in range(K)]
+
+[consumer(name = "c_%d_%d" % (i, j), tree = ":tree_%d" % i, seed = "seed_fixed.txt") for i in range(K) for j in range(CONSUMERS)]
+
+# BURNS CPU-bound local actions that read seed.txt, which changes every round, so they always run
+# locally and keep every core busy while the cache hits above compute their Merkle trees.
+[burn(name = "burn_%d" % i, seed = "seed.txt", work = WORK) for i in range(BURNS)]
+
+filegroup(name = "all", srcs = ["c_%d_%d" % (i, j) for i in range(K) for j in range(CONSUMERS)] + ["burn_%d" % i for i in range(BURNS)])

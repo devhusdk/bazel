@@ -166,7 +166,11 @@ public final class MerkleTreeComputer {
               Runtime.getRuntime().availableProcessors()),
           Thread.ofPlatform()
               .name("merkle-tree-build-", 0)
-              .priority(Thread.MAX_PRIORITY)
+              // BENCHMARK ONLY: -Ddx.bench.prio=0 keeps the default priority.
+              .priority(
+                  "0".equals(System.getProperty("dx.bench.prio"))
+                      ? Thread.NORM_PRIORITY
+                      : Thread.MAX_PRIORITY)
               .factory());
 
   // Uploading Merkle trees mostly involves waiting on networking futures, for which virtual threads

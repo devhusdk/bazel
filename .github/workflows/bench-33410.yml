@@ -1,0 +1,81 @@
+# Benchmark for bazelbuild/bazel#33410 (Merkle tree build pool priority). Not for upstream.
+name: bench 33410
+
+on:
+  push:
+    branches: [bench-33410]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 --repo_env=BAZEL_WINDOWS_SDK_EULA=1"}
+          - {os: ubuntu-22.04, target: "//src:bazel", out: bazel}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          root=()
+          if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/bb); fi
+          bazel "${root[@]}" build -c opt ${{ matrix.flags }} ${{ matrix.target }}
+          mkdir -p out && cp "bazel-bin/src/${{ matrix.out }}" out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ runner.os }}
+          path: out/*
+
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        # busy: 4 CPU-bound local actions per core compete with the cache hits; idle: none (control).
+        load: [busy, idle]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    name: bench (${{ matrix.os }}, ${{ matrix.load }})
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          "BAZEL_SH=C:\Program Files\Git\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-${{ runner.os }}
+          path: bin
+      - name: Bench
+        shell: bash
+        run: |
+          bz=$(ls "$PWD"/bin/bazel*); chmod +x "$bz"
+          if [[ "${{ matrix.load }}" == idle ]]; then export BURNS=0; fi
+          .github/bench33410/bench.sh "$bz" 10 "$RUNNER_TEMP/res"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ runner.os }}-${{ matrix.load }}
+          path: ${{ runner.temp }}/res
