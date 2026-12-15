@@ -79,6 +79,10 @@ On top:
 - Remote downloader: check the blob digest before reading it (#33187), and use its own circuit
   breaker (#33105, #33106, merged on master).
 - Retry replacing `server_info.rawproto` when access is denied (#33444, #33445).
+- A client whose connection a live server refuses (the server stopped listening and is shutting
+  down, e.g. after `--max_idle_secs`) waits the post-shutdown grace period for it to exit before
+  killing it, instead of killing it at once as "non-responsive" (`server_unresponsive`). Not
+  filed upstream yet.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Don't request discovered scheduling dependencies individually (#32456, #32470).
 - Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads) (#33103,
