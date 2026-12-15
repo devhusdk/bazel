@@ -1082,6 +1082,39 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
             actual = "//toolchain:test_toolchain",
         )
 
+        alias(
+            name = "type_alias_chain",
+            actual = ":type_alias",
+        )
+
+        alias(
+            name = "configurable_type_alias",
+            actual = select({
+                ":optimized": "//toolchain:test_toolchain",
+                "//conditions:default": "//toolchain:test_toolchain",
+            }),
+        )
+
+        constraint_setting(name = "setting")
+
+        constraint_value(
+            name = "value",
+            constraint_setting = ":setting",
+        )
+
+        alias(
+            name = "value_alias",
+            actual = ":value",
+        )
+
+        alias(
+            name = "configurable_value_alias",
+            actual = select({
+                ":optimized": ":value",
+                "//conditions:default": ":value",
+            }),
+        )
+
         toolchain_type(
             name = "configurable_type",
             features = select({
@@ -1317,10 +1350,71 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
   }
 
   @Test
-  public void aliasedToolchainType_toolchainAnalyzedPerConfiguration() throws Exception {
+  public void aliasedToolchainType_toolchainAnalyzedWithoutConfiguration() throws Exception {
     writeOptimizedToolchain(
         """
-        toolchain_type = ":type_alias",
+        toolchain_type = ":type_alias_chain",
+        """);
+
+    assertToolchainLabels(requestToolchains("-c", "opt"))
+        .contains(Label.parseCanonicalUnchecked("//extra:extra_toolchain_impl"));
+    assertToolchainLabels(requestToolchains("-c", "fastbuild"))
+        .contains(Label.parseCanonicalUnchecked("//extra:extra_toolchain_impl"));
+
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).containsExactly(noConfigKey());
+  }
+
+  @Test
+  public void configurableAliasedToolchainType_toolchainAnalyzedPerConfiguration()
+      throws Exception {
+    writeOptimizedToolchain(
+        """
+        toolchain_type = ":configurable_type_alias",
+        """);
+
+    assertToolchainLabels(requestToolchains())
+        .contains(Label.parseCanonicalUnchecked("//extra:extra_toolchain_impl"));
+
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).contains(targetConfigKey);
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).doesNotContain(noConfigKey());
+  }
+
+  @Test
+  public void aliasedConstraintValue_toolchainAnalyzedWithoutConfiguration() throws Exception {
+    writeOptimizedToolchain(
+        """
+        toolchain_type = "//toolchain:test_toolchain",
+        exec_compatible_with = [":value_alias"],
+        target_compatible_with = [":value_alias"],
+        """);
+
+    DeclaredToolchainInfo toolchain =
+        requestToolchains().registeredToolchains().stream()
+            .filter(
+                info ->
+                    info.targetLabel()
+                        .equals(Label.parseCanonicalUnchecked("//extra:extra_toolchain")))
+            .collect(onlyElement());
+    assertThat(toolchain.execConstraints().constraintSettings()).hasSize(1);
+    assertThat(getOnlyElement(toolchain.targetConstraints().constraintSettings()).label())
+        .isEqualTo(Label.parseCanonicalUnchecked("//extra:setting"));
+    assertThat(
+            toolchain
+                .targetConstraints()
+                .get(getOnlyElement(toolchain.targetConstraints().constraintSettings()))
+                .label())
+        .isEqualTo(Label.parseCanonicalUnchecked("//extra:value"));
+
+    assertThat(getKnownConfigurations("//extra:extra_toolchain")).containsExactly(noConfigKey());
+  }
+
+  @Test
+  public void configurableAliasedConstraintValue_toolchainAnalyzedPerConfiguration()
+      throws Exception {
+    writeOptimizedToolchain(
+        """
+        toolchain_type = "//toolchain:test_toolchain",
+        target_compatible_with = [":configurable_value_alias"],
         """);
 
     assertToolchainLabels(requestToolchains())
@@ -1386,11 +1480,11 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
 
   @Test
   public void constraintInMissingPackage() throws Exception {
-    // The aliased toolchain type prevents the toolchain from being analyzed without a
+    // The configurable toolchain type alias prevents the toolchain from being analyzed without a
     // configuration, but the error is still attributed to it.
     writeOptimizedToolchain(
         """
-        toolchain_type = ":type_alias",
+        toolchain_type = ":configurable_type_alias",
         target_compatible_with = ["//does_not_exist:value"],
         """);
     useConfiguration(
