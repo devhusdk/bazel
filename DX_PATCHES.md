@@ -18,8 +18,11 @@ On top:
   are dropped when the remote cache, instance name, remote executor or disk cache changes.
 - With the local repo contents cache enabled, a remote repo contents cache hit is downloaded once
   into the local repo contents cache and linked from there, like a repo fetched locally, so other
-  output bases share it instead of each keeping its own copy under `external/`. Repos stay in
-  memory only when `--repo_contents_cache=` disables the local cache.
+  output bases share it instead of each keeping its own copy under `external/`. In a command that
+  doesn't analyze, such as `query`, which loads the repos of every `select()` branch, a hit stays
+  in memory and only the files read are downloaded. Once a later command of the same server
+  analyzes a target that depends on such a repo, the next command moves it into the local cache.
+  Repos also stay in memory when `--repo_contents_cache=` disables the local cache.
 - Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
   is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
   skipped for the rest of the command, with a single warning.

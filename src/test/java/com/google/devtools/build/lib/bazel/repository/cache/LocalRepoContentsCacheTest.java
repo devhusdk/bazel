@@ -680,6 +680,42 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void keepsRemoteHitInMemory_inAQuery_untilAnalysisUsesTheRepo() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.setCommandAnalyzes(false);
+
+    assertThat(cache.keepsRemoteHitInMemory("host_tool")).isTrue();
+    assertThat(cache.keepsRemoteHitInMemory("other_tool")).isTrue();
+
+    // A later command of the same server analyzes a target that depends on one of them. Its own
+    // remote hits move into the cache right away.
+    cache.setCommandAnalyzes(true);
+    assertThat(cache.keepsRemoteHitInMemory("new_tool")).isFalse();
+    assertThat(cache.moveRemoteHitsUsedBy("host_tool"::equals)).containsExactly("host_tool");
+
+    // The next lookup of that repo moves it, even in a query.
+    cache.setCommandAnalyzes(false);
+    assertThat(cache.keepsRemoteHitInMemory("host_tool")).isFalse();
+    assertThat(cache.keepsRemoteHitInMemory("other_tool")).isTrue();
+    cache.setCommandAnalyzes(true);
+    assertThat(cache.moveRemoteHitsUsedBy(repoName -> false)).isEmpty();
+  }
+
+  @Test
+  public void keepsRemoteHitInMemory_forgetsARepoMovedIntoTheCache() throws Exception {
+    Path outputBase = newCachePath();
+    addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ false);
+    cache.setCommandAnalyzes(false);
+    assertThat(cache.keepsRemoteHitInMemory("repo")).isTrue();
+
+    var unused = moveToCache(cache, outputBase, new StoredEventHandler());
+
+    cache.setCommandAnalyzes(true);
+    assertThat(cache.moveRemoteHitsUsedBy(repoName -> true)).isEmpty();
+  }
+
+  @Test
   public void reacquireReleasedEntries_keepsTheEntriesUntilTheNextCommandEnds() throws Exception {
     var cachePath = newCachePath();
     var repo = addRepo(cachePath, "hash", "repo");

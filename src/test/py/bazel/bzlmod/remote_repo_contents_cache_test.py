@@ -322,6 +322,73 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(['--output_base=' + output_base_a, 'shutdown'])
     self.RunBazel(['--output_base=' + output_base_b, 'shutdown'])
 
+  def testQueryKeepsRemoteHitInMemoryUntilAnalysisUsesIt(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("data.txt", "data")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    repo_name = os.path.basename(self.RepoDir('my_repo'))
+
+    # Only the remote repo contents cache gets the repo.
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    output_base = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    repo_dir = os.path.join(output_base, 'external', repo_name)
+
+    def cache_entries():
+      return [
+          os.path.join(root, name)
+          for root, _, files in os.walk(repo_contents_cache)
+          for name in files
+          if name.endswith('.recorded_inputs')
+      ]
+
+    def run(command, target):
+      _, _, stderr = self.RunBazel([
+          '--output_base=' + output_base,
+          command,
+          target,
+          '--repo_contents_cache=' + repo_contents_cache,
+      ])
+      self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    # A query reads the remote hit's files without moving it into the local
+    # repo contents cache.
+    run('query', '@my_repo//:haha')
+    self.assertEqual(cache_entries(), [])
+    self.assertFalse(os.path.islink(repo_dir))
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'data.txt')))
+
+    # A build analyzes a target of the repo. If it looks the repo up again, the
+    # hit moves right away; otherwise the next lookup, even in a query, moves it.
+    run('build', '@my_repo//:haha')
+    run('query', '@my_repo//:haha')
+    self.assertTrue(
+        os.path.realpath(repo_dir).startswith(
+            os.path.realpath(repo_contents_cache)
+        )
+    )
+    self.AssertFileContentContains(os.path.join(repo_dir, 'data.txt'), 'data')
+
+    self.RunBazel(['--output_base=' + output_base, 'shutdown'])
+
   def testNotCachedWhenPredeclaredInputsChange(self):
     self.ScratchFile(
         'MODULE.bazel',

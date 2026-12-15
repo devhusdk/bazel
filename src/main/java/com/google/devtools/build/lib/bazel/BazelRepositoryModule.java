@@ -949,6 +949,19 @@ public class BazelRepositoryModule extends BlazeModule {
         repositoryCache
             .getRepoContentsCache()
             .refreshEntriesUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
+        ImmutableSet<String> reposToMove =
+            repositoryCache
+                .getRepoContentsCache()
+                .moveRemoteHitsUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
+        if (!reposToMove.isEmpty()) {
+          // Their next lookup moves them from memory into the repo contents cache.
+          analyzingSkyframeExecutor
+              .getEvaluator()
+              .delete(
+                  k ->
+                      k.functionName().equals(SkyFunctions.REPOSITORY_DIRECTORY)
+                          && reposToMove.contains(((RepositoryName) k.argument()).getName()));
+        }
       }
     }
     // Before the size limit, so that it can collect them, and whether or not this command used the

@@ -300,7 +300,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
             return null;
           }
           if (cacheHit) {
-            if (repoContentsCache.isEnabled()) {
+            if (repoContentsCache.isEnabled()
+                && !repoContentsCache.keepsRemoteHitInMemory(repositoryName.getName())) {
               // Shares the repo with every other output base, which would otherwise download and
               // keep its own copy.
               if (repoRoot.getFileSystem() instanceof LazyMaterializer lazyMaterializer) {
