@@ -575,6 +575,74 @@ public final class LocalRepoContentsCacheTest {
     assertThat(other.exists()).isTrue();
   }
 
+  private static long recordedInputsMtime(Path repoDir) throws IOException {
+    return repoDir
+        .replaceName(repoDir.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .getLastModifiedTime();
+  }
+
+  private static void hit(
+      LocalRepoContentsCache cache, String repoName, String hash, Path repoDir) {
+    var entry = candidate(cache, hash, repoDir);
+    assertThat(cache.useEntry(repoName, entry)).isTrue();
+    cache.recordHit(repoName, entry);
+  }
+
+  @Test
+  public void recordHit_inACommandThatAnalyzes_refreshesTheEntry() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addRepo(cachePath, "hash", "repo");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(true);
+
+    hit(cache, "repo", "hash", repo);
+
+    assertThat(recordedInputsMtime(repo)).isGreaterThan(1);
+  }
+
+  @Test
+  public void recordHit_inAQuery_refreshesOnlyTheEntriesOfReposThatAnalysisUses()
+      throws Exception {
+    var cachePath = newCachePath();
+    var hostTool = addRepo(cachePath, "host", "repo");
+    var otherTool = addRepo(cachePath, "other", "repo");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+
+    hit(cache, "host_tool", "host", hostTool);
+    hit(cache, "other_tool", "other", otherTool);
+
+    assertThat(recordedInputsMtime(hostTool)).isEqualTo(1);
+    assertThat(recordedInputsMtime(otherTool)).isEqualTo(1);
+
+    // A later command of the same server analyzes a target that depends on one of them.
+    cache.setCommandAnalyzes(true);
+    cache.refreshEntriesUsedBy("host_tool"::equals);
+
+    assertThat(recordedInputsMtime(hostTool)).isGreaterThan(1);
+    assertThat(recordedInputsMtime(otherTool)).isEqualTo(1);
+  }
+
+  @Test
+  public void refreshEntriesUsedBy_skipsAnEntryTheRepoNoLongerLinks() throws Exception {
+    var cachePath = newCachePath();
+    var first = addRepo(cachePath, "hash", "first");
+    var second = addRepo(cachePath, "hash", "second");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    hit(cache, "repo", "hash", first);
+    cache.setCommandAnalyzes(true);
+    hit(cache, "repo", "hash", second);
+    second
+        .replaceName("second" + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .setLastModifiedTime(1);
+
+    cache.refreshEntriesUsedBy(repoName -> true);
+
+    assertThat(recordedInputsMtime(first)).isEqualTo(1);
+    assertThat(recordedInputsMtime(second)).isEqualTo(1);
+  }
+
   @Test
   public void gc_toleratesEntriesDeletedByAnotherGc() throws Exception {
     var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));

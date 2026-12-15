@@ -34,6 +34,10 @@ On top:
   entries first (#33173). Entries of the old layout are collected as well, and count toward the
   size limit, which servers that are never idle also enforce at the end of a command, at most
   once an hour, on a background thread that shutdown waits for.
+- A repo contents cache hit in a command that doesn't analyze, such as `query`, no longer marks
+  the entry as recently used for `--repo_contents_cache_gc_max_age` and
+  `--repo_contents_cache_gc_max_size`, since queries load the repos of every `select()` branch.
+  The entry is marked once a command of the same server analyzes a target that depends on the repo.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move
