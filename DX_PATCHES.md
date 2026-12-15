@@ -67,12 +67,14 @@ On top:
 - Don't crash when rewinding is asked to recover a lost repo file; guard symlink action targets
   against rewinding (#32517).
 - Propagate analysis failures of toolchains with `--allow_analysis_failures`.
-- Use the actual target's key when an aspect follows an alias.
-- Remote downloader: check the blob digest before reading it, and use its own circuit breaker.
+- Use the actual target's key when an aspect follows an alias (#33171).
+- Remote downloader: check the blob digest before reading it (#33187), and use its own circuit
+  breaker (#33105, #33106, merged on master).
 - Retry replacing `server_info.rawproto` when access is denied.
-- Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files.
-- Don't request discovered scheduling dependencies individually.
-- Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads).
+- Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
+- Don't request discovered scheduling dependencies individually (#32456, #32470).
+- Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads) (#33103,
+  #33104, merged on master).
 - Windows worker sandbox: keep unchanged input and worker-file copies (checked by digest)
   instead of deleting and copying them again for every request.
 - Only fetch `@local_config_winsdk` when a resource compiler is needed (#33062).
@@ -150,4 +152,5 @@ On top:
   behind leaf lint actions. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
-  #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412.
+  #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
+  #33171.
