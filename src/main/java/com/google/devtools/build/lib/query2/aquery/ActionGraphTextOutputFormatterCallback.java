@@ -52,7 +52,6 @@ import com.google.devtools.build.lib.util.ScriptUtil;
 import com.google.devtools.build.lib.util.ShellEscaper;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.PrintStream;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
@@ -103,6 +102,13 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
   }
 
   @Override
+  public void close(boolean failFast) throws IOException {
+    if (!failFast && outputStream != null) {
+      outputStream.flush();
+    }
+  }
+
+  @Override
   public void processOutput(Iterable<ConfiguredTargetValue> partialResult)
       throws IOException, InterruptedException {
     try {
@@ -120,13 +126,13 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
         }
         for (ActionAnalysisMetadata action :
             ((RuleConfiguredTargetValue) configuredTargetValue).getActions()) {
-          writeAction(action, printStream, reachableActions);
+          writeAction(action, outputStream, reachableActions);
         }
         if (options.getUseAspects()) {
           for (AspectValue aspectValue : accessor.getAspectValues(configuredTargetValue)) {
             if (aspectValue != null) {
               for (ActionAnalysisMetadata action : aspectValue.getActions()) {
-                writeAction(action, printStream, reachableActions);
+                writeAction(action, outputStream, reachableActions);
               }
             }
           }
@@ -139,7 +145,7 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
 
   private void writeAction(
       ActionAnalysisMetadata action,
-      PrintStream printStream,
+      OutputStream outputStream,
       @Nullable Set<ActionAnalysisMetadata> reachableActions)
       throws IOException, CommandLineExpansionException, InterruptedException, EvalException {
     if (options.getIncludeParamFiles()
@@ -161,7 +167,7 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
       case TEXT -> writeText(action, stringBuilder);
       case COMMANDS -> writeCommand(action, stringBuilder);
     }
-    printStream.write(stringBuilder.toString().getBytes(UTF_8));
+    outputStream.write(stringBuilder.toString().getBytes(UTF_8));
   }
 
   private void writeText(ActionAnalysisMetadata action, StringBuilder stringBuilder)

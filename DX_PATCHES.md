@@ -71,6 +71,11 @@ Cherry-picked as they are; drop each once a release carries it.
   test of #32628. The sandbox has the file below `bazel-out/cfg`, so clang-cl didn't find it.
 - Store no `.` and `..` entries in in-memory directories (aa05f0978b, 5c2dd1f60b), which #33745
   below builds on.
+- Exit with code 36 when `cquery` or `aquery` can't write its output (2fdf7482edd). `--keep_going`
+  hid the error, and a streamed `aquery` could hang. Adapted: the base doesn't have #32115, so its
+  output keeps its encoding, and the part of #32115 without which `--output=jsonproto` of `aquery`
+  hides write errors is included. The tests of `--max_query_expression_depth`, which the base
+  doesn't have either, are left out.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
