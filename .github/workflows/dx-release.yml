@@ -184,10 +184,14 @@ jobs:
             file "$x/$f"
             test "$(lipo -archs "$x/$f")" = arm64
           done
-          find "$x" -type f -exec file {} + | grep Mach-O > macho.txt
-          wc -l < macho.txt
-          if grep -v arm64 macho.txt; then
-            echo "the Mach-O files above are not arm64" >&2
+          find "$x" -type f -print0 | while IFS= read -r -d '' f; do
+            archs=$(lipo -archs "$f" 2>/dev/null) || continue
+            echo "${f#"$x/"}: $archs"
+            [[ " $archs " == *" arm64 "* ]] || echo "$f" >> "$RUNNER_TEMP/not-arm64.txt"
+          done
+          if [[ -s "$RUNNER_TEMP/not-arm64.txt" ]]; then
+            echo "Mach-O files without arm64:" >&2
+            cat "$RUNNER_TEMP/not-arm64.txt" >&2
             exit 1
           fi
       - name: Smoke test
