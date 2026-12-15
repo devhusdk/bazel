@@ -57,6 +57,10 @@ public final class SpawnRunnerTestUtil {
   public static final class SpawnExecutionContextForTesting implements SpawnExecutionContext {
     public final List<ProgressStatus> reportedStatus = new ArrayList<>();
     public boolean prefetchCalled;
+
+    /** Runs on the thread that prefetches the inputs, when it does. */
+    public Runnable onPrefetch = () -> {};
+
     public boolean lockOutputFilesCalled;
 
     private final Spawn spawn;
@@ -96,6 +100,7 @@ public final class SpawnRunnerTestUtil {
     @Override
     public ListenableFuture<Void> prefetchInputs() {
       prefetchCalled = true;
+      onPrefetch.run();
       return immediateVoidFuture();
     }
 

@@ -83,6 +83,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
 import org.junit.Before;
 import org.junit.Test;
@@ -709,6 +710,47 @@ public class LocalSpawnRunnerTest {
     assertThat(fs.getPath("/execroot").createDirectory()).isTrue();
     runner.exec(SIMPLE_SPAWN, context);
     assertThat(context.prefetchCalled).isTrue();
+  }
+
+  @Test
+  public void regularPriorityPrefetchesBeforeAcquiringResources() throws Exception {
+    assertThat(prefetchedWhileHoldingResources(SIMPLE_SPAWN)).isFalse();
+  }
+
+  @Test
+  public void lowLocalPriorityPrefetchesAfterAcquiringResources() throws Exception {
+    Spawn spawn =
+        new SpawnBuilder("/bin/echo", "Hi!")
+            .withExecutionInfo(ExecutionRequirements.LOW_LOCAL_PRIORITY, "")
+            .build();
+    assertThat(prefetchedWhileHoldingResources(spawn)).isTrue();
+  }
+
+  private boolean prefetchedWhileHoldingResources(Spawn spawn) throws Exception {
+    FileSystem fs = setupEnvironmentForFakeExecution();
+
+    SubprocessFactory factory = mock(SubprocessFactory.class);
+    when(factory.create(any())).thenReturn(new FinishedSubprocess(0));
+    SubprocessBuilder.setDefaultSubprocessFactory(factory);
+
+    LocalExecutionOptions options = Options.getDefaults(LocalExecutionOptions.class);
+    LocalSpawnRunner runner =
+        new TestedLocalSpawnRunner(
+            fs.getPath("/execroot"),
+            options,
+            resourceManager,
+            makeProcessWrapper(options),
+            LocalSpawnRunnerTest::keepLocalEnvUnchanged);
+
+    FileOutErr fileOutErr = new FileOutErr(fs.getPath("/out/stdout"), fs.getPath("/out/stderr"));
+    SpawnExecutionContextForTesting context =
+        new SpawnExecutionContextForTesting(spawn, fileOutErr, Duration.ofSeconds(123));
+    AtomicBoolean heldResources = new AtomicBoolean();
+    context.onPrefetch = () -> heldResources.set(resourceManager.threadHasResources());
+    assertThat(fs.getPath("/execroot").createDirectory()).isTrue();
+    runner.exec(spawn, context);
+    assertThat(context.prefetchCalled).isTrue();
+    return heldResources.get();
   }
 
   @Test
