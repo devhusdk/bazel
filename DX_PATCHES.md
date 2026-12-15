@@ -155,6 +155,10 @@ On top:
   every other local spawn; a slot that no regular request fits still goes to them. rules_dx sets
   it on lint mnemonics with `--modify_execution_info`, so critical path compiles don't queue
   behind leaf lint actions. Not filed upstream yet.
+- Loading-phase traversal (`query` preloading) no longer crashes with "returned non-null value
+  but requested dependencies that weren't computed yet" under `--keep_going` when a dep failed
+  with an error other than a missing package or target, such as a refused repository fetch. The
+  target takes the dep's error instead. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
