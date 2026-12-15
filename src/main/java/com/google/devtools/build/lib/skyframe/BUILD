@@ -3142,7 +3142,6 @@ java_library(
         ":target_loading_util",
         ":transitive_base_traversal_function",
         ":transitive_traversal_value",
-        "//src/main/java/com/google/devtools/build/lib/bugreport",
         "//src/main/java/com/google/devtools/build/lib/cmdline",
         "//src/main/java/com/google/devtools/build/lib/events",
         "//src/main/java/com/google/devtools/build/lib/packages",
