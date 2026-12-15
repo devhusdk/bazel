@@ -42,6 +42,10 @@ On top:
   the entry as recently used for `--repo_contents_cache_gc_max_age` and
   `--repo_contents_cache_gc_max_size`, since queries load the repos of every `select()` branch.
   The entry is marked once a command of the same server analyzes a target that depends on the repo.
+  Between commands, the server also releases its lock on such entries, and on those a query
+  fetched, so that garbage collection can delete them: before, a server kept every entry it ever
+  linked until it exited. The next command locks them again, and fetches those deleted meanwhile.
+  Not filed upstream yet.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move

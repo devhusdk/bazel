@@ -19,6 +19,8 @@ import static java.util.Comparator.comparingLong;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.hash.HashCode;
 import com.google.common.hash.HashFunction;
@@ -83,6 +85,9 @@ import javax.annotation.Nullable;
  * lock file {@code UUID.lock} until it exits, since the repo may be read at any later command.
  * Garbage collection deletes an entry only while holding the exclusive lock, so it skips the
  * entries in use by a live server and collects the others, whatever the other servers are doing.
+ * The exception are the entries that only commands without analysis linked, such as those of the
+ * other platforms' {@code select()} branches that a query loads: the server releases them between
+ * commands (see {@link #releaseEntriesOnlyLoaded}), so that they can be collected.
  *
  * <p>With {@code --experimental_repo_contents_cache_read_only}, the directories and files of a repo
  * are made read-only when it is moved into the cache.
@@ -194,6 +199,12 @@ public final class LocalRepoContentsCache {
   private final Map<String, CandidateRepo> notRefreshedEntryOfRepo = new HashMap<>();
 
   /**
+   * The entries of {@link #notRefreshedEntryOfRepo} that {@link #releaseEntriesOnlyLoaded} released
+   * after a command, which {@link #reacquireReleasedEntries} locks again before the next one.
+   */
+  private final Map<String, CandidateRepo> releasedEntryOfRepo = new HashMap<>();
+
+  /**
    * Held by the garbage collection of this process, which runs on the idle task's thread or, for
    * the size limit at the end of a command, on a thread of its own. The JVM does not allow
    * overlapping locks on a file, so the two must not lock the old layout's {@link #LOCK_PATH} or
@@ -301,6 +312,10 @@ public final class LocalRepoContentsCache {
    */
   public synchronized boolean useEntry(String repoName, CandidateRepo entry) {
     Preconditions.checkState(path != null);
+    return lockAndClaim(repoName, entry);
+  }
+
+  private boolean lockAndClaim(String repoName, CandidateRepo entry) {
     Path lockPath = entryLockPath(entry.recordedInputsFile());
     UsedEntry used = usedEntries.get(lockPath);
     if (used == null) {
@@ -327,6 +342,7 @@ public final class LocalRepoContentsCache {
   /** Makes {@code repoName} the user of the entry, and releases the entry it used before. */
   private void claim(String repoName, Path lockPath, UsedEntry used) {
     notRefreshedEntryOfRepo.remove(repoName);
+    releasedEntryOfRepo.remove(repoName);
     usedEntries.putIfAbsent(lockPath, used);
     Path previous = entryOfRepo.put(repoName, lockPath);
     if (lockPath.equals(previous)) {
@@ -334,12 +350,57 @@ public final class LocalRepoContentsCache {
     }
     used.repos++;
     if (previous != null) {
-      UsedEntry old = usedEntries.get(previous);
-      if (--old.repos == 0) {
-        usedEntries.remove(previous);
-        closeQuietly(old.lock);
+      release(previous);
+    }
+  }
+
+  /** Drops one repo of this process from the users of the entry, and unlocks it if it was last. */
+  private void release(Path lockPath) {
+    UsedEntry used = usedEntries.get(lockPath);
+    if (--used.repos == 0) {
+      usedEntries.remove(lockPath);
+      closeQuietly(used.lock);
+    }
+  }
+
+  /**
+   * Releases the entries that only commands without analysis linked, which a server would otherwise
+   * keep from garbage collection until it exits. Called at the end of a command, after {@link
+   * #refreshEntriesUsedBy}: a query loads the repos of every {@code select()} branch, including
+   * those of other platforms and of versions no target uses.
+   */
+  public synchronized void releaseEntriesOnlyLoaded() {
+    for (var repoAndEntry : notRefreshedEntryOfRepo.entrySet()) {
+      Path lockPath = entryOfRepo.remove(repoAndEntry.getKey());
+      if (lockPath != null) {
+        release(lockPath);
+        releasedEntryOfRepo.put(repoAndEntry.getKey(), repoAndEntry.getValue());
       }
     }
+  }
+
+  /**
+   * Locks the entries that {@link #releaseEntriesOnlyLoaded} released again, before the command
+   * that starts may read them through the links in the external directory.
+   *
+   * @return the repos whose entry garbage collection deleted since, or is deleting; their link is
+   *     stale, so the caller must have them fetched again
+   */
+  public synchronized ImmutableSet<String> reacquireReleasedEntries() {
+    var lost = ImmutableSet.<String>builder();
+    var released = ImmutableMap.copyOf(releasedEntryOfRepo);
+    releasedEntryOfRepo.clear();
+    released.forEach(
+        (repoName, entry) -> {
+          // Checked before locking, which would create the lock file of a deleted entry again.
+          if (entry.recordedInputsFile().exists() && lockAndClaim(repoName, entry)) {
+            notRefreshedEntryOfRepo.put(repoName, entry);
+          } else {
+            notRefreshedEntryOfRepo.remove(repoName);
+            lost.add(repoName);
+          }
+        });
+    return lost.build();
   }
 
   /**
@@ -434,7 +495,16 @@ public final class LocalRepoContentsCache {
     // Set up a symlink at the original fetched repo dir path.
     fetchedRepoDir.deleteTree();
     FileSystemUtils.ensureSymbolicLink(fetchedRepoDir, cacheRepoDir);
-    return new CandidateRepo(cacheRecordedInputsFile, cacheRepoDir);
+    var entry = new CandidateRepo(cacheRecordedInputsFile, cacheRepoDir);
+    recordNewEntry(repoName, entry);
+    return entry;
+  }
+
+  /** Like {@link #recordHit}, for an entry that a fetch just created. Its mtime is already new. */
+  private synchronized void recordNewEntry(String repoName, CandidateRepo entry) {
+    if (!commandAnalyzes) {
+      notRefreshedEntryOfRepo.put(repoName, entry);
+    }
   }
 
   /**

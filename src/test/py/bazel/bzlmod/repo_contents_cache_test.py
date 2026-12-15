@@ -1147,5 +1147,92 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertEqual(mtimes['other_tool'], long_ago)
 
 
+  def testQueryReleasesTheEntriesItOnlyLoaded(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'tool = use_repo_rule("//:tool.bzl", "tool")',
+            'tool(name = "host_tool")',
+            'tool(name = "other_tool")',
+        ],
+    )
+    self.ScratchFile(
+        'tool.bzl',
+        [
+            'def _tool_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'f\', srcs=[\'name.txt\'],'
+            ' visibility=[\'//visibility:public\'])")',
+            '  rctx.file("name.txt", rctx.original_name)',
+            '  print("FETCHED " + rctx.original_name)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'tool = repository_rule(_tool_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'config_setting(',
+            '  name = "other",',
+            '  values = {"compilation_mode": "dbg"},',
+            ')',
+            'filegroup(',
+            '  name = "tools",',
+            '  srcs = select({',
+            '    ":other": ["@other_tool//:f"],',
+            '    "//conditions:default": ["@host_tool//:f"],',
+            '  }),',
+            ')',
+        ],
+    )
+
+    def entry_names():
+      names = set()
+      for recorded_inputs in self.cacheEntries():
+        name_file = os.path.join(
+            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+        )
+        if os.path.isfile(name_file):
+          with open(name_file) as f:
+            names.add(f.read())
+      return names
+
+    self.RunBazel(['build', '//:tools'])
+    # The query also fetches the repo of the other select() branch.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertEqual(entry_names(), {'host_tool', 'other_tool'})
+
+    # Between its commands, the server only keeps the entry the build uses.
+    self.ScratchFile('gc/MODULE.bazel')
+    self.ScratchFile('gc/BUILD.bazel')
+    self.CopyFile(self.Path('.bazelrc'), 'gc/.bazelrc')
+    self.RunBazel(
+        [
+            'build',
+            '--repo_contents_cache_gc_max_age=1ms',
+            '--repo_contents_cache_gc_idle_delay=1ms',
+            '//:all',
+        ],
+        cwd=self.Path('gc'),
+    )
+    for _ in range(10):
+      if entry_names() == {'host_tool'}:
+        break
+      time.sleep(0.5)
+    self.assertEqual(entry_names(), {'host_tool'})
+
+    # The next command of the server fetches the collected repo again, without
+    # relying on the check of files outside the workspace and output base.
+    _, stdout, stderr = self.RunBazel([
+        'query',
+        '--noexperimental_check_external_other_files',
+        'deps(//:tools)',
+    ])
+    stderr = '\n'.join(stderr)
+    self.assertIn('FETCHED other_tool', stderr)
+    self.assertNotIn('FETCHED host_tool', stderr)
+    self.assertIn('other_tool//:name.txt', '\n'.join(stdout))
+    self.assertEqual(entry_names(), {'host_tool', 'other_tool'})
+
+
 if __name__ == '__main__':
   absltest.main()

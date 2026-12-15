@@ -644,6 +644,83 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void releaseEntriesOnlyLoaded_letsGcCollectTheEntriesOnlyAQueryLinked() throws Exception {
+    var cachePath = newCachePath();
+    var analyzed = addRepo(cachePath, "host", "repo");
+    var loaded = addRepo(cachePath, "other", "repo");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(true);
+    hit(cache, "host_tool", "host", analyzed);
+    analyzed
+        .replaceName("repo" + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .setLastModifiedTime(1);
+    cache.setCommandAnalyzes(false);
+    hit(cache, "other_tool", "other", loaded);
+
+    cache.releaseEntriesOnlyLoaded();
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(analyzed.exists()).isTrue();
+    assertThat(loaded.exists()).isFalse();
+  }
+
+  @Test
+  public void releaseEntriesOnlyLoaded_releasesTheEntriesAQueryCreated() throws Exception {
+    Path outputBase = newCachePath();
+    addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ false);
+    cache.setCommandAnalyzes(false);
+    var entry = moveToCache(cache, outputBase, new StoredEventHandler());
+    entry.recordedInputsFile().setLastModifiedTime(1);
+
+    cache.releaseEntriesOnlyLoaded();
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void reacquireReleasedEntries_keepsTheEntriesUntilTheNextCommandEnds() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addRepo(cachePath, "hash", "repo");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    hit(cache, "repo", "hash", repo);
+    cache.releaseEntriesOnlyLoaded();
+
+    assertThat(cache.reacquireReleasedEntries()).isEmpty();
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(repo.exists()).isTrue();
+    // The next command analyzes a target that depends on it.
+    cache.setCommandAnalyzes(true);
+    cache.refreshEntriesUsedBy("repo"::equals);
+    assertThat(recordedInputsMtime(repo)).isGreaterThan(1);
+  }
+
+  @Test
+  public void reacquireReleasedEntries_reportsTheReposWhoseEntryWasCollected() throws Exception {
+    var cachePath = newCachePath();
+    var collected = addRepo(cachePath, "hash", "collected");
+    var kept = addRepo(cachePath, "hash", "kept");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    hit(cache, "collected_repo", "hash", collected);
+    hit(cache, "kept_repo", "hash", kept);
+    cache.releaseEntriesOnlyLoaded();
+    // Another server's garbage collection runs between the commands of this one.
+    try (var usedByServer =
+        ExternalFileSystemLock.getShared(root(cachePath).getRelative("hash/kept.lock"))) {
+      newCache(cachePath).createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+    }
+
+    assertThat(cache.reacquireReleasedEntries()).containsExactly("collected_repo");
+    assertThat(root(cachePath).getRelative("hash/collected.lock").exists()).isFalse();
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+    assertThat(kept.exists()).isTrue();
+  }
+
+  @Test
   public void gc_toleratesEntriesDeletedByAnotherGc() throws Exception {
     var fileSystem = spy(new JavaIoFileSystem(DigestHashFunction.SHA256));
     var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
