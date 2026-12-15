@@ -16,6 +16,10 @@ On top:
   date, `--remote_cache_ttl` hasn't passed and the cache options are unchanged. Commands after
   `--nokeep_state_after_build` no longer wait for several round trips per repo. In-memory repos
   are dropped when the remote cache, instance name, remote executor or disk cache changes.
+- With the local repo contents cache enabled, a remote repo contents cache hit is downloaded once
+  into the local repo contents cache and linked from there, like a repo fetched locally, so other
+  output bases share it instead of each keeping its own copy under `external/`. Repos stay in
+  memory only when `--repo_contents_cache=` disables the local cache.
 - Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
   is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
   skipped for the rest of the command, with a single warning.
