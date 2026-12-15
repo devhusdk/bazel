@@ -184,6 +184,10 @@ On top:
   needs any of them waits behind it, while spawns that don't still start. Before, single CPU
   spawns kept taking each CPU freed while a `resources:cpu:2` test waited for two free at once, so
   it only started once nothing else was queued. Not filed upstream yet.
+- `query --keep_going` no longer crashes with "Unexpected Exception type from PackageValue" when
+  a package loads from, or depends on, the repo of a module extension that failed. Under
+  `--keep_going` the package takes the extension's error, which is not a missing package error;
+  the query now reports it as one. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

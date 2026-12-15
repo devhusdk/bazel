@@ -128,12 +128,12 @@ public class TargetProviderForQueryEnvironment implements TargetProvider {
 
     Exception exception = walkableGraph.getException(pkgId);
     if (exception != null) {
-      // PackageFunction should be catching, swallowing, and rethrowing all transitive
-      // errors as NoSuchPackageExceptions or constructing packages with errors.
       throwIfInstanceOf(exception, NoSuchPackageException.class);
       throwIfUnchecked(exception);
-      throw new IllegalStateException(
-          String.format("Unexpected Exception type from PackageValue for %s", pkgId));
+      // PackageFunction rethrows the errors it requests as NoSuchPackageExceptions, but under
+      // --keep_going a package also takes the error of a transitive dep that no function on the
+      // path declared, such as a module extension that failed while a load() fetched its repo.
+      throw new NoSuchPackageException(pkgId, exception.getMessage(), exception);
     }
     checkCycle(pkgId);
     return Optional.empty();
