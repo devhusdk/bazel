@@ -323,6 +323,18 @@ public class BazelRepositoryModule extends BlazeModule {
     boolean analyzes = env.getCommand().buildPhase().analyzes();
     analyzingSkyframeExecutor = analyzes ? env.getSkyframeExecutor() : null;
     repositoryCache.getRepoContentsCache().setCommandAnalyzes(analyzes);
+    ImmutableSet<String> lostRepos =
+        repositoryCache.getRepoContentsCache().reacquireReleasedEntries();
+    if (!lostRepos.isEmpty()) {
+      // Garbage collection deleted their entries after the last command released them, so the
+      // links in the external directory are stale and the repos must be fetched again.
+      env.getSkyframeExecutor()
+          .getEvaluator()
+          .delete(
+              k ->
+                  k.functionName().equals(SkyFunctions.REPOSITORY_DIRECTORY)
+                      && lostRepos.contains(((RepositoryName) k.argument()).getName()));
+    }
     DownloadManager downloadManager =
         new DownloadManager(
             repositoryCache.getDownloadCache(),
@@ -938,6 +950,11 @@ public class BazelRepositoryModule extends BlazeModule {
             .getRepoContentsCache()
             .refreshEntriesUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
       }
+    }
+    // Before the size limit, so that it can collect them, and whether or not this command used the
+    // cache, as beforeCommand locked them again in any case.
+    repositoryCache.getRepoContentsCache().releaseEntriesOnlyLoaded();
+    if (usedRepoContentsCache) {
       enforceRepoContentsCacheMaxSize();
     }
     analyzingSkyframeExecutor = null;
