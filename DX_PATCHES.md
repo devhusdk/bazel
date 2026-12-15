@@ -70,6 +70,10 @@ On top:
 - Use the actual target's key when an aspect follows an alias.
 - Remote downloader: check the blob digest before reading it, and use its own circuit breaker.
 - Retry replacing `server_info.rawproto` when access is denied.
+- A client whose connection a live server refuses (the server stopped listening and is shutting
+  down, e.g. after `--max_idle_secs`) waits the post-shutdown grace period for it to exit before
+  killing it, instead of killing it at once as "non-responsive" (`server_unresponsive`). Not
+  filed upstream yet.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files.
 - Don't request discovered scheduling dependencies individually.
 - Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads).
