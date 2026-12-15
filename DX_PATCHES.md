@@ -100,8 +100,9 @@ On top:
 - `cc_common.get_memory_inefficient_command_line`, `get_environment_variables` and
   `get_tool_for_action` apply the path mapper when called from a `map_each` callback, and
   `get_memory_inefficient_command_line` takes an optional `expander` (#30789).
-- Starlark transitions may set `--experimental_generate_llvm_lcov`, so rules can build runtime
-  libraries without LLVM coverage instrumentation.
+- Starlark transitions may set `--experimental_generate_llvm_lcov`,
+  `--experimental_use_llvm_covmap` and `--experimental_strict_java_deps`, so rules can build
+  runtime libraries without LLVM coverage instrumentation or Java strict deps settings.
 - The exec transition resets `--allow_analysis_failures` instead of copying it, so tools of
   `expect_failure` analysis tests share the regular exec configuration.
 - A `select()` branch set to `None` takes the attribute's default without being checked against

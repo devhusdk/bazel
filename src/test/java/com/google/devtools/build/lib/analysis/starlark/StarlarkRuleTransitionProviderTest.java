@@ -26,6 +26,8 @@ import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.PlatformOptions;
 import com.google.devtools.build.lib.analysis.RequiredConfigFragmentsProvider;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
+import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.StrictDepsMode;
 import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTransition;
 import com.google.devtools.build.lib.analysis.test.TestConfiguration.TestOptions;
 import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
@@ -35,17 +37,20 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.RuleTransitionData;
 import com.google.devtools.build.lib.rules.cpp.CppOptions;
+import com.google.devtools.build.lib.rules.java.JavaOptions;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.vfs.ModifiedFileSet;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import com.google.testing.junit.testparameterinjector.TestParameters;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -1155,19 +1160,61 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
     assertContainsEvent("Cannot transition on --experimental_* or --incompatible_* options");
   }
 
-  private void writeGenerateLlvmLcovResetRule() throws Exception {
+  private enum ExemptExperimentalOption {
+    GENERATE_LLVM_LCOV(
+        "experimental_generate_llvm_lcov",
+        "--experimental_generate_llvm_lcov",
+        "False",
+        options -> options.get(CppOptions.class).generateLlvmLcov,
+        false),
+    USE_LLVM_COVMAP(
+        "experimental_use_llvm_covmap",
+        "--experimental_use_llvm_covmap",
+        "False",
+        options -> options.get(CppOptions.class).useLLVMCoverageMapFormat,
+        false),
+    STRICT_JAVA_DEPS(
+        "experimental_strict_java_deps",
+        "--experimental_strict_java_deps=error",
+        "\"default\"",
+        options -> options.get(JavaOptions.class).strictJavaDeps,
+        StrictDepsMode.DEFAULT);
+
+    final String name;
+    final String commandLineFlag;
+    final String resetValue;
+    final Function<BuildOptions, Object> getter;
+    final Object expectedValue;
+
+    ExemptExperimentalOption(
+        String name,
+        String commandLineFlag,
+        String resetValue,
+        Function<BuildOptions, Object> getter,
+        Object expectedValue) {
+      this.name = name;
+      this.commandLineFlag = commandLineFlag;
+      this.resetValue = resetValue;
+      this.getter = getter;
+      this.expectedValue = expectedValue;
+    }
+  }
+
+  private void writeExperimentalOptionResetRule(ExemptExperimentalOption option) throws Exception {
     scratch.file(
         "test/transitions.bzl",
-        """
-        def _impl(settings, attr):
-            return {"//command_line_option:experimental_generate_llvm_lcov": False}
+        String.format(
+            """
+            def _impl(settings, attr):
+                return {"//command_line_option:%1$s": %2$s}
 
-        my_transition = transition(
-            implementation = _impl,
-            inputs = [],
-            outputs = ["//command_line_option:experimental_generate_llvm_lcov"],
-        )
-        """);
+            my_transition = transition(
+                implementation = _impl,
+                inputs = [],
+                outputs = ["//command_line_option:%1$s"],
+            )
+            """,
+            option.name, option.resetValue));
     scratch.file(
         "test/rules.bzl",
         """
@@ -1185,25 +1232,26 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
   }
 
   @Test
-  public void testCanTransitionOnExperimentalGenerateLlvmLcov() throws Exception {
-    writeGenerateLlvmLcovResetRule();
-    useConfiguration("--experimental_generate_llvm_lcov");
+  public void testCanTransitionOnExemptExperimentalOption(
+      @TestParameter ExemptExperimentalOption option) throws Exception {
+    writeExperimentalOptionResetRule(option);
+    useConfiguration(option.commandLineFlag);
 
     ConfiguredTarget ct = getConfiguredTarget("//test");
     assertNoEvents();
-    assertThat(getConfiguration(ct).getOptions().get(CppOptions.class).generateLlvmLcov).isFalse();
+    assertThat(option.getter.apply(getConfiguration(ct).getOptions()))
+        .isEqualTo(option.expectedValue);
   }
 
   @Test
-  public void testDisableTransitionsOnBlocksExperimentalGenerateLlvmLcov() throws Exception {
-    writeGenerateLlvmLcovResetRule();
-    setBuildLanguageOptions(
-        "--incompatible_disable_transitions_on=experimental_generate_llvm_lcov");
+  public void testDisableTransitionsOnBlocksExemptExperimentalOption(
+      @TestParameter ExemptExperimentalOption option) throws Exception {
+    writeExperimentalOptionResetRule(option);
+    setBuildLanguageOptions("--incompatible_disable_transitions_on=" + option.name);
 
     reporter.removeHandler(failFastHandler);
     getConfiguredTarget("//test");
-    assertContainsEvent(
-        "Option 'experimental_generate_llvm_lcov' is not allowed in transitions OUTPUTS");
+    assertContainsEvent("Option '" + option.name + "' is not allowed in transitions OUTPUTS");
   }
 
   @Test
