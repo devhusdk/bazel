@@ -193,7 +193,9 @@ public class ConfigGlobalLibrary implements ConfigGlobalLibraryApi {
   private static boolean validOptionName(String optionName) {
     if (optionName.equals("incompatible_enable_cc_toolchain_resolution")
         || optionName.equals("incompatible_enable_apple_toolchain_resolution")
-        || optionName.equals("experimental_generate_llvm_lcov")) {
+        || optionName.equals("experimental_generate_llvm_lcov")
+        || optionName.equals("experimental_use_llvm_covmap")
+        || optionName.equals("experimental_strict_java_deps")) {
       // This is specifically allowed.
       return true;
     }

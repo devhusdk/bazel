@@ -1079,5 +1079,73 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
 
 
+  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'tool = use_repo_rule("//:tool.bzl", "tool")',
+            'tool(name = "host_tool")',
+            'tool(name = "other_tool")',
+        ],
+    )
+    self.ScratchFile(
+        'tool.bzl',
+        [
+            'def _tool_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'f\', srcs=[\'name.txt\'],'
+            ' visibility=[\'//visibility:public\'])")',
+            '  rctx.file("name.txt", rctx.original_name)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'tool = repository_rule(_tool_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'config_setting(',
+            '  name = "other",',
+            '  values = {"compilation_mode": "dbg"},',
+            ')',
+            'filegroup(',
+            '  name = "tools",',
+            '  srcs = select({',
+            '    ":other": ["@other_tool//:f"],',
+            '    "//conditions:default": ["@host_tool//:f"],',
+            '  }),',
+            ')',
+        ],
+    )
+
+    def entry_mtimes():
+      mtimes = {}
+      for recorded_inputs in self.cacheEntries():
+        name_file = os.path.join(
+            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+        )
+        if os.path.isfile(name_file):
+          with open(name_file) as f:
+            mtimes[f.read()] = os.path.getmtime(recorded_inputs)
+      return mtimes
+
+    # The query fetches the repos of both select() branches.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.RunBazel(['shutdown'])
+    long_ago = 1000000000
+    for recorded_inputs in self.cacheEntries():
+      os.utime(recorded_inputs, (long_ago, long_ago))
+
+    # A query in a new server gets both from the cache without refreshing them.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertEqual(
+        entry_mtimes(), {'host_tool': long_ago, 'other_tool': long_ago}
+    )
+
+    # A build in the same server refreshes only the repo it uses.
+    self.RunBazel(['build', '//:tools'])
+    mtimes = entry_mtimes()
+    self.assertGreater(mtimes['host_tool'], long_ago)
+    self.assertEqual(mtimes['other_tool'], long_ago)
+
+
 if __name__ == '__main__':
   absltest.main()

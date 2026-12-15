@@ -86,6 +86,7 @@ import com.google.devtools.build.lib.bazel.repository.downloader.UrlRewriterPars
 import com.google.devtools.build.lib.bazel.repository.starlark.StarlarkRepositoryModule;
 import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.profiler.Profiler;
@@ -110,6 +111,7 @@ import com.google.devtools.build.lib.skyframe.MutableSupplier;
 import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.skyframe.PrecomputedValue.Injected;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.starlarkbuildapi.repository.RepositoryBootstrap;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -119,16 +121,22 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.InMemoryGraph;
+import com.google.devtools.build.skyframe.InMemoryNodeEntry;
+import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -173,6 +181,9 @@ public class BazelRepositoryModule extends BlazeModule {
   private RequireRepoExtensionMetadataMode requireRepoExtensionMetadataMode =
       RequireRepoExtensionMetadataMode.FALSE;
   private Clock clock;
+
+  /** The Skyframe executor of the current command if it analyzes, see {@link #isUsedByAnalysis}. */
+  @Nullable private SkyframeExecutor analyzingSkyframeExecutor;
   private Instant lastRegistryInvalidation = Instant.EPOCH;
   private OwnLockfileWrites ownLockfileWrites = new OwnLockfileWrites();
   private LockfileState workspaceLockfileState = LockfileState.NONEXISTENT;
@@ -307,8 +318,11 @@ public class BazelRepositoryModule extends BlazeModule {
 
   @Override
   public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
-    // Set first: afterCommand uses it even if this method exits early.
+    // Set first: afterCommand uses them even if this method exits early.
     clock = env.getClock();
+    boolean analyzes = env.getCommand().buildPhase().analyzes();
+    analyzingSkyframeExecutor = analyzes ? env.getSkyframeExecutor() : null;
+    repositoryCache.getRepoContentsCache().setCommandAnalyzes(analyzes);
     DownloadManager downloadManager =
         new DownloadManager(
             repositoryCache.getDownloadCache(),
@@ -918,11 +932,48 @@ public class BazelRepositoryModule extends BlazeModule {
       }
     }
     if (usedRepoContentsCache) {
+      if (analyzingSkyframeExecutor != null) {
+        InMemoryGraph graph = analyzingSkyframeExecutor.getEvaluator().getInMemoryGraph();
+        repositoryCache
+            .getRepoContentsCache()
+            .refreshEntriesUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
+      }
       enforceRepoContentsCacheMaxSize();
     }
+    analyzingSkyframeExecutor = null;
     if (error != null) {
       throw error;
     }
+  }
+
+  /**
+   * Whether a configured target or aspect transitively depends on the repo, which a query that only
+   * loads its packages doesn't create. Without the reverse edges of {@code
+   * --notrack_incremental_state}, this can't be told and the answer is no.
+   */
+  private static boolean isUsedByAnalysis(InMemoryGraph graph, String repoName) {
+    SkyKey repoKey = RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(repoName));
+    Set<SkyKey> seen = new HashSet<>();
+    ArrayDeque<SkyKey> toVisit = new ArrayDeque<>();
+    seen.add(repoKey);
+    toVisit.add(repoKey);
+    while (!toVisit.isEmpty()) {
+      SkyKey key = toVisit.poll();
+      if (key.functionName().equals(SkyFunctions.CONFIGURED_TARGET)
+          || key.functionName().equals(SkyFunctions.ASPECT)) {
+        return true;
+      }
+      InMemoryNodeEntry entry = graph.getIfPresent(key);
+      if (entry == null || !entry.keepsEdges() || !entry.isDone()) {
+        continue;
+      }
+      for (SkyKey rdep : entry.getReverseDepsForDoneEntry()) {
+        if (seen.add(rdep)) {
+          toVisit.add(rdep);
+        }
+      }
+    }
+    return false;
   }
 
   /**
