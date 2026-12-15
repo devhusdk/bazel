@@ -144,7 +144,8 @@ public class RegisteredToolchainsFunction implements SkyFunction {
       return null;
     }
     // Like filterToolchainTypes, skip configuration-independent toolchains of other types. Their
-    // toolchain_type is always a native toolchain_type.
+    // toolchain_type is always a native toolchain_type, possibly behind aliases, and the analysis
+    // recorded the label of that toolchain_type.
     ImmutableList<DeclaredToolchainInfo> registeredToolchains =
         declarations.labels().stream()
             .map(

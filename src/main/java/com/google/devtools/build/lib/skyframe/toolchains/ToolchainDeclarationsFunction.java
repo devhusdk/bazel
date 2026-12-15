@@ -28,6 +28,7 @@ import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
 import com.google.devtools.build.lib.cmdline.TargetPattern;
 import com.google.devtools.build.lib.packages.Attribute;
+import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.NoSuchPackageException;
 import com.google.devtools.build.lib.packages.RawAttributeMapper;
 import com.google.devtools.build.lib.packages.Rule;
@@ -48,8 +49,11 @@ import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 /**
@@ -60,8 +64,9 @@ import javax.annotation.Nullable;
  * configuration if neither it nor its {@code toolchain_type} use {@code select()} or have
  * dependencies that are analyzed in their configuration, other than the native {@code
  * toolchain_type} and {@code constraint_value} targets that its {@code toolchain_type}, {@code
- * exec_compatible_with} and {@code target_compatible_with} attributes point directly at: {@code
- * target_settings} is not a dependency and is only analyzed, validated and evaluated by {@link
+ * exec_compatible_with} and {@code target_compatible_with} attributes point at, directly or through
+ * native {@code alias} targets without a {@code select()}: {@code target_settings} is not a
+ * dependency and is only analyzed, validated and evaluated by {@link
  * RegisteredToolchainsFunction} in each target configuration. Such targets are analyzed once
  * without a configuration, which reduces the number of configured toolchain targets from {@code
  * O(toolchains * configurations)} to {@code O(toolchains)}. All other targets are left to {@link
@@ -70,6 +75,10 @@ import javax.annotation.Nullable;
 public class ToolchainDeclarationsFunction implements SkyFunction {
 
   private static final String TOOLCHAIN_TYPE_RULE_NAME = "toolchain_type";
+
+  private static final String ALIAS_RULE_NAME = "alias";
+
+  private static final String ALIAS_ACTUAL_ATTR = "actual";
 
   /** The attributes of {@code toolchain} whose dependencies are checked individually. */
   private static final ImmutableSet<String> TOOLCHAIN_DEP_ATTRS =
@@ -193,7 +202,7 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
 
     // Collect the candidates along with their toolchain type and constraints. Aliases and other
     // rules are configuration-dependent in general as they can contain a select(), which can't be
-    // resolved without a configuration.
+    // resolved without a configuration. Aliases among the dependencies are followed below.
     Map<Label, ImmutableList<Label>> candidates = new LinkedHashMap<>();
     for (Label label : labels) {
       if (getTarget(toolchainPackages, label) instanceof Rule rule
@@ -231,14 +240,84 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
       return null;
     }
 
+    // Follow the aliases without a select() among the dependencies, such as
+    // @platforms//os:macos, to the targets they point at, loading one link of every chain per
+    // round. A null value stands for a target that can't be loaded.
+    Map<Label, Target> depTargets = new HashMap<>();
+    for (ImmutableList<Label> deps : candidates.values()) {
+      for (Label dep : deps) {
+        depTargets.put(dep, getTarget(depPackages, dep));
+      }
+    }
+    for (ImmutableSet<Label> actuals = unloadedAliasActuals(depTargets);
+        !actuals.isEmpty();
+        actuals = unloadedAliasActuals(depTargets)) {
+      SkyframeLookupResult actualPackages =
+          env.getValuesAndExceptions(
+              actuals.stream().map(Label::getPackageIdentifier).collect(toImmutableSet()));
+      if (env.valuesMissing()) {
+        return null;
+      }
+      for (Label actual : actuals) {
+        depTargets.put(actual, getTargetIfLoaded(actualPackages, actual));
+      }
+    }
+
     ImmutableSet.Builder<Label> result = ImmutableSet.builder();
     for (Map.Entry<Label, ImmutableList<Label>> candidate : candidates.entrySet()) {
       if (candidate.getValue().stream()
-          .allMatch(dep -> isConfigIndependentDep(getTarget(depPackages, dep)))) {
+          .allMatch(dep -> isConfigIndependentDep(resolveAliases(dep, depTargets)))) {
         result.add(candidate.getKey());
       }
     }
     return result.build();
+  }
+
+  /**
+   * Returns the {@code actual} targets of the configuration-independent aliases in {@code
+   * targets} that haven't been loaded yet.
+   */
+  private static ImmutableSet<Label> unloadedAliasActuals(Map<Label, Target> targets) {
+    ImmutableSet.Builder<Label> actuals = ImmutableSet.builder();
+    for (Target target : targets.values()) {
+      if (target instanceof Rule rule && isConfigIndependentAlias(rule)) {
+        Label actual = getAliasActual(rule);
+        if (!targets.containsKey(actual)) {
+          actuals.add(actual);
+        }
+      }
+    }
+    return actuals.build();
+  }
+
+  /**
+   * Returns the target that {@code label} names after following configuration-independent
+   * aliases, or {@code null} if a target in the chain can't be loaded. A cycle returns an alias,
+   * which is not a configuration-independent dependency.
+   */
+  @Nullable
+  private static Target resolveAliases(Label label, Map<Label, Target> targets) {
+    Set<Label> seen = new HashSet<>();
+    Target target = targets.get(label);
+    while (target instanceof Rule rule
+        && isConfigIndependentAlias(rule)
+        && seen.add(rule.getLabel())) {
+      target = targets.get(getAliasActual(rule));
+    }
+    return target;
+  }
+
+  /**
+   * Returns whether the given rule is a native {@code alias} whose {@code actual} target is the
+   * same in every configuration, so that it forwards the providers of that target unchanged.
+   */
+  private static boolean isConfigIndependentAlias(Rule rule) {
+    return isNativeRule(rule, ALIAS_RULE_NAME)
+        && !dependsOnConfiguration(rule, ImmutableSet.of(ALIAS_ACTUAL_ATTR));
+  }
+
+  private static Label getAliasActual(Rule rule) {
+    return RawAttributeMapper.of(rule).get(ALIAS_ACTUAL_ATTR, BuildType.LABEL);
   }
 
   /**
@@ -274,6 +353,19 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
                 !ignoredAttributes.contains(attribute.getName())
                     && !NoConfigTransition.isInstance(attribute.getTransitionFactory()));
     return hasConfiguredDep[0];
+  }
+
+  @Nullable
+  private static Target getTargetIfLoaded(SkyframeLookupResult packages, Label label) {
+    try {
+      var value =
+          (PackageValue)
+              packages.getOrThrow(label.getPackageIdentifier(), NoSuchPackageException.class);
+      return value == null ? null : value.getPackage().getTargets().get(label.getName());
+    } catch (NoSuchPackageException e) {
+      // Analysis in each target configuration reports the missing package of an alias target.
+      return null;
+    }
   }
 
   @Nullable

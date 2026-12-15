@@ -111,7 +111,8 @@ On top:
 - `--experimental_analyze_toolchain_declarations_once` (default off): the `target_settings` of a
   `toolchain` are evaluated in the target configuration during toolchain resolution instead of
   being its dependencies, and native `toolchain` targets that don't depend on the configuration
-  are analyzed once without a configuration instead of once per configuration (#31301). With the
+  are analyzed once without a configuration instead of once per configuration (#31301), also when
+  their `toolchain_type` or constraints are native `alias` targets without a `select()`. With the
   flag off, `target_settings` are dependencies analyzed in the toolchain's configuration, as in
   9.4.0-dx7 (9.4.0-dx8 evaluated them in the target configuration regardless of the flag).
 - `--experimental_static_exec_baseline` (default off): exec configurations' `-exec-ST-<hash>` is
