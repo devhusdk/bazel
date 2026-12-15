@@ -174,6 +174,16 @@ public class ResourceManager implements ResourceEstimator {
           ? LOCAL_LOW
           : LOCAL;
     }
+
+    /**
+     * Returns whether a spawn of this priority fetches its remote inputs only once it holds its
+     * local resources. A {@link #LOCAL_LOW} spawn can wait behind every other local spawn, so
+     * fetching its inputs while it waits only takes server CPU, memory and bandwidth from the
+     * spawns ahead of it.
+     */
+    public boolean prefetchesAfterAcquiring() {
+      return this == LOCAL_LOW;
+    }
   }
 
   public ResourceManager() {

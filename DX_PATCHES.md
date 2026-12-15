@@ -163,6 +163,10 @@ On top:
   every other local spawn; a slot that no regular request fits still goes to them. rules_dx sets
   it on lint mnemonics with `--modify_execution_info`, so critical path compiles don't queue
   behind leaf lint actions. Not filed upstream yet.
+- A `low-local-priority` spawn fetches its remote inputs only once it holds its local resources,
+  in the local and sandboxed runners. Before, every queued lint spawn fetched its inputs while it
+  waited, so hundreds of fetches took server CPU and memory from the critical path spawns ahead of
+  them. Not filed upstream yet.
 - Loading-phase traversal (`query` preloading) no longer crashes with "returned non-null value
   but requested dependencies that weren't computed yet" under `--keep_going` when a dep failed
   with an error other than a missing package or target, such as a refused repository fetch. The
