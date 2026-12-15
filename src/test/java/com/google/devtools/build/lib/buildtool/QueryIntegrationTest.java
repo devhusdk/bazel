@@ -550,6 +550,50 @@ public class QueryIntegrationTest extends BuildIntegrationTestCase {
     assertThat(events.errors()).hasSize(keepGoing ? 3 : 2);
   }
 
+  /** How {@code //other:b} reaches the repo of a failing module extension. */
+  enum ExtensionRepoUse {
+    LOAD("load('@ext_repo//:defs.bzl', 'x')\nfilegroup(name = 'b')"),
+    LABEL("filegroup(name = 'b', srcs = ['@ext_repo//:x'])");
+
+    final String otherBuild;
+
+    ExtensionRepoUse(String otherBuild) {
+      this.otherBuild = otherBuild;
+    }
+  }
+
+  // Under --keep_going a package can carry the error of a failed module extension, which is not a
+  // NoSuchPackageException; query used to crash with "Unexpected Exception type from
+  // PackageValue".
+  @Test
+  public void depOnFailingModuleExtensionRepoKeepGoing(@TestParameter ExtensionRepoUse use)
+      throws Exception {
+    write(
+        "MODULE.bazel",
+        """
+        ext = use_extension("//:ext.bzl", "ext")
+        use_repo(ext, "ext_repo")
+        """);
+    write("BUILD");
+    write(
+        "ext.bzl",
+        """
+        def _ext_impl(module_ctx):
+            fail("ext failed")
+
+        ext = module_extension(implementation = _ext_impl)
+        """);
+    write("pkg/BUILD", "filegroup(name = 'a', srcs = ['//other:b'])");
+    write("other/BUILD", use.otherBuild);
+    options.add("--keep_going");
+
+    QueryOutput result = getQueryResult("deps(//pkg:a)");
+
+    assertExitCode(result, ExitCode.PARTIAL_ANALYSIS_FAILURE);
+    events.assertContainsError("ext failed");
+    events.assertContainsError("Evaluation of query \"deps(//pkg:a)\" failed: errors were ");
+  }
+
   @Test
   public void invalidQueryFailsParsing() throws Exception {
     QueryOutput result = getQueryResult("deps(\"--bad_target_name_from_bad_script\")");
