@@ -52,6 +52,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
@@ -205,6 +206,18 @@ public final class LocalRepoContentsCache {
   private final Map<String, CandidateRepo> releasedEntryOfRepo = new HashMap<>();
 
   /**
+   * The repos of this process whose remote repo contents cache hit stayed in memory instead of
+   * moving into this cache, see {@link #keepsRemoteHitInMemory}.
+   */
+  private final Set<String> remoteHitsInMemory = new HashSet<>();
+
+  /**
+   * The repos of {@link #remoteHitsInMemory} that an analysis used, whose next remote repo contents
+   * cache hit moves into this cache even in a command that doesn't analyze.
+   */
+  private final Set<String> remoteHitsToMove = new HashSet<>();
+
+  /**
    * Held by the garbage collection of this process, which runs on the idle task's thread or, for
    * the size limit at the end of a command, on a thread of its own. The JVM does not allow
    * overlapping locks on a file, so the two must not lock the old layout's {@link #LOCK_PATH} or
@@ -343,6 +356,8 @@ public final class LocalRepoContentsCache {
   private void claim(String repoName, Path lockPath, UsedEntry used) {
     notRefreshedEntryOfRepo.remove(repoName);
     releasedEntryOfRepo.remove(repoName);
+    remoteHitsInMemory.remove(repoName);
+    remoteHitsToMove.remove(repoName);
     usedEntries.putIfAbsent(lockPath, used);
     Path previous = entryOfRepo.put(repoName, lockPath);
     if (lockPath.equals(previous)) {
@@ -433,6 +448,39 @@ public final class LocalRepoContentsCache {
               repoAndEntry.getValue().touch();
               return true;
             });
+  }
+
+  /**
+   * Whether a remote repo contents cache hit of {@code repoName} stays in memory, with its files
+   * downloaded only once read, instead of being downloaded in full and moved into this cache. It
+   * stays in memory in a command that doesn't analyze, since a query loads the repos of every
+   * {@code select()} branch, unless an earlier analysis used the repo.
+   */
+  public synchronized boolean keepsRemoteHitInMemory(String repoName) {
+    if (commandAnalyzes || remoteHitsToMove.contains(repoName)) {
+      return false;
+    }
+    remoteHitsInMemory.add(repoName);
+    return true;
+  }
+
+  /**
+   * Picks the repos whose remote repo contents cache hit stayed in memory and that {@code
+   * usedByAnalysis} accepts, so that their next hit moves into this cache. Called at the end of a
+   * command that analyzes; the caller makes the returned repos look up the cache again.
+   */
+  public synchronized ImmutableSet<String> moveRemoteHitsUsedBy(Predicate<String> usedByAnalysis) {
+    ImmutableSet.Builder<String> toMove = ImmutableSet.builder();
+    remoteHitsInMemory.removeIf(
+        repoName -> {
+          if (!usedByAnalysis.test(repoName)) {
+            return false;
+          }
+          remoteHitsToMove.add(repoName);
+          toMove.add(repoName);
+          return true;
+        });
+    return toMove.build();
   }
 
   private static void closeQuietly(FileSystemLock lock) {
