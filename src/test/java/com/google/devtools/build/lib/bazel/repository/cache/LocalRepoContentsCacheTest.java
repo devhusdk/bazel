@@ -41,6 +41,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1111,6 +1112,132 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
     assertThat(otherOldest.exists()).isTrue();
     assertThat(otherNewest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_maxSizeKeepsEntriesUsedRecently() throws Exception {
+    var cachePath = newCachePath();
+    long now = System.currentTimeMillis();
+    var old = addSizedRepo(cachePath, "a", 1000, now - Duration.ofHours(4).toMillis());
+    var recent = addSizedRepo(cachePath, "b", 1000, now - Duration.ofHours(2).toMillis());
+    var newest = addSizedRepo(cachePath, "c", 1000, now);
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 0);
+
+    cache.createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    // Still over the limit, but deleting recent entries would only have them fetched again.
+    assertThat(old.exists()).isFalse();
+    assertThat(recent.exists()).isTrue();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_keepsEntriesUsedRecently() throws Exception {
+    var cachePath = newCachePath();
+    var now = Instant.now();
+    var old = addSizedRepo(cachePath, "a", 1000, now.minus(Duration.ofHours(4)).toEpochMilli());
+    var recent =
+        addSizedRepo(cachePath, "b", 1000, now.minus(Duration.ofHours(2)).toEpochMilli());
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 0);
+
+    enforceMaxSizeIfDue(cache, 500, now);
+
+    assertThat(old.exists()).isFalse();
+    assertThat(recent.exists()).isTrue();
+  }
+
+  /** Reports as free space 1000 bytes for every repo of {@code repos} that no longer exists. */
+  private static void freeSpaceIsDeletedRepos(LocalRepoContentsCache cache, Path... repos) {
+    cache.setUsableSpaceForTesting(
+        dir -> 1000L * Arrays.stream(repos).filter(repo -> !repo.exists()).count());
+  }
+
+  @Test
+  public void gc_lowDiskDeletesRecentEntriesUntilEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    long now = System.currentTimeMillis();
+    var oldest = addSizedRepo(cachePath, "a", 1000, now - 2000);
+    var middle = addSizedRepo(cachePath, "b", 1000, now - 1000);
+    var newest = addSizedRepo(cachePath, "c", 1000, now);
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 1500);
+    freeSpaceIsDeletedRepos(cache, oldest, middle, newest);
+
+    // No size limit: only the free space of the disk decides.
+    cache.createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void gc_lowDiskKeepsEntriesInUse() throws Exception {
+    var cachePath = newCachePath();
+    long now = System.currentTimeMillis();
+    var oldestInUse = addSizedRepo(cachePath, "a", 1000, now - 2000);
+    var middle = addSizedRepo(cachePath, "b", 1000, now - 1000);
+    var newest = addSizedRepo(cachePath, "c", 1000, now);
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 1000);
+    freeSpaceIsDeletedRepos(cache, oldestInUse, middle, newest);
+
+    try (var usedByServer =
+        ExternalFileSystemLock.getShared(root(cachePath).getRelative("a/repo.lock"))) {
+      cache.createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+    }
+
+    assertThat(oldestInUse.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_enoughFreeSpaceKeepsEntriesWithoutMaxSize() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 1000);
+    cache.setUsableSpaceForTesting(dir -> 1000);
+
+    cache.createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_lowDiskFreesSpaceWithinAMinute() throws Exception {
+    var cachePath = newCachePath();
+    var now = Instant.now();
+    var cache = newCache(cachePath);
+    enforceMaxSizeIfDue(cache, 1_000_000, now);
+    cache.setRetention(Duration.ofHours(3), 1000);
+    var oldest = addSizedRepo(cachePath, "a", 1000, now.toEpochMilli() - 1000);
+    var newest = addSizedRepo(cachePath, "b", 1000, now.toEpochMilli());
+    freeSpaceIsDeletedRepos(cache, oldest, newest);
+
+    assertThat(cache.claimMaxSizeEnforcementIfDue(1_000_000, now.plusSeconds(30))).isNull();
+    assertThat(oldest.exists()).isTrue();
+
+    enforceMaxSizeIfDue(cache, 1_000_000, now.plusSeconds(90));
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void enforceMaxSizeIfDue_doesNothingWithoutMaxSizeWhileEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    addSizedRepo(cachePath, "a", 1000, 100);
+    var cache = newCache(cachePath);
+    cache.setRetention(Duration.ofHours(3), 1000);
+    cache.setUsableSpaceForTesting(dir -> 1000);
+
+    assertThat(cache.claimMaxSizeEnforcementIfDue(0, Instant.now())).isNull();
   }
 
   @Test

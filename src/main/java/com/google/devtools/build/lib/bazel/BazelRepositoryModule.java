@@ -535,6 +535,11 @@ public class BazelRepositoryModule extends BlazeModule {
       }
       if (repositoryCache.getRepoContentsCache().isEnabled()) {
         repoContentsCacheGcMaxSize = repoOptions.repoContentsCacheGcMaxSize;
+        repositoryCache
+            .getRepoContentsCache()
+            .setRetention(
+                repoOptions.repoContentsCacheGcKeepRecent,
+                repoOptions.repoContentsCacheGcMinFreeSpace);
         env.addIdleTask(
             repositoryCache
                 .getRepoContentsCache()

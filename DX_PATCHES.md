@@ -53,6 +53,13 @@ On top:
   the entries that the server's analysis used as recently used, so the size limit deletes those
   of busy servers last. The next command locks them again, and fetches those deleted meanwhile.
   Not filed upstream yet.
+- `--repo_contents_cache_gc_max_size` keeps the entries used in the last
+  `--repo_contents_cache_gc_keep_recent` (default off), so that workspaces whose repos don't fit
+  in the limit together stop deleting and fetching the same repos over and over. Instead,
+  `--repo_contents_cache_gc_min_free_space` deletes the least recently used entries, recent ones
+  included, while the disk has less free space than that. It is checked at the end of every
+  command, and collects at most once a minute while the disk stays low. Collected entries leave
+  the trash right away, and the server log records how many were deleted. Not filed upstream yet.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move

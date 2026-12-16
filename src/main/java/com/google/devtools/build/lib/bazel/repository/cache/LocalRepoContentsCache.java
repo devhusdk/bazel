@@ -56,6 +56,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 /**
@@ -77,10 +78,12 @@ import javax.annotation.Nullable;
  * the repo (see {@link #refreshEntriesUsedBy}). Cached repos whose recorded inputs
  * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
  * least recently used ones while the cache is larger than {@code
- * --repo_contents_cache_gc_max_size}. The entries of the old layout (see {@link #LAYOUT_DIR}) count
- * toward that size, since Bazels without the layout may still add to them. Contents directories
- * without a recorded inputs file are garbage collected too, and so are the directories of
- * predeclared inputs hashes that no longer have any entry.
+ * --repo_contents_cache_gc_max_size}, except those used in the last {@code
+ * --repo_contents_cache_gc_keep_recent}, and while the disk has less free space than {@code
+ * --repo_contents_cache_gc_min_free_space}. The entries of the old layout (see {@link
+ * #LAYOUT_DIR}) count toward that size, since Bazels without the layout may still add to them.
+ * Contents directories without a recorded inputs file are garbage collected too, and so are the
+ * directories of predeclared inputs hashes that no longer have any entry.
  *
  * <p>While a command runs, a server holds a shared lock on the lock file {@code UUID.lock} of
  * every entry its external directory links. Garbage collection deletes an entry only while holding
@@ -163,6 +166,12 @@ public final class LocalRepoContentsCache {
    */
   public static final Duration SIZE_CHECK_INTERVAL = Duration.ofMinutes(10);
 
+  /**
+   * How often the end of a command frees space while the disk has less free space than {@link
+   * #minFreeSpace}. Every server finishing a command would otherwise measure the cache at once.
+   */
+  public static final Duration LOW_DISK_CHECK_INTERVAL = Duration.ofMinutes(1);
+
   @Nullable private Path path;
 
   /** {@link #path} plus {@link #LAYOUT_DIR}; where entries, trash and the global lock live. */
@@ -171,6 +180,18 @@ public final class LocalRepoContentsCache {
   @Nullable private FileSystemLock sharedLock;
 
   private boolean readOnly;
+
+  /** Entries used more recently than this are kept while the cache is larger than its limit. */
+  private Duration keepRecent = Duration.ZERO;
+
+  /**
+   * The free disk space below which least recently used entries are deleted, including the recent
+   * ones, whatever the size of the cache. Zero disables this.
+   */
+  private long minFreeSpace = 0;
+
+  private ToLongFunction<Path> usableSpace =
+      path -> new java.io.File(path.getPathString()).getUsableSpace();
 
   /** A shared lock on an entry, with the number of repos of this process that link the entry. */
   private static final class UsedEntry {
@@ -235,6 +256,20 @@ public final class LocalRepoContentsCache {
   /** Sets whether repos moved into the cache from now on are made read-only. */
   public void setReadOnly(boolean readOnly) {
     this.readOnly = readOnly;
+  }
+
+  /**
+   * Sets how long entries stay protected from the size limit after their last use, and the free
+   * disk space below which entries are deleted anyway; see {@link #deleteLeastRecentlyUsed}.
+   */
+  public synchronized void setRetention(Duration keepRecent, long minFreeSpace) {
+    this.keepRecent = keepRecent;
+    this.minFreeSpace = minFreeSpace;
+  }
+
+  /** Replaces how the free space of the disk holding the cache is measured. */
+  synchronized void setUsableSpaceForTesting(ToLongFunction<Path> usableSpace) {
+    this.usableSpace = usableSpace;
   }
 
   /** Sets whether the current command analyzes, see {@link #recordHit}. */
@@ -701,6 +736,7 @@ public final class LocalRepoContentsCache {
    */
   public IdleTask createGcIdleTask(Duration maxAge, long maxSize, Duration idleDelay) {
     Preconditions.checkState(path != null);
+    SizeLimit limit = sizeLimit(maxSize);
     return new IdleTask() {
       @Override
       public String displayName() {
@@ -717,7 +753,7 @@ public final class LocalRepoContentsCache {
         collecting.lockInterruptibly();
         try {
           Preconditions.checkState(path != null);
-          runGc(maxAge, maxSize);
+          runGc(maxAge, limit);
           emptyTrash();
         } catch (IOException e) {
           throw new IdleTaskException(e);
@@ -728,7 +764,7 @@ public final class LocalRepoContentsCache {
     };
   }
 
-  private void runGc(Duration maxAge, long maxSize) throws InterruptedException, IOException {
+  private void runGc(Duration maxAge, SizeLimit limit) throws InterruptedException, IOException {
     root.createDirectoryAndParents();
     root.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
     Instant now = Instant.ofEpochMilli(root.getLastModifiedTime());
@@ -769,7 +805,7 @@ public final class LocalRepoContentsCache {
             if (Instant.ofEpochMilli(recordedInputsFile.getLastModifiedTime())
                     .isBefore(cutoff)
                 || !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)))) {
-              deleteEntry(recordedInputsFile, trashDir, file -> true);
+              deleteEntry(recordedInputsFile, trashDir, file -> true, new ArrayList<>());
             }
           } catch (FileNotFoundException e) {
             // Deleted by another server.
@@ -787,10 +823,26 @@ public final class LocalRepoContentsCache {
     if (!maxAge.isZero()) {
       collectOldLayout(cutoff, trashDir);
     }
-    if (maxSize > 0) {
+    if (limit.enabled()) {
       FileSystemUtils.touchFile(root.getChild(SIZE_CHECK_STAMP));
-      deleteLeastRecentlyUsed(path, root, maxSize, trashDir);
+      deleteLeastRecentlyUsed(path, root, limit, now, trashDir);
     }
+  }
+
+  /** The limits of a collection, as they were when it was created or claimed. */
+  private record SizeLimit(
+      long maxSize, Duration keepRecent, long minFreeSpace, ToLongFunction<Path> usableSpace) {
+    boolean enabled() {
+      return maxSize > 0 || minFreeSpace > 0;
+    }
+
+    boolean diskLow(Path dir) {
+      return minFreeSpace > 0 && usableSpace.applyAsLong(dir) < minFreeSpace;
+    }
+  }
+
+  private synchronized SizeLimit sizeLimit(long maxSize) {
+    return new SizeLimit(maxSize, keepRecent, minFreeSpace, usableSpace);
   }
 
   /** Deletes least recently used entries; see {@link #claimMaxSizeEnforcementIfDue}. */
@@ -801,9 +853,11 @@ public final class LocalRepoContentsCache {
 
   /**
    * Claims the enforcement of {@code maxSize} at the end of a command, unless a server already did
-   * so in the last {@link #SIZE_CHECK_INTERVAL}. A server that is never idle long enough to run
-   * {@link #createGcIdleTask}, such as one running commands back to back or shut down after a
-   * command, would otherwise never limit the size. This only looks at one file.
+   * so in the last {@link #SIZE_CHECK_INTERVAL}, or in the last {@link #LOW_DISK_CHECK_INTERVAL}
+   * while the disk has less free space than set by {@link #setRetention}. A server that is never
+   * idle long enough to run {@link #createGcIdleTask}, such as one running commands back to back
+   * or shut down after a command, would otherwise never limit the size. This only looks at one
+   * file and the free space of the disk.
    *
    * <p>The returned enforcement measures the whole cache, which can take many seconds, so the
    * caller runs it off the command thread rather than delay the command's result. It may run while
@@ -811,22 +865,27 @@ public final class LocalRepoContentsCache {
    * if a later command changes it, keeps the entries this process uses, and doesn't take {@link
    * #LOCK_PATH}, which this process holds during a command.
    *
-   * @param maxSize the maximum size in bytes of the cache
-   * @return the enforcement to run, or null if it isn't due or {@code maxSize} is zero
+   * @param maxSize the maximum size in bytes of the cache, or zero for no limit
+   * @return the enforcement to run, or null if it isn't due
    */
   @Nullable
   public MaxSizeEnforcement claimMaxSizeEnforcementIfDue(long maxSize, Instant now)
       throws IOException {
     Preconditions.checkState(path != null);
-    if (maxSize <= 0) {
+    SizeLimit limit = sizeLimit(maxSize);
+    if (!limit.enabled()) {
       return null;
     }
     Path cachePath = path;
     Path cacheRoot = root;
     cacheRoot.createDirectoryAndParents();
+    boolean diskLow = limit.diskLow(cacheRoot);
+    if (maxSize <= 0 && !diskLow) {
+      return null;
+    }
     Path stamp = cacheRoot.getChild(SIZE_CHECK_STAMP);
     if (Instant.ofEpochMilli(getLastModifiedTimeOrZero(stamp))
-        .isAfter(now.minus(SIZE_CHECK_INTERVAL))) {
+        .isAfter(now.minus(diskLow ? LOW_DISK_CHECK_INTERVAL : SIZE_CHECK_INTERVAL))) {
       return null;
     }
     // Touched first, so that the servers finishing a command meanwhile don't measure as well.
@@ -835,7 +894,7 @@ public final class LocalRepoContentsCache {
     return () -> {
       collecting.lockInterruptibly();
       try {
-        deleteLeastRecentlyUsed(cachePath, cacheRoot, maxSize, trashDir);
+        deleteLeastRecentlyUsed(cachePath, cacheRoot, limit, now, trashDir);
         // What else is in the trash needs the exclusive LOCK_PATH; the idle task deletes it.
         deleteCollectedTrash(trashDir);
       } finally {
@@ -869,7 +928,7 @@ public final class LocalRepoContentsCache {
           if (recordedInputsFile.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX)
               && Instant.ofEpochMilli(getLastModifiedTimeOrZero(recordedInputsFile))
                   .isBefore(cutoff)) {
-            deleteOldLayoutEntry(recordedInputsFile, trashDir);
+            deleteOldLayoutEntry(recordedInputsFile, trashDir, new ArrayList<>());
           }
         }
       } catch (LockAlreadyHeldException e) {
@@ -894,13 +953,16 @@ public final class LocalRepoContentsCache {
    * Moves an entry of the old layout to the trash. The caller must hold the exclusive lock of the
    * old layout.
    *
+   * @param trashed where the contents of the entry are added once in the trash
    * @return whether the entry was deleted, rather than already gone
    */
-  private static boolean deleteOldLayoutEntry(Path recordedInputsFile, Path trashDir)
-      throws IOException {
+  private static boolean deleteOldLayoutEntry(
+      Path recordedInputsFile, Path trashDir, Collection<Path> trashed) throws IOException {
     boolean existed = recordedInputsFile.delete();
     try {
-      moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
+      trashed.add(
+          moveToTrash(
+              CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir));
     } catch (FileNotFoundException e) {
       // The entry had no contents.
     }
@@ -911,10 +973,15 @@ public final class LocalRepoContentsCache {
    * Moves an entry to the trash, unless a live server uses it or {@code stillGarbage}, which is
    * checked while the entry is locked, rejects it.
    *
+   * @param trashed where the contents of the entry are added once in the trash
    * @return whether the entry was deleted
    */
   private synchronized boolean deleteEntry(
-      Path recordedInputsFile, Path trashDir, Predicate<Path> stillGarbage) throws IOException {
+      Path recordedInputsFile,
+      Path trashDir,
+      Predicate<Path> stillGarbage,
+      Collection<Path> trashed)
+      throws IOException {
     Path lockPath = entryLockPath(recordedInputsFile);
     if (usedEntries.containsKey(lockPath)) {
       return false;
@@ -927,7 +994,9 @@ public final class LocalRepoContentsCache {
       }
       existed = recordedInputsFile.delete();
       try {
-        moveToTrash(CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir);
+        trashed.add(
+            moveToTrash(
+                CandidateRepo.fromRecordedInputsFile(recordedInputsFile).contentsDir, trashDir));
       } catch (FileNotFoundException e) {
         existed = false;
       }
@@ -1014,15 +1083,19 @@ public final class LocalRepoContentsCache {
   /**
    * Moves a contents directory, or an entry of the old layout's trash, to the trash. Deleting the
    * trash handles read-only directories below it.
+   *
+   * @return where in the trash the path is now
    */
-  private static void moveToTrash(Path path, Path trashDir) throws IOException {
+  private static Path moveToTrash(Path path, Path trashDir) throws IOException {
     // Moving a directory to another parent directory updates its ".." entry, which requires write
     // permission on it on Unix, and a repo rule can leave the root of its repo read-only.
     if (path.isDirectory(Symlinks.NOFOLLOW) && !path.isWritable()) {
       path.setWritable(true);
     }
     // Use a UUID to avoid clashes.
-    path.renameTo(trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID()));
+    Path trashed = trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID());
+    path.renameTo(trashed);
+    return trashed;
   }
 
   /**
@@ -1060,34 +1133,51 @@ public final class LocalRepoContentsCache {
 
   /**
    * Deletes the least recently used entries of both layouts until the cache is at most {@code
-   * maxSize} bytes. An entry that a server uses, or that was used since it was measured, is kept,
-   * and so is one that another GC deleted meanwhile. Entries of the old layout are only deleted
-   * while no server of that layout runs a command, as in {@link #collectOldLayout}.
+   * maxSize} bytes, keeping those used in the last {@code keepRecent}, and further until the disk
+   * has {@code minFreeSpace} free, recent ones included. Without the second limit, the cache
+   * could fill the disk while it holds the repos that many workspaces fetch, and without the
+   * first, it would delete repos that those workspaces fetch again right away. An entry that a
+   * server uses, or that was used since it was measured, is kept, and so is one that another GC
+   * deleted meanwhile. Entries of the old layout are only deleted while no server of that layout
+   * runs a command, as in {@link #collectOldLayout}. Deleted entries leave the trash right away,
+   * so that the free space counts them.
    *
    * @param cachePath the cache path, which holds the entries of the old layout
    * @param cacheRoot {@code cachePath} plus {@link #LAYOUT_DIR}
    */
-  private void deleteLeastRecentlyUsed(Path cachePath, Path cacheRoot, long maxSize, Path trashDir)
+  private void deleteLeastRecentlyUsed(
+      Path cachePath, Path cacheRoot, SizeLimit limit, Instant now, Path trashDir)
       throws InterruptedException, IOException {
     var entries = new ArrayList<SizedEntry>();
     long oldLayoutLeft = measureEntries(cachePath, true, entries);
     long total = measureEntries(cacheRoot, false, entries) + oldLayoutLeft;
     entries.sort(comparingLong(SizedEntry::mtimeNanos));
+    long recentAfter = now.minus(limit.keepRecent()).toEpochMilli();
     boolean oldLayoutBusy = false;
+    int deletedEntries = 0;
+    long deletedBytes = 0;
+    var trashed = new ArrayList<Path>();
     for (SizedEntry entry : entries) {
-      if (total <= maxSize) {
-        return;
+      if (!limit.diskLow(cacheRoot)
+          && (limit.maxSize() <= 0
+              || total <= limit.maxSize()
+              || entry.mtimeNanos() > recentAfter)) {
+        break;
       }
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
       boolean deleted = false;
       if (!entry.oldLayout()) {
-        deleted = deleteEntry(entry.recordedInputsFile(), trashDir, file -> entry.unchanged());
+        deleted =
+            deleteEntry(
+                entry.recordedInputsFile(), trashDir, file -> entry.unchanged(), trashed);
       } else if (!oldLayoutBusy) {
         try (var lock =
             FileSystemLock.tryGet(cachePath.getChild(LOCK_PATH), LockMode.EXCLUSIVE)) {
-          deleted = entry.unchanged() && deleteOldLayoutEntry(entry.recordedInputsFile(), trashDir);
+          deleted =
+              entry.unchanged()
+                  && deleteOldLayoutEntry(entry.recordedInputsFile(), trashDir, trashed);
         } catch (LockAlreadyHeldException e) {
           // A server of the old layout is running a command, so its entries stay until the next
           // collection. Leave them out of the size rather than delete newer entries in their place.
@@ -1096,9 +1186,20 @@ public final class LocalRepoContentsCache {
         }
         oldLayoutLeft -= entry.size();
       }
+      for (Path trashEntry : trashed) {
+        trashEntry.deleteTree();
+      }
+      trashed.clear();
       if (deleted) {
         total -= entry.size();
+        deletedEntries++;
+        deletedBytes += entry.size();
       }
+    }
+    if (deletedEntries > 0) {
+      logger.atInfo().log(
+          "Deleted %d least recently used repo contents cache entries of %d bytes, %d bytes left",
+          deletedEntries, deletedBytes, total);
     }
   }
 

@@ -148,10 +148,45 @@ public class RepositoryOptions extends OptionsBase {
           Specifies the maximum size of the repo contents cache. After the entries that are too old
           or duplicated have been garbage collected, the least recently used entries are garbage
           collected until the cache is at most this size. Entries a running command uses are
-          kept, so the cache can stay larger. The limit is also enforced at the end of a command if
-          no server has done so for ten minutes. If set to zero, the size is not limited.
+          kept, and so are the entries used in the last `--repo_contents_cache_gc_keep_recent`, so
+          the cache can stay larger. The limit is also enforced at the end of a command if no
+          server has done so for ten minutes. If set to zero, the size is not limited.
           """)
   public long repoContentsCacheGcMaxSize;
+
+  @Option(
+      name = "repo_contents_cache_gc_keep_recent",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = DurationConverter.class,
+      help =
+          """
+          Specifies how long after its last use an entry of the repo contents cache is kept even if
+          the cache is larger than `--repo_contents_cache_gc_max_size`, so that workspaces that
+          fetch more repos than fit don't keep deleting and fetching the same repos. Entries are
+          still deleted when the disk has less free space than
+          `--repo_contents_cache_gc_min_free_space`, which should be set as well, since the cache
+          can otherwise grow without bound. If set to zero, no entry is kept for this reason.
+          """)
+  public Duration repoContentsCacheGcKeepRecent;
+
+  @Option(
+      name = "repo_contents_cache_gc_min_free_space",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = ByteSizeConverter.class,
+      help =
+          """
+          Specifies the free space below which the least recently used entries of the repo
+          contents cache are garbage collected, whatever the size of the cache and however recently
+          they were used, until the disk holding the cache has this much free space or only entries
+          a running command uses are left. It is checked at the end of every command, and while it
+          is low, the cache is collected at most once a minute. If set to zero, the free space is
+          not checked.
+          """)
+  public long repoContentsCacheGcMinFreeSpace;
 
   @Option(
       name = "repo_contents_cache_gc_idle_delay",
