@@ -123,23 +123,26 @@ final class TransitionApplier
   }
 
   private StateMachine handleStarlarkTransition(Tasks tasks) throws InterruptedException {
+    CoreOptions coreOptions = fromConfiguration.getOptions().get(CoreOptions.class);
     ImmutableSet<Label> starlarkBuildSettings =
         transitionCache.getAllStarlarkBuildSettings(
-            transition,
-            fromConfiguration.getOptions().get(CoreOptions.class).getCommandLineFlagAliasesMap());
-    ImmutableSet<Label> hostFlags;
-
+            transition, coreOptions.getCommandLineFlagAliasesMap());
     // If the transition is the exec transition, we want to look up the host flag declared by
     // users in the blazerc/MODULE.bazel files with alias pointing to the starlark definition. This
     // is useful to determine exec propagation for flags with scope that starts with "exec:--".
-    if (transition.getName().equals("exec")) {
-      hostFlags = fromConfiguration.getOptions().get(CoreOptions.class).getHostFlagAliases();
-    } else if (starlarkBuildSettings.isEmpty()) {
-      // Quick escape if transition doesn't use any Starlark build settings.
+    ImmutableSet<Label> hostFlags =
+        transition.getName().equals("exec") ? coreOptions.getHostFlagAliases() : ImmutableSet.of();
+    if (starlarkBuildSettings.isEmpty() && hostFlags.isEmpty()) {
+      // Quick escape if transition doesn't use any Starlark build settings or host flags.
       buildSettingsDetailsValue = StarlarkBuildSettingsDetailsValue.EMPTY;
       return applyStarlarkTransition(tasks);
-    } else {
-      hostFlags = ImmutableSet.of();
+    }
+    // Skip the Skyframe dep if fromConfiguration already covers these settings and host flags.
+    // Require empty aliasToActual so unrelated aliases don't affect unaliasing.
+    if (fromConfigurationFlagDetails.aliasToActual().isEmpty()
+        && fromConfigurationFlagDetails.covers(starlarkBuildSettings, hostFlags)) {
+      buildSettingsDetailsValue = fromConfigurationFlagDetails;
+      return applyStarlarkTransition(tasks);
     }
     tasks.lookUp(
         StarlarkBuildSettingsDetailsValue.key(starlarkBuildSettings, hostFlags),

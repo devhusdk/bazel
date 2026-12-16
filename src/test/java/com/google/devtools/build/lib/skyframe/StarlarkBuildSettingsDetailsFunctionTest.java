@@ -198,6 +198,62 @@ public final class StarlarkBuildSettingsDetailsFunctionTest extends BuildViewTes
     assertThat(details.hasProjectScopedBuildSettings()).isFalse();
   }
 
+  @Test
+  public void customExecReferencedFlag_coversHostFlagsAndImplicitSettings() throws Exception {
+    scratch.file(
+        "test_flags/custom_exec.bzl",
+        """
+        my_flag = rule(
+            implementation = lambda ctx: [],
+            build_setting = config.string(flag = True),
+            attrs = {"scope": attr.string()},
+        )
+        my_host_flag = rule(
+            implementation = lambda ctx: [],
+            build_setting = config.string(flag = True),
+        )
+        """);
+    scratch.file(
+        "test_flags/BUILD",
+        """
+        load("//test_flags:custom_exec.bzl", "my_flag", "my_host_flag")
+        my_flag(
+            name = "foo",
+            build_setting_default = "default",
+            scope = "exec:--//test_flags:host_foo",
+        )
+        my_host_flag(
+            name = "host_foo",
+            build_setting_default = "host_default",
+        )
+        """);
+    Label foo = Label.parseCanonical("//test_flags:foo");
+    Label hostFoo = Label.parseCanonical("//test_flags:host_foo");
+
+    StarlarkBuildSettingsDetailsValue detailsFromHostFlag =
+        executeFunction(
+            StarlarkBuildSettingsDetailsValue.Key.create(
+                ImmutableSet.of(), ImmutableSet.of(hostFoo)));
+
+    assertThat(detailsFromHostFlag.buildSettingToScopeType())
+        .containsExactly(foo, new Scope.ScopeType("exec:--//test_flags:host_foo"));
+    assertThat(detailsFromHostFlag.covers(ImmutableSet.of(), ImmutableSet.of(hostFoo))).isTrue();
+    assertThat(detailsFromHostFlag.covers(ImmutableSet.of(foo), ImmutableSet.of(hostFoo))).isTrue();
+    assertThat(
+            detailsFromHostFlag.covers(
+                ImmutableSet.of(Label.parseCanonical("//test_flags:other")),
+                ImmutableSet.of(hostFoo)))
+        .isFalse();
+
+    StarlarkBuildSettingsDetailsValue detailsFromBuildSetting =
+        executeFunction(
+            StarlarkBuildSettingsDetailsValue.Key.create(ImmutableSet.of(foo), ImmutableSet.of()));
+
+    assertThat(detailsFromBuildSetting.covers(ImmutableSet.of(foo), ImmutableSet.of())).isTrue();
+    assertThat(detailsFromBuildSetting.covers(ImmutableSet.of(foo), ImmutableSet.of(hostFoo)))
+        .isFalse();
+  }
+
   private StarlarkBuildSettingsDetailsValue executeFunction(
       StarlarkBuildSettingsDetailsValue.Key key) throws Exception {
     SkyframeExecutor skyframeExecutor = getSkyframeExecutor();
