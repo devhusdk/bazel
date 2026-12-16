@@ -77,6 +77,9 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -104,6 +107,14 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private final ConcurrentHashMap<String, Instant> inMemoryRepoExpirations =
       new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
+  // A materialization writes to the native directory of its repo until its task ends, which may be
+  // after the future of the task has been cancelled. It holds the read locks of both
+  // allReposMaterializationLock and the lock of its repo in repoMaterializationLocks for as long as
+  // it runs. Tree deletions hold the corresponding write lock so that they neither race with nor
+  // are undone by a materialization.
+  private final ReadWriteLock allReposMaterializationLock = new ReentrantReadWriteLock();
+  private final ConcurrentHashMap<String, ReadWriteLock> repoMaterializationLocks =
+      new ConcurrentHashMap<>();
 
   // Per-build information that is set in beforeCommand and cleared in afterCommand.
   @Nullable private CombinedCache cache;
@@ -471,6 +482,23 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   private void doMaterialize(RepositoryName repo, @Nullable String requester)
       throws IOException, InterruptedException {
+    Lock allReposLock = allReposMaterializationLock.readLock();
+    allReposLock.lockInterruptibly();
+    try {
+      Lock repoLock = repoMaterializationLock(repo.getName()).readLock();
+      repoLock.lockInterruptibly();
+      try {
+        doMaterializeLocked(repo, requester);
+      } finally {
+        repoLock.unlock();
+      }
+    } finally {
+      allReposLock.unlock();
+    }
+  }
+
+  private void doMaterializeLocked(RepositoryName repo, @Nullable String requester)
+      throws IOException, InterruptedException {
     // Show the materialization in the progress bar only while it is ongoing. This uses the reporter
     // of the command rather than a Skyframe listener of the requester, as the requesting
     // SkyFunction may no longer be running by the time the materialization finishes (e.g. after an
@@ -655,19 +683,68 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     return nativeFs.getHostFileSystem();
   }
 
+  private ReadWriteLock repoMaterializationLock(String repoName) {
+    return repoMaterializationLocks.computeIfAbsent(
+        repoName, unused -> new ReentrantReadWriteLock());
+  }
+
   // Always mirror tree deletions to the underlying native file system to support bazel clean and
   // repository refetching.
 
   @Override
   public void deleteTree(PathFragment path) throws IOException {
-    nativeFs.deleteTree(path);
-    externalFs.deleteTree(path);
+    deleteExcludingMaterializations(
+        path,
+        () -> {
+          nativeFs.deleteTree(path);
+          externalFs.deleteTree(path);
+        });
   }
 
   @Override
   public void deleteTreesBelow(PathFragment dir) throws IOException {
-    nativeFs.deleteTreesBelow(dir);
-    externalFs.deleteTreesBelow(dir);
+    deleteExcludingMaterializations(
+        dir,
+        () -> {
+          nativeFs.deleteTreesBelow(dir);
+          externalFs.deleteTreesBelow(dir);
+        });
+  }
+
+  private interface Deletion {
+    void run() throws IOException;
+  }
+
+  /**
+   * Runs the given deletion of the tree at the given path once no materialization writes below it.
+   *
+   * <p>The materialization of a repo may still be running after all its requesters have been
+   * interrupted. Deleting its directory concurrently would fail on files it adds in the meantime
+   * or leave them behind.
+   */
+  private void deleteExcludingMaterializations(PathFragment path, Deletion deletion)
+      throws IOException {
+    Lock lock;
+    if (externalDirectory.startsWith(path)) {
+      lock = allReposMaterializationLock.writeLock();
+    } else if (path.startsWith(externalDirectory)) {
+      lock = repoMaterializationLock(path.getSegment(externalDirectorySegmentCount)).writeLock();
+    } else {
+      deletion.run();
+      return;
+    }
+    try {
+      lock.lockInterruptibly();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException(
+          "Interrupted while waiting for materializations to finish before deleting " + path);
+    }
+    try {
+      deletion.run();
+    } finally {
+      lock.unlock();
+    }
   }
 
   // All other methods delegate to the file system given by this method. It is important to override
