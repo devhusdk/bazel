@@ -87,6 +87,11 @@ public final class CommandServerTest {
   record ServerAndStub(CommandServer server, CommandServerStub stub) {}
 
   private ServerAndStub createServerAndStub(CommandDispatcher dispatcher) throws Exception {
+    return createServerAndStub(dispatcher, ShutdownHooks.createUnregistered());
+  }
+
+  private ServerAndStub createServerAndStub(
+      CommandDispatcher dispatcher, ShutdownHooks shutdownHooks) throws Exception {
     Path serverDirectory = fileSystem.getPath("/bazel_server_directory");
     serverDirectory.createDirectoryAndParents();
 
@@ -108,7 +113,7 @@ public final class CommandServerTest {
         new CommandServer(
             grpcCommandServer,
             dispatcher,
-            ShutdownHooks.createUnregistered(),
+            shutdownHooks,
             new PidFileWatcher(fileSystem.getPath("/thread-not-running-dont-need"), SERVER_PID),
             new JavaClock(),
             /* port= */ 0,
@@ -1259,5 +1264,57 @@ public final class CommandServerTest {
         commandExtensionReporter) -> {
       throw new IllegalStateException("Command exec not expected");
     };
+  }
+
+  @Test
+  public void testShutdownPidFileExistsFromShutdownUntilExit() throws Exception {
+    ShutdownHooks shutdownHooks = ShutdownHooks.createUnregistered();
+    CommandDispatcher dispatcher =
+        (policy, args, outErr, timeout, verbosity, desc, startMs, opts, idle, exts, reporter) ->
+            BlazeCommandResult.success();
+    CommandServer server = createServerAndStub(dispatcher, shutdownHooks).server();
+    Path shutdownPidFile = fileSystem.getPath("/bazel_server_directory/shutdown.pid.txt");
+    assertThat(shutdownPidFile.exists()).isFalse();
+
+    server.shutdown();
+    assertThat(new String(FileSystemUtils.readContentAsLatin1(shutdownPidFile)))
+        .isEqualTo(Integer.toString(SERVER_PID));
+    server.awaitTermination();
+
+    shutdownHooks.runHooks();
+    assertThat(shutdownPidFile.exists()).isFalse();
+  }
+
+  @Test
+  public void testShutdownCommandWritesShutdownPidFile() throws Exception {
+    CommandDispatcher dispatcher =
+        (policy, args, outErr, timeout, verbosity, desc, startMs, opts, idle, exts, reporter) ->
+            BlazeCommandResult.shutdownOnSuccess();
+    ServerAndStub serverAndStub = createServerAndStub(dispatcher);
+    Path shutdownPidFile = fileSystem.getPath("/bazel_server_directory/shutdown.pid.txt");
+
+    CountDownLatch done = new CountDownLatch(1);
+    serverAndStub
+        .stub()
+        .run(createRequest("shutdown"), createResponseObserver(new ArrayList<>(), done));
+    done.await();
+    serverAndStub.server().awaitTermination();
+
+    assertThat(new String(FileSystemUtils.readContentAsLatin1(shutdownPidFile)))
+        .isEqualTo(Integer.toString(SERVER_PID));
+  }
+
+  @Test
+  public void testAbruptShutdownWritesNoShutdownPidFile() throws Exception {
+    CommandDispatcher dispatcher =
+        (policy, args, outErr, timeout, verbosity, desc, startMs, opts, idle, exts, reporter) ->
+            BlazeCommandResult.success();
+    CommandServer server = createServerAndStub(dispatcher).server();
+
+    server.prepareForAbruptShutdown();
+    server.shutdown();
+    server.awaitTermination();
+
+    assertThat(fileSystem.getPath("/bazel_server_directory/shutdown.pid.txt").exists()).isFalse();
   }
 }
