@@ -40,15 +40,26 @@ On top:
   `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used
   entries first (#33173). Entries of the old layout are collected as well, and count toward the
   size limit, which servers that are never idle also enforce at the end of a command, at most
-  once an hour, on a background thread that shutdown waits for.
+  once every ten minutes, on a background thread that shutdown waits for.
 - A repo contents cache hit in a command that doesn't analyze, such as `query`, no longer marks
   the entry as recently used for `--repo_contents_cache_gc_max_age` and
   `--repo_contents_cache_gc_max_size`, since queries load the repos of every `select()` branch.
   The entry is marked once a command of the same server analyzes a target that depends on the repo.
-  Between commands, the server also releases its lock on such entries, and on those a query
-  fetched, so that garbage collection can delete them: before, a server kept every entry it ever
-  linked until it exited. The next command locks them again, and fetches those deleted meanwhile.
   Not filed upstream yet.
+- A server holds the locks on the repo contents cache entries it links only while a command runs.
+  Between commands it releases all of them, so that `--repo_contents_cache_gc_max_size` holds
+  while many servers stay alive: before, a server kept every entry it ever linked until it
+  exited, and a few busy servers locked more than the limit. A command that analyzes first marks
+  the entries that the server's analysis used as recently used, so the size limit deletes those
+  of busy servers last. The next command locks them again, and fetches those deleted meanwhile.
+  Not filed upstream yet.
+- `--repo_contents_cache_gc_max_size` keeps the entries used in the last
+  `--repo_contents_cache_gc_keep_recent` (default off), so that workspaces whose repos don't fit
+  in the limit together stop deleting and fetching the same repos over and over. Instead,
+  `--repo_contents_cache_gc_min_free_space` deletes the least recently used entries, recent ones
+  included, while the disk has less free space than that. It is checked at the end of every
+  command, and collects at most once a minute while the disk stays low. Collected entries leave
+  the trash right away, and the server log records how many were deleted. Not filed upstream yet.
 - Repo contents cache GC makes a read-only contents directory writable before moving it to the
   trash, instead of failing and leaving it behind, and collects contents directories without a
   recorded inputs file once they are an hour old and their entry lock is free. One it can't move
