@@ -644,7 +644,7 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
-  public void releaseEntriesOnlyLoaded_letsGcCollectTheEntriesOnlyAQueryLinked() throws Exception {
+  public void releaseEntries_letsGcCollectEveryEntryTheServerLinked() throws Exception {
     var cachePath = newCachePath();
     var analyzed = addRepo(cachePath, "host", "repo");
     var loaded = addRepo(cachePath, "other", "repo");
@@ -657,15 +657,36 @@ public final class LocalRepoContentsCacheTest {
     cache.setCommandAnalyzes(false);
     hit(cache, "other_tool", "other", loaded);
 
-    cache.releaseEntriesOnlyLoaded();
+    cache.releaseEntries();
     cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
 
-    assertThat(analyzed.exists()).isTrue();
+    assertThat(analyzed.exists()).isFalse();
     assertThat(loaded.exists()).isFalse();
   }
 
   @Test
-  public void releaseEntriesOnlyLoaded_releasesTheEntriesAQueryCreated() throws Exception {
+  public void releaseEntries_afterAnalysis_keepsTheEntriesAnalysisUsedLongest() throws Exception {
+    var cachePath = newCachePath();
+    var used = addSizedRepo(cachePath, "used", 1000, 100);
+    var loaded = addSizedRepo(cachePath, "loaded", 1000, 300);
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    hit(cache, "other_tool", "loaded", loaded);
+    cache.setCommandAnalyzes(true);
+    hit(cache, "host_tool", "used", used);
+    used.replaceName("repo" + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .setLastModifiedTime(100);
+
+    cache.refreshEntriesUsedBy("host_tool"::equals);
+    cache.releaseEntries();
+    enforceMaxSizeIfDue(cache, 1500, Instant.now());
+
+    assertThat(used.exists()).isTrue();
+    assertThat(loaded.exists()).isFalse();
+  }
+
+  @Test
+  public void releaseEntries_releasesTheEntriesAQueryCreated() throws Exception {
     Path outputBase = newCachePath();
     addFetchedRepo(outputBase);
     var cache = newCache(outputBase, /* readOnly= */ false);
@@ -673,7 +694,7 @@ public final class LocalRepoContentsCacheTest {
     var entry = moveToCache(cache, outputBase, new StoredEventHandler());
     entry.recordedInputsFile().setLastModifiedTime(1);
 
-    cache.releaseEntriesOnlyLoaded();
+    cache.releaseEntries();
     cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
 
     assertThat(entry.contentsDir().exists()).isFalse();
@@ -722,7 +743,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.setCommandAnalyzes(false);
     hit(cache, "repo", "hash", repo);
-    cache.releaseEntriesOnlyLoaded();
+    cache.releaseEntries();
 
     assertThat(cache.reacquireReleasedEntries()).isEmpty();
     cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
@@ -735,6 +756,22 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void reacquireReleasedEntries_locksTheEntriesAnalysisUsedAgain() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addRepo(cachePath, "hash", "repo");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(true);
+    hit(cache, "repo", "hash", repo);
+    cache.releaseEntries();
+
+    assertThat(cache.reacquireReleasedEntries()).isEmpty();
+    repo.replaceName("repo" + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX).setLastModifiedTime(1);
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
   public void reacquireReleasedEntries_reportsTheReposWhoseEntryWasCollected() throws Exception {
     var cachePath = newCachePath();
     var collected = addRepo(cachePath, "hash", "collected");
@@ -743,7 +780,7 @@ public final class LocalRepoContentsCacheTest {
     cache.setCommandAnalyzes(false);
     hit(cache, "collected_repo", "hash", collected);
     hit(cache, "kept_repo", "hash", kept);
-    cache.releaseEntriesOnlyLoaded();
+    cache.releaseEntries();
     // Another server's garbage collection runs between the commands of this one.
     try (var usedByServer =
         ExternalFileSystemLock.getShared(root(cachePath).getRelative("hash/kept.lock"))) {

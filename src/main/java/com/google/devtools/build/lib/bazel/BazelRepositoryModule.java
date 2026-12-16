@@ -966,7 +966,7 @@ public class BazelRepositoryModule extends BlazeModule {
     }
     // Before the size limit, so that it can collect them, and whether or not this command used the
     // cache, as beforeCommand locked them again in any case.
-    repositoryCache.getRepoContentsCache().releaseEntriesOnlyLoaded();
+    repositoryCache.getRepoContentsCache().releaseEntries();
     if (usedRepoContentsCache) {
       enforceRepoContentsCacheMaxSize();
     }

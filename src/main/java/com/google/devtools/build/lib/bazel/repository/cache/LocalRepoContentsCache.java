@@ -82,13 +82,14 @@ import javax.annotation.Nullable;
  * without a recorded inputs file are garbage collected too, and so are the directories of
  * predeclared inputs hashes that no longer have any entry.
  *
- * <p>A server that links an entry into its external directory holds a shared lock on the entry's
- * lock file {@code UUID.lock} until it exits, since the repo may be read at any later command.
- * Garbage collection deletes an entry only while holding the exclusive lock, so it skips the
- * entries in use by a live server and collects the others, whatever the other servers are doing.
- * The exception are the entries that only commands without analysis linked, such as those of the
- * other platforms' {@code select()} branches that a query loads: the server releases them between
- * commands (see {@link #releaseEntriesOnlyLoaded}), so that they can be collected.
+ * <p>While a command runs, a server holds a shared lock on the lock file {@code UUID.lock} of
+ * every entry its external directory links. Garbage collection deletes an entry only while holding
+ * the exclusive lock, so it skips the entries in use by a running command and collects the others,
+ * whatever the other servers are doing. Between commands, the server releases all of its entries
+ * (see {@link #releaseEntries}), so that the size limit holds even while many servers stay alive,
+ * and locks them again before the next command, which fetches the repos whose entry was collected
+ * meanwhile. A command that analyzes updates the mtime of the entries its server's analysis used
+ * before releasing them, so that the entries of busy servers are the last to be collected.
  *
  * <p>With {@code --experimental_repo_contents_cache_read_only}, the directories and files of a repo
  * are made read-only when it is moved into the cache.
@@ -157,9 +158,10 @@ public final class LocalRepoContentsCache {
 
   /**
    * How often the size limit is enforced at the end of commands. Measuring the cache walks all of
-   * it, which is too slow to do after every command.
+   * it, which is too slow to do after every command, but takes seconds rather than minutes, while
+   * busy servers can add tens of gigabytes to the cache in an hour.
    */
-  public static final Duration SIZE_CHECK_INTERVAL = Duration.ofHours(1);
+  public static final Duration SIZE_CHECK_INTERVAL = Duration.ofMinutes(10);
 
   @Nullable private Path path;
 
@@ -187,8 +189,8 @@ public final class LocalRepoContentsCache {
    */
   private final Map<Path, UsedEntry> usedEntries = new HashMap<>();
 
-  /** The lock file of the entry each repo of this process currently links. */
-  private final Map<String, Path> entryOfRepo = new HashMap<>();
+  /** The entry each repo of this process currently links and holds the lock of. */
+  private final Map<String, CandidateRepo> entryOfRepo = new HashMap<>();
 
   /** Whether the current command analyzes, which makes its cache hits update the entry's mtime. */
   private boolean commandAnalyzes = true;
@@ -200,8 +202,8 @@ public final class LocalRepoContentsCache {
   private final Map<String, CandidateRepo> notRefreshedEntryOfRepo = new HashMap<>();
 
   /**
-   * The entries of {@link #notRefreshedEntryOfRepo} that {@link #releaseEntriesOnlyLoaded} released
-   * after a command, which {@link #reacquireReleasedEntries} locks again before the next one.
+   * The entries that {@link #releaseEntries} released after a command, which {@link
+   * #reacquireReleasedEntries} locks again before the next one.
    */
   private final Map<String, CandidateRepo> releasedEntryOfRepo = new HashMap<>();
 
@@ -348,24 +350,25 @@ public final class LocalRepoContentsCache {
       used = new UsedEntry(lock);
       usedEntries.put(lockPath, used);
     }
-    claim(repoName, lockPath, used);
+    claim(repoName, entry, used);
     return true;
   }
 
   /** Makes {@code repoName} the user of the entry, and releases the entry it used before. */
-  private void claim(String repoName, Path lockPath, UsedEntry used) {
+  private void claim(String repoName, CandidateRepo entry, UsedEntry used) {
     notRefreshedEntryOfRepo.remove(repoName);
     releasedEntryOfRepo.remove(repoName);
     remoteHitsInMemory.remove(repoName);
     remoteHitsToMove.remove(repoName);
+    Path lockPath = entryLockPath(entry.recordedInputsFile());
     usedEntries.putIfAbsent(lockPath, used);
-    Path previous = entryOfRepo.put(repoName, lockPath);
-    if (lockPath.equals(previous)) {
+    CandidateRepo previous = entryOfRepo.put(repoName, entry);
+    if (entry.equals(previous)) {
       return;
     }
     used.repos++;
     if (previous != null) {
-      release(previous);
+      release(entryLockPath(previous.recordedInputsFile()));
     }
   }
 
@@ -379,24 +382,30 @@ public final class LocalRepoContentsCache {
   }
 
   /**
-   * Releases the entries that only commands without analysis linked, which a server would otherwise
-   * keep from garbage collection until it exits. Called at the end of a command, after {@link
-   * #refreshEntriesUsedBy}: a query loads the repos of every {@code select()} branch, including
-   * those of other platforms and of versions no target uses.
+   * Releases every entry this process links, which would otherwise keep garbage collection from
+   * deleting any of them until the server exits, however long ago a command last read them. Called
+   * at the end of a command, after {@link #refreshEntriesUsedBy}. If the command analyzed, the
+   * entries that analysis of this server used get their mtime updated first, as the next command
+   * is likely to use them again; the others are those that only commands without analysis linked,
+   * such as a query, which loads the repos of every {@code select()} branch, including those of
+   * other platforms and of versions no target uses.
    */
-  public synchronized void releaseEntriesOnlyLoaded() {
-    for (var repoAndEntry : notRefreshedEntryOfRepo.entrySet()) {
-      Path lockPath = entryOfRepo.remove(repoAndEntry.getKey());
-      if (lockPath != null) {
-        release(lockPath);
-        releasedEntryOfRepo.put(repoAndEntry.getKey(), repoAndEntry.getValue());
+  public synchronized void releaseEntries() {
+    for (var repoAndEntry : entryOfRepo.entrySet()) {
+      String repoName = repoAndEntry.getKey();
+      CandidateRepo entry = repoAndEntry.getValue();
+      if (commandAnalyzes && !notRefreshedEntryOfRepo.containsKey(repoName)) {
+        entry.touch();
       }
+      release(entryLockPath(entry.recordedInputsFile()));
+      releasedEntryOfRepo.put(repoName, entry);
     }
+    entryOfRepo.clear();
   }
 
   /**
-   * Locks the entries that {@link #releaseEntriesOnlyLoaded} released again, before the command
-   * that starts may read them through the links in the external directory.
+   * Locks the entries that {@link #releaseEntries} released again, before the command that starts
+   * may read them through the links in the external directory.
    *
    * @return the repos whose entry garbage collection deleted since, or is deleting; their link is
    *     stale, so the caller must have them fetched again
@@ -407,9 +416,13 @@ public final class LocalRepoContentsCache {
     releasedEntryOfRepo.clear();
     released.forEach(
         (repoName, entry) -> {
+          // Claiming forgets that only commands without analysis used the entry, which still holds.
+          CandidateRepo notRefreshed = notRefreshedEntryOfRepo.get(repoName);
           // Checked before locking, which would create the lock file of a deleted entry again.
           if (entry.recordedInputsFile().exists() && lockAndClaim(repoName, entry)) {
-            notRefreshedEntryOfRepo.put(repoName, entry);
+            if (notRefreshed != null) {
+              notRefreshedEntryOfRepo.put(repoName, notRefreshed);
+            }
           } else {
             notRefreshedEntryOfRepo.remove(repoName);
             lost.add(repoName);
@@ -521,9 +534,10 @@ public final class LocalRepoContentsCache {
 
     cacheRepoDir.deleteTree();
     cacheRepoDir.getParentDirectory().createDirectoryAndParents();
+    var entry = new CandidateRepo(cacheRecordedInputsFile, cacheRepoDir);
     // The entry is used by this process from the moment it becomes visible. From then on, its lock
     // file also keeps garbage collection from removing the entry directory as empty.
-    useNewEntry(repoName, entryLockPath(cacheRecordedInputsFile));
+    useNewEntry(repoName, entry);
     // Move the fetched marker file to a temp location, so that if following operations fail, both
     // the fetched repo and the cache locations are considered out-of-date.
     Path temporaryMarker = ensureTrashDir().getChild(UUID.randomUUID().toString());
@@ -543,7 +557,6 @@ public final class LocalRepoContentsCache {
     // Set up a symlink at the original fetched repo dir path.
     fetchedRepoDir.deleteTree();
     FileSystemUtils.ensureSymbolicLink(fetchedRepoDir, cacheRepoDir);
-    var entry = new CandidateRepo(cacheRecordedInputsFile, cacheRepoDir);
     recordNewEntry(repoName, entry);
     return entry;
   }
@@ -638,11 +651,12 @@ public final class LocalRepoContentsCache {
     dir.setWritable(true);
   }
 
-  private synchronized void useNewEntry(String repoName, Path lockPath) throws IOException {
+  private synchronized void useNewEntry(String repoName, CandidateRepo entry) throws IOException {
+    Path lockPath = entryLockPath(entry.recordedInputsFile());
     for (int attempt = 1; ; attempt++) {
       try {
         // Creates the entry directory again if it is missing.
-        claim(repoName, lockPath, new UsedEntry(FileSystemLock.tryGet(lockPath, LockMode.SHARED)));
+        claim(repoName, entry, new UsedEntry(FileSystemLock.tryGet(lockPath, LockMode.SHARED)));
         return;
       } catch (LockAlreadyHeldException e) {
         // The name is a fresh UUID, so nobody else can hold this lock.
