@@ -128,6 +128,8 @@ On top:
   runtime libraries without LLVM coverage instrumentation or Java strict deps settings.
 - The exec transition resets `--allow_analysis_failures` instead of copying it, so tools of
   `expect_failure` analysis tests share the regular exec configuration.
+- The exec transition resets `--experimental_generate_llvm_lcov` instead of copying it, so tools
+  of targets that set it share the regular exec configuration.
 - A `select()` branch set to `None` takes the attribute's default without being checked against
   its `values`, like an unset attribute; concatenations are still checked (#33303, #33304).
 - A `config_setting` used as a `select()` key on an attribute of a symbolic macro gets visibility
