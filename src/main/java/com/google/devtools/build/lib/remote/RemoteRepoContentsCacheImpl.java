@@ -696,13 +696,16 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     return Futures.catchingAsync(
         Futures.withTimeout(future, remoteTimeout, timeoutScheduler),
         TimeoutException.class,
-        e ->
-            immediateFailedFuture(
-                new IOException(
-                    Status.DEADLINE_EXCEEDED
-                        .withDescription(
-                            "no response from the remote cache within --remote_timeout")
-                        .asRuntimeException())),
+        e -> {
+          // Futures.withTimeout fails its future before it cancels the call, so a caller could
+          // see the failure while the call still runs.
+          future.cancel(true);
+          return immediateFailedFuture(
+              new IOException(
+                  Status.DEADLINE_EXCEEDED
+                      .withDescription("no response from the remote cache within --remote_timeout")
+                      .asRuntimeException()));
+        },
         directExecutor());
   }
 
