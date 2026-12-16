@@ -745,6 +745,43 @@ public abstract class ActionInputPrefetcherTestBase {
   }
 
   @Test
+  public void prefetchFiles_externalRepoFiles_sharedParentResolvedOnce() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Path dir = fs.getPath("/external/repo/include/nested");
+    dir.createDirectoryAndParents();
+    var inputs = ImmutableList.<ActionInput>builder();
+    for (String name : ImmutableList.of("a.h", "b.h")) {
+      ActionInput input = ActionInputHelper.fromPath(dir.getChild(name).asFragment());
+      byte[] contents = name.getBytes(UTF_8);
+      HashCode hashCode = HASH_FUNCTION.getHashFunction().hashBytes(contents);
+      metadata.put(
+          input,
+          FileArtifactValue.createForRemoteFileWithMaterializationData(
+              hashCode.asBytes(),
+              contents.length,
+              /* locationIndex= */ 1,
+              /* expirationTime= */ null,
+              /* inMemoryOutput= */ false));
+      cas.put(hashCode, contents);
+      inputs.add(input);
+    }
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    clearInvocations(fs);
+
+    // Each input is prefetched for a different spawn.
+    for (ActionInput input : inputs.build()) {
+      wait(
+          prefetcher.prefetchFilesInterruptibly(
+              action, ImmutableList.of(input), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+    }
+
+    assertThat(FileSystemUtils.readContent(dir.getChild("a.h"), UTF_8)).isEqualTo("a.h");
+    assertThat(FileSystemUtils.readContent(dir.getChild("b.h"), UTF_8)).isEqualTo("b.h");
+    verify(fs, times(1)).resolveSymbolicLinks(dir.asFragment());
+  }
+
+  @Test
   public void prefetchFiles_downloadRemoteTrees() throws Exception {
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
     Map<HashCode, byte[]> cas = new HashMap<>();
