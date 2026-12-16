@@ -71,12 +71,13 @@ class RepoContentsCacheTest(test_base.TestBase):
         entries.add(recorded_inputs)
     return entries
 
-  def assertCacheEntriesKept(self):
-    """Gives the GC of a running server time to wrongly delete its entries."""
-    entries = self.myRepoEntries()
-    self.assertNotEmpty(entries)
-    time.sleep(3)
-    self.assertEqual(entries, entries & self.myRepoEntries())
+  def sleepUntilMyRepoCollected(self):
+    """Waits for the GC to delete the entries that servers released."""
+    for _ in range(10):
+      if not self.myRepoEntries():
+        return
+      time.sleep(0.5)
+    self.fail('entries of my_repo still in the cache after 5 seconds')
 
   def collectWithAnotherServer(self):
     """Collects the entries of servers that are gone, with another server.
@@ -460,11 +461,12 @@ class RepoContentsCacheTest(test_base.TestBase):
     ])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
-    # Kept while the server that uses it is alive, and still usable
-    self.assertCacheEntriesKept()
+    # Released at the end of the command, so the GC of the same server
+    # collects it, and the next command fetches it again
+    self.sleepUntilMyRepoCollected()
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
-    self.assertNotIn('JUST FETCHED', stderr)
+    self.assertIn('JUST FETCHED', stderr)
     self.assertNotIn('WARNING', stderr)
 
     # Collected once the server is gone
@@ -503,11 +505,12 @@ class RepoContentsCacheTest(test_base.TestBase):
     ])
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
-    # Kept while the server that uses it is alive, and still usable
-    self.assertCacheEntriesKept()
+    # Released at the end of the command, so the GC of the same server
+    # collects it, and the next command fetches it again
+    self.sleepUntilMyRepoCollected()
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
-    self.assertNotIn('JUST FETCHED', stderr)
+    self.assertIn('JUST FETCHED', stderr)
     self.assertNotIn('WARNING', stderr)
 
     # Collected once the server is gone
@@ -559,17 +562,20 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
-    # Both servers use the entry, so a GC run by either of them keeps it, and
-    # it stays after the one that created it is gone.
-    self.assertCacheEntriesKept()
-    self.RunBazel(['shutdown'], cwd=dir_a)
-    self.assertCacheEntriesKept()
+    # Neither server holds the entry between commands, so the GC of B collects
+    # it. The next command of B fetches it again, and A gets that from the cache.
+    self.sleepUntilMyRepoCollected()
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_b)
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertNotIn('WARNING', stderr)
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
     stderr = '\n'.join(stderr)
     self.assertNotIn('JUST FETCHED', stderr)
     self.assertNotIn('WARNING', stderr)
 
     # Collected once no server uses it, and A fetches again.
+    self.RunBazel(['shutdown'], cwd=dir_a)
     self.RunBazel(['shutdown'], cwd=dir_b)
     self.collectWithAnotherServer()
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
@@ -1147,7 +1153,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertEqual(mtimes['other_tool'], long_ago)
 
 
-  def testQueryReleasesTheEntriesItOnlyLoaded(self):
+  def testNextCommandFetchesTheEntriesCollectedBetweenCommands(self):
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -1201,7 +1207,8 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(['query', 'deps(//:tools)'])
     self.assertEqual(entry_names(), {'host_tool', 'other_tool'})
 
-    # Between its commands, the server only keeps the entry the build uses.
+    # Between its commands, the server holds no entry, not even the one the
+    # build uses.
     self.ScratchFile('gc/MODULE.bazel')
     self.ScratchFile('gc/BUILD.bazel')
     self.CopyFile(self.Path('.bazelrc'), 'gc/.bazelrc')
@@ -1215,12 +1222,12 @@ class RepoContentsCacheTest(test_base.TestBase):
         cwd=self.Path('gc'),
     )
     for _ in range(10):
-      if entry_names() == {'host_tool'}:
+      if not entry_names():
         break
       time.sleep(0.5)
-    self.assertEqual(entry_names(), {'host_tool'})
+    self.assertEqual(entry_names(), set())
 
-    # The next command of the server fetches the collected repo again, without
+    # The next command of the server fetches the collected repos again, without
     # relying on the check of files outside the workspace and output base.
     _, stdout, stderr = self.RunBazel([
         'query',
@@ -1228,9 +1235,11 @@ class RepoContentsCacheTest(test_base.TestBase):
         'deps(//:tools)',
     ])
     stderr = '\n'.join(stderr)
+    stdout = '\n'.join(stdout)
+    self.assertIn('FETCHED host_tool', stderr)
     self.assertIn('FETCHED other_tool', stderr)
-    self.assertNotIn('FETCHED host_tool', stderr)
-    self.assertIn('other_tool//:name.txt', '\n'.join(stdout))
+    self.assertIn('host_tool//:name.txt', stdout)
+    self.assertIn('other_tool//:name.txt', stdout)
     self.assertEqual(entry_names(), {'host_tool', 'other_tool'})
 
 
