@@ -716,7 +716,7 @@ public final class DependencyResolver {
                         loadExecAspectsKey,
                         starlarkTransitionProvider,
                         transitionCache,
-                        toolchainContexts,
+                        dependencyContext.unloadedToolchainContexts(),
                         dependencyLabels.attributeMap(),
                         state.transitiveState,
                         state.storedEvents,

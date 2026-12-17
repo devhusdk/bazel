@@ -47,6 +47,8 @@ import javax.annotation.Nullable;
  * @param targetLabel The label of the {@code toolchain} target itself.
  * @param resolvedToolchainLabel The label of the toolchain to resolve for use in toolchain-aware
  *     rules.
+ * @param propagateSettings The canonical labels and {@code //pkg/...} patterns of the Starlark
+ *     settings that reach the resolved toolchain, or null if every setting does.
  */
 @AutoCodec
 public record DeclaredToolchainInfo(
@@ -57,7 +59,8 @@ public record DeclaredToolchainInfo(
     ImmutableList<Label> targetSettings,
     ImmutableList<ConfigMatchingProvider> analyzedTargetSettings,
     Label targetLabel,
-    Label resolvedToolchainLabel)
+    Label resolvedToolchainLabel,
+    @Nullable ImmutableList<String> propagateSettings)
     implements TransitiveInfoProvider {
   public DeclaredToolchainInfo {
     requireNonNull(toolchainType, "toolchainType");
@@ -89,6 +92,7 @@ public record DeclaredToolchainInfo(
         new ImmutableList.Builder<>();
     private Label targetLabel;
     private Label resolvedToolchainLabel;
+    @Nullable private ImmutableList<String> propagateSettings;
 
     /** Sets the type of the toolchain being declared. */
     @CanIgnoreReturnValue
@@ -150,6 +154,13 @@ public record DeclaredToolchainInfo(
       return this;
     }
 
+    /** Sets the Starlark settings that reach the resolved toolchain, or null for all of them. */
+    @CanIgnoreReturnValue
+    public Builder propagateSettings(@Nullable ImmutableList<String> propagateSettings) {
+      this.propagateSettings = propagateSettings;
+      return this;
+    }
+
     /** Returns the newly created {@link DeclaredToolchainInfo} instance. */
     public DeclaredToolchainInfo build() throws DuplicateConstraintException {
       // Handle constraint duplication in attributes separately, so they can be reported correctly.
@@ -181,7 +192,8 @@ public record DeclaredToolchainInfo(
           targetSettings.build(),
           analyzedTargetSettings.build(),
           targetLabel,
-          resolvedToolchainLabel);
+          resolvedToolchainLabel,
+          propagateSettings);
     }
 
     public DeclaredToolchainInfo buildWithTargetToExecConstraints() {
@@ -193,7 +205,8 @@ public record DeclaredToolchainInfo(
           targetSettings.build(),
           analyzedTargetSettings.build(),
           targetLabel,
-          resolvedToolchainLabel);
+          resolvedToolchainLabel,
+          propagateSettings);
     }
   }
 

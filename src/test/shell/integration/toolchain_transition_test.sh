@@ -528,4 +528,113 @@ EOF
   expect_not_log "Targets were missing from graph"
 }
 
+function write_propagate_settings_pkg() {
+  local -r pkg="${1}"
+  local -r propagate_settings="${2}"
+  mkdir -p "${pkg}"
+  cat > "${pkg}/defs.bzl" <<EOF
+def _flag_impl(ctx):
+    return []
+
+string_flag = rule(
+    implementation = _flag_impl,
+    build_setting = config.string(flag = True),
+)
+
+def _set_dropped_impl(settings, attr):
+    return {"//${pkg}:dropped": attr.value}
+
+_set_dropped = transition(
+    implementation = _set_dropped_impl,
+    inputs = [],
+    outputs = ["//${pkg}:dropped"],
+)
+
+def _consumer_impl(ctx):
+    return []
+
+consumer = rule(
+    implementation = _consumer_impl,
+    attrs = {"value": attr.string()},
+    cfg = _set_dropped,
+    toolchains = ["//${pkg}:type"],
+)
+
+def _toolchain_impl(ctx):
+    return [platform_common.ToolchainInfo()]
+
+sample_toolchain = rule(implementation = _toolchain_impl)
+EOF
+  cat > "${pkg}/BUILD" <<EOF
+load(":defs.bzl", "consumer", "sample_toolchain", "string_flag")
+
+string_flag(
+    name = "dropped",
+    build_setting_default = "default",
+)
+
+toolchain_type(name = "type")
+
+toolchain(
+    name = "toolchain",
+    ${propagate_settings}
+    toolchain = ":impl",
+    toolchain_type = ":type",
+)
+
+sample_toolchain(name = "impl")
+
+consumer(
+    name = "a",
+    value = "a",
+)
+
+consumer(
+    name = "b",
+    value = "b",
+)
+EOF
+}
+
+# Prints how many configurations the toolchain of //pkg:a and //pkg:b is in.
+function count_toolchain_configurations() {
+  local -r pkg="${1}"
+  shift
+  bazel cquery "$@" --extra_toolchains="//${pkg}:toolchain" \
+    "deps(//${pkg}:a + //${pkg}:b)" > output 2> "$TEST_log" \
+    || fail "cquery failed"
+  grep -c "^//${pkg}:impl " output
+}
+
+function test_toolchain_propagate_settings_shares_toolchain() {
+  local -r pkg="${FUNCNAME[0]}"
+  write_propagate_settings_pkg "${pkg}" "propagate_settings = [],"
+
+  assert_equals 2 "$(count_toolchain_configurations "${pkg}")"
+  assert_equals 1 "$(count_toolchain_configurations "${pkg}" \
+    --experimental_toolchain_propagate_settings)"
+
+  bazel cquery --experimental_toolchain_propagate_settings --noimplicit_deps \
+    --extra_toolchains="//${pkg}:toolchain" "deps(//${pkg}:a)" > output \
+    2> "$TEST_log" || fail "cquery failed"
+  assert_not_contains "^//${pkg}:impl " output
+}
+
+function test_toolchain_propagate_settings_keeps_listed_setting() {
+  local -r pkg="${FUNCNAME[0]}"
+  write_propagate_settings_pkg "${pkg}" \
+    "propagate_settings = [\"//${pkg}:dropped\"],"
+
+  assert_equals 2 "$(count_toolchain_configurations "${pkg}" \
+    --experimental_toolchain_propagate_settings)"
+}
+
+function test_toolchain_propagate_settings_unset() {
+  local -r pkg="${FUNCNAME[0]}"
+  write_propagate_settings_pkg "${pkg}" ""
+
+  assert_equals 2 "$(count_toolchain_configurations "${pkg}" \
+    --experimental_toolchain_propagate_settings)"
+}
+
 run_suite "toolchain transition tests"

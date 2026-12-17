@@ -47,7 +47,7 @@ public final class PrerequisiteParameters {
   @Nullable private final LoadAspectsKey loadExecAspectsKey;
   @Nullable private final StarlarkAttributeTransitionProvider starlarkTransitionProvider;
   private final StarlarkTransitionCache transitionCache;
-  @Nullable private final ToolchainCollection<ToolchainContext> toolchainContexts;
+  @Nullable private final ToolchainCollection<UnloadedToolchainContext> toolchainContexts;
 
   @Nullable private final ConfiguredAttributeMapper attributeMap;
   private final TransitiveDependencyState transitiveState;
@@ -76,7 +76,7 @@ public final class PrerequisiteParameters {
       @Nullable LoadAspectsKey loadExecAspectsKey,
       @Nullable StarlarkAttributeTransitionProvider starlarkTransitionProvider,
       StarlarkTransitionCache transitionCache,
-      @Nullable ToolchainCollection<ToolchainContext> toolchainContexts,
+      @Nullable ToolchainCollection<UnloadedToolchainContext> toolchainContexts,
       @Nullable ConfiguredAttributeMapper attributeMap,
       TransitiveDependencyState transitiveState,
       ExtendedEventHandler eventHandler,
@@ -144,7 +144,7 @@ public final class PrerequisiteParameters {
 
   @Nullable
   public ToolchainCollection<ToolchainContext> toolchainContexts() {
-    return toolchainContexts;
+    return toolchainContexts == null ? null : toolchainContexts.asToolchainContexts();
   }
 
   @Nullable // Non-null for rules, and output files when there are aspects that apply to files.
@@ -169,6 +169,17 @@ public final class PrerequisiteParameters {
       return null;
     }
     return platform.label();
+  }
+
+  /**
+   * Returns the Starlark settings that reach the given resolved toolchain, or null if it sees every
+   * setting.
+   */
+  @Nullable
+  public ImmutableList<String> getToolchainPropagateSettings(
+      String execGroup, boolean isBaseTargetToolchain, Label toolchain) {
+    var context = isBaseTargetToolchain ? baseTargetToolchainContexts : toolchainContexts;
+    return context.getToolchainContext(execGroup).toolchainPropagateSettings().get(toolchain);
   }
 
   public TransitiveDependencyState transitiveState() {

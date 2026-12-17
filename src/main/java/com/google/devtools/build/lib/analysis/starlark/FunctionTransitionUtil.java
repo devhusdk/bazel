@@ -32,7 +32,7 @@ import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.collect.Streams;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
-import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.CustomFlagConverter;
+import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.CustomFlagMatcher;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.FragmentOptions;
 import com.google.devtools.build.lib.analysis.config.OptionInfo;
@@ -59,7 +59,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.NoneType;
@@ -253,14 +252,9 @@ public final class FunctionTransitionUtil {
     // --incompatible_exclude_starlark_flags_from_exec_config=True: Starlark flags don't propagate
     // to the exec config by default. This can be overridden by a flag setting "scope = 'universal'"
     // or --experimental_propagate_custom_flag. If both are set, the flag setting takes precedence.
-    Map<Boolean, List<String>> partitioned =
-        options.get(CoreOptions.class).customFlagsToPropagate.stream()
-            .collect(
-                Collectors.partitioningBy(f -> f.endsWith(CustomFlagConverter.SUBPACKAGES_SUFFIX)));
-    // Holds --experimental_propagate_custom_flag patterns=//pkg/... patterns. These are rare.
-    List<String> customPropagatingFlagPatterns = partitioned.get(true);
     // Flags that should propagate according to --experimental_propagate_custom_flag.
-    Set<String> customPropagatingFlags = new HashSet<>(partitioned.get(false));
+    CustomFlagMatcher customPropagatingFlags =
+        CustomFlagMatcher.of(options.get(CoreOptions.class).customFlagsToPropagate);
 
     ImmutableMap.Builder<Label, Object> ans = ImmutableMap.builder();
     for (Map.Entry<Label, Object> entry : starlarkOptions.entrySet()) {
@@ -272,17 +266,7 @@ public final class FunctionTransitionUtil {
         ans.put(entry);
       } else if (options.getScopeTypeMap().get(entry.getKey()) == Scope.ScopeType.TARGET) {
         // Don't propagate this flag.
-      } else if (customPropagatingFlags.contains(entry.getKey().getUnambiguousCanonicalForm())) {
-        ans.put(entry);
-      } else if (customPropagatingFlagPatterns.stream()
-          .anyMatch(
-              pattern ->
-                  entry
-                      .getKey()
-                      .getUnambiguousCanonicalForm()
-                      .startsWith(
-                          pattern.substring(
-                              0, pattern.lastIndexOf(CustomFlagConverter.SUBPACKAGES_SUFFIX))))) {
+      } else if (customPropagatingFlags.matches(entry.getKey())) {
         ans.put(entry);
       }
     }

@@ -93,6 +93,109 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
     assertThat(unloadedToolchainContext).hasTargetPlatform("//platforms:linux");
   }
 
+  private void writePropagateSettingsToolchains() throws Exception {
+    scratch.file(
+        "extra/BUILD",
+        """
+        load("//toolchain:toolchain_def.bzl", "test_toolchain")
+
+        toolchain(
+            name = "mac_toolchain",
+            exec_compatible_with = ["//constraints:mac"],
+            propagate_settings = ["//flags:mac", "//flags/shared/..."],
+            toolchain = ":shared_impl",
+            toolchain_type = "//toolchain:test_toolchain",
+        )
+
+        toolchain(
+            name = "linux_toolchain",
+            exec_compatible_with = ["//constraints:linux"],
+            propagate_settings = ["//flags:linux"],
+            toolchain = ":linux_impl",
+            toolchain_type = "//toolchain:test_toolchain",
+        )
+
+        toolchain(
+            name = "optional_shared_toolchain",
+            exec_compatible_with = ["//constraints:mac"],
+            propagate_settings = ["//flags:optional"],
+            toolchain = ":shared_impl",
+            toolchain_type = "//toolchain:optional_toolchain",
+        )
+
+        toolchain(
+            name = "optional_linux_toolchain",
+            exec_compatible_with = ["//constraints:linux"],
+            toolchain = ":linux_impl",
+            toolchain_type = "//toolchain:optional_toolchain",
+        )
+
+        test_toolchain(name = "shared_impl")
+
+        test_toolchain(name = "linux_impl")
+        """);
+    rewriteModuleDotBazel(
+        """
+        register_toolchains("//extra:all")
+        register_execution_platforms("//platforms:mac", "//platforms:linux")
+        """);
+  }
+
+  private UnloadedToolchainContext resolvePropagateSettings(
+      String execPlatform, String... options) throws Exception {
+    useConfiguration(options);
+    ToolchainContextKey key =
+        ToolchainContextKey.key()
+            .configurationKey(targetConfigKey)
+            .toolchainTypes(testToolchainType, optionalToolchainType)
+            .forceExecutionPlatform(Label.parseCanonicalUnchecked(execPlatform))
+            .build();
+    EvaluationResult<UnloadedToolchainContext> result = invokeToolchainResolution(key);
+    assertThatEvaluationResult(result).hasNoError();
+    return result.get(key);
+  }
+
+  @Test
+  public void resolve_propagateSettings_unionsSettingsOfSelectedPlatform() throws Exception {
+    writePropagateSettingsToolchains();
+
+    UnloadedToolchainContext context =
+        resolvePropagateSettings(
+            "//platforms:mac",
+            "--platforms=//platforms:linux",
+            "--experimental_toolchain_propagate_settings");
+
+    assertThat(context.toolchainPropagateSettings())
+        .containsExactly(
+            Label.parseCanonicalUnchecked("//extra:shared_impl"),
+            ImmutableList.of("@@//flags/shared/...", "@@//flags:mac", "@@//flags:optional"));
+  }
+
+  @Test
+  public void resolve_propagateSettings_unsetDeclarationKeepsAllSettings() throws Exception {
+    writePropagateSettingsToolchains();
+
+    UnloadedToolchainContext context =
+        resolvePropagateSettings(
+            "//platforms:linux",
+            "--platforms=//platforms:linux",
+            "--experimental_toolchain_propagate_settings");
+
+    assertThat(context).hasResolvedToolchain("//extra:linux_impl");
+    assertThat(context.toolchainPropagateSettings()).isEmpty();
+  }
+
+  @Test
+  public void resolve_propagateSettings_flagDisabled() throws Exception {
+    writePropagateSettingsToolchains();
+
+    UnloadedToolchainContext context =
+        resolvePropagateSettings("//platforms:mac", "--platforms=//platforms:linux");
+
+    assertThat(context).hasResolvedToolchain("//extra:shared_impl");
+    assertThat(context.toolchainPropagateSettings()).isEmpty();
+  }
+
   @Test
   public void resolve_useTargetPlatformConstraints_inheritedFromParentPlatform() throws Exception {
     // The target platform only sets its constraints via a parent platform. A toolchain with

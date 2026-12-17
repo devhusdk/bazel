@@ -41,15 +41,20 @@ import java.util.List;
  *     for the requested toolchain type, keyed by the execution platforms (as {@link
  *     ConfiguredTargetKey}). Ordering is not preserved, if the caller cares about the order of
  *     platforms it must take care of that directly.
+ * @param propagateSettings Returns the Starlark settings that reach the resolved toolchain, keyed
+ *     by the execution platforms whose toolchain declaration sets {@code propagate_settings}, when
+ *     {@code --experimental_toolchain_propagate_settings} is set.
  */
 @AutoCodec
 public record SingleToolchainResolutionValue(
     ToolchainTypeInfo toolchainType,
-    ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels)
+    ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels,
+    ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> propagateSettings)
     implements SkyValue {
   public SingleToolchainResolutionValue {
     requireNonNull(toolchainType, "toolchainType");
     requireNonNull(availableToolchainLabels, "availableToolchainLabels");
+    requireNonNull(propagateSettings, "propagateSettings");
   }
 
   // A key representing the input data.
@@ -126,7 +131,15 @@ public record SingleToolchainResolutionValue(
   public static SingleToolchainResolutionValue create(
       ToolchainTypeInfo toolchainType,
       ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels) {
-    return new SingleToolchainResolutionValue(toolchainType, availableToolchainLabels);
+    return create(toolchainType, availableToolchainLabels, ImmutableMap.of());
+  }
+
+  static SingleToolchainResolutionValue create(
+      ToolchainTypeInfo toolchainType,
+      ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels,
+      ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> propagateSettings) {
+    return new SingleToolchainResolutionValue(
+        toolchainType, availableToolchainLabels, propagateSettings);
   }
 
 }

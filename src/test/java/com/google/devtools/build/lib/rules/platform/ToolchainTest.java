@@ -276,4 +276,89 @@ public class ToolchainTest extends BuildViewTestCase {
             + "instance. Is the rule definition for the target you're building setting "
             + "\"toolchains =\" to a toolchain() instead of the expected toolchain_type()?");
   }
+
+  private void writeToolchainWithPropagateSettings(String propagateSettings) throws Exception {
+    scratch.file(
+        "toolchain/toolchain_def.bzl",
+        """
+        def _impl(ctx):
+            return [platform_common.ToolchainInfo()]
+
+        toolchain_def = rule(implementation = _impl)
+        """);
+    scratch.file(
+        "toolchain/BUILD",
+        String.format(
+            """
+            load(":toolchain_def.bzl", "toolchain_def")
+
+            toolchain_type(name = "demo_toolchain")
+
+            toolchain(
+                name = "toolchain1",
+                toolchain = ":toolchain_def1",
+                toolchain_type = ":demo_toolchain",
+                %s
+            )
+
+            toolchain_def(name = "toolchain_def1")
+            """,
+            propagateSettings));
+  }
+
+  @Test
+  public void testToolchain_propagateSettingsCanonicalized() throws Exception {
+    writeToolchainWithPropagateSettings(
+        """
+        propagate_settings = ["//flags:b", "//flags/sub/...", "@//flags:a", "//flags:b"],
+        """);
+
+    DeclaredToolchainInfo provider =
+        PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
+
+    assertThat(provider.propagateSettings())
+        .containsExactly("@@//flags/sub/...", "@@//flags:a", "@@//flags:b")
+        .inOrder();
+  }
+
+  @Test
+  public void testToolchain_propagateSettingsEmpty() throws Exception {
+    writeToolchainWithPropagateSettings("propagate_settings = [],");
+
+    DeclaredToolchainInfo provider =
+        PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
+
+    assertThat(provider.propagateSettings()).isEmpty();
+  }
+
+  @Test
+  public void testToolchain_propagateSettingsUnset() throws Exception {
+    writeToolchainWithPropagateSettings("");
+
+    DeclaredToolchainInfo provider =
+        PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
+
+    assertThat(provider.propagateSettings()).isNull();
+  }
+
+  @Test
+  public void testToolchain_propagateSettingsRelativeLabel() throws Exception {
+    writeToolchainWithPropagateSettings("propagate_settings = [\":flag\"],");
+
+    reporter.removeHandler(failFastHandler);
+
+    assertThat(getConfiguredTarget("//toolchain:toolchain1")).isNull();
+    assertContainsEvent("':flag' is not an absolute label or //pkg/... pattern");
+  }
+
+  @Test
+  public void testToolchain_propagateSettingsInvalidLabel() throws Exception {
+    writeToolchainWithPropagateSettings("propagate_settings = [\"//flags:a:b\"],");
+
+    reporter.removeHandler(failFastHandler);
+
+    assertThat(getConfiguredTarget("//toolchain:toolchain1")).isNull();
+    assertContainsEvent(
+        "in propagate_settings attribute of toolchain rule //toolchain:toolchain1");
+  }
 }

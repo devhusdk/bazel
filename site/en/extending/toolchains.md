@@ -426,6 +426,43 @@ are linked into the final artifact, and so need to be built for the same
 platform, whereas the compiler is a tool invoked during the build, and needs to
 be able to run on the execution platform.
 
+#### Limiting the settings a toolchain sees {:#propagate-settings}
+
+By default a toolchain is configured with every Starlark build setting of its
+parent. Two parents that differ only in a setting the toolchain never reads
+still get two copies of the toolchain and of everything it depends on.
+
+With `--experimental_toolchain_propagate_settings`, a `toolchain` can list the
+build settings that its toolchain target sees in `propagate_settings`. Entries
+are labels of build settings or `//pkg/...` patterns, which match every build
+setting in `pkg` and its subpackages, the same as
+`--experimental_propagate_custom_flag` does for the exec transition:
+
+```python
+toolchain(
+    name = "bar_linux_toolchain",
+    toolchain = ":barc_linux",
+    toolchain_type = ":toolchain_type",
+    propagate_settings = [
+        "//bar_tools/config:opt_level",
+        "//bar_tools/features/...",
+    ],
+)
+```
+
+Toolchain resolution, including `target_settings`, still runs in the parent's
+configuration. The dependency from the parent to the toolchain target then
+resets every Starlark build setting that the list doesn't match to its
+default, so `select()` in the toolchain and its dependencies sees the default
+value. Native options, the execution platform, and the flags of the target
+platform (from `flags` or `platform_mappings`) are kept. An empty list resets
+every Starlark build setting. Without `propagate_settings`, or without the
+flag, the toolchain sees all of them.
+
+If a target resolves the same toolchain target for several toolchain types,
+the toolchain sees the settings listed by any of them, and all settings if any
+of those `toolchain` targets doesn't set `propagate_settings`.
+
 ## Registering and building with toolchains {:#registering-building-toolchains}
 
 At this point all the building blocks are assembled, and you just need to make

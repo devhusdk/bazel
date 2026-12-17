@@ -62,12 +62,12 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
       return null;
     }
 
+    PlatformConfiguration platformConfiguration =
+        configuration.getFragment(PlatformConfiguration.class);
     // Check if we are debugging the target or the toolchain type.
     boolean debug =
         key.debugTarget()
-            || configuration
-                .getFragment(PlatformConfiguration.class)
-                .debugToolchainResolution(key.toolchainType().toolchainType());
+            || platformConfiguration.debugToolchainResolution(key.toolchainType().toolchainType());
 
     // Get the registered toolchains for this type.
     RegisteredToolchainsValue toolchains;
@@ -111,7 +111,8 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
             key.availableExecutionPlatformKeys(),
             platforms,
             targetPlatform,
-            toolchains.registeredToolchains());
+            toolchains.registeredToolchains(),
+            platformConfiguration.toolchainPropagateSettings());
 
     debugPrinter.finishDebugging();
 
@@ -154,12 +155,15 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
       List<ConfiguredTargetKey> availableExecutionPlatformKeys,
       Map<ConfiguredTargetKey, PlatformInfo> platforms,
       PlatformInfo targetPlatform,
-      ImmutableList<DeclaredToolchainInfo> toolchains)
+      ImmutableList<DeclaredToolchainInfo> toolchains,
+      boolean toolchainPropagateSettings)
       throws ToolchainResolutionFunctionException, InterruptedException {
     // Platforms may exist multiple times in availableExecutionPlatformKeys. The Set lets this code
     // check whether a platform has already been seen during processing.
     Set<ConfiguredTargetKey> platformKeysSeen = new HashSet<>();
     ImmutableMap.Builder<ConfiguredTargetKey, Label> builder = ImmutableMap.builder();
+    ImmutableMap.Builder<ConfiguredTargetKey, ImmutableList<String>> propagateSettings =
+        ImmutableMap.builder();
 
     // Pre-filter for the correct toolchain type. This simplifies the loop and makes debugging
     // toolchain resolution much, much easier.
@@ -228,6 +232,9 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
 
         debugPrinter.reportCompatibleExecutionPlatform(executionPlatformKey.getLabel());
         builder.put(executionPlatformKey, toolchain.resolvedToolchainLabel());
+        if (toolchainPropagateSettings && toolchain.propagateSettings() != null) {
+          propagateSettings.put(executionPlatformKey, toolchain.propagateSettings());
+        }
         platformKeysSeen.add(executionPlatformKey);
       }
 
@@ -241,7 +248,8 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
     debugPrinter.reportResolvedToolchains(
         resolvedToolchainLabels, targetPlatform.label(), toolchainType.toolchainType());
 
-    return SingleToolchainResolutionValue.create(toolchainTypeInfo, resolvedToolchainLabels);
+    return SingleToolchainResolutionValue.create(
+        toolchainTypeInfo, resolvedToolchainLabels, propagateSettings.buildOrThrow());
   }
 
   /**

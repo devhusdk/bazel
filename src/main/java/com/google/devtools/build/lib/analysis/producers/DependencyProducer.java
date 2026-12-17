@@ -118,6 +118,8 @@ final class DependencyProducer
 
   // -------------------- Internal State --------------------
   private ImmutableMap<String, BuildConfigurationKey> transitionedConfigurations;
+  // The execution platform of a toolchain dependency that goes through a transition.
+  @Nullable private Label toolchainExecutionPlatformLabel;
   private ConfiguredTargetAndData[] prerequisiteValues;
   // The label of the materializer target this DependencyProducer is producing for, null otherwise.
   @Nullable private final Label originatingMaterializerTarget;
@@ -168,11 +170,30 @@ final class DependencyProducer
       // TODO(lberki): This special-casing is weird. Find a better way to depend on toolchains.
       // This logic needs to stay in sync with the dep finding logic in
       // //third_party/bazel/src/main/java/com/google/devtools/build/lib/analysis/Util.java#findImplicitDeps.
-      return computePrerequisites(
-          AttributeConfiguration.ofUnary(configurationKey),
-          parameters.getExecutionPlatformLabel(
-              ((ToolchainDependencyKind) kind).getExecGroupName(),
-              DependencyKind.isBaseTargetToolchain(kind)));
+      String execGroup = ((ToolchainDependencyKind) kind).getExecGroupName();
+      boolean isBaseTargetToolchain = DependencyKind.isBaseTargetToolchain(kind);
+      Label executionPlatformLabel =
+          parameters.getExecutionPlatformLabel(execGroup, isBaseTargetToolchain);
+      ImmutableList<String> propagateSettings =
+          parameters.getToolchainPropagateSettings(execGroup, isBaseTargetToolchain, toLabel);
+      if (propagateSettings == null) {
+        return computePrerequisites(
+            AttributeConfiguration.ofUnary(configurationKey), executionPlatformLabel);
+      }
+      // The transition keeps the configuration that toolchain resolution ran in apart from the
+      // dropped settings, and reapplies platform-based flags or platform mappings.
+      toolchainExecutionPlatformLabel = executionPlatformLabel;
+      ConfigurationTransition toolchainTransition =
+          new ToolchainSettingsTransition(propagateSettings);
+      sink.acceptTransition(kind, toLabel, toolchainTransition);
+      return new TransitionApplier(
+          toLabel,
+          configurationKey,
+          toolchainTransition,
+          parameters.transitionCache(),
+          (TransitionApplier.ResultSink) this,
+          parameters.eventHandler(),
+          /* runAfter= */ this::processTransitionResult);
     }
 
     if (kind == OUTPUT_FILE_RULE_DEPENDENCY) {
@@ -260,7 +281,7 @@ final class DependencyProducer
         "on dependency edge %s (%s) -|%s|-> %s: %s",
         parameters.target().getLabel(),
         parameters.configurationKey().getOptions().shortId(),
-        kind.getAttribute().getName(),
+        kind.getAttribute() == null ? kind : kind.getAttribute().getName(),
         toLabel,
         e.getMessage());
   }
@@ -323,14 +344,13 @@ final class DependencyProducer
       if (patchedConfiguration != null) {
         // It was a patch transition or no-op split transition.
         return computePrerequisites(
-            AttributeConfiguration.ofUnary(patchedConfiguration),
-            /* executionPlatformLabel= */ null);
+            AttributeConfiguration.ofUnary(patchedConfiguration), toolchainExecutionPlatformLabel);
       }
     }
 
     return computePrerequisites(
         AttributeConfiguration.ofSplit(transitionedConfigurations),
-        /* executionPlatformLabel= */ null);
+        toolchainExecutionPlatformLabel);
   }
 
   private StateMachine computePrerequisites(

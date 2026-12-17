@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.skyframe.toolchains;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
@@ -42,6 +43,13 @@ public interface UnloadedToolchainContext extends ToolchainContext, SkyValue {
 
   @Override
   ImmutableSet<Label> resolvedToolchainLabels();
+
+  /**
+   * Maps the resolved toolchains whose every declaration sets {@code propagate_settings} to the
+   * union of those settings, when {@code --experimental_toolchain_propagate_settings} is set.
+   * Resolved toolchains missing from this map see every Starlark setting.
+   */
+  ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings();
 
   /** Returns the error, if any, that occurred in resolving this toolchain context. */
   @Nullable

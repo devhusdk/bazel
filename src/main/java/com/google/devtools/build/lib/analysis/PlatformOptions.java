@@ -145,6 +145,20 @@ public class PlatformOptions extends FragmentOptions {
           """)
   public boolean analyzeToolchainDeclarationsOnce;
 
+  @Option(
+      name = "experimental_toolchain_propagate_settings",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.AFFECTS_OUTPUTS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If enabled, a resolved toolchain whose toolchain() sets propagate_settings is analyzed in
+          the configuration of the target that requested it without the Starlark options that
+          propagate_settings doesn't match.
+          """)
+  public boolean toolchainPropagateSettings;
+
 
   @Option(
       name = "incompatible_use_toolchain_resolution_for_java_rules",

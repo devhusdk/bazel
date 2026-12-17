@@ -43,6 +43,8 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +52,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.SequencedSet;
 import java.util.Set;
+import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 /**
@@ -226,6 +229,8 @@ public class ToolchainResolutionFunction implements SkyFunction {
     // Determine the potential set of toolchains.
     Table<ConfiguredTargetKey, ToolchainTypeInfo, Label> resolvedToolchains =
         HashBasedTable.create();
+    Table<ConfiguredTargetKey, ToolchainTypeInfo, ImmutableList<String>> propagateSettings =
+        HashBasedTable.create();
     SequencedSet<ToolchainTypeInfo> missingMandatoryToolchains = new LinkedHashSet<>();
     for (SingleToolchainResolutionKey key : registeredToolchainKeys) {
       SingleToolchainResolutionValue singleToolchainResolutionValue =
@@ -243,6 +248,11 @@ public class ToolchainResolutionFunction implements SkyFunction {
         ToolchainTypeInfo requiredToolchainType = singleToolchainResolutionValue.toolchainType();
         resolvedToolchains.putAll(
             findPlatformsAndLabels(requiredToolchainType, singleToolchainResolutionValue));
+        singleToolchainResolutionValue
+            .propagateSettings()
+            .forEach(
+                (executionPlatformKey, settings) ->
+                    propagateSettings.put(executionPlatformKey, requiredToolchainType, settings));
       } else if (key.toolchainType().mandatory()) {
         // Save the missing type and continue looping to check for more.
         missingMandatoryToolchains.add(key.toolchainTypeInfo());
@@ -297,6 +307,41 @@ public class ToolchainResolutionFunction implements SkyFunction {
     Map<ToolchainTypeInfo, Label> toolchains =
         resolvedToolchains.row(selectedExecutionPlatformKey.get());
     builder.setToolchainTypeToResolved(ImmutableSetMultimap.copyOf(toolchains.entrySet()));
+    builder.setToolchainPropagateSettings(
+        toolchainPropagateSettings(
+            toolchains, propagateSettings.row(selectedExecutionPlatformKey.get())));
+  }
+
+  /**
+   * Returns the union of the settings that the declarations of each resolved toolchain propagate.
+   * A toolchain that one of its declarations lets see every setting is left out.
+   */
+  private static ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings(
+      Map<ToolchainTypeInfo, Label> toolchains,
+      Map<ToolchainTypeInfo, ImmutableList<String>> propagateSettings) {
+    if (propagateSettings.isEmpty()) {
+      return ImmutableMap.of();
+    }
+    Map<Label, TreeSet<String>> settingsByToolchain = new LinkedHashMap<>();
+    Set<Label> unfiltered = new HashSet<>();
+    for (Map.Entry<ToolchainTypeInfo, Label> toolchain : toolchains.entrySet()) {
+      ImmutableList<String> settings = propagateSettings.get(toolchain.getKey());
+      if (settings == null) {
+        unfiltered.add(toolchain.getValue());
+      } else {
+        settingsByToolchain
+            .computeIfAbsent(toolchain.getValue(), unused -> new TreeSet<>())
+            .addAll(settings);
+      }
+    }
+    ImmutableMap.Builder<Label, ImmutableList<String>> result = ImmutableMap.builder();
+    settingsByToolchain.forEach(
+        (label, settings) -> {
+          if (!unfiltered.contains(label)) {
+            result.put(label, ImmutableList.copyOf(settings));
+          }
+        });
+    return result.buildOrThrow();
   }
 
   /**

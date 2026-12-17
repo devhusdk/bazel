@@ -307,6 +307,37 @@ public class CoreOptionConverters {
     }
   }
 
+  /**
+   * Matches Starlark flags against the labels and {@code //pkg/...} patterns that {@link
+   * CustomFlagConverter} converted. A pattern matches every flag whose canonical form starts with
+   * the canonical form of its package.
+   *
+   * @param flags the canonical forms of the flags to match exactly
+   * @param packagePrefixes the canonical forms of the patterns without their {@code /...} suffix
+   */
+  public record CustomFlagMatcher(
+      ImmutableSet<String> flags, ImmutableList<String> packagePrefixes) {
+    public static CustomFlagMatcher of(Iterable<String> convertedFlags) {
+      ImmutableSet.Builder<String> flags = ImmutableSet.builder();
+      ImmutableList.Builder<String> packagePrefixes = ImmutableList.builder();
+      for (String flag : convertedFlags) {
+        if (flag.endsWith(CustomFlagConverter.SUBPACKAGES_SUFFIX)) {
+          packagePrefixes.add(
+              flag.substring(0, flag.length() - CustomFlagConverter.SUBPACKAGES_SUFFIX.length()));
+        } else {
+          flags.add(flag);
+        }
+      }
+      return new CustomFlagMatcher(flags.build(), packagePrefixes.build());
+    }
+
+    public boolean matches(Label flag) {
+      String canonicalForm = flag.getUnambiguousCanonicalForm();
+      return flags.contains(canonicalForm)
+          || packagePrefixes.stream().anyMatch(canonicalForm::startsWith);
+    }
+  }
+
   /** Values for the --strict_*_deps option */
   public enum StrictDepsMode implements StarlarkValue {
     /** Silently allow referencing transitive dependencies. */

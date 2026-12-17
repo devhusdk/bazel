@@ -44,6 +44,7 @@ public class ToolchainRule implements RuleDefinition {
   public static final String TARGET_SETTING_ATTR = "target_settings";
   public static final String TARGET_SETTING_DEPS_ATTR = ":target_settings_deps";
   public static final String TOOLCHAIN_ATTR = "toolchain";
+  public static final String PROPAGATE_SETTINGS_ATTR = "propagate_settings";
   public static final String USE_TARGET_PLATFORM_CONSTRAINTS_ATTR =
       "use_target_platform_constraints";
 
@@ -134,6 +135,17 @@ public class ToolchainRule implements RuleDefinition {
                 .allowedRuleClasses("config_setting")
                 .allowedFileTypes(FileTypeSet.NO_FILE)
                 .value(TARGET_SETTING_DEPS))
+        /* <!-- #BLAZE_RULE(toolchain).ATTRIBUTE(propagate_settings) -->
+        The Starlark settings that the configuration of the target requesting this toolchain passes
+        on to the <code>toolchain</code> target, as labels or <code>//pkg/...</code> patterns.
+        With <code>--experimental_toolchain_propagate_settings</code>, the <code>toolchain</code>
+        target is analyzed in the configuration of the requesting target without every other
+        Starlark setting, so targets that differ only in those settings share one toolchain. Unset
+        keeps every setting.
+        <!-- #END_BLAZE_RULE.ATTRIBUTE --> */
+        .add(
+            attr(PROPAGATE_SETTINGS_ATTR, Types.STRING_LIST)
+                .nonconfigurable("part of toolchain configuration"))
         /* <!-- #BLAZE_RULE(toolchain).ATTRIBUTE(toolchain) -->
         The target representing the actual tool or tool suite that is made available when this
         toolchain is selected.

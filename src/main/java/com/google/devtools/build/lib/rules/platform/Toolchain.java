@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.rules.platform;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.devtools.build.lib.actions.ActionConflictException;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
 import com.google.devtools.build.lib.analysis.FileProvider;
@@ -26,6 +27,7 @@ import com.google.devtools.build.lib.analysis.RuleConfiguredTargetFactory;
 import com.google.devtools.build.lib.analysis.RuleContext;
 import com.google.devtools.build.lib.analysis.RunfilesProvider;
 import com.google.devtools.build.lib.analysis.config.ConfigMatchingProvider;
+import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.CustomFlagConverter;
 import com.google.devtools.build.lib.analysis.platform.ConstraintValueInfo;
 import com.google.devtools.build.lib.analysis.platform.DeclaredToolchainInfo;
 import com.google.devtools.build.lib.analysis.platform.PlatformProviderUtils;
@@ -33,6 +35,8 @@ import com.google.devtools.build.lib.analysis.platform.ToolchainTypeInfo;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.BuildType;
 import com.google.devtools.build.lib.packages.Type;
+import com.google.devtools.build.lib.packages.Types;
+import com.google.devtools.common.options.OptionsParsingException;
 import java.util.List;
 import javax.annotation.Nullable;
 
@@ -72,6 +76,15 @@ public class Toolchain implements RuleConfiguredTargetFactory {
               + "target_compatible_with");
       return null;
     }
+    ImmutableList<String> propagateSettings = null;
+    if (ruleContext
+        .attributes()
+        .isAttributeValueExplicitlySpecified(ToolchainRule.PROPAGATE_SETTINGS_ATTR)) {
+      propagateSettings = convertPropagateSettings(ruleContext);
+      if (propagateSettings == null) {
+        return null;
+      }
+    }
 
     DeclaredToolchainInfo registeredToolchain;
     try {
@@ -81,7 +94,8 @@ public class Toolchain implements RuleConfiguredTargetFactory {
               .addTargetSettings(targetSettings)
               .addAnalyzedTargetSettings(analyzedTargetSettings)
               .resolvedToolchainLabel(resolvedToolchainLabel)
-              .targetLabel(ruleContext.getLabel());
+              .targetLabel(ruleContext.getLabel())
+              .propagateSettings(propagateSettings);
       if (targetToExecConstraints) {
         registeredToolchain = registeredToolchainBuilder.buildWithTargetToExecConstraints();
       } else {
@@ -110,5 +124,33 @@ public class Toolchain implements RuleConfiguredTargetFactory {
         .addProvider(FilesToRunProvider.class, FilesToRunProvider.EMPTY)
         .addProvider(registeredToolchain)
         .build();
+  }
+
+  /**
+   * Returns the sorted canonical forms of the {@code propagate_settings} entries, or null after
+   * reporting an attribute error.
+   */
+  @Nullable
+  private static ImmutableList<String> convertPropagateSettings(RuleContext ruleContext) {
+    CustomFlagConverter converter = new CustomFlagConverter();
+    ImmutableSortedSet.Builder<String> converted = ImmutableSortedSet.naturalOrder();
+    boolean valid = true;
+    for (String setting :
+        ruleContext.attributes().get(ToolchainRule.PROPAGATE_SETTINGS_ATTR, Types.STRING_LIST)) {
+      if (!setting.startsWith("//") && !setting.startsWith("@")) {
+        ruleContext.attributeError(
+            ToolchainRule.PROPAGATE_SETTINGS_ATTR,
+            String.format("'%s' is not an absolute label or //pkg/... pattern", setting));
+        valid = false;
+        continue;
+      }
+      try {
+        converted.add(converter.convert(setting, ruleContext.getPackageContext()));
+      } catch (OptionsParsingException e) {
+        ruleContext.attributeError(ToolchainRule.PROPAGATE_SETTINGS_ATTR, e.getMessage());
+        valid = false;
+      }
+    }
+    return valid ? converted.build().asList() : null;
   }
 }

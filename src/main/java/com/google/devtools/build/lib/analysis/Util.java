@@ -16,7 +16,6 @@ package com.google.devtools.build.lib.analysis;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
-import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.CommonOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.compacthashset.CompactHashSet;
@@ -118,13 +117,13 @@ public abstract class Util {
       for (ResolvedToolchainContext toolchainContext : toolchainContexts.contextMap().values()) {
         if (toolchainContext != null) {
           // This logic should stay up to date with the dep creation logic in
-          // DependencyResolver#partiallyResolveDependencies.
-          BuildConfigurationValue targetConfiguration = ruleContext.getConfiguration();
-          for (Label toolchain : toolchainContext.resolvedToolchainLabels()) {
+          // DependencyProducer. Toolchains whose declaration sets propagate_settings are not in the
+          // target configuration, so take the configuration of each toolchain prerequisite.
+          for (ConfiguredTargetAndData toolchain : toolchainContext.prerequisiteTargets()) {
             maybeImplicitDeps.add(
                 ConfiguredTargetKey.builder()
-                    .setLabel(toolchain)
-                    .setConfiguration(targetConfiguration)
+                    .setLabel(toolchain.getConfiguredTarget().getOriginalLabel())
+                    .setConfiguration(toolchain.getConfiguration())
                     .setExecutionPlatformLabel(toolchainContext.executionPlatform().label())
                     .build());
           }

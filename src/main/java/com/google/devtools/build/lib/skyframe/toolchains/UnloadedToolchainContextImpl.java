@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.skyframe.toolchains;
 
 import com.google.auto.value.AutoValue;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
@@ -37,6 +38,7 @@ public abstract class UnloadedToolchainContextImpl implements SkyValue, Unloaded
         .setToolchainTypes(ImmutableSet.of())
         .setRequestedLabelToToolchainType(ImmutableMap.of())
         .setToolchainTypeToResolved(ImmutableSetMultimap.of())
+        .setToolchainPropagateSettings(ImmutableMap.of())
         .setErrorData(null);
   }
 
@@ -70,6 +72,10 @@ public abstract class UnloadedToolchainContextImpl implements SkyValue, Unloaded
      */
     Builder setRequestedLabelToToolchainType(
         ImmutableMap<Label, ToolchainTypeInfo> requestedLabelToToolchainType);
+
+    /** Maps resolved toolchains to the Starlark settings that reach them. */
+    Builder setToolchainPropagateSettings(
+        ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings);
 
     /** Stores an exception that occurred during resolution of this toolchain. */
     Builder setErrorData(NoMatchingPlatformData errorData);
