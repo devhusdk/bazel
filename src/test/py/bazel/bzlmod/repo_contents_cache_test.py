@@ -825,26 +825,30 @@ class RepoContentsCacheTest(test_base.TestBase):
     ]
     self.ScratchFile('repo.bzl', repo_bzl)
     self.RunBazel(['build', '@my_repo//:haha'])
-    contents_dir = os.path.realpath(self.repoDir('my_repo'))
 
     # An edit to the .bzl file that doesn't change what the repo contains
-    # fetches it again into a new entry, which shares the contents.
+    # fetches it again into a new entry, which the idle collection makes
+    # share the contents.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
-    self.RunBazel(['build', '@my_repo//:haha'])
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
+    )
 
-    entries = self.myRepoEntries()
-    self.assertLen(entries, 2)
-    self.assertEqual(
-        {
-            os.path.realpath(e[: -len('.recorded_inputs')])
-            for e in entries
-        },
-        {contents_dir},
+    shared_dir = os.path.realpath(
+        os.path.join(self.repo_contents_cache, '_shared')
     )
-    self.assertEqual(
-        os.path.dirname(contents_dir),
-        os.path.realpath(os.path.join(self.repo_contents_cache, '_shared')),
-    )
+    for _ in range(10):
+      entries = self.myRepoEntries()
+      contents = {
+          os.path.realpath(e[: -len('.recorded_inputs')]) for e in entries
+      }
+      if len(contents) == 1 and os.path.dirname(contents.pop()) == shared_dir:
+        self.assertLen(entries, 2)
+        with open(os.path.join(self.repoDir('my_repo'), 'sub/data')) as f:
+          self.assertEqual(f.read(), 'data')
+        return
+      time.sleep(0.5)
+    self.fail('entries of my_repo %s do not share their contents' % entries)
 
   def testVendorCachedRepo_readOnly(self):
     self.enableReadOnly()
