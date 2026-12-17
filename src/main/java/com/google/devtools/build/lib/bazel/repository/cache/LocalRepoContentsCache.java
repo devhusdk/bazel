@@ -59,6 +59,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -143,6 +144,8 @@ public final class LocalRepoContentsCache {
    * of an entry's own contents; see {@link #sharedContentsNameOf}.
    */
   private static final String CONTENTS_DIGEST_SUFFIX = ".contents_digest";
+
+  private static final String UNSHARED_CONTENTS_SUFFIX = ".unshared";
 
   /**
    * The prefix of the trash entries that garbage collection created. They hold deleted repos and
@@ -449,6 +452,17 @@ public final class LocalRepoContentsCache {
         closeQuietly(lock);
         return false;
       }
+      if (!entry.contentsDir().exists()) {
+        try {
+          entry.recordedInputsFile().delete();
+        } catch (IOException e) {
+          logger.atWarning().withCause(e).log(
+              "Could not delete the repo contents cache entry %s without contents",
+              entry.recordedInputsFile());
+        }
+        closeQuietly(lock);
+        return false;
+      }
       used = new UsedEntry(lock);
       usedEntries.put(lockPath, used);
     }
@@ -671,8 +685,8 @@ public final class LocalRepoContentsCache {
   }
 
   /**
-   * Removes the owner's write permission from the directories and files of a new cache entry, so
-   * that writes through the symlink to it fail instead of changing it for every workspace. If that
+   * Removes every write permission from the directories and files of a new cache entry, so that
+   * writes through the symlink to it fail instead of changing it for every workspace. If that
    * fails, restores the permissions it changed and reports a warning: the entry is still correct,
    * just not protected.
    */
@@ -681,14 +695,14 @@ public final class LocalRepoContentsCache {
       // Link counts aren't available, as on Windows.
       return;
     }
-    var changed = new ArrayList<Path>();
+    var changed = new LinkedHashMap<Path, Integer>();
     try {
       makeTreeReadOnly(contentsDir, changed);
     } catch (IOException e) {
       int stillReadOnly = 0;
-      for (Path path : changed) {
+      for (var pathAndMode : changed.entrySet()) {
         try {
-          path.setWritable(true);
+          setUnixMode(pathAndMode.getKey(), pathAndMode.getValue());
         } catch (IOException restoreError) {
           stillReadOnly++;
         }
@@ -731,10 +745,9 @@ public final class LocalRepoContentsCache {
    * dir} of the entry of {@code recordedInputsFile}: the digest of the names, types, permissions
    * other than write permissions, file contents and symlink targets below and including {@code
    * dir}. Returns null if a write to the tree could change it, through a write permission of
-   * anyone, of which {@link #makeReadOnly} removes only the owner's, or a file with other links, as
-   * from {@code --experimental_repository_cache_hardlinks}, or if it holds anything but
-   * directories, files and symlinks, such as a named pipe. All of that is checked before any file
-   * is read.
+   * anyone, which {@link #makeReadOnly} removes, or a file with other links, as from {@code
+   * --experimental_repository_cache_hardlinks}, or if it holds anything but directories, files and
+   * symlinks, such as a named pipe. All of that is checked before any file is read.
    *
    * <p>The digest is remembered in a file of the entry, along with the newest ctime below {@code
    * dir}, and the files are only read again once that changed: any change to the tree sets the
@@ -890,7 +903,7 @@ public final class LocalRepoContentsCache {
         && nioPath.getFileSystem().supportedFileAttributeViews().contains("unix");
   }
 
-  private static void makeTreeReadOnly(Path dir, List<Path> changed) throws IOException {
+  private static void makeTreeReadOnly(Path dir, Map<Path, Integer> changed) throws IOException {
     for (Dirent dirent : dir.readdir(Symlinks.NOFOLLOW)) {
       Path child = dir.getChild(dirent.getName());
       switch (dirent.getType()) {
@@ -903,7 +916,7 @@ public final class LocalRepoContentsCache {
     clearWritable(dir, /* isFile= */ false, changed);
   }
 
-  private static void clearWritable(Path path, boolean isFile, List<Path> changed)
+  private static void clearWritable(Path path, boolean isFile, Map<Path, Integer> changed)
       throws IOException {
     Map<String, Object> attributes =
         Files.readAttributes(
@@ -913,11 +926,19 @@ public final class LocalRepoContentsCache {
     int mode = (int) attributes.get("mode") & 07777;
     // A file with other links, such as one that --experimental_repository_cache_hardlinks linked
     // from the repository cache, shares its permissions with them.
-    if ((mode & 0200) == 0 || (isFile && (int) attributes.get("nlink") > 1)) {
+    if ((mode & 0222) == 0 || (isFile && (int) attributes.get("nlink") > 1)) {
       return;
     }
-    path.chmod(mode & ~0200);
-    changed.add(path);
+    setUnixMode(path, mode & ~0222);
+    changed.put(path, mode);
+  }
+
+  private static void setUnixMode(Path path, int mode) throws IOException {
+    Files.setAttribute(
+        path.getFileSystem().getNioPath(path.asFragment()),
+        "unix:mode",
+        mode,
+        LinkOption.NOFOLLOW_LINKS);
   }
 
   /**
@@ -1245,10 +1266,19 @@ public final class LocalRepoContentsCache {
       if (!moved && !shared.isDirectory(Symlinks.NOFOLLOW)) {
         return false;
       }
-      Path ownContents = moved ? shared : moveToTrash(contentsDir, trashDir);
+      Path ownContents =
+          moved
+              ? shared
+              : contentsDir.replaceName(contentsDir.getBaseName() + UNSHARED_CONTENTS_SUFFIX);
+      if (!moved && !moveReadOnlyDirectory(contentsDir, ownContents)) {
+        return false;
+      }
       try {
         contentsDir.createSymbolicLink(sharedContentsTarget(shared.getBaseName()));
         shared.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
+        if (!moved) {
+          moveToTrash(ownContents, trashDir);
+        }
         return true;
       } catch (IOException e) {
         if (contentsDir.isSymbolicLink()) {
