@@ -15,6 +15,7 @@
 package com.google.devtools.build.lib.bazel.repository.cache;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static java.util.Comparator.comparingLong;
 
 import com.google.common.base.Preconditions;
@@ -52,7 +53,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
@@ -123,6 +123,9 @@ public final class LocalRepoContentsCache {
 
   /** The suffix of the lock file of an entry, in place of {@link #RECORDED_INPUTS_SUFFIX}. */
   private static final String ENTRY_LOCK_SUFFIX = ".lock";
+
+  /** The suffix of a stored hit of the remote repo contents cache; see {@link #writeRemoteHit}. */
+  private static final String REMOTE_HIT_SUFFIX = ".remote_hit";
 
   /**
    * The prefix of the trash entries that garbage collection created. They hold deleted repos and
@@ -229,16 +232,10 @@ public final class LocalRepoContentsCache {
   private final Map<String, CandidateRepo> releasedEntryOfRepo = new HashMap<>();
 
   /**
-   * The repos of this process whose remote repo contents cache hit stayed in memory instead of
-   * moving into this cache, see {@link #keepsRemoteHitInMemory}.
+   * The predeclared input hash of each repo of this process whose remote repo contents cache hit
+   * stays in memory and that this cache doesn't have yet, see {@link #recordRemoteHit}.
    */
-  private final Set<String> remoteHitsInMemory = new HashSet<>();
-
-  /**
-   * The repos of {@link #remoteHitsInMemory} that an analysis used, whose next remote repo contents
-   * cache hit moves into this cache even in a command that doesn't analyze.
-   */
-  private final Set<String> remoteHitsToMove = new HashSet<>();
+  private final Map<String, String> remoteHitsInMemory = new HashMap<>();
 
   /**
    * Held by the garbage collection of this process, which runs on the idle task's thread or, for
@@ -394,7 +391,6 @@ public final class LocalRepoContentsCache {
     notRefreshedEntryOfRepo.remove(repoName);
     releasedEntryOfRepo.remove(repoName);
     remoteHitsInMemory.remove(repoName);
-    remoteHitsToMove.remove(repoName);
     Path lockPath = entryLockPath(entry.recordedInputsFile());
     usedEntries.putIfAbsent(lockPath, used);
     CandidateRepo previous = entryOfRepo.put(repoName, entry);
@@ -499,36 +495,96 @@ public final class LocalRepoContentsCache {
   }
 
   /**
-   * Whether a remote repo contents cache hit of {@code repoName} stays in memory, with its files
-   * downloaded only once read, instead of being downloaded in full and moved into this cache. It
-   * stays in memory in a command that doesn't analyze, since a query loads the repos of every
-   * {@code select()} branch, unless an earlier analysis used the repo.
+   * Records that the remote repo contents cache hit of {@code repoName} stays in memory, with its
+   * files downloaded only once read, as analysis fetches the repos of every toolchain it considers
+   * and every target it configures, including those whose actions never run. {@link
+   * #getRemoteHitsReadFromDisk} returns it once a command reads files of the repo from disk.
    */
-  public synchronized boolean keepsRemoteHitInMemory(String repoName) {
-    if (commandAnalyzes || remoteHitsToMove.contains(repoName)) {
-      return false;
-    }
-    remoteHitsInMemory.add(repoName);
-    return true;
+  public synchronized void recordRemoteHit(String repoName, String predeclaredInputHash) {
+    remoteHitsInMemory.put(repoName, predeclaredInputHash);
   }
 
   /**
-   * Picks the repos whose remote repo contents cache hit stayed in memory and that {@code
-   * usedByAnalysis} accepts, so that their next hit moves into this cache. Called at the end of a
-   * command that analyzes; the caller makes the returned repos look up the cache again.
+   * Returns the predeclared input hash of each repo of {@link #recordRemoteHit} that {@code
+   * readFromDisk} accepts. Called at the end of a command, whose caller copies them into this
+   * cache, so that other output bases share them, and then calls {@link #forgetRemoteHit} for
+   * each one it copied. The others stay for the next command of this server to try again.
    */
-  public synchronized ImmutableSet<String> moveRemoteHitsUsedBy(Predicate<String> usedByAnalysis) {
-    ImmutableSet.Builder<String> toMove = ImmutableSet.builder();
-    remoteHitsInMemory.removeIf(
-        repoName -> {
-          if (!usedByAnalysis.test(repoName)) {
-            return false;
+  public synchronized ImmutableMap<String, String> getRemoteHitsReadFromDisk(
+      Predicate<String> readFromDisk) {
+    return remoteHitsInMemory.entrySet().stream()
+        .filter(repoAndHash -> readFromDisk.test(repoAndHash.getKey()))
+        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+  }
+
+  /**
+   * Returns the hits of the remote repo contents cache that {@link #writeRemoteHit} stored for
+   * {@code predeclaredInputHash}, the most recently stored first. The remote repo contents cache
+   * reads them instead of asking the remote cache again in another server or output base.
+   */
+  public ImmutableList<byte[]> readRemoteHits(String predeclaredInputHash) {
+    Preconditions.checkState(path != null);
+    Path entryDir = root.getRelative(predeclaredInputHash);
+    var mtimes = new HashMap<Path, Long>();
+    ImmutableList<Path> files;
+    try {
+      files =
+          entryDir.getDirectoryEntries().stream()
+              .filter(file -> file.getBaseName().endsWith(REMOTE_HIT_SUFFIX))
+              .sorted(
+                  Comparator.comparingLong(
+                          (Path file) ->
+                              mtimes.computeIfAbsent(
+                                  file, LocalRepoContentsCache::getLastModifiedTimeOrZero))
+                      .reversed())
+              .collect(toImmutableList());
+    } catch (IOException e) {
+      // As in getCandidateRepos, a missing entry directory has no hits.
+      return ImmutableList.of();
+    }
+    ImmutableList.Builder<byte[]> hits = ImmutableList.builder();
+    for (Path file : files) {
+      try {
+        hits.add(FileSystemUtils.readContent(file));
+      } catch (IOException e) {
+        // Collected or replaced by another server meanwhile.
+      }
+    }
+    return hits.build();
+  }
+
+  /**
+   * Stores a hit of the remote repo contents cache for {@code predeclaredInputHash}, replacing the
+   * one with the same {@code key}. Readers see either the old or the new hit in full.
+   */
+  public void writeRemoteHit(String predeclaredInputHash, String key, byte[] hit)
+      throws IOException {
+    Preconditions.checkState(path != null);
+    Path entryDir = root.getRelative(predeclaredInputHash);
+    Path temporaryHit = ensureTrashDir().getChild(UUID.randomUUID().toString());
+    FileSystemUtils.writeContent(temporaryHit, hit);
+    try {
+      for (int attempt = 1; ; attempt++) {
+        entryDir.createDirectoryAndParents();
+        try {
+          temporaryHit.renameTo(entryDir.getChild(key + REMOTE_HIT_SUFFIX));
+          return;
+        } catch (FileNotFoundException e) {
+          // Garbage collection removed the entry directory as empty before the rename, as in
+          // lockNewEntry.
+          if (attempt == NEW_ENTRY_LOCK_ATTEMPTS) {
+            throw e;
           }
-          remoteHitsToMove.add(repoName);
-          toMove.add(repoName);
-          return true;
-        });
-    return toMove.build();
+        }
+      }
+    } finally {
+      var unused = temporaryHit.delete();
+    }
+  }
+
+  /** Forgets the remote hit of {@code repoName}, which is about to be fetched or was shared. */
+  public synchronized void forgetRemoteHit(String repoName) {
+    remoteHitsInMemory.remove(repoName);
   }
 
   private static void closeQuietly(FileSystemLock lock) {
@@ -594,6 +650,67 @@ public final class LocalRepoContentsCache {
     FileSystemUtils.ensureSymbolicLink(fetchedRepoDir, cacheRepoDir);
     recordNewEntry(repoName, entry);
     return entry;
+  }
+
+  /**
+   * Adds a new entry with the contents of the complete repo at {@code repoDir}, hard linked where
+   * possible, and its marker file as the recorded inputs, leaving the repo as it is. Unlike {@link
+   * #moveToCache}, this process doesn't use the entry.
+   *
+   * @param eventHandler receives a warning if the entry should be made read-only but can't be
+   */
+  public void copyToCache(
+      String repoName,
+      Path repoDir,
+      Path markerFile,
+      String predeclaredInputHash,
+      EventHandler eventHandler)
+      throws IOException {
+    Preconditions.checkState(path != null);
+
+    Path entryDir = root.getRelative(predeclaredInputHash);
+    String uniqueEntryName = UUID.randomUUID().toString();
+    Path cacheRecordedInputsFile = entryDir.getChild(uniqueEntryName + RECORDED_INPUTS_SUFFIX);
+    Path cacheRepoDir = entryDir.getChild(uniqueEntryName);
+
+    entryDir.createDirectoryAndParents();
+    // Keeps garbage collection from deleting the contents before the recorded inputs file exists.
+    FileSystemLock lock = lockNewEntry(new CandidateRepo(cacheRecordedInputsFile, cacheRepoDir));
+    try {
+      Path temporaryMarker = ensureTrashDir().getChild(UUID.randomUUID().toString());
+      FileSystemUtils.copyFile(markerFile, temporaryMarker);
+      cacheRepoDir.createDirectory();
+      linkOrCopyTreesBelow(repoDir, cacheRepoDir);
+      if (readOnly) {
+        makeReadOnly(cacheRepoDir, repoName, eventHandler);
+      }
+      temporaryMarker.renameTo(cacheRecordedInputsFile);
+    } finally {
+      closeQuietly(lock);
+    }
+  }
+
+  private static void linkOrCopyTreesBelow(Path from, Path to) throws IOException {
+    for (Dirent dirent : from.readdir(Symlinks.NOFOLLOW)) {
+      Path fromChild = from.getChild(dirent.getName());
+      Path toChild = to.getChild(dirent.getName());
+      switch (dirent.getType()) {
+        case FILE -> {
+          try {
+            fromChild.createHardLink(toChild);
+          } catch (IOException e) {
+            // For example, the cache is on another file system.
+            FileSystemUtils.copyFile(fromChild, toChild);
+          }
+        }
+        case SYMLINK -> toChild.createSymbolicLink(fromChild.readSymbolicLink());
+        case DIRECTORY -> {
+          toChild.createDirectory();
+          linkOrCopyTreesBelow(fromChild, toChild);
+        }
+        case UNKNOWN -> throw new IOException("Don't know how to copy " + fromChild);
+      }
+    }
   }
 
   /** Like {@link #recordHit}, for an entry that a fetch just created. Its mtime is already new. */
@@ -687,12 +804,15 @@ public final class LocalRepoContentsCache {
   }
 
   private synchronized void useNewEntry(String repoName, CandidateRepo entry) throws IOException {
+    claim(repoName, entry, new UsedEntry(lockNewEntry(entry)));
+  }
+
+  private static FileSystemLock lockNewEntry(CandidateRepo entry) throws IOException {
     Path lockPath = entryLockPath(entry.recordedInputsFile());
     for (int attempt = 1; ; attempt++) {
       try {
         // Creates the entry directory again if it is missing.
-        claim(repoName, entry, new UsedEntry(FileSystemLock.tryGet(lockPath, LockMode.SHARED)));
-        return;
+        return FileSystemLock.tryGet(lockPath, LockMode.SHARED);
       } catch (LockAlreadyHeldException e) {
         // The name is a fresh UUID, so nobody else can hold this lock.
         throw new IOException(e);
@@ -813,6 +933,7 @@ public final class LocalRepoContentsCache {
         }
         deleteOrphanedContents(entryDir, now.minus(ORPHAN_MIN_AGE), trashDir);
         deleteOrphanLocks(entryDir, now.minus(ORPHAN_MIN_AGE));
+        deleteOldRemoteHits(entryDir, cutoff);
       } catch (FileNotFoundException e) {
         // Removed as empty by this or another collection after deleting its last entry.
         continue;
@@ -1096,6 +1217,16 @@ public final class LocalRepoContentsCache {
     Path trashed = trashDir.getChild(GC_TRASH_PREFIX + UUID.randomUUID());
     path.renameTo(trashed);
     return trashed;
+  }
+
+  /** Deletes the stored remote hits that were stored before {@code cutoff}. */
+  private static void deleteOldRemoteHits(Path entryDir, Instant cutoff) throws IOException {
+    for (Path file : entryDir.getDirectoryEntries()) {
+      if (file.getBaseName().endsWith(REMOTE_HIT_SUFFIX)
+          && Instant.ofEpochMilli(getLastModifiedTimeOrZero(file)).isBefore(cutoff)) {
+        var unused = file.delete();
+      }
+    }
   }
 
   /**

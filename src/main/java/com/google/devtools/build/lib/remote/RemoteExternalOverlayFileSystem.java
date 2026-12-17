@@ -71,9 +71,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -259,12 +262,37 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   public boolean injectRemoteRepo(RepositoryName repo, Tree remoteContents, String markerFile)
       throws IOException, InterruptedException {
+    return injectRemoteRepo(
+        repo,
+        remoteContents,
+        markerFile,
+        Instant.now().plus(remoteCacheTtl),
+        ImmutableMap.of(),
+        /* prefetchedContents= */ null);
+  }
+
+  /**
+   * Injects the given remote contents, possibly prefetching some files, and returns true on
+   * success.
+   *
+   * @param expiration the instant after which the remote cache may no longer hold the blobs
+   * @param knownContents contents by digest that are written instead of downloaded if a file to
+   *     prefetch has that digest
+   * @param prefetchedContents if not null, receives the contents of the prefetched files by digest
+   */
+  public boolean injectRemoteRepo(
+      RepositoryName repo,
+      Tree remoteContents,
+      String markerFile,
+      Instant expiration,
+      Map<Digest, byte[]> knownContents,
+      @Nullable Map<Digest, byte[]> prefetchedContents)
+      throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
     deleteTree(repoDir);
     materializedRepos.remove(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
     deleteInMemoryMarker(repo.getName());
-    var expiration = Instant.now().plus(remoteCacheTtl);
     var childMap =
         remoteContents.getChildrenList().stream()
             .collect(
@@ -282,10 +310,23 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         symlinksToPrefetch::add,
         expiration);
     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
+    var digests = new LinkedHashMap<PathFragment, Digest>();
+    var filesToDownload = new ArrayList<PathFragment>();
+    for (var file : filesToPrefetch) {
+      var metadata = externalFs.getMetadata(file);
+      var digest = DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize());
+      digests.put(file, digest);
+      byte[] contents = knownContents.get(digest);
+      if (contents == null) {
+        filesToDownload.add(file);
+      } else {
+        writePrefetchedFile(file, contents);
+      }
+    }
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
       // would be more efficient.
-      prefetch(filesToPrefetch);
+      prefetch(filesToDownload);
     } catch (BulkTransferException e) {
       if (e.allCausedByCacheNotFoundException()) {
         // The cache has lost the prefetched files, which should be treated just like a cache miss.
@@ -293,6 +334,13 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         return false;
       }
       throw e;
+    }
+    if (prefetchedContents != null) {
+      for (var fileAndDigest : digests.entrySet()) {
+        prefetchedContents.put(
+            fileAndDigest.getValue(),
+            FileSystemUtils.readContent(nativeFs.getPath(fileAndDigest.getKey())));
+      }
     }
     // Create the repo directory on disk so that readdir reflects the overlaid state of the external
     // directory.
@@ -303,6 +351,18 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     inMemoryRepoExpirations.put(repo.getName(), expiration);
     writeInMemoryMarker(repo.getName(), markerFile);
     return true;
+  }
+
+  /** Writes a file to prefetch from contents known locally, as the prefetcher would. */
+  private void writePrefetchedFile(PathFragment file, byte[] contents) throws IOException {
+    var path = nativeFs.getPath(file);
+    path.getParentDirectory().createDirectoryAndParents();
+    // Renamed into place, as the file may be a read-only one prefetched earlier.
+    var temporary =
+        path.getParentDirectory().getChild(path.getBaseName() + "." + UUID.randomUUID());
+    FileSystemUtils.writeContent(temporary, contents);
+    temporary.chmod(getMaterializationPermissions(file, 0444));
+    temporary.renameTo(path);
   }
 
   private void writeInMemoryMarker(String repoName, String markerFile) throws IOException {
@@ -687,6 +747,28 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         default -> throw new IOException("Unsupported file type: " + dirent);
       }
     }
+  }
+
+  /**
+   * Whether files of the given repo exist on the native file system besides those that injecting it
+   * prefetches, e.g. because a local action read them or the repo has been materialized. The
+   * targets of prefetched symlinks count as such files if their own path isn't prefetched.
+   */
+  public boolean hasFilesOnDisk(String repoName) throws IOException {
+    var repoDir = nativeFs.getPath(externalDirectory.getChild(repoName));
+    return repoDir.isDirectory(Symlinks.NOFOLLOW) && hasFilesOnDisk(repoDir);
+  }
+
+  private static boolean hasFilesOnDisk(Path dir) throws IOException {
+    for (var dirent : dir.readdir(Symlinks.NOFOLLOW)) {
+      var child = dir.getChild(dirent.getName());
+      if (dirent.getType() == Dirent.Type.DIRECTORY
+          ? hasFilesOnDisk(child)
+          : !shouldPrefetch(child.asFragment())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

@@ -14,11 +14,13 @@
 
 package com.google.devtools.build.lib.runtime;
 
+import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.skyframe.SkyFunction;
 import java.io.IOException;
+import javax.annotation.Nullable;
 
 /** A remote cache for the contents of external repositories. */
 public interface RemoteRepoContentsCache {
@@ -32,10 +34,24 @@ public interface RemoteRepoContentsCache {
       throws InterruptedException;
 
   /**
+   * Keeps the hits of {@link #lookupCache} on the local disk, where other servers and output bases
+   * find them. A stored hit can stand in for the lookup for as long as the remote cache guarantees
+   * that the blobs it references stay available.
+   */
+  interface LocalHitStore {
+    /** Returns the stored hits for the given predeclared input hash, the most recent first. */
+    ImmutableList<byte[]> read(String predeclaredInputHash);
+
+    /** Stores a hit, replacing an earlier one with the same key. */
+    void write(String predeclaredInputHash, String key, byte[] hit) throws IOException;
+  }
+
+  /**
    * Retrieves a repository from the remote cache if possible.
    *
    * <p>Callers have to check {@code env.valuesMissing()} after this method returns.
    *
+   * @param localHits where hits are stored and looked up before asking the remote cache, or null
    * @return true if there was a cache hit and the repository has been fetched into the given
    *     directory.
    */
@@ -43,6 +59,10 @@ public interface RemoteRepoContentsCache {
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
-      SkyFunction.Environment env)
+      SkyFunction.Environment env,
+      @Nullable LocalHitStore localHits)
       throws IOException, InterruptedException;
+
+  /** Whether this command found the remote cache unreachable and stopped using it. */
+  boolean isUnreachable();
 }

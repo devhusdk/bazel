@@ -13,7 +13,9 @@
 // limitations under the License.
 package com.google.devtools.build.lib.bazel.repository.cache;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
@@ -702,39 +704,154 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
-  public void keepsRemoteHitInMemory_inAQuery_untilAnalysisUsesTheRepo() throws Exception {
+  public void getRemoteHitsReadFromDisk_keepsTheHitsUntilForgotten() throws Exception {
     var cache = newCache(newCachePath());
-    cache.setCommandAnalyzes(false);
+    cache.recordRemoteHit("host_tool", "host_hash");
+    cache.recordRemoteHit("other_tool", "other_hash");
 
-    assertThat(cache.keepsRemoteHitInMemory("host_tool")).isTrue();
-    assertThat(cache.keepsRemoteHitInMemory("other_tool")).isTrue();
-
-    // A later command of the same server analyzes a target that depends on one of them. Its own
-    // remote hits move into the cache right away.
-    cache.setCommandAnalyzes(true);
-    assertThat(cache.keepsRemoteHitInMemory("new_tool")).isFalse();
-    assertThat(cache.moveRemoteHitsUsedBy("host_tool"::equals)).containsExactly("host_tool");
-
-    // The next lookup of that repo moves it, even in a query.
-    cache.setCommandAnalyzes(false);
-    assertThat(cache.keepsRemoteHitInMemory("host_tool")).isFalse();
-    assertThat(cache.keepsRemoteHitInMemory("other_tool")).isTrue();
-    cache.setCommandAnalyzes(true);
-    assertThat(cache.moveRemoteHitsUsedBy(repoName -> false)).isEmpty();
+    assertThat(cache.getRemoteHitsReadFromDisk("host_tool"::equals))
+        .containsExactly("host_tool", "host_hash");
+    assertThat(cache.getRemoteHitsReadFromDisk("host_tool"::equals))
+        .containsExactly("host_tool", "host_hash");
+    cache.forgetRemoteHit("host_tool");
+    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true))
+        .containsExactly("other_tool", "other_hash");
   }
 
   @Test
-  public void keepsRemoteHitInMemory_forgetsARepoMovedIntoTheCache() throws Exception {
+  public void readRemoteHits_returnsTheStoredHitsMostRecentFirst() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "old", "old".getBytes(UTF_8));
+    cache.writeRemoteHit("hash", "new", "new".getBytes(UTF_8));
+    cache.writeRemoteHit("other_hash", "other", "other".getBytes(UTF_8));
+    cache.getEntriesPath().getRelative("hash/old.remote_hit").setLastModifiedTime(1000);
+    cache.getEntriesPath().getRelative("hash/new.remote_hit").setLastModifiedTime(2000);
+
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("new", "old").inOrder();
+    assertThat(readRemoteHits(cache, "missing_hash")).isEmpty();
+  }
+
+  @Test
+  public void writeRemoteHit_replacesTheHitWithTheSameKey() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "key", "old".getBytes(UTF_8));
+    cache.writeRemoteHit("hash", "key", "new".getBytes(UTF_8));
+
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("new");
+  }
+
+  @Test
+  public void gc_deletesOldStoredRemoteHits() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "old", "old".getBytes(UTF_8));
+    cache.writeRemoteHit("hash", "new", "new".getBytes(UTF_8));
+    cache.getEntriesPath().getRelative("hash/old.remote_hit").setLastModifiedTime(1);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("new");
+  }
+
+  @Test
+  public void forgetRemoteHit_dropsTheHitOfARepoFetchedAgain() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.recordRemoteHit("repo", "hash");
+    cache.recordRemoteHit("other", "other_hash");
+
+    cache.forgetRemoteHit("repo");
+
+    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true))
+        .containsExactly("other", "other_hash");
+  }
+
+  @Test
+  public void recordRemoteHit_forgetsARepoMovedIntoTheCache() throws Exception {
     Path outputBase = newCachePath();
     addFetchedRepo(outputBase);
     var cache = newCache(outputBase, /* readOnly= */ false);
-    cache.setCommandAnalyzes(false);
-    assertThat(cache.keepsRemoteHitInMemory("repo")).isTrue();
+    cache.recordRemoteHit("repo", "hash");
 
     var unused = moveToCache(cache, outputBase, new StoredEventHandler());
 
-    cache.setCommandAnalyzes(true);
-    assertThat(cache.moveRemoteHitsUsedBy(repoName -> true)).isEmpty();
+    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true)).isEmpty();
+  }
+
+  private static ImmutableList<String> readRemoteHits(
+      LocalRepoContentsCache cache, String predeclaredInputHash) {
+    return cache.readRemoteHits(predeclaredInputHash).stream()
+        .map(hit -> new String(hit, UTF_8))
+        .collect(toImmutableList());
+  }
+
+  private static void copyToCache(LocalRepoContentsCache cache, Path outputBase)
+      throws IOException {
+    cache.copyToCache(
+        "repo",
+        outputBase.getRelative("external/repo"),
+        outputBase.getRelative("external/@repo.marker"),
+        "hash",
+        new StoredEventHandler());
+  }
+
+  @Test
+  public void copyToCache_addsAnEntryAndLeavesTheRepo() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    Path outputBase = newCachePath();
+    Path repoDir = addFetchedRepo(outputBase);
+    repoDir.getChild("link").createSymbolicLink(PathFragment.create("sub/data"));
+    var cache = newCache(outputBase, /* readOnly= */ false);
+
+    copyToCache(cache, outputBase);
+
+    assertThat(repoDir.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
+    assertThat(outputBase.getRelative("external/@repo.marker").exists()).isTrue();
+    var entry = cache.getCandidateRepos("hash").get(0);
+    assertThat(FileSystemUtils.readContentAsLatin1(entry.recordedInputsFile()))
+        .isEqualTo("inputs".toCharArray());
+    Path contentsDir = entry.contentsDir();
+    assertThat(contentsDir.getChild("BUILD").exists()).isTrue();
+    assertThat(contentsDir.getChild("tool.sh").isExecutable()).isTrue();
+    assertThat(contentsDir.getChild("link").readSymbolicLink())
+        .isEqualTo(PathFragment.create("sub/data"));
+    // Hard linked rather than copied.
+    FileSystemUtils.writeContentAsLatin1(repoDir.getRelative("sub/data"), "same");
+    assertThat(FileSystemUtils.readContentAsLatin1(contentsDir.getRelative("sub/data")))
+        .isEqualTo("same".toCharArray());
+  }
+
+  @Test
+  public void copyToCache_leavesTheEntryToGarbageCollection() throws Exception {
+    Path outputBase = newCachePath();
+    addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ false);
+    copyToCache(cache, outputBase);
+    var entry = cache.getCandidateRepos("hash").get(0);
+    entry.recordedInputsFile().setLastModifiedTime(1);
+
+    cache.createGcIdleTask(Duration.ofMillis(1), 0, Duration.ZERO).run();
+
+    assertThat(entry.contentsDir().exists()).isFalse();
+    assertThat(outputBase.getRelative("external/repo/sub/data").exists()).isTrue();
+  }
+
+  @Test
+  public void copyToCache_readOnly_leavesTheRepoWritable() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    Path repoDir = addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ true);
+
+    copyToCache(cache, outputBase);
+
+    Path contentsDir = cache.getCandidateRepos("hash").get(0).contentsDir();
+    assertThat(contentsDir.isWritable()).isFalse();
+    assertThat(contentsDir.getChild("sub").isWritable()).isFalse();
+    assertThat(repoDir.isWritable()).isTrue();
+    assertThat(repoDir.getChild("sub").isWritable()).isTrue();
+    assertThat(repoDir.getRelative("sub/data").isWritable()).isTrue();
   }
 
   @Test

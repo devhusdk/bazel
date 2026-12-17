@@ -39,6 +39,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
   private final boolean canFindMissingBlobs;
   private final Duration remoteTimeout;
   private final ScheduledExecutorService timeoutScheduler;
+  private final Duration remoteCacheTtl;
+  private final String cacheId;
 
   RepositoryRemoteHelpersFactoryImpl(
       BlazeDirectories directories,
@@ -53,7 +55,9 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
       boolean verboseFailures,
       boolean canFindMissingBlobs,
       Duration remoteTimeout,
-      ScheduledExecutorService timeoutScheduler) {
+      ScheduledExecutorService timeoutScheduler,
+      Duration remoteCacheTtl,
+      String cacheId) {
     this.directories = directories;
     this.cache = cache;
     this.remoteExecutor = remoteExecutor;
@@ -67,6 +71,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
     this.canFindMissingBlobs = canFindMissingBlobs;
     this.remoteTimeout = remoteTimeout;
     this.timeoutScheduler = timeoutScheduler;
+    this.remoteCacheTtl = remoteCacheTtl;
+    this.cacheId = cacheId;
   }
 
   @Nullable
@@ -99,6 +105,8 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
         verboseFailures,
         canFindMissingBlobs,
         remoteTimeout,
-        timeoutScheduler);
+        timeoutScheduler,
+        remoteCacheTtl,
+        cacheId);
   }
 }

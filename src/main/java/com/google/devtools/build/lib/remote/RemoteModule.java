@@ -372,6 +372,13 @@ public final class RemoteModule extends BlazeModule {
     if (combinedCache == null) {
       return;
     }
+    String cacheId =
+        String.join(
+            "\n",
+            remoteOptions.remoteExecutor,
+            remoteOptions.remoteCache,
+            remoteOptions.remoteInstanceName,
+            String.valueOf(remoteOptions.diskCache));
     repositoryRemoteHelpersFactoryDelegate.init(
         new RepositoryRemoteHelpersFactoryImpl(
             env.getDirectories(),
@@ -386,7 +393,9 @@ public final class RemoteModule extends BlazeModule {
             verboseFailures,
             canFindMissingBlobs,
             remoteOptions.remoteTimeout,
-            retryScheduler));
+            retryScheduler,
+            remoteOptions.remoteCacheTtl,
+            cacheId));
     if (env.getDirectories().getOutputBase().getFileSystem()
         instanceof RemoteExternalOverlayFileSystem remoteFs) {
       remoteFs.beforeCommand(
@@ -397,12 +406,7 @@ public final class RemoteModule extends BlazeModule {
           invocationId,
           env.getSkyframeExecutor()::getEvaluator,
           remoteOptions.remoteCacheTtl,
-          String.join(
-              "\n",
-              remoteOptions.remoteExecutor,
-              remoteOptions.remoteCache,
-              remoteOptions.remoteInstanceName,
-              String.valueOf(remoteOptions.diskCache)));
+          cacheId);
     }
   }
 

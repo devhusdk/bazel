@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -24,12 +25,15 @@ import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.EventBus;
+import com.google.common.primitives.Bytes;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
@@ -40,6 +44,7 @@ import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
+import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -49,8 +54,13 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunction;
 import io.grpc.Status;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -96,6 +106,13 @@ public final class RemoteRepoContentsCacheImplTest {
     }
 
     @Override
+    public ListenableFuture<Void> downloadBlob(
+        RemoteActionExecutionContext context, Digest digest, OutputStream out) {
+      requests.incrementAndGet();
+      return super.downloadBlob(context, digest, out);
+    }
+
+    @Override
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
@@ -118,19 +135,69 @@ public final class RemoteRepoContentsCacheImplTest {
   private Duration remoteTimeout = Duration.ofMinutes(1);
   private final AbstractActionInputPrefetcher prefetcher =
       mock(AbstractActionInputPrefetcher.class);
+  private final InMemoryHitStore localHits = new InMemoryHitStore();
+  private InMemoryFileSystem nativeFs;
   private RemoteExternalOverlayFileSystem overlay;
   private RemoteRepoContentsCacheImpl repoContentsCache;
   private SkyFunction.Environment env;
 
+  /** The stored hits that the local repo contents cache keeps on disk. */
+  private static final class InMemoryHitStore implements RemoteRepoContentsCache.LocalHitStore {
+    private final Map<String, byte[]> hits = new LinkedHashMap<>();
+
+    @Override
+    public synchronized ImmutableList<byte[]> read(String predeclaredInputHash) {
+      return hits.entrySet().stream()
+          .filter(keyAndHit -> keyAndHit.getKey().startsWith(predeclaredInputHash + "/"))
+          .map(Map.Entry::getValue)
+          .collect(toImmutableList())
+          .reverse();
+    }
+
+    @Override
+    public synchronized void write(String predeclaredInputHash, String key, byte[] hit) {
+      hits.remove(predeclaredInputHash + "/" + key);
+      hits.put(predeclaredInputHash + "/" + key, hit);
+    }
+  }
+
   @Before
   public void setUp() throws Exception {
-    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
-    overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    // Downloads the prefetched files to the native file system, as the real prefetcher does.
     when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
-        .thenReturn(immediateVoidFuture());
-    startCommand(Duration.ofMinutes(1), "cache");
+        .thenAnswer(
+            invocation -> {
+              Iterable<? extends ActionInput> inputs = invocation.getArgument(1);
+              AbstractActionInputPrefetcher.MetadataSupplier metadataSupplier =
+                  invocation.getArgument(2);
+              for (ActionInput input : inputs) {
+                var metadata = metadataSupplier.getMetadata(input);
+                var contents = new ByteArrayOutputStream();
+                cacheClient
+                    .downloadBlob(
+                        /* context= */ null,
+                        DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
+                        contents)
+                    .get();
+                var path = nativeFs.getPath(input.getExecPath());
+                path.getParentDirectory().createDirectoryAndParents();
+                FileSystemUtils.writeContent(path, contents.toByteArray());
+              }
+              return immediateVoidFuture();
+            });
     env = mock(SkyFunction.Environment.class);
     when(env.getListener()).thenReturn(events);
+    startServer(Duration.ofMinutes(1), "cache");
+  }
+
+  /** Starts a command in a new server, which has nothing in memory, as does a new output base. */
+  private void startServer(Duration remoteCacheTtl, String cacheId) {
+    if (overlay != null) {
+      overlay.afterCommand();
+    }
+    nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    startCommand(remoteCacheTtl, cacheId);
   }
 
   private void startCommand(Duration remoteCacheTtl, String cacheId) {
@@ -162,7 +229,9 @@ public final class RemoteRepoContentsCacheImplTest {
             /* verboseFailures= */ false,
             /* canFindMissingBlobs= */ true,
             remoteTimeout,
-            timeoutScheduler);
+            timeoutScheduler,
+            remoteCacheTtl,
+            cacheId);
   }
 
   private void restartCommand(Duration remoteCacheTtl, String cacheId) {
@@ -261,7 +330,11 @@ public final class RemoteRepoContentsCacheImplTest {
 
     assertThat(
             repoContentsCache.lookupCache(
-                RepositoryName.create("repo"), repoDir("repo"), "other-predeclared-hash", env))
+                RepositoryName.create("repo"),
+                repoDir("repo"),
+                "other-predeclared-hash",
+                env,
+                localHits))
         .isFalse();
     assertThat(cacheClient.requests.get()).isGreaterThan(requests);
   }
@@ -291,16 +364,146 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(cacheClient.requests.get()).isGreaterThan(requests);
   }
 
+  @Test
+  public void lookupCache_hitStoredByOtherServer_skipsRemoteCache() throws Exception {
+    writeBzlFile("repo", "def f(): pass\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    assertThat(FileSystemUtils.readContent(repoDir("repo").getChild("defs.bzl"), UTF_8))
+        .isEqualTo("def f(): pass\n");
+    assertThat(overlay.getInMemoryMarkerFile(RepositoryName.create("repo")))
+        .isEqualTo("predeclared-hash-repo\n");
+  }
+
+  @Test
+  public void lookupCache_hitStoredWithoutLocalHits_asksRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(
+            repoContentsCache.lookupCache(
+                RepositoryName.create("repo"),
+                repoDir("repo"),
+                "predeclared-hash-repo",
+                env,
+                /* localHits= */ null))
+        .isTrue();
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_storedHitPastRemoteCacheTtl_asksRemoteCache() throws Exception {
+    restartCommand(Duration.ZERO, "cache");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ZERO, "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_storedHitFromOtherCache_asksRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "other-cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_storedHitWithOtherPredeclaredInputs_asksRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(
+            repoContentsCache.lookupCache(
+                RepositoryName.create("repo"),
+                repoDir("repo"),
+                "other-predeclared-hash",
+                env,
+                localHits))
+        .isFalse();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
+  @Test
+  public void lookupCache_storedHitWithCorruptedBzlFile_downloadsIt() throws Exception {
+    writeBzlFile("repo", "def f(): pass\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo"));
+    int bzlFile = Bytes.indexOf(stored, "def f(): pass\n".getBytes(UTF_8));
+    assertThat(bzlFile).isAtLeast(0);
+    stored[bzlFile] = 'D';
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+    assertThat(FileSystemUtils.readContent(repoDir("repo").getChild("defs.bzl"), UTF_8))
+        .isEqualTo("def f(): pass\n");
+  }
+
+  @Test
+  public void lookupCache_truncatedStoredHit_isSkipped() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo"));
+    localHits.write(
+        "predeclared-hash-repo", "truncated", Arrays.copyOf(stored, stored.length / 2));
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    localHits.hits.clear();
+    localHits.write(
+        "predeclared-hash-repo", "truncated", Arrays.copyOf(stored, stored.length / 2));
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests);
+  }
+
   private boolean lookup(String name) throws Exception {
     return repoContentsCache.lookupCache(
-        RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env);
+        RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env, localHits);
+  }
+
+  private void writeBzlFile(String name, String contents) throws Exception {
+    repoDir(name).createDirectoryAndParents();
+    FileSystemUtils.writeContent(repoDir(name).getChild("defs.bzl"), UTF_8, contents);
+  }
+
+  private Path markerFile(String name) {
+    return overlay.getPath(EXTERNAL_ROOT.getChild("@" + name + ".marker"));
   }
 
   private void upload(String name) throws Exception {
     var repoDir = repoDir(name);
     repoDir.createDirectoryAndParents();
     FileSystemUtils.writeContent(repoDir.getChild("BUILD"), UTF_8, "");
-    var markerFile = overlay.getPath(EXTERNAL_ROOT.getChild("@" + name + ".marker"));
+    var markerFile = markerFile(name);
     String predeclaredInputHash = "predeclared-hash-" + name;
     FileSystemUtils.writeContent(markerFile, UTF_8, predeclaredInputHash + "\n");
     repoContentsCache.addToCache(

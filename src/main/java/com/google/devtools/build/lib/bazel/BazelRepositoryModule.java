@@ -27,6 +27,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.eventbus.Subscribe;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
@@ -88,6 +89,7 @@ import com.google.devtools.build.lib.clock.Clock;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
@@ -97,6 +99,7 @@ import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.lib.runtime.CommandPrecompleteEvent;
 import com.google.devtools.build.lib.runtime.InfoItem;
 import com.google.devtools.build.lib.runtime.ProcessWrapper;
 import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
@@ -115,6 +118,7 @@ import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.starlarkbuildapi.repository.RepositoryBootstrap;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
+import com.google.devtools.build.lib.util.ExitCode;
 import com.google.devtools.build.lib.util.InterruptedFailureDetails;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -137,6 +141,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -184,6 +190,8 @@ public class BazelRepositoryModule extends BlazeModule {
 
   /** The Skyframe executor of the current command if it analyzes, see {@link #isUsedByAnalysis}. */
   @Nullable private SkyframeExecutor analyzingSkyframeExecutor;
+  // The remote repo contents cache of the current command.
+  @Nullable private RemoteRepoContentsCache remoteRepoContentsCache;
   private Instant lastRegistryInvalidation = Instant.EPOCH;
   private OwnLockfileWrites ownLockfileWrites = new OwnLockfileWrites();
   private LockfileState workspaceLockfileState = LockfileState.NONEXISTENT;
@@ -323,6 +331,15 @@ public class BazelRepositoryModule extends BlazeModule {
     boolean analyzes = env.getCommand().buildPhase().analyzes();
     analyzingSkyframeExecutor = analyzes ? env.getSkyframeExecutor() : null;
     repositoryCache.getRepoContentsCache().setCommandAnalyzes(analyzes);
+    remoteRepoContentsCache = null;
+    if (filesystem instanceof RemoteExternalOverlayFileSystem overlay) {
+      env.getEventBus()
+          .register(
+              new RemoteHitSharer(
+                  overlay,
+                  env.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION),
+                  env.getReporter()));
+    }
     ImmutableSet<String> lostRepos =
         repositoryCache.getRepoContentsCache().reacquireReleasedEntries();
     if (!lostRepos.isEmpty()) {
@@ -805,7 +822,6 @@ public class BazelRepositoryModule extends BlazeModule {
       RepositoryRemoteHelpersFactory repositoryRemoteHelpersFactory =
           env.getRuntime().getRepositoryHelpersFactory();
       RepositoryRemoteExecutor remoteExecutor = null;
-      RemoteRepoContentsCache remoteRepoContentsCache = null;
       if (repositoryRemoteHelpersFactory != null) {
         remoteExecutor = repositoryRemoteHelpersFactory.createExecutor();
         remoteRepoContentsCache = repositoryRemoteHelpersFactory.createRepoContentsCache();
@@ -954,19 +970,6 @@ public class BazelRepositoryModule extends BlazeModule {
         repositoryCache
             .getRepoContentsCache()
             .refreshEntriesUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
-        ImmutableSet<String> reposToMove =
-            repositoryCache
-                .getRepoContentsCache()
-                .moveRemoteHitsUsedBy(repoName -> isUsedByAnalysis(graph, repoName));
-        if (!reposToMove.isEmpty()) {
-          // Their next lookup moves them from memory into the repo contents cache.
-          analyzingSkyframeExecutor
-              .getEvaluator()
-              .delete(
-                  k ->
-                      k.functionName().equals(SkyFunctions.REPOSITORY_DIRECTORY)
-                          && reposToMove.contains(((RepositoryName) k.argument()).getName()));
-        }
       }
     }
     // Before the size limit, so that it can collect them, and whether or not this command used the
@@ -978,6 +981,92 @@ public class BazelRepositoryModule extends BlazeModule {
     analyzingSkyframeExecutor = null;
     if (error != null) {
       throw error;
+    }
+  }
+
+  /**
+   * Adds the remote repo contents cache hits whose files the command read from disk, e.g. as inputs
+   * of local actions, to the local repo contents cache, so that other output bases use them instead
+   * of downloading the files again. The other hits stay in memory, as analysis fetches the repos of
+   * every toolchain it considers, including those whose actions never run.
+   *
+   * <p>This runs when the command precompletes rather than in {@link #afterCommand}, as the remote
+   * module's afterCommand, which runs first, ends the materializations of the command. The repo is
+   * completed in place and then hard linked into the cache, so it never goes missing from the
+   * external directory, which other tools may be reading.
+   */
+  private final class RemoteHitSharer {
+    private final RemoteExternalOverlayFileSystem overlay;
+    private final Path externalDirectory;
+    private final Reporter reporter;
+
+    RemoteHitSharer(
+        RemoteExternalOverlayFileSystem overlay, Path externalDirectory, Reporter reporter) {
+      this.overlay = overlay;
+      this.externalDirectory = externalDirectory;
+      this.reporter = reporter;
+    }
+
+    @Subscribe
+    public void commandPrecomplete(CommandPrecompleteEvent event) {
+      LocalRepoContentsCache repoContentsCache = repositoryCache.getRepoContentsCache();
+      // The hits stay for the next command of this server if this one is interrupted, or can't
+      // download them as it found the remote cache unreachable.
+      if (event.getExitCode() == ExitCode.INTERRUPTED
+          || !repoContentsCache.holdsSharedLock()
+          || (remoteRepoContentsCache != null && remoteRepoContentsCache.isUnreachable())) {
+        return;
+      }
+      ImmutableMap<String, String> hits =
+          repoContentsCache.getRemoteHitsReadFromDisk(this::hasFilesOnDisk);
+      // Each repo downloads on its own thread, as the repos that analysis fetches do.
+      try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        for (var repoAndHash : hits.entrySet()) {
+          executor.execute(
+              () ->
+                  share(
+                      repoContentsCache,
+                      RepositoryName.createUnvalidated(repoAndHash.getKey()),
+                      repoAndHash.getValue()));
+        }
+      }
+    }
+
+    private void share(
+        LocalRepoContentsCache repoContentsCache, RepositoryName repo, String predeclaredInputHash) {
+      try {
+        overlay.ensureMaterialized(repo, "the repo contents cache");
+        Path markerFile = externalDirectory.getChild(repo.getMarkerFileName());
+        // Missing if the repo has been fetched again meanwhile.
+        if (markerFile.exists()) {
+          repoContentsCache.copyToCache(
+              repo.getName(),
+              externalDirectory.getChild(repo.getName()),
+              markerFile,
+              predeclaredInputHash,
+              reporter);
+        }
+        // Only a shared hit is forgotten. One that fails to be shared stays for the next command of
+        // this server to try again.
+        repoContentsCache.forgetRemoteHit(repo.getName());
+      } catch (IOException e) {
+        reporter.handle(
+            Event.warn(
+                String.format(
+                    "could not add %s to the repo contents cache: %s",
+                    repo.getNameWithAt(), e.getMessage())));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+
+    /** If this can't be told, the repo is treated as read. */
+    private boolean hasFilesOnDisk(String repoName) {
+      try {
+        return overlay.hasFilesOnDisk(repoName);
+      } catch (IOException e) {
+        return true;
+      }
     }
   }
 
