@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.bazel.repository.cache;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
@@ -39,6 +40,10 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.attribute.BasicFileAttributeView;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -474,7 +479,13 @@ public final class LocalRepoContentsCacheTest {
     Path outputBase = newCachePath();
     addFetchedRepo(outputBase);
     var cache = newCache(outputBase, /* readOnly= */ true);
-    var entry = moveToCache(cache, outputBase, new StoredEventHandler());
+    sharedContentsDir(outputBase).createDirectoryAndParents();
+    LocalRepoContentsCache.CandidateRepo entry;
+    // Keeps its own read-only contents, as it does while a GC deletes shared contents.
+    try (var gc =
+        ExternalFileSystemLock.getExclusive(sharedContentsDir(outputBase).getChild("lock"))) {
+      entry = moveToCache(cache, outputBase, new StoredEventHandler());
+    }
     Path contentsDir = entry.contentsDir();
     Path cachePath = outputBase.getChild("cache");
     // The repo switches to another entry, which releases this one, as when the server exits.
@@ -1376,5 +1387,221 @@ public final class LocalRepoContentsCacheTest {
     assertThat(repoDir.isSymbolicLink()).isTrue();
     assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
         .isEqualTo("data".toCharArray());
+  }
+
+  /** Fetches the repo of {@link #addFetchedRepo} again and moves it into the cache. */
+  private static LocalRepoContentsCache.CandidateRepo fetchIntoCache(
+      LocalRepoContentsCache cache, Path outputBase, String predeclaredInputHash, boolean executable)
+      throws IOException {
+    Path repoDir = outputBase.getRelative("external/repo");
+    if (repoDir.isSymbolicLink()) {
+      repoDir.delete();
+    }
+    addFetchedRepo(outputBase).getChild("tool.sh").setExecutable(executable);
+    return cache.moveToCache(
+        "repo",
+        repoDir,
+        outputBase.getRelative("external/@repo.marker"),
+        predeclaredInputHash,
+        new StoredEventHandler());
+  }
+
+  private static Path sharedContentsDir(Path outputBase) {
+    return outputBase.getRelative("cache").getChild(LocalRepoContentsCache.SHARED_CONTENTS_DIR);
+  }
+
+  private static ImmutableList<Path> sharedContents(Path outputBase) throws IOException {
+    Path dir = sharedContentsDir(outputBase);
+    if (!dir.exists()) {
+      return ImmutableList.of();
+    }
+    return dir.getDirectoryEntries().stream().filter(Path::isDirectory).collect(toImmutableList());
+  }
+
+  @Test
+  public void moveToCache_readOnly_sharesTheContentsOfIdenticalRepos() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+
+    // As after an edit to a .bzl file that the repo rule loads.
+    var first = fetchIntoCache(cache, outputBase, "before", /* executable= */ true);
+    var second = fetchIntoCache(cache, outputBase, "after", /* executable= */ true);
+
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    Path shared = sharedContents(outputBase).get(0);
+    assertThat(first.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    assertThat(second.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    Path repoDir = outputBase.getRelative("external/repo");
+    assertThat(FileSystemUtils.readContentAsLatin1(repoDir.getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
+    assertThat(repoDir.getChild("tool.sh").isExecutable()).isTrue();
+    assertThat(shared.isWritable()).isFalse();
+    assertThat(shared.getRelative("sub/data").isWritable()).isFalse();
+    assertThat(root(outputBase.getChild("cache")).getChild(LocalRepoContentsCache.TRASH_PATH)
+            .getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void moveToCache_readOnly_keepsReposThatDifferOnlyInAnExecutableBitApart()
+      throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+
+    var executable = fetchIntoCache(cache, outputBase, "first", /* executable= */ true);
+    var notExecutable = fetchIntoCache(cache, outputBase, "second", /* executable= */ false);
+
+    assertThat(sharedContents(outputBase)).hasSize(2);
+    assertThat(executable.contentsDir().getChild("tool.sh").isExecutable()).isTrue();
+    assertThat(notExecutable.contentsDir().getChild("tool.sh").isExecutable()).isFalse();
+  }
+
+  @Test
+  public void moveToCache_notReadOnly_keepsTheContentsInTheEntry() throws Exception {
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ false);
+
+    var first = fetchIntoCache(cache, outputBase, "before", /* executable= */ true);
+    var second = fetchIntoCache(cache, outputBase, "after", /* executable= */ true);
+
+    assertThat(first.contentsDir().isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(second.contentsDir().isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(sharedContents(outputBase)).isEmpty();
+  }
+
+  @Test
+  public void moveToCache_readOnly_keepsTheContentsInTheEntryWhileAGcDeletesSharedContents()
+      throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+    sharedContentsDir(outputBase).createDirectoryAndParents();
+
+    LocalRepoContentsCache.CandidateRepo entry;
+    try (var gc =
+        ExternalFileSystemLock.getExclusive(sharedContentsDir(outputBase).getChild("lock"))) {
+      entry = fetchIntoCache(cache, outputBase, "hash", /* executable= */ true);
+    }
+
+    assertThat(entry.contentsDir().isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(entry.contentsDir().getRelative("sub/data").isWritable()).isFalse();
+    assertThat(sharedContents(outputBase)).isEmpty();
+  }
+
+  @Test
+  public void gc_deletesSharedContentsWithTheLastEntryThatLinksThem() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+    var old = fetchIntoCache(cache, outputBase, "old", /* executable= */ true);
+    var recent = fetchIntoCache(cache, outputBase, "recent", /* executable= */ true);
+    cache.releaseEntries();
+    old.recordedInputsFile().setLastModifiedTime(1);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(old.recordedInputsFile().exists()).isFalse();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertThat(FileSystemUtils.readContentAsLatin1(recent.contentsDir().getRelative("sub/data")))
+        .isEqualTo("data".toCharArray());
+
+    recent.recordedInputsFile().setLastModifiedTime(1);
+    // Linked longer ago than the clock resolution, unlike right after the move into the cache.
+    sharedContents(outputBase).get(0).setLastModifiedTime(1);
+    cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(recent.recordedInputsFile().exists()).isFalse();
+    assertThat(sharedContents(outputBase)).isEmpty();
+  }
+
+  @Test
+  public void gc_keepsSharedContentsLinkedSinceItStarted() throws Exception {
+    Path outputBase = newCachePath();
+    Path cachePath = outputBase.getChild("cache");
+    Path unused = sharedContentsDir(outputBase).getChild("unused");
+    unused.createDirectoryAndParents();
+    unused.setLastModifiedTime(1);
+    // Linked by a server after the collection listed the entries, so it sees no link.
+    Path justLinked = sharedContentsDir(outputBase).getChild("just-linked");
+    justLinked.createDirectoryAndParents();
+    justLinked.setLastModifiedTime(Instant.now().plus(Duration.ofHours(1)).toEpochMilli());
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(unused.exists()).isFalse();
+    assertThat(justLinked.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsSharedContentsWhileAServerLinksAnEntryToSharedContents() throws Exception {
+    Path outputBase = newCachePath();
+    Path unused = sharedContentsDir(outputBase).getChild("unused");
+    unused.createDirectoryAndParents();
+    unused.setLastModifiedTime(1);
+
+    try (var linking =
+        ExternalFileSystemLock.getShared(sharedContentsDir(outputBase).getChild("lock"))) {
+      newCache(outputBase.getChild("cache")).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+    }
+
+    assertThat(unused.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_deletesTheLinkOfAnEntryThatWasNeverCompletedAndThenItsSharedContents()
+      throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+    var entry = fetchIntoCache(cache, outputBase, "hash", /* executable= */ true);
+    cache.releaseEntries();
+    // As left by a server that died before it created the recorded inputs file.
+    entry.recordedInputsFile().delete();
+    Files.getFileAttributeView(
+            entry.contentsDir().getFileSystem().getNioPath(entry.contentsDir().asFragment()),
+            BasicFileAttributeView.class,
+            LinkOption.NOFOLLOW_LINKS)
+        .setTimes(FileTime.fromMillis(1), null, null);
+    sharedContents(outputBase).get(0).setLastModifiedTime(1);
+
+    cache.createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(entry.contentsDir().exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(sharedContents(outputBase)).isEmpty();
+  }
+
+  @Test
+  public void gc_maxSizeCountsSharedContentsOnce() throws Exception {
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    assumeNotRoot();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase, /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first", /* executable= */ true);
+    var second = fetchIntoCache(cache, outputBase, "second", /* executable= */ true);
+    cache.releaseEntries();
+    first.recordedInputsFile().setLastModifiedTime(100);
+    second.recordedInputsFile().setLastModifiedTime(200);
+    long contentsSize = "data".length() + "#!/bin/sh".length();
+
+    // Room for one copy and both links, so nothing is deleted.
+    cache.createGcIdleTask(Duration.ZERO, contentsSize + 200, Duration.ZERO).run();
+
+    assertThat(first.recordedInputsFile().exists()).isTrue();
+    assertThat(second.recordedInputsFile().exists()).isTrue();
+
+    // Deleting the least recently used entry frees nothing, so the second one goes as well.
+    sharedContents(outputBase).get(0).setLastModifiedTime(1);
+    cache.createGcIdleTask(Duration.ZERO, contentsSize - 1, Duration.ZERO).run();
+
+    assertThat(first.recordedInputsFile().exists()).isFalse();
+    assertThat(second.recordedInputsFile().exists()).isFalse();
+    assertThat(sharedContents(outputBase)).isEmpty();
   }
 }

@@ -73,6 +73,18 @@ On top:
   flag isn't part of the entry hash, so an entry marked read-only is served read-only to every
   workspace sharing the cache, including those without the flag, and a Bazel without the GC fix
   above, such as dx11, aborts its GC at each such entry.
+- With `--experimental_repo_contents_cache_read_only`, entries with identical contents share one
+  copy: a new entry's contents move to `_shared/<digest>` next to `v2`, or are dropped if an
+  identical copy is already there, and the entry's contents directory becomes a symlink to it.
+  An edit to a .bzl file that a repo rule loads changes the predeclared inputs hash of its repos
+  without changing what they contain, so each such edit used to add a full copy. The digest
+  covers names, file contents, executable bits and symlink targets; a repo with anything else,
+  such as a named pipe, keeps its own contents. GC deletes shared contents with the last entry
+  that links them, and the size limit counts them once. A server holds `_shared/lock` shared
+  while linking and sets the mtime of the shared contents afterwards; GC deletes only shared
+  contents older than the start of its scan, under the exclusive lock, and while that is held a
+  new entry keeps its own contents. A Bazel without this change reads shared entries, deletes
+  their links, and counts only the links toward the size limit. Not filed upstream yet.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
