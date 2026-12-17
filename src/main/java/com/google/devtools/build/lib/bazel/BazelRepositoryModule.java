@@ -1019,7 +1019,8 @@ public class BazelRepositoryModule extends BlazeModule {
       }
       // The hits also stay if this command can't download them as it found the remote cache
       // unreachable.
-      if (remoteRepoContentsCache == null || !remoteRepoContentsCache.isUnreachable()) {
+      if (!overlay.isRemoteUnreachable()
+          && (remoteRepoContentsCache == null || !remoteRepoContentsCache.isUnreachable())) {
         ImmutableMap<String, String> hits =
             repoContentsCache.getRemoteHitsReadFromDisk(this::hasFilesOnDisk);
         // Each repo downloads on its own thread, as the repos that analysis fetches do.

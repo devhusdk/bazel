@@ -112,7 +112,7 @@ public class InMemoryCacheClient extends RemoteCacheClient {
   }
 
   @Override
-  public ServerCapabilities getServerCapabilities() {
+  public ServerCapabilities getServerCapabilities() throws IOException {
     var cacheCapabilities =
         CacheCapabilities.newBuilder()
             .setActionCacheUpdateCapabilities(

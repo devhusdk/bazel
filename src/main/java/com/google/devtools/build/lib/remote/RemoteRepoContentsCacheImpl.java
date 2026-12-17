@@ -15,7 +15,6 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
@@ -85,8 +84,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.SortedMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -167,6 +168,19 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
    * next command tries the remote cache again.
    */
   private final AtomicBoolean unreachable = new AtomicBoolean();
+
+  /**
+   * Set once the remote cache answered in this command. A stored hit is only used after that, as
+   * using one doesn't contact the remote cache otherwise.
+   */
+  private final AtomicBoolean reachable = new AtomicBoolean();
+
+  /**
+   * The stored hits read in this command by predeclared inputs hash, so that a Skyframe restart of
+   * a lookup doesn't read and parse them again.
+   */
+  private final ConcurrentHashMap<String, ImmutableMap<String, StoredHit>> storedHits =
+      new ConcurrentHashMap<>();
 
   public RemoteRepoContentsCacheImpl(
       BlazeDirectories directories,
@@ -329,14 +343,24 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         }
       }
     }
+    if (remoteFs.isRemoteUnreachable()) {
+      // A read from an in-memory repo found the remote cache unreachable in an earlier attempt of
+      // this command, which was retried to fetch the repos instead.
+      unreachable.set(true);
+      return false;
+    }
     if (localHits != null) {
-      for (var keyAndBytes : localHits.read(predeclaredInputHash).entrySet()) {
-        var stored = StoredHit.parse(keyAndBytes.getValue());
+      var storedHitsByKey = readStoredHits(localHits, predeclaredInputHash);
+      for (var keyAndStored : storedHitsByKey.entrySet()) {
+        var stored = keyAndStored.getValue();
         // The blobs of a stored hit are only known to exist in the cache it was looked up in, and
-        // only until the TTL that started with that lookup ends, as for a repo kept in memory.
-        if (stored == null
-            || !stored.cacheId().equals(storedHitCacheId())
-            || !Instant.now().isBefore(stored.expiration())) {
+        // only until the TTL that started with that lookup ends, as for a repo kept in memory. The
+        // TTL of this server applies if it is shorter than that of the server that stored the hit.
+        var expiration = stored.lookedUp().plus(remoteCacheTtl);
+        if (stored.expiration().isBefore(expiration)) {
+          expiration = stored.expiration();
+        }
+        if (!stored.cacheId().equals(storedHitCacheId()) || !Instant.now().isBefore(expiration)) {
           continue;
         }
         var storedRecordedInputs =
@@ -349,22 +373,29 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         if (env.valuesMissing()) {
           return false;
         }
-        if (outdatedReason.isEmpty()
-            && remoteFs.injectRemoteRepo(
-                repoName,
-                stored.tree(),
-                stored.markerFile(),
-                stored.expiration(),
-                stored.contentsByDigest(digestUtil),
-                /* prefetchedContents= */ null,
-                readContentsStore(localHits, predeclaredInputHash, keyAndBytes.getKey()))) {
+        if (outdatedReason.isPresent()) {
+          continue;
+        }
+        checkReachable();
+        var record = storedHitRecord(localHits, predeclaredInputHash, keyAndStored.getKey());
+        if (remoteFs.injectRemoteRepo(
+            repoName,
+            stored.tree(),
+            stored.markerFile(),
+            expiration,
+            stored.contents(),
+            /* prefetchedContents= */ null,
+            record)) {
           return true;
         }
+        // The remote cache has lost blobs of the repo, which the lookup below finds as well.
+        record.delete();
       }
     }
     // Taken before the remote cache confirms that it holds the blobs, so the TTL ends no later than
     // the one the remote cache guarantees.
-    var expiration = Instant.now().plus(remoteCacheTtl);
+    var lookedUp = Instant.now();
+    var expiration = lookedUp.plus(remoteCacheTtl);
     var finalEntry = fetchFinalCacheEntry(env, context, predeclaredInputHash);
     if (env.valuesMissing() || finalEntry == null) {
       return false;
@@ -432,18 +463,20 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         expiration,
         ImmutableMap.of(),
         prefetchedContents,
-        localHits == null ? null : readContentsStore(localHits, predeclaredInputHash, key))) {
+        localHits == null ? null : storedHitRecord(localHits, predeclaredInputHash, key))) {
       return false;
     }
     if (localHits != null) {
       var stored =
           new StoredHit(
               storedHitCacheId(),
+              lookedUp,
               expiration,
               markerFileContent,
               repoContents,
-              ImmutableList.copyOf(prefetchedContents.values()));
+              ImmutableMap.copyOf(prefetchedContents));
       try {
+        storedHits.remove(predeclaredInputHash);
         localHits.write(predeclaredInputHash, key, stored.serialize());
       } catch (IOException e) {
         // Only a later lookup in another server or output base gets slower.
@@ -457,34 +490,75 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     return true;
   }
 
+  /** Returns the stored hits for the given hash that can be parsed, by key. */
+  private ImmutableMap<String, StoredHit> readStoredHits(
+      LocalHitStore localHits, String predeclaredInputHash) {
+    var cached = storedHits.get(predeclaredInputHash);
+    if (cached != null) {
+      return cached;
+    }
+    var parsed = ImmutableMap.<String, StoredHit>builder();
+    for (var keyAndBytes : localHits.read(predeclaredInputHash).entrySet()) {
+      var stored = StoredHit.parse(keyAndBytes.getValue());
+      if (stored != null) {
+        parsed.put(keyAndBytes.getKey(), stored);
+      }
+    }
+    var result = parsed.buildOrThrow();
+    storedHits.put(predeclaredInputHash, result);
+    return result;
+  }
+
   /**
-   * Adds the contents of the files read from an in-memory repo to its stored hit, so that another
-   * server or output base that injects the repo from it doesn't download them again.
+   * Throws if the remote cache doesn't answer, which a lookup that uses a stored hit wouldn't
+   * notice otherwise. The answer is awaited once per command.
    */
-  private RemoteExternalOverlayFileSystem.ReadContentsStore readContentsStore(
+  private void checkReachable() throws IOException {
+    if (reachable.get()) {
+      return;
+    }
+    var unused = cache.getRemoteServerCapabilities();
+    reachable.set(true);
+  }
+
+  /**
+   * Returns the stored hit with the given key, which adds the contents of the files read from an
+   * in-memory repo to it, so that another server or output base that injects the repo from it
+   * doesn't download them again.
+   */
+  private RemoteExternalOverlayFileSystem.StoredHitRecord storedHitRecord(
       LocalHitStore localHits, String predeclaredInputHash, String key) {
-    return readContents -> {
-      byte[] storedBytes = localHits.read(predeclaredInputHash).get(key);
-      // Collected meanwhile, or replaced by a copy that can't be read. The repo is then looked up
-      // in the remote cache again, which stores a new hit.
-      var stored = storedBytes == null ? null : StoredHit.parse(storedBytes);
-      if (stored == null) {
-        return;
+    return new RemoteExternalOverlayFileSystem.StoredHitRecord() {
+      @Override
+      public void addContents(Map<Digest, byte[]> readContents) throws IOException {
+        byte[] storedBytes = localHits.read(predeclaredInputHash).get(key);
+        // Collected or deleted meanwhile, or replaced by a copy that can't be read. The repo is
+        // then looked up in the remote cache again, which stores a new hit.
+        var stored = storedBytes == null ? null : StoredHit.parse(storedBytes);
+        if (stored == null) {
+          return;
+        }
+        var contents = new LinkedHashMap<>(stored.contents());
+        readContents.forEach(contents::putIfAbsent);
+        storedHits.remove(predeclaredInputHash);
+        localHits.write(
+            predeclaredInputHash,
+            key,
+            new StoredHit(
+                    stored.cacheId(),
+                    stored.lookedUp(),
+                    stored.expiration(),
+                    stored.markerFile(),
+                    stored.tree(),
+                    ImmutableMap.copyOf(contents))
+                .serialize());
       }
-      var contents = new LinkedHashMap<>(stored.contentsByDigest(digestUtil));
-      for (byte[] read : readContents) {
-        contents.putIfAbsent(digestUtil.compute(read), read);
+
+      @Override
+      public void delete() throws IOException {
+        storedHits.remove(predeclaredInputHash);
+        localHits.delete(predeclaredInputHash, key);
       }
-      localHits.write(
-          predeclaredInputHash,
-          key,
-          new StoredHit(
-                  stored.cacheId(),
-                  stored.expiration(),
-                  stored.markerFile(),
-                  stored.tree(),
-                  ImmutableList.copyOf(contents.values()))
-              .serialize());
     };
   }
 
@@ -498,28 +572,33 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
 
   /**
    * A hit of the remote cache as stored locally: the marker file and the tree of the repo, the
-   * contents of the files that injecting it prefetches and of those that Bazel read later, and when
-   * its blobs may expire.
+   * contents of the files that injecting it prefetches and of those that Bazel read later by their
+   * digest, when the remote cache was asked for it and when its blobs may expire. The contents are
+   * only checked against their digest when used.
    */
   private record StoredHit(
       String cacheId,
+      Instant lookedUp,
       Instant expiration,
       String markerFile,
       Tree tree,
-      ImmutableList<byte[]> contents) {
-    private static final int FORMAT_VERSION = 1;
+      ImmutableMap<Digest, byte[]> contents) {
+    private static final int FORMAT_VERSION = 2;
 
     byte[] serialize() throws IOException {
       var bytes = new ByteArrayOutputStream();
       try (var out = new DataOutputStream(bytes)) {
         out.writeInt(FORMAT_VERSION);
         writeBytes(out, cacheId.getBytes(UTF_8));
+        out.writeLong(lookedUp.toEpochMilli());
         out.writeLong(expiration.toEpochMilli());
         writeBytes(out, markerFile.getBytes(ISO_8859_1));
         writeBytes(out, tree.toByteArray());
         out.writeInt(contents.size());
-        for (byte[] fileContents : contents) {
-          writeBytes(out, fileContents);
+        for (var digestAndContents : contents.entrySet()) {
+          writeBytes(out, digestAndContents.getKey().getHash().getBytes(ISO_8859_1));
+          out.writeLong(digestAndContents.getKey().getSizeBytes());
+          writeBytes(out, digestAndContents.getValue());
         }
       }
       return bytes.toByteArray();
@@ -533,6 +612,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
           return null;
         }
         var cacheId = new String(readBytes(in), UTF_8);
+        var lookedUp = Instant.ofEpochMilli(in.readLong());
         var expiration = Instant.ofEpochMilli(in.readLong());
         var markerFile = new String(readBytes(in), ISO_8859_1);
         var tree = Tree.parseFrom(readBytes(in));
@@ -540,23 +620,20 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         if (count < 0) {
           return null;
         }
-        var contents = ImmutableList.<byte[]>builderWithExpectedSize(count);
+        var contents = ImmutableMap.<Digest, byte[]>builderWithExpectedSize(count);
         for (int i = 0; i < count; i++) {
-          contents.add(readBytes(in));
+          var hash = new String(readBytes(in), ISO_8859_1);
+          var digest = DigestUtil.buildDigest(hash, in.readLong());
+          contents.put(digest, readBytes(in));
         }
         if (in.available() != 0) {
           return null;
         }
-        return new StoredHit(cacheId, expiration, markerFile, tree, contents.build());
+        return new StoredHit(
+            cacheId, lookedUp, expiration, markerFile, tree, contents.buildKeepingLast());
       } catch (IOException e) {
         return null;
       }
-    }
-
-    /** The contents by their digest, which a corrupted copy doesn't match. */
-    ImmutableMap<Digest, byte[]> contentsByDigest(DigestUtil digestUtil) {
-      return contents.stream()
-          .collect(toImmutableMap(digestUtil::compute, contents -> contents, (a, b) -> a));
     }
 
     private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
@@ -927,7 +1004,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     return "";
   }
 
-  private static boolean isUnreachable(Throwable e) {
+  static boolean isUnreachable(Throwable e) {
     if (e instanceof CircuitBreakerException
         || RemoteRetrierUtils.causedByStatus(e, Status.Code.UNAVAILABLE)
         || RemoteRetrierUtils.causedByStatus(e, Status.Code.DEADLINE_EXCEEDED)) {

@@ -47,6 +47,9 @@ public interface RemoteRepoContentsCache {
 
     /** Stores a hit, replacing an earlier one with the same key. */
     void write(String predeclaredInputHash, String key, byte[] hit) throws IOException;
+
+    /** Deletes the hit with the given key, if there is one. */
+    void delete(String predeclaredInputHash, String key) throws IOException;
   }
 
   /**

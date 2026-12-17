@@ -741,6 +741,19 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void deleteRemoteHit_deletesOnlyTheHitWithTheKey() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "lost", "lost".getBytes(UTF_8));
+    cache.writeRemoteHit("hash", "kept", "kept".getBytes(UTF_8));
+
+    cache.deleteRemoteHit("hash", "lost");
+    cache.deleteRemoteHit("hash", "lost");
+    cache.deleteRemoteHit("missing_hash", "lost");
+
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("kept=kept");
+  }
+
+  @Test
   public void gc_deletesOldStoredRemoteHits() throws Exception {
     var cache = newCache(newCachePath());
     cache.writeRemoteHit("hash", "old", "old".getBytes(UTF_8));

@@ -586,6 +586,15 @@ public final class LocalRepoContentsCache {
     }
   }
 
+  /**
+   * Deletes the hit of the remote repo contents cache with {@code key} for {@code
+   * predeclaredInputHash}, if there is one, as the remote cache has lost blobs of the repo.
+   */
+  public void deleteRemoteHit(String predeclaredInputHash, String key) throws IOException {
+    Preconditions.checkState(path != null);
+    var unused = root.getRelative(predeclaredInputHash).getChild(key + REMOTE_HIT_SUFFIX).delete();
+  }
+
   /** Forgets the remote hit of {@code repoName}, which is about to be fetched or was shared. */
   public synchronized void forgetRemoteHit(String repoName) {
     remoteHitsInMemory.remove(repoName);

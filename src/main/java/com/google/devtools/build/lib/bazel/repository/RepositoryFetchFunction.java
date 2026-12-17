@@ -122,6 +122,11 @@ public final class RepositoryFetchFunction implements SkyFunction {
               throws IOException {
             repoContentsCache.writeRemoteHit(predeclaredInputHash, key, hit);
           }
+
+          @Override
+          public void delete(String predeclaredInputHash, String key) throws IOException {
+            repoContentsCache.deleteRemoteHit(predeclaredInputHash, key);
+          }
         };
   }
 
