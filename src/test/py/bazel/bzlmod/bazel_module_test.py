@@ -471,6 +471,45 @@ class BazelModuleTest(test_base.TestBase):
     _, final_pid, _ = self.RunBazel(['info', 'server_pid'])
     self.assertEqual(server_pid, final_pid)
 
+  def testExtensionDownloadRefusedWhileDownloadsAreDisabledIsRetried(self):
+    data_path = self.ScratchFile('data.txt', ['some data'])
+    data_url = pathlib.Path(data_path).resolve().as_uri()
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'data_ext = use_extension("//:ext.bzl", "data_ext")',
+            'use_repo(data_ext, "no_op")',
+        ],
+    )
+    self.ScratchFile('BUILD')
+    self.ScratchFile(
+        'ext.bzl',
+        [
+            'def _no_op_impl(ctx):',
+            '  ctx.file("BUILD", "filegroup(name=\\"no_op\\")")',
+            'no_op = repository_rule(_no_op_impl)',
+            'def _data_ext_impl(ctx):',
+            '  ctx.download(url="%s", output="data.txt")' % data_url,
+            '  no_op(name="no_op")',
+            'data_ext = module_extension(_data_ext_impl)',
+        ],
+    )
+    args = [
+        'build',
+        '--noanalyze',
+        '--lockfile_mode=off',
+        '--repository_cache=',
+        '@no_op//:no_op',
+    ]
+    exit_code, _, stderr = self.RunBazel(
+        ['query', '--repository_disable_download', '--lockfile_mode=off',
+         '--repository_cache=', '@no_op//:no_op'],
+        allow_failure=True,
+    )
+    self.AssertNotExitCode(exit_code, 0, stderr)
+    self.assertIn('download is disabled', '\n'.join(stderr))
+    self.RunBazel(args)
+
   def testDownload(self):
     data_path = self.ScratchFile('data.txt', ['some data'])
     data_url = pathlib.Path(data_path).resolve().as_uri()
