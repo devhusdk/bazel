@@ -727,7 +727,7 @@ public final class LocalRepoContentsCacheTest {
     cache.getEntriesPath().getRelative("hash/old.remote_hit").setLastModifiedTime(1000);
     cache.getEntriesPath().getRelative("hash/new.remote_hit").setLastModifiedTime(2000);
 
-    assertThat(readRemoteHits(cache, "hash")).containsExactly("new", "old").inOrder();
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("new=new", "old=old").inOrder();
     assertThat(readRemoteHits(cache, "missing_hash")).isEmpty();
   }
 
@@ -737,7 +737,7 @@ public final class LocalRepoContentsCacheTest {
     cache.writeRemoteHit("hash", "key", "old".getBytes(UTF_8));
     cache.writeRemoteHit("hash", "key", "new".getBytes(UTF_8));
 
-    assertThat(readRemoteHits(cache, "hash")).containsExactly("new");
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("key=new");
   }
 
   @Test
@@ -749,7 +749,7 @@ public final class LocalRepoContentsCacheTest {
 
     cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
-    assertThat(readRemoteHits(cache, "hash")).containsExactly("new");
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("new=new");
   }
 
   @Test
@@ -776,10 +776,11 @@ public final class LocalRepoContentsCacheTest {
     assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true)).isEmpty();
   }
 
+  /** Returns the stored hits as {@code key=contents}. */
   private static ImmutableList<String> readRemoteHits(
       LocalRepoContentsCache cache, String predeclaredInputHash) {
-    return cache.readRemoteHits(predeclaredInputHash).stream()
-        .map(hit -> new String(hit, UTF_8))
+    return cache.readRemoteHits(predeclaredInputHash).entrySet().stream()
+        .map(keyAndHit -> keyAndHit.getKey() + "=" + new String(keyAndHit.getValue(), UTF_8))
         .collect(toImmutableList());
   }
 

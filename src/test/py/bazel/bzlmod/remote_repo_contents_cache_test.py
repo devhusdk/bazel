@@ -429,12 +429,16 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertFalse(os.path.exists(marker))
 
     # A new server injects the repo from the hit stored in the local repo
-    # contents cache.
+    # contents cache, which also holds the BUILD file that the query read.
+    stored_hits = []
+    for stored_hit in glob.glob(
+        os.path.join(repo_contents_cache, '**', '*.remote_hit'),
+        recursive=True,
+    ):
+      with open(stored_hit, 'rb') as f:
+        stored_hits.append(f.read())
     self.assertTrue(
-        glob.glob(
-            os.path.join(repo_contents_cache, '**', '*.remote_hit'),
-            recursive=True,
-        )
+        any(b"filegroup(name='haha')" in stored_hit for stored_hit in stored_hits)
     )
     self.RunBazel(['--output_base=' + output_base, 'shutdown'])
     run('build', '//:gen')

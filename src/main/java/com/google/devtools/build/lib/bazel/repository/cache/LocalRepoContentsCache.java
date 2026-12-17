@@ -519,10 +519,11 @@ public final class LocalRepoContentsCache {
 
   /**
    * Returns the hits of the remote repo contents cache that {@link #writeRemoteHit} stored for
-   * {@code predeclaredInputHash}, the most recently stored first. The remote repo contents cache
-   * reads them instead of asking the remote cache again in another server or output base.
+   * {@code predeclaredInputHash} by their key, the most recently stored first. The remote repo
+   * contents cache reads them instead of asking the remote cache again in another server or output
+   * base.
    */
-  public ImmutableList<byte[]> readRemoteHits(String predeclaredInputHash) {
+  public ImmutableMap<String, byte[]> readRemoteHits(String predeclaredInputHash) {
     Preconditions.checkState(path != null);
     Path entryDir = root.getRelative(predeclaredInputHash);
     var mtimes = new HashMap<Path, Long>();
@@ -540,12 +541,15 @@ public final class LocalRepoContentsCache {
               .collect(toImmutableList());
     } catch (IOException e) {
       // As in getCandidateRepos, a missing entry directory has no hits.
-      return ImmutableList.of();
+      return ImmutableMap.of();
     }
-    ImmutableList.Builder<byte[]> hits = ImmutableList.builder();
+    ImmutableMap.Builder<String, byte[]> hits = ImmutableMap.builder();
     for (Path file : files) {
+      String name = file.getBaseName();
       try {
-        hits.add(FileSystemUtils.readContent(file));
+        hits.put(
+            name.substring(0, name.length() - REMOTE_HIT_SUFFIX.length()),
+            FileSystemUtils.readContent(file));
       } catch (IOException e) {
         // Collected or replaced by another server meanwhile.
       }

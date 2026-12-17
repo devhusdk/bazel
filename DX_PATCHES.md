@@ -29,10 +29,12 @@ On top:
   for the next command of the server to share.
 - A remote repo contents cache hit is also stored in the local repo contents cache as
   `<hash>/<key>.remote_hit`: its marker file, Tree, the files injecting it prefetches and the end
-  of its `--remote_cache_ttl`. Until then, other servers and output bases with the same remote
-  cache options inject the repo from it with no remote call, as a server already does with the
-  repos it keeps in memory. A file lost from the remote cache meanwhile is handled as for those
-  repos. Garbage collection deletes stored hits older than `--repo_contents_cache_gc_max_age`.
+  of its `--remote_cache_ttl`. The end of each command adds the files that Bazel read from the
+  repos it keeps in memory, such as BUILD files, which it no longer downloads again either. Until
+  the end of the TTL, other servers and output bases with the same remote cache options inject the
+  repo from it with no remote call, as a server already does with the repos it keeps in memory.
+  A file lost from the remote cache meanwhile is handled as for those repos. Garbage collection
+  deletes stored hits older than `--repo_contents_cache_gc_max_age`.
 - Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
   is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
   skipped for the rest of the command, with a single warning.

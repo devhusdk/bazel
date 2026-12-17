@@ -330,8 +330,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       }
     }
     if (localHits != null) {
-      for (byte[] storedBytes : localHits.read(predeclaredInputHash)) {
-        var stored = StoredHit.parse(storedBytes);
+      for (var keyAndBytes : localHits.read(predeclaredInputHash).entrySet()) {
+        var stored = StoredHit.parse(keyAndBytes.getValue());
         // The blobs of a stored hit are only known to exist in the cache it was looked up in, and
         // only until the TTL that started with that lookup ends, as for a repo kept in memory.
         if (stored == null
@@ -356,7 +356,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                 stored.markerFile(),
                 stored.expiration(),
                 stored.contentsByDigest(digestUtil),
-                /* prefetchedContents= */ null)) {
+                /* prefetchedContents= */ null,
+                readContentsStore(localHits, predeclaredInputHash, keyAndBytes.getKey()))) {
           return true;
         }
       }
@@ -423,13 +424,15 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
 
     var prefetchedContents = localHits == null ? null : new LinkedHashMap<Digest, byte[]>();
+    var key = digestUtil.compute(markerFileContent.getBytes(ISO_8859_1)).getHash();
     if (!remoteFs.injectRemoteRepo(
         repoName,
         repoContents,
         markerFileContent,
         expiration,
         ImmutableMap.of(),
-        prefetchedContents)) {
+        prefetchedContents,
+        localHits == null ? null : readContentsStore(localHits, predeclaredInputHash, key))) {
       return false;
     }
     if (localHits != null) {
@@ -441,10 +444,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               repoContents,
               ImmutableList.copyOf(prefetchedContents.values()));
       try {
-        localHits.write(
-            predeclaredInputHash,
-            digestUtil.compute(markerFileContent.getBytes(ISO_8859_1)).getHash(),
-            stored.serialize());
+        localHits.write(predeclaredInputHash, key, stored.serialize());
       } catch (IOException e) {
         // Only a later lookup in another server or output base gets slower.
         env.getListener()
@@ -458,6 +458,37 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   }
 
   /**
+   * Adds the contents of the files read from an in-memory repo to its stored hit, so that another
+   * server or output base that injects the repo from it doesn't download them again.
+   */
+  private RemoteExternalOverlayFileSystem.ReadContentsStore readContentsStore(
+      LocalHitStore localHits, String predeclaredInputHash, String key) {
+    return readContents -> {
+      byte[] storedBytes = localHits.read(predeclaredInputHash).get(key);
+      // Collected meanwhile, or replaced by a copy that can't be read. The repo is then looked up
+      // in the remote cache again, which stores a new hit.
+      var stored = storedBytes == null ? null : StoredHit.parse(storedBytes);
+      if (stored == null) {
+        return;
+      }
+      var contents = new LinkedHashMap<>(stored.contentsByDigest(digestUtil));
+      for (byte[] read : readContents) {
+        contents.putIfAbsent(digestUtil.compute(read), read);
+      }
+      localHits.write(
+          predeclaredInputHash,
+          key,
+          new StoredHit(
+                  stored.cacheId(),
+                  stored.expiration(),
+                  stored.markerFile(),
+                  stored.tree(),
+                  ImmutableList.copyOf(contents.values()))
+              .serialize());
+    };
+  }
+
+  /**
    * Identifies the remote cache of a stored hit. Unlike a repo kept in memory, a stored hit
    * outlives the server, and so a change of the digest function, which is a startup option.
    */
@@ -467,14 +498,15 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
 
   /**
    * A hit of the remote cache as stored locally: the marker file and the tree of the repo, the
-   * contents of the files that injecting it prefetches, and when its blobs may expire.
+   * contents of the files that injecting it prefetches and of those that Bazel read later, and when
+   * its blobs may expire.
    */
   private record StoredHit(
       String cacheId,
       Instant expiration,
       String markerFile,
       Tree tree,
-      ImmutableList<byte[]> prefetchedContents) {
+      ImmutableList<byte[]> contents) {
     private static final int FORMAT_VERSION = 1;
 
     byte[] serialize() throws IOException {
@@ -485,9 +517,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         out.writeLong(expiration.toEpochMilli());
         writeBytes(out, markerFile.getBytes(ISO_8859_1));
         writeBytes(out, tree.toByteArray());
-        out.writeInt(prefetchedContents.size());
-        for (byte[] contents : prefetchedContents) {
-          writeBytes(out, contents);
+        out.writeInt(contents.size());
+        for (byte[] fileContents : contents) {
+          writeBytes(out, fileContents);
         }
       }
       return bytes.toByteArray();
@@ -508,22 +540,22 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         if (count < 0) {
           return null;
         }
-        var prefetchedContents = ImmutableList.<byte[]>builderWithExpectedSize(count);
+        var contents = ImmutableList.<byte[]>builderWithExpectedSize(count);
         for (int i = 0; i < count; i++) {
-          prefetchedContents.add(readBytes(in));
+          contents.add(readBytes(in));
         }
         if (in.available() != 0) {
           return null;
         }
-        return new StoredHit(cacheId, expiration, markerFile, tree, prefetchedContents.build());
+        return new StoredHit(cacheId, expiration, markerFile, tree, contents.build());
       } catch (IOException e) {
         return null;
       }
     }
 
-    /** The prefetched contents by their digest, which a corrupted copy doesn't match. */
+    /** The contents by their digest, which a corrupted copy doesn't match. */
     ImmutableMap<Digest, byte[]> contentsByDigest(DigestUtil digestUtil) {
-      return prefetchedContents.stream()
+      return contents.stream()
           .collect(toImmutableMap(digestUtil::compute, contents -> contents, (a, b) -> a));
     }
 

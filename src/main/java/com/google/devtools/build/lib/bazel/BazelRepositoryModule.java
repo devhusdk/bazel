@@ -988,7 +988,9 @@ public class BazelRepositoryModule extends BlazeModule {
    * Adds the remote repo contents cache hits whose files the command read from disk, e.g. as inputs
    * of local actions, to the local repo contents cache, so that other output bases use them instead
    * of downloading the files again. The other hits stay in memory, as analysis fetches the repos of
-   * every toolchain it considers, including those whose actions never run.
+   * every toolchain it considers, including those whose actions never run. Their stored hits get
+   * the contents of the files that Bazel read from them, such as BUILD files, so that other servers
+   * and output bases don't download these again.
    *
    * <p>This runs when the command precompletes rather than in {@link #afterCommand}, as the remote
    * module's afterCommand, which runs first, ends the materializations of the command. The repo is
@@ -1010,30 +1012,52 @@ public class BazelRepositoryModule extends BlazeModule {
     @Subscribe
     public void commandPrecomplete(CommandPrecompleteEvent event) {
       LocalRepoContentsCache repoContentsCache = repositoryCache.getRepoContentsCache();
-      // The hits stay for the next command of this server if this one is interrupted, or can't
-      // download them as it found the remote cache unreachable.
-      if (event.getExitCode() == ExitCode.INTERRUPTED
-          || !repoContentsCache.holdsSharedLock()
-          || (remoteRepoContentsCache != null && remoteRepoContentsCache.isUnreachable())) {
+      // The hits and read contents stay for the next command of this server if this one is
+      // interrupted.
+      if (event.getExitCode() == ExitCode.INTERRUPTED || !repoContentsCache.holdsSharedLock()) {
         return;
       }
-      ImmutableMap<String, String> hits =
-          repoContentsCache.getRemoteHitsReadFromDisk(this::hasFilesOnDisk);
-      // Each repo downloads on its own thread, as the repos that analysis fetches do.
+      // The hits also stay if this command can't download them as it found the remote cache
+      // unreachable.
+      if (remoteRepoContentsCache == null || !remoteRepoContentsCache.isUnreachable()) {
+        ImmutableMap<String, String> hits =
+            repoContentsCache.getRemoteHitsReadFromDisk(this::hasFilesOnDisk);
+        // Each repo downloads on its own thread, as the repos that analysis fetches do.
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+          for (var repoAndHash : hits.entrySet()) {
+            executor.execute(
+                () ->
+                    share(
+                        repoContentsCache,
+                        RepositoryName.createUnvalidated(repoAndHash.getKey()),
+                        repoAndHash.getValue()));
+          }
+        }
+      }
+      // After sharing, which leaves the shared repos without read contents to store.
       try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-        for (var repoAndHash : hits.entrySet()) {
-          executor.execute(
-              () ->
-                  share(
-                      repoContentsCache,
-                      RepositoryName.createUnvalidated(repoAndHash.getKey()),
-                      repoAndHash.getValue()));
+        for (String repoName : overlay.getReposWithNewReads()) {
+          executor.execute(() -> storeNewReadContents(repoName));
         }
       }
     }
 
+    private void storeNewReadContents(String repoName) {
+      try {
+        overlay.storeNewReadContents(repoName);
+      } catch (IOException e) {
+        reporter.handle(
+            Event.warn(
+                String.format(
+                    "could not store the files read from @%s in the repo contents cache: %s",
+                    repoName, e.getMessage())));
+      }
+    }
+
     private void share(
-        LocalRepoContentsCache repoContentsCache, RepositoryName repo, String predeclaredInputHash) {
+        LocalRepoContentsCache repoContentsCache,
+        RepositoryName repo,
+        String predeclaredInputHash) {
       try {
         overlay.ensureMaterialized(repo, "the repo contents cache");
         Path markerFile = externalDirectory.getChild(repo.getMarkerFileName());

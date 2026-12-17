@@ -113,7 +113,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
     this.localRemoteHits =
         new RemoteRepoContentsCache.LocalHitStore() {
           @Override
-          public ImmutableList<byte[]> read(String predeclaredInputHash) {
+          public ImmutableMap<String, byte[]> read(String predeclaredInputHash) {
             return repoContentsCache.readRemoteHits(predeclaredInputHash);
           }
 

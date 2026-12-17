@@ -14,7 +14,7 @@
 
 package com.google.devtools.build.lib.runtime;
 
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.vfs.Path;
@@ -39,8 +39,11 @@ public interface RemoteRepoContentsCache {
    * that the blobs it references stay available.
    */
   interface LocalHitStore {
-    /** Returns the stored hits for the given predeclared input hash, the most recent first. */
-    ImmutableList<byte[]> read(String predeclaredInputHash);
+    /**
+     * Returns the stored hits for the given predeclared input hash by their key, the most recent
+     * first.
+     */
+    ImmutableMap<String, byte[]> read(String predeclaredInputHash);
 
     /** Stores a hit, replacing an earlier one with the same key. */
     void write(String predeclaredInputHash, String key, byte[] hit) throws IOException;

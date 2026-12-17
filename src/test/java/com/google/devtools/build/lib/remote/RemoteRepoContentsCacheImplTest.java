@@ -15,7 +15,6 @@ package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -26,6 +25,7 @@ import static org.mockito.Mockito.when;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.EventBus;
@@ -146,12 +146,15 @@ public final class RemoteRepoContentsCacheImplTest {
     private final Map<String, byte[]> hits = new LinkedHashMap<>();
 
     @Override
-    public synchronized ImmutableList<byte[]> read(String predeclaredInputHash) {
-      return hits.entrySet().stream()
-          .filter(keyAndHit -> keyAndHit.getKey().startsWith(predeclaredInputHash + "/"))
-          .map(Map.Entry::getValue)
-          .collect(toImmutableList())
-          .reverse();
+    public synchronized ImmutableMap<String, byte[]> read(String predeclaredInputHash) {
+      var prefix = predeclaredInputHash + "/";
+      var stored = ImmutableMap.<String, byte[]>builder();
+      for (var keyAndHit : ImmutableList.copyOf(hits.entrySet()).reverse()) {
+        if (keyAndHit.getKey().startsWith(prefix)) {
+          stored.put(keyAndHit.getKey().substring(prefix.length()), keyAndHit.getValue());
+        }
+      }
+      return stored.buildOrThrow();
     }
 
     @Override
@@ -382,6 +385,44 @@ public final class RemoteRepoContentsCacheImplTest {
   }
 
   @Test
+  public void lookupCache_hitStoredByOtherServer_servesTheFilesItRead() throws Exception {
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+    assertThat(overlay.getReposWithNewReads()).containsExactly("repo");
+    overlay.storeNewReadContents("repo");
+    assertThat(overlay.getReposWithNewReads()).isEmpty();
+    requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    assertThat(overlay.getReposWithNewReads()).isEmpty();
+  }
+
+  @Test
+  public void lookupCache_hitStoredByOtherServer_downloadsTheFilesItDidNotStore()
+      throws Exception {
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    int requests = cacheClient.requests.get();
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+  }
+
+  @Test
   public void lookupCache_hitStoredWithoutLocalHits_asksRemoteCache() throws Exception {
     upload("repo");
     assertThat(
@@ -450,7 +491,7 @@ public final class RemoteRepoContentsCacheImplTest {
     upload("repo");
     assertThat(lookup("repo")).isTrue();
     int requests = cacheClient.requests.get();
-    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo"));
+    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo").values());
     int bzlFile = Bytes.indexOf(stored, "def f(): pass\n".getBytes(UTF_8));
     assertThat(bzlFile).isAtLeast(0);
     stored[bzlFile] = 'D';
@@ -468,7 +509,7 @@ public final class RemoteRepoContentsCacheImplTest {
     upload("repo");
     assertThat(lookup("repo")).isTrue();
     int requests = cacheClient.requests.get();
-    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo"));
+    byte[] stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo").values());
     localHits.write(
         "predeclared-hash-repo", "truncated", Arrays.copyOf(stored, stored.length / 2));
 
@@ -488,6 +529,15 @@ public final class RemoteRepoContentsCacheImplTest {
   private boolean lookup(String name) throws Exception {
     return repoContentsCache.lookupCache(
         RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env, localHits);
+  }
+
+  private void writeFile(String name, String file, String contents) throws Exception {
+    repoDir(name).createDirectoryAndParents();
+    FileSystemUtils.writeContent(repoDir(name).getChild(file), UTF_8, contents);
+  }
+
+  private String readFile(String name, String file) throws Exception {
+    return FileSystemUtils.readContent(repoDir(name).getChild(file), UTF_8);
   }
 
   private void writeBzlFile(String name, String contents) throws Exception {
