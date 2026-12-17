@@ -76,17 +76,22 @@ On top:
 - With `--experimental_repo_contents_cache_read_only`, the idle GC makes entries with identical
   contents share one copy: it moves one entry's contents to `_shared/<digest>` next to `v2`, drops
   the other copies, and makes each entry's contents directory a symlink to it. An edit to a .bzl
-  file that a repo rule loads changes the predeclared inputs hash of its repos without changing
-  what they contain, so each such edit used to add a full copy. Fetches don't hash anything: GC
-  hashes only entries whose file count and size match another entry or a shared copy, with BLAKE3,
-  and yields to the next command. The digest covers names, types, sizes, file contents, symlink
+  file that a repo rule loads changes the predeclared inputs hash of its repos without changing what
+  they contain, so each such edit used to add a full copy. Fetches don't hash anything: GC looks for
+  entries to share at most once per 10 minutes across servers, and hashes only entries whose file
+  count and size match another entry or a shared copy, with BLAKE3. It stores each digest in
+  `<id>.contents_digest`, keyed by the file count and newest ctime of the contents, and reads the
+  files again only once they change. The digest covers names, types, sizes, file contents, symlink
   targets and the modes of files and directories. An entry keeps its own contents if it contains
-  anything else, such as a named pipe, a hard-linked file, or a path its owner can write, if a
-  server uses it, or if an I/O error stops the move or the link, which GC logs as a warning. An
-  entry whose contents a crash left moved but not linked is a miss, and GC deletes it. GC deletes
-  shared contents with the last entry that links them, and the size limit counts them once. A
-  Bazel without this change reads shared entries, deletes their links, and counts only the links
-  toward the size limit. Not filed upstream yet.
+  anything else, such as a named pipe, a hard-linked file, or a path anyone can write, if a server
+  uses it, or if an I/O error stops the move or the link, which GC logs as a warning. GC checks for
+  an interrupt at every file, entry and deletion, and leaves the dropped copies in the trash, so the
+  next command waits only for the step in progress. If linking fails after the move, GC moves the
+  contents back only if no other entry links them yet; otherwise the entry is left without contents,
+  is a miss, and is fetched again. An entry whose contents a crash left moved but not linked is a
+  miss too, and GC deletes it. GC deletes shared contents with the last entry that links them, and
+  the size limit counts them once. A Bazel without this change reads shared entries, deletes their
+  links, and counts only the links toward the size limit. Not filed upstream yet.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
