@@ -1959,6 +1959,45 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_neverServesAndLaterSweepsTheOwnContentsThatACrashLeftBeforeLinking()
+      throws Exception {
+    assumeUnixPermissions();
+    var crash = new AtomicBoolean();
+    var crashedLink = new AtomicReference<PathFragment>();
+    Path outputBase = TestUtils.createUniqueTmpDir(crashingWhileLinking(crash, crashedLink));
+    var gcServer = newCache(outputBase, /* readOnly= */ true);
+    var first = fetchIntoCache(gcServer, outputBase, "first");
+    var second = fetchIntoCache(gcServer, outputBase, "second");
+    collectIdle(gcServer);
+    var third = fetchIntoCache(gcServer, outputBase, "third");
+    crash.set(true);
+    assertThrows(IllegalStateException.class, () -> collectIdle(gcServer));
+    gcServer.releaseEntries();
+    assertThat(crashedLink.get()).isEqualTo(third.contentsDir().asFragment());
+    Path leftover =
+        third.contentsDir().replaceName(third.contentsDir().getBaseName() + ".unshared");
+    assertThat(leftover.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    var otherServer = newCache(outputBase, /* readOnly= */ true);
+
+    assertThat(otherServer.useEntry("repo", third)).isFalse();
+    assertThat(otherServer.getCandidateRepos(predeclaredInputHash(third))).isEmpty();
+
+    collectIdle(newCache(outputBase, /* readOnly= */ true));
+
+    assertThat(leftover.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(otherServer.getCandidateRepos(predeclaredInputHash(third))).isEmpty();
+
+    leftover.setLastModifiedTime(1);
+    collectIdle(newCache(outputBase, /* readOnly= */ true));
+
+    assertThat(leftover.exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(otherServer.getCandidateRepos(predeclaredInputHash(third))).isEmpty();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertIntact(first);
+    assertIntact(second);
+  }
+
+  @Test
   public void gc_deletesSharedContentsWithTheLastEntryThatLinksThem() throws Exception {
     assumeUnixPermissions();
     Path outputBase = newCachePath();
