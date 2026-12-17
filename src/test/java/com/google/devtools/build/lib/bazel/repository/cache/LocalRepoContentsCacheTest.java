@@ -849,6 +849,39 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_waitsForTheRemoteHitChangeOfAnotherServer() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    cache.writeRemoteHit("hash", "key", "old".getBytes(UTF_8));
+    cache.getEntriesPath().getRelative("hash/key.remote_hit").setLastModifiedTime(1);
+    var gcFailure = new AtomicReference<Exception>();
+    var gc =
+        new Thread(
+            () -> {
+              try {
+                cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+              } catch (Exception e) {
+                gcFailure.set(e);
+              }
+            });
+
+    try (var otherServer =
+        ExternalFileSystemLock.getExclusive(
+            root(cachePath).getChild(LocalRepoContentsCache.REMOTE_HITS_LOCK))) {
+      gc.start();
+      gc.join(200);
+      assertThat(gc.isAlive()).isTrue();
+      assertThat(readRemoteHits(cache, "hash")).containsExactly("key=old");
+      FileSystemUtils.writeContent(
+          root(cachePath).getRelative("hash/key.remote_hit"), "new".getBytes(UTF_8));
+    }
+    gc.join();
+
+    assertThat(gcFailure.get()).isNull();
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("key=new");
+  }
+
+  @Test
   public void forgetRemoteHit_dropsTheHitOfARepoFetchedAgain() throws Exception {
     var cache = newCache(newCachePath());
     cache.recordRemoteHit("repo", "hash");

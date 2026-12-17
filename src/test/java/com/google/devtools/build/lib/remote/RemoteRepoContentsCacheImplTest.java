@@ -61,6 +61,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.ConnectException;
+import java.nio.channels.ClosedByInterruptException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -90,6 +91,7 @@ public final class RemoteRepoContentsCacheImplTest {
     private final AtomicInteger requests = new AtomicInteger();
     @Nullable private volatile Status.Code failure;
     private volatile boolean refuseConnections;
+    private volatile boolean closedByInterrupt;
     @Nullable private volatile SettableFuture<ImmutableSet<Digest>> unansweredFindMissingBlobs;
 
     @Override
@@ -130,10 +132,13 @@ public final class RemoteRepoContentsCacheImplTest {
     }
 
     private boolean failing() {
-      return failure != null || refuseConnections;
+      return failure != null || refuseConnections || closedByInterrupt;
     }
 
     private <T> ListenableFuture<T> fail() {
+      if (closedByInterrupt) {
+        return Futures.immediateFailedFuture(new ClosedByInterruptException());
+      }
       if (refuseConnections) {
         // HttpCacheClient fails with the exception of the connection, which has no gRPC status.
         return Futures.immediateFailedFuture(new ConnectException("Connection refused"));
@@ -814,6 +819,33 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(e).hasMessageThat().contains("not using the remote repo contents cache");
     assertThat(lookup("second")).isFalse();
     assertThat(cacheClient.requests.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void lookupCache_channelClosedByInterrupt_isInterruptedAndKeepsUsingRemoteCache()
+      throws Exception {
+    upload("repo");
+    cacheClient.closedByInterrupt = true;
+
+    assertThrows(InterruptedException.class, () -> lookup("repo"));
+    assertThat(repoContentsCache.isUnreachable()).isFalse();
+
+    cacheClient.closedByInterrupt = false;
+    assertThat(lookup("repo")).isTrue();
+  }
+
+  @Test
+  public void addToCache_channelClosedByInterrupt_isInterruptedAndKeepsUsingRemoteCache()
+      throws Exception {
+    cacheClient.closedByInterrupt = true;
+
+    assertThrows(InterruptedException.class, () -> upload("repo"));
+    assertThat(repoContentsCache.isUnreachable()).isFalse();
+    assertThat(events.getEvents()).isEmpty();
+
+    cacheClient.closedByInterrupt = false;
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
   }
 
   private boolean lookup(String name) throws Exception {

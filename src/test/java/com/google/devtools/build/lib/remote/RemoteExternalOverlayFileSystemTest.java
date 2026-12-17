@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -25,17 +26,23 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.Directory;
+import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
 import com.google.common.eventbus.EventBus;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.FetchProgress;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
+import com.google.devtools.build.lib.server.FailureDetails;
+import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -262,6 +269,75 @@ public final class RemoteExternalOverlayFileSystemTest {
               "remote repo @@other_repo; materializing; finished=false",
               "remote repo @@other_repo; materializing; finished=true")
           .inOrder();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_lostFileBehindSymlinkToOtherRepo_evictsTheOwningRepo()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenReturn(immediateVoidFuture());
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(new EventBus()),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1),
+        "cache");
+    try {
+      var lostDigest = digestUtil.compute("data".getBytes(UTF_8));
+      var dir =
+          Directory.newBuilder()
+              .addFiles(FileNode.newBuilder().setName("data.txt").setDigest(lostDigest))
+              .build();
+      var otherTree =
+          Tree.newBuilder()
+              .setRoot(
+                  Directory.newBuilder()
+                      .addDirectories(
+                          DirectoryNode.newBuilder()
+                              .setName("dir")
+                              .setDigest(digestUtil.compute(dir))))
+              .addChildren(dir)
+              .build();
+      assertThat(overlay.injectRemoteRepo(RepositoryName.create("other"), otherTree, "marker"))
+          .isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(
+                  RepositoryName.create("repo"), Tree.getDefaultInstance(), "marker"))
+          .isTrue();
+      overlay
+          .getPath(externalRoot.getRelative("repo/link"))
+          .createSymbolicLink(PathFragment.create("../other/dir"));
+      when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+          .thenAnswer(
+              invocation -> {
+                Iterable<? extends ActionInput> inputs = invocation.getArgument(1);
+                var failure = new BulkTransferException();
+                for (ActionInput input : inputs) {
+                  failure.add(new CacheNotFoundException(lostDigest, input.getExecPath()));
+                }
+                return immediateFailedFuture(failure);
+              });
+
+      var e =
+          assertThrows(
+              DetailedIOException.class,
+              () -> overlay.ensureSubtreeMaterialized(externalRoot.getRelative("repo/link")));
+
+      assertThat(e.getDetailedExitCode().getFailureDetail().getFilesystem().getCode())
+          .isEqualTo(FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED);
+      assertThat(overlay.hasLostFiles("other")).isTrue();
+      assertThat(overlay.hasLostFiles("repo")).isFalse();
     } finally {
       overlay.afterCommand();
     }

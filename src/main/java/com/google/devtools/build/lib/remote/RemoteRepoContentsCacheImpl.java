@@ -83,6 +83,7 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.time.Instant;
@@ -280,6 +281,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                   /* preserveExecutableBit= */ true)
               .upload(context, cache, reporter, /* force= */ false);
     } catch (ExecException | IOException e) {
+      throwIfInterrupted(e);
       String unreachableNote = maybeMarkUnreachable(e);
       if (unreachableNote.isEmpty() && isUnreachable(e)) {
         return;
@@ -313,6 +315,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return doLookupCache(
           repoName, repoDir, predeclaredInputHash, env, canFindMissingBlobs ? localHits : null);
     } catch (IOException e) {
+      throwIfInterrupted(e);
       String unreachableNote = maybeMarkUnreachable(e);
       if (unreachableNote.isEmpty() && isUnreachable(e)) {
         return false;
@@ -1025,7 +1028,32 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     return "";
   }
 
+  private static void throwIfInterrupted(Exception e) throws InterruptedException {
+    if (causedByInterrupt(e)) {
+      Thread.interrupted();
+      var interrupted = new InterruptedException(e.getMessage());
+      interrupted.initCause(e);
+      throw interrupted;
+    }
+  }
+
+  private static boolean causedByInterrupt(Throwable e) {
+    if (e instanceof ClosedByInterruptException) {
+      return true;
+    }
+    for (Throwable suppressed : e.getSuppressed()) {
+      if (causedByInterrupt(suppressed)) {
+        return true;
+      }
+    }
+    return e.getCause() != null && causedByInterrupt(e.getCause());
+  }
+
   static boolean isUnreachable(Throwable e) {
+    return !causedByInterrupt(e) && causedByUnreachableRemote(e);
+  }
+
+  private static boolean causedByUnreachableRemote(Throwable e) {
     // An HTTP cache fails with the exceptions of the connection, which have no gRPC status.
     if (e instanceof CircuitBreakerException
         || e instanceof ConnectException
@@ -1039,11 +1067,11 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
     // BulkTransferException reports the failures of its transfers as suppressed exceptions.
     for (Throwable suppressed : e.getSuppressed()) {
-      if (isUnreachable(suppressed)) {
+      if (causedByUnreachableRemote(suppressed)) {
         return true;
       }
     }
-    return e.getCause() != null && isUnreachable(e.getCause());
+    return e.getCause() != null && causedByUnreachableRemote(e.getCause());
   }
 
   private String maybeGetStackTrace(Exception e) {
