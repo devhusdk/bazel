@@ -94,6 +94,13 @@ One commit per PR, its head adapted to the base where needed.
 - Resolve each external parent directory once per prefetcher (#33493).
 - Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the
   entry leases of #33172.
+- `--experimental_repo_contents_cache_read_only` (#33316): make the repos that move into the repo
+  contents cache read-only. Off by default. Goes on top of #33172.
+- Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
+  Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
+  links entries of one size at a time, largest first, so an interrupted run keeps its progress, and
+  both the size limit and the free space limit delete a shared copy only together with all entries
+  that link it. Shared copies are in `v3/_shared`, which releases before dx11 never delete.
 - Fix query crashes on a failing module extension (#33494).
 - Wait for a server that is shutting down instead of killing it (#33495).
 - Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).
@@ -270,21 +277,18 @@ Carried on 9.4.0-dxN, not here:
   (#33113).
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
-  `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403),
-  user transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
+  `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
+  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
-  `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
-  (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
-  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
-  during commands, the
-  low-local-priority queue and local resource reservation, the remote cache recheck after a long
-  wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
-  request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
-  concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
-  `remote_repo_contents_cache_test`.
+  `--experimental_exclude_xcode_from_exec_config`, `--repo_contents_cache_gc_keep_recent`, holding
+  entry locks only during commands, the low-local-priority queue and local resource reservation, the
+  remote cache recheck after a long wait, refusing cached downloads, the disk cache write limit, the
+  remote repo contents cache request and upload limits, in-memory reuse of remote repo contents
+  cache hits across commands and their storage in the local repo contents cache and disk cache,
+  Windows worker sandbox hard links, hardlink-sandbox execroot reuse, glob match digests, parallel
+  watched repo checks, download cache GC at command end, subpackage lookups answered by globs
+  (devhusdk/bazel#115), concurrent `xcode_configure` queries (moved to apple_support#722), and the
+  8-way sharding of `remote_repo_contents_cache_test`.
 
 Not carried yet:
 
