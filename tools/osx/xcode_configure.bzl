@@ -108,6 +108,19 @@ def _execute_concurrently(repository_ctx, commands, timeout):
     repository_ctx.delete(tmpdir)
     return results
 
+def _xcodebuild(repository_ctx, developer_dir):
+    """Returns the arguments that run xcodebuild of the Xcode at developer_dir.
+
+    `xcrun xcodebuild` with DEVELOPER_DIR runs developer_dir/usr/bin/xcodebuild,
+    but xcrun first looks the tool up, which takes about a second for a
+    developer dir that isn't in its cache yet. Without that file, xcrun is
+    still used, so a broken Xcode gets the same error as before.
+    """
+    xcodebuild = repository_ctx.path(developer_dir + "/usr/bin/xcodebuild")
+    if xcodebuild.exists:
+        return [str(xcodebuild)]
+    return ["xcrun", "xcodebuild"]
+
 def _xcode_version_output(name, version, aliases, developer_dir, xcodebuild_result):
     """Returns a string containing an xcode_version build target."""
     build_contents = ""
@@ -281,7 +294,10 @@ def _darwin_build_file(repository_ctx):
         "-version",
     ], {})
     sdk_queries = [
-        (["xcrun", "xcodebuild", "-version", "-sdk"], {"DEVELOPER_DIR": toolchain.developer_dir})
+        (
+            _xcodebuild(repository_ctx, toolchain.developer_dir) + ["-version", "-sdk"],
+            {"DEVELOPER_DIR": toolchain.developer_dir},
+        )
         for toolchain in toolchains
     ]
     query_results = _execute_concurrently(repository_ctx, [default_query] + sdk_queries, timeout)
