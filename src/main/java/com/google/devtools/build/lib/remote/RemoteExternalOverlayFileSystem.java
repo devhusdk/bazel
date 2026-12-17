@@ -274,6 +274,14 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   }
 
   /**
+   * Whether the given in-memory repo is evicted after this command as the remote cache has lost
+   * files of it or was unreachable when they were read.
+   */
+  public boolean hasLostFiles(String repoName) {
+    return reposWithLostFiles.contains(repoName);
+  }
+
+  /**
    * Whether a read from an in-memory repo found the remote cache unreachable in this command or an
    * earlier attempt of it.
    */
@@ -511,7 +519,10 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
     var record = storedHitRecords.get(repoName);
     var contents = readContents.get(repoName);
-    if (record == null || contents == null || !markerFileContents.containsKey(repoName)) {
+    if (record == null
+        || contents == null
+        || !markerFileContents.containsKey(repoName)
+        || reposWithLostFiles.contains(repoName)) {
       return;
     }
     try {
@@ -899,10 +910,43 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       }
     }
     collectAndCreateDirectories(root, files, symlinks, new HashSet<>());
-    prefetch(files);
-    // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
-    // target.
-    prefetch(symlinks);
+    try {
+      prefetch(files);
+      // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
+      // target.
+      prefetch(symlinks);
+    } catch (BulkTransferException e) {
+      throw remoteReadFailure(
+          path.getSegment(externalDirectorySegmentCount), "the files below " + path, e);
+    }
+  }
+
+  /**
+   * Returns the failure to report for a download of files of the given in-memory repo. If the
+   * remote cache has lost them or is unreachable, the repo is evicted after the command and the
+   * command is retried, which fetches the repo again.
+   */
+  private IOException remoteReadFailure(String repoName, String files, BulkTransferException e) {
+    if (e.allCausedByCacheNotFoundException()) {
+      recordLostFiles(repoName);
+      return new DetailedIOException(
+          files + " is no longer available in the remote cache",
+          e,
+          FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
+          SkyFunctionException.Transience.TRANSIENT);
+    }
+    if (RemoteRepoContentsCacheImpl.isUnreachable(e)) {
+      // The lookup of the repo in the retry finds the remote cache unreachable and fetches it.
+      reposWithLostFiles.add(repoName);
+      unreachableBuildRequestId = buildRequestId;
+      return new DetailedIOException(
+          "%s can't be read as the remote cache is unreachable: %s"
+              .formatted(files, e.getMessage()),
+          e,
+          FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
+          SkyFunctionException.Transience.TRANSIENT);
+    }
+    return e;
   }
 
   private void collectAndCreateDirectories(
@@ -1413,29 +1457,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         Thread.currentThread().interrupt();
         throw new InterruptedIOException("interrupted while waiting for remote file transfer");
       } catch (BulkTransferException e) {
-        if (e.allCausedByCacheNotFoundException()) {
-          recordLostFiles(repoName);
-          throw new DetailedIOException(
-              "%s/%s with digest %s is no longer available in the remote cache"
-                  .formatted(
-                      externalDirectory.getBaseName(), relativePath, DigestUtil.toString(digest)),
-              e,
-              FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
-              SkyFunctionException.Transience.TRANSIENT);
-        }
-        if (RemoteRepoContentsCacheImpl.isUnreachable(e)) {
-          // As for a lost file, the repo is evicted after the command and the command is retried.
-          // Its lookup in the retry finds the remote cache unreachable and fetches the repo.
-          reposWithLostFiles.add(repoName);
-          unreachableBuildRequestId = buildRequestId;
-          throw new DetailedIOException(
-              "%s/%s can't be read as the remote cache is unreachable: %s"
-                  .formatted(externalDirectory.getBaseName(), relativePath, e.getMessage()),
-              e,
-              FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
-              SkyFunctionException.Transience.TRANSIENT);
-        }
-        throw e;
+        throw remoteReadFailure(
+            repoName,
+            "%s/%s with digest %s"
+                .formatted(
+                    externalDirectory.getBaseName(), relativePath, DigestUtil.toString(digest)),
+            e);
       } catch (ExecutionException e) {
         throw new IllegalStateException("waitForBulkTransfer should have thrown", e);
       } finally {

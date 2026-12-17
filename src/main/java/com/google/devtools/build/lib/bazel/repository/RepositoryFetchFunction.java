@@ -75,6 +75,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Dict;
 import net.starlark.java.eval.EvalException;
@@ -121,6 +122,13 @@ public final class RepositoryFetchFunction implements SkyFunction {
           public void write(String predeclaredInputHash, String key, byte[] hit)
               throws IOException {
             repoContentsCache.writeRemoteHit(predeclaredInputHash, key, hit);
+          }
+
+          @Override
+          public void update(
+              String predeclaredInputHash, String key, UnaryOperator<byte[]> update)
+              throws IOException {
+            repoContentsCache.updateRemoteHit(predeclaredInputHash, key, update);
           }
 
           @Override

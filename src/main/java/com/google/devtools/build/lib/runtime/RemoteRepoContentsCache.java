@@ -20,6 +20,7 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.skyframe.SkyFunction;
 import java.io.IOException;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 /** A remote cache for the contents of external repositories. */
@@ -47,6 +48,13 @@ public interface RemoteRepoContentsCache {
 
     /** Stores a hit, replacing an earlier one with the same key. */
     void write(String predeclaredInputHash, String key, byte[] hit) throws IOException;
+
+    /**
+     * Replaces the hit with the given key by the result of {@code update} for it, unless there is
+     * no such hit or the result is null. A hit deleted before or during the update stays deleted.
+     */
+    void update(String predeclaredInputHash, String key, UnaryOperator<byte[]> update)
+        throws IOException;
 
     /** Deletes the hit with the given key, if there is one. */
     void delete(String predeclaredInputHash, String key) throws IOException;

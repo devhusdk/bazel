@@ -40,11 +40,14 @@ import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.events.StoredEventHandler;
+import com.google.devtools.build.lib.remote.common.BulkTransferException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
 import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
+import com.google.devtools.build.lib.server.FailureDetails;
+import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -55,21 +58,19 @@ import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunction;
 import io.grpc.Status;
 import java.io.ByteArrayOutputStream;
-import java.util.concurrent.ExecutionException;
-import com.google.devtools.build.lib.vfs.DetailedIOException;
-import com.google.devtools.build.lib.server.FailureDetails;
-import com.google.devtools.build.lib.remote.common.BulkTransferException;
-import build.bazel.remote.execution.v2.ServerCapabilities;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -82,18 +83,22 @@ public final class RemoteRepoContentsCacheImplTest {
   private static final PathFragment EXTERNAL_ROOT = PathFragment.create("/output/external");
 
   /**
-   * A remote cache that counts the requests and, once a failure status is set, fails every request
-   * with it.
+   * A remote cache that counts the requests and, once a failure status is set or connections are
+   * refused, fails every request.
    */
   private static final class FailingCacheClient extends InMemoryCacheClient {
     private final AtomicInteger requests = new AtomicInteger();
     @Nullable private volatile Status.Code failure;
+    private volatile boolean refuseConnections;
     @Nullable private volatile SettableFuture<ImmutableSet<Digest>> unansweredFindMissingBlobs;
 
     @Override
     public ListenableFuture<ImmutableSet<Digest>> findMissingDigests(
         RemoteActionExecutionContext context, Iterable<Digest> digests) {
       requests.incrementAndGet();
+      if (failing()) {
+        return fail();
+      }
       var unanswered = unansweredFindMissingBlobs;
       return unanswered == null ? super.findMissingDigests(context, digests) : unanswered;
     }
@@ -105,35 +110,34 @@ public final class RemoteRepoContentsCacheImplTest {
         boolean inlineOutErr,
         Set<String> inlineOutputFiles) {
       requests.incrementAndGet();
-      return failure == null
-          ? super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles)
-          : fail();
+      return failing()
+          ? fail()
+          : super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles);
     }
 
     @Override
     public ListenableFuture<Void> downloadBlob(
         RemoteActionExecutionContext context, Digest digest, OutputStream out) {
       requests.incrementAndGet();
-      return failure == null ? super.downloadBlob(context, digest, out) : fail();
-    }
-
-    // Not counted as a request, as every command asks for the capabilities when it connects.
-    @Override
-    public ServerCapabilities getServerCapabilities() throws IOException {
-      if (failure != null) {
-        throw new IOException(Status.fromCode(failure).asRuntimeException());
-      }
-      return super.getServerCapabilities();
+      return failing() ? fail() : super.downloadBlob(context, digest, out);
     }
 
     @Override
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
-      return failure == null ? super.uploadBlobImpl(context, digest, blob) : fail();
+      return failing() ? fail() : super.uploadBlobImpl(context, digest, blob);
+    }
+
+    private boolean failing() {
+      return failure != null || refuseConnections;
     }
 
     private <T> ListenableFuture<T> fail() {
+      if (refuseConnections) {
+        // HttpCacheClient fails with the exception of the connection, which has no gRPC status.
+        return Futures.immediateFailedFuture(new ConnectException("Connection refused"));
+      }
       // GrpcCacheClient wraps the failed call's status in an IOException.
       return Futures.immediateFailedFuture(
           new IOException(Status.fromCode(failure).asRuntimeException()));
@@ -148,6 +152,7 @@ public final class RemoteRepoContentsCacheImplTest {
       Executors.newSingleThreadScheduledExecutor();
   private Duration remoteTimeout = Duration.ofMinutes(1);
   private String buildRequestId = "build-request";
+  private boolean canFindMissingBlobs = true;
   private final AbstractActionInputPrefetcher prefetcher =
       mock(AbstractActionInputPrefetcher.class);
   private final InMemoryHitStore localHits = new InMemoryHitStore();
@@ -179,6 +184,16 @@ public final class RemoteRepoContentsCacheImplTest {
     }
 
     @Override
+    public synchronized void update(
+        String predeclaredInputHash, String key, UnaryOperator<byte[]> update) {
+      byte[] hit = hits.get(predeclaredInputHash + "/" + key);
+      byte[] updated = hit == null ? null : update.apply(hit);
+      if (updated != null) {
+        hits.put(predeclaredInputHash + "/" + key, updated);
+      }
+    }
+
+    @Override
     public synchronized void delete(String predeclaredInputHash, String key) {
       hits.remove(predeclaredInputHash + "/" + key);
     }
@@ -197,12 +212,15 @@ public final class RemoteRepoContentsCacheImplTest {
                 var metadata = metadataSupplier.getMetadata(input);
                 var contents = new ByteArrayOutputStream();
                 try {
-                  cacheClient
-                      .downloadBlob(
-                          /* context= */ null,
-                          DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
-                          contents)
-                      .get();
+                  // CombinedCache doesn't download empty blobs, which are never uploaded.
+                  if (metadata.getSize() > 0) {
+                    cacheClient
+                        .downloadBlob(
+                            /* context= */ null,
+                            DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
+                            contents)
+                        .get();
+                  }
                 } catch (ExecutionException e) {
                   return Futures.immediateFailedFuture(
                       new BulkTransferException((IOException) e.getCause()));
@@ -262,7 +280,7 @@ public final class RemoteRepoContentsCacheImplTest {
             /* acceptCached= */ true,
             /* uploadLocalResults= */ true,
             /* verboseFailures= */ false,
-            /* canFindMissingBlobs= */ true,
+            canFindMissingBlobs,
             remoteTimeout,
             timeoutScheduler,
             remoteCacheTtl,
@@ -409,7 +427,8 @@ public final class RemoteRepoContentsCacheImplTest {
     startServer(Duration.ofMinutes(1), "cache");
 
     assertThat(lookup("repo")).isTrue();
-    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    // Only the check that the remote cache answers.
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
     assertThat(FileSystemUtils.readContent(repoDir("repo").getChild("defs.bzl"), UTF_8))
         .isEqualTo("def f(): pass\n");
     assertThat(overlay.getInMemoryMarkerFile(RepositoryName.create("repo")))
@@ -434,7 +453,7 @@ public final class RemoteRepoContentsCacheImplTest {
 
     assertThat(lookup("repo")).isTrue();
     assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
-    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
     assertThat(overlay.getReposWithNewReads()).isEmpty();
   }
 
@@ -451,7 +470,7 @@ public final class RemoteRepoContentsCacheImplTest {
 
     assertThat(lookup("repo")).isTrue();
     assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
-    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 2);
   }
 
   @Test
@@ -531,7 +550,7 @@ public final class RemoteRepoContentsCacheImplTest {
     startServer(Duration.ofMinutes(1), "cache");
 
     assertThat(lookup("repo")).isTrue();
-    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 2);
     assertThat(FileSystemUtils.readContent(repoDir("repo").getChild("defs.bzl"), UTF_8))
         .isEqualTo("def f(): pass\n");
   }
@@ -548,7 +567,7 @@ public final class RemoteRepoContentsCacheImplTest {
     startServer(Duration.ofMinutes(1), "cache");
 
     assertThat(lookup("repo")).isTrue();
-    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
     localHits.hits.clear();
     localHits.write(
         "predeclared-hash-repo", "truncated", Arrays.copyOf(stored, stored.length / 2));
@@ -669,9 +688,132 @@ public final class RemoteRepoContentsCacheImplTest {
     restartServerInSameOutputBase();
 
     assertThat(lookup("repo")).isTrue();
-    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
     assertThat(FileSystemUtils.readContent(bzlFile, UTF_8)).isEqualTo("def f(): pass\n");
     assertThat(stray.exists()).isFalse();
+  }
+
+  @Test
+  public void materialize_storedHitWithLostBlob_deletesTheHitAndSkipsStoringReads()
+      throws Exception {
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    writeFile("repo", "data.txt", "data");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    upload("other");
+    assertThat(lookup("other")).isTrue();
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(lookup("other")).isTrue();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    cacheClient.removeCasEntry(digestUtil.compute("data".getBytes(UTF_8)));
+    overlay.ensureMaterialized(RepositoryName.create("other"), /* requester= */ null);
+    assertThat(localHits.read("predeclared-hash-other")).hasSize(1);
+
+    // As when the repo is shared with the local repo contents cache at the end of the command.
+    var e =
+        assertThrows(
+            DetailedIOException.class,
+            () -> overlay.ensureMaterialized(RepositoryName.create("repo"), /* requester= */ null));
+    assertThat(e.getDetailedExitCode().getFailureDetail().getFilesystem().getCode())
+        .isEqualTo(FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED);
+    assertThat(overlay.hasLostFiles("repo")).isTrue();
+    assertThat(localHits.read("predeclared-hash-repo")).isEmpty();
+    overlay.storeNewReadContents("repo");
+    assertThat(localHits.read("predeclared-hash-repo")).isEmpty();
+
+    restartCommand(Duration.ofMinutes(1), "cache");
+    assertThat(overlay.hasLostFiles("repo")).isFalse();
+    assertThat(lookup("repo")).isFalse();
+  }
+
+  @Test
+  public void storeNewReadContents_hitDeletedByOtherServer_staysDeleted() throws Exception {
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    var key = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo").keySet());
+    localHits.delete("predeclared-hash-repo", key);
+
+    overlay.storeNewReadContents("repo");
+
+    assertThat(localHits.read("predeclared-hash-repo")).isEmpty();
+  }
+
+  @Test
+  public void lookupCache_storedHitOfOtherFormatVersion_asksRemoteCache() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    int requests = cacheClient.requests.get();
+    var keyAndStored =
+        Iterables.getOnlyElement(localHits.read("predeclared-hash-repo").entrySet());
+    byte[] stored = keyAndStored.getValue();
+    // The format version is the first int.
+    stored[3]++;
+
+    startServer(Duration.ofMinutes(1), "cache");
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests + 1);
+    // The lookup replaces it with a hit of this format.
+    requests = cacheClient.requests.get();
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests + 1);
+  }
+
+  @Test
+  public void lookupCache_withoutFindMissingBlobs_neitherStoresNorUsesHits() throws Exception {
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(localHits.read("predeclared-hash-repo")).hasSize(1);
+    canFindMissingBlobs = false;
+    startServer(Duration.ofMinutes(1), "cache");
+    int requests = cacheClient.requests.get();
+
+    assertThat(lookup("repo")).isTrue();
+    assertThat(cacheClient.requests.get()).isGreaterThan(requests + 1);
+
+    localHits.hits.clear();
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    assertThat(localHits.read("predeclared-hash-repo")).isEmpty();
+  }
+
+  @Test
+  public void readFile_httpCacheRefusesConnections_retriedCommandFetchesTheRepo()
+      throws Exception {
+    canFindMissingBlobs = false;
+    restartCommand(Duration.ofMinutes(1), "cache");
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    cacheClient.refuseConnections = true;
+
+    var e = assertThrows(DetailedIOException.class, () -> readFile("repo", "BUILD.bazel"));
+    assertThat(e.getDetailedExitCode().getFailureDetail().getFilesystem().getCode())
+        .isEqualTo(FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED);
+    assertThat(overlay.isRemoteUnreachable()).isTrue();
+
+    restartCommand(Duration.ofMinutes(1), "cache");
+    int requests = cacheClient.requests.get();
+    assertThat(lookup("repo")).isFalse();
+    assertThat(repoContentsCache.isUnreachable()).isTrue();
+    assertThat(cacheClient.requests.get()).isEqualTo(requests);
+  }
+
+  @Test
+  public void lookupCache_httpCacheRefusesConnections_skipsRemoteCacheForRestOfCommand()
+      throws Exception {
+    cacheClient.refuseConnections = true;
+
+    var e = assertThrows(IOException.class, () -> lookup("first"));
+    assertThat(e).hasMessageThat().contains("not using the remote repo contents cache");
+    assertThat(lookup("second")).isFalse();
+    assertThat(cacheClient.requests.get()).isEqualTo(1);
   }
 
   private boolean lookup(String name) throws Exception {

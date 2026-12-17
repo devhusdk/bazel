@@ -1059,6 +1059,12 @@ public class BazelRepositoryModule extends BlazeModule {
         LocalRepoContentsCache repoContentsCache,
         RepositoryName repo,
         String predeclaredInputHash) {
+      // The repo is evicted after this command and fetched again, which shares it if it is fetched
+      // from the remote cache again.
+      if (overlay.hasLostFiles(repo.getName())) {
+        repoContentsCache.forgetRemoteHit(repo.getName());
+        return;
+      }
       try {
         overlay.ensureMaterialized(repo, "the repo contents cache");
         Path markerFile = externalDirectory.getChild(repo.getMarkerFileName());

@@ -40,6 +40,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -57,6 +58,7 @@ import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Predicate;
 import java.util.function.ToLongFunction;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 /**
@@ -126,6 +128,12 @@ public final class LocalRepoContentsCache {
 
   /** The suffix of a stored hit of the remote repo contents cache; see {@link #writeRemoteHit}. */
   private static final String REMOTE_HIT_SUFFIX = ".remote_hit";
+
+  /**
+   * The file below {@link #LAYOUT_DIR} whose exclusive lock a server holds while it changes a
+   * stored remote hit, so that an update of a hit can't bring back one that was deleted meanwhile.
+   */
+  static final String REMOTE_HITS_LOCK = "remote_hits.lock";
 
   /**
    * The prefix of the trash entries that garbage collection created. They hold deleted repos and
@@ -244,6 +252,12 @@ public final class LocalRepoContentsCache {
    * empty the trash at the same time.
    */
   private final ReentrantLock collecting = new ReentrantLock();
+
+  /**
+   * Held by the thread of this process that holds the lock on {@link #REMOTE_HITS_LOCK}, as the JVM
+   * does not allow overlapping locks on a file.
+   */
+  private final ReentrantLock changingRemoteHits = new ReentrantLock();
 
   public void setPath(@Nullable Path path) {
     this.path = path;
@@ -564,23 +578,41 @@ public final class LocalRepoContentsCache {
   public void writeRemoteHit(String predeclaredInputHash, String key, byte[] hit)
       throws IOException {
     Preconditions.checkState(path != null);
-    Path entryDir = root.getRelative(predeclaredInputHash);
     Path temporaryHit = ensureTrashDir().getChild(UUID.randomUUID().toString());
     FileSystemUtils.writeContent(temporaryHit, hit);
     try {
-      for (int attempt = 1; ; attempt++) {
-        entryDir.createDirectoryAndParents();
-        try {
-          temporaryHit.renameTo(entryDir.getChild(key + REMOTE_HIT_SUFFIX));
-          return;
-        } catch (FileNotFoundException e) {
-          // Garbage collection removed the entry directory as empty before the rename, as in
-          // lockNewEntry.
-          if (attempt == NEW_ENTRY_LOCK_ATTEMPTS) {
-            throw e;
-          }
-        }
-      }
+      changeRemoteHits(() -> moveRemoteHit(temporaryHit, predeclaredInputHash, key));
+    } finally {
+      var unused = temporaryHit.delete();
+    }
+  }
+
+  /**
+   * Replaces the hit of the remote repo contents cache with {@code key} for {@code
+   * predeclaredInputHash} by the result of {@code update} for it, unless there is no such hit (for
+   * example, as another server deleted it) or the result is null.
+   */
+  public void updateRemoteHit(
+      String predeclaredInputHash, String key, UnaryOperator<byte[]> update) throws IOException {
+    Preconditions.checkState(path != null);
+    Path hitFile = root.getRelative(predeclaredInputHash).getChild(key + REMOTE_HIT_SUFFIX);
+    Path temporaryHit = ensureTrashDir().getChild(UUID.randomUUID().toString());
+    try {
+      changeRemoteHits(
+          () -> {
+            byte[] hit;
+            try {
+              hit = FileSystemUtils.readContent(hitFile);
+            } catch (FileNotFoundException e) {
+              return;
+            }
+            byte[] updated = update.apply(hit);
+            if (updated == null) {
+              return;
+            }
+            FileSystemUtils.writeContent(temporaryHit, updated);
+            moveRemoteHit(temporaryHit, predeclaredInputHash, key);
+          });
     } finally {
       var unused = temporaryHit.delete();
     }
@@ -592,7 +624,51 @@ public final class LocalRepoContentsCache {
    */
   public void deleteRemoteHit(String predeclaredInputHash, String key) throws IOException {
     Preconditions.checkState(path != null);
-    var unused = root.getRelative(predeclaredInputHash).getChild(key + REMOTE_HIT_SUFFIX).delete();
+    changeRemoteHits(
+        () -> {
+          var unused =
+              root.getRelative(predeclaredInputHash).getChild(key + REMOTE_HIT_SUFFIX).delete();
+        });
+  }
+
+  private interface RemoteHitChange {
+    void run() throws IOException;
+  }
+
+  /** Runs {@code change} while no other thread or server changes a stored remote hit. */
+  private void changeRemoteHits(RemoteHitChange change) throws IOException {
+    try {
+      changingRemoteHits.lockInterruptibly();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("interrupted while waiting to change a remote hit");
+    }
+    try (var lock = FileSystemLock.get(root.getChild(REMOTE_HITS_LOCK), LockMode.EXCLUSIVE)) {
+      change.run();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException("interrupted while waiting to change a remote hit");
+    } finally {
+      changingRemoteHits.unlock();
+    }
+  }
+
+  private void moveRemoteHit(Path temporaryHit, String predeclaredInputHash, String key)
+      throws IOException {
+    Path entryDir = root.getRelative(predeclaredInputHash);
+    for (int attempt = 1; ; attempt++) {
+      entryDir.createDirectoryAndParents();
+      try {
+        temporaryHit.renameTo(entryDir.getChild(key + REMOTE_HIT_SUFFIX));
+        return;
+      } catch (FileNotFoundException e) {
+        // Garbage collection removed the entry directory as empty before the rename, as in
+        // lockNewEntry.
+        if (attempt == NEW_ENTRY_LOCK_ATTEMPTS) {
+          throw e;
+        }
+      }
+    }
   }
 
   /** Forgets the remote hit of {@code repoName}, which is about to be fetched or was shared. */

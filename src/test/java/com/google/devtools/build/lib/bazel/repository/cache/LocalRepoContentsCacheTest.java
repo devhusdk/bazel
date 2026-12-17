@@ -754,6 +754,89 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void updateRemoteHit_replacesOnlyAnExistingHit() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "kept", "kept".getBytes(UTF_8));
+    cache.writeRemoteHit("hash", "updated", "old".getBytes(UTF_8));
+
+    cache.updateRemoteHit("hash", "kept", hit -> null);
+    cache.updateRemoteHit(
+        "hash", "updated", hit -> (new String(hit, UTF_8) + "+new").getBytes(UTF_8));
+    cache.updateRemoteHit("hash", "missing", hit -> "new".getBytes(UTF_8));
+    cache.updateRemoteHit("missing_hash", "missing", hit -> "new".getBytes(UTF_8));
+
+    assertThat(readRemoteHits(cache, "hash")).containsExactly("updated=old+new", "kept=kept");
+    assertThat(readRemoteHits(cache, "missing_hash")).isEmpty();
+  }
+
+  @Test
+  public void updateRemoteHit_hitDeletedDuringTheUpdate_staysDeleted() throws Exception {
+    var cache = newCache(newCachePath());
+    cache.writeRemoteHit("hash", "key", "old".getBytes(UTF_8));
+    var deleteFailure = new AtomicReference<IOException>();
+    var deleter =
+        new Thread(
+            () -> {
+              try {
+                cache.deleteRemoteHit("hash", "key");
+              } catch (IOException e) {
+                deleteFailure.set(e);
+              }
+            });
+
+    cache.updateRemoteHit(
+        "hash",
+        "key",
+        hit -> {
+          deleter.start();
+          // The delete waits for the update. Without that, it would finish meanwhile and the
+          // update would bring the hit back.
+          try {
+            deleter.join(200);
+          } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+          }
+          return "new".getBytes(UTF_8);
+        });
+    deleter.join();
+
+    assertThat(deleteFailure.get()).isNull();
+    assertThat(readRemoteHits(cache, "hash")).isEmpty();
+  }
+
+  @Test
+  public void deleteRemoteHit_waitsForTheChangeOfAnotherServer() throws Exception {
+    var cachePath = newCachePath();
+    var cache = newCache(cachePath);
+    cache.writeRemoteHit("hash", "key", "old".getBytes(UTF_8));
+    var deleteFailure = new AtomicReference<IOException>();
+    var deleter =
+        new Thread(
+            () -> {
+              try {
+                cache.deleteRemoteHit("hash", "key");
+              } catch (IOException e) {
+                deleteFailure.set(e);
+              }
+            });
+
+    try (var otherServer =
+        ExternalFileSystemLock.getExclusive(
+            root(cachePath).getChild(LocalRepoContentsCache.REMOTE_HITS_LOCK))) {
+      deleter.start();
+      deleter.join(200);
+      assertThat(deleter.isAlive()).isTrue();
+      // The other server replaces the hit, as it does when it adds the contents of read files.
+      FileSystemUtils.writeContent(
+          root(cachePath).getRelative("hash/key.remote_hit"), "new".getBytes(UTF_8));
+    }
+    deleter.join();
+
+    assertThat(deleteFailure.get()).isNull();
+    assertThat(readRemoteHits(cache, "hash")).isEmpty();
+  }
+
+  @Test
   public void gc_deletesOldStoredRemoteHits() throws Exception {
     var cache = newCache(newCachePath());
     cache.writeRemoteHit("hash", "old", "old".getBytes(UTF_8));
