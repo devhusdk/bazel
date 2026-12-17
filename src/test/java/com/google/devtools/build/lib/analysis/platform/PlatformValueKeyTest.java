@@ -16,8 +16,10 @@ package com.google.devtools.build.lib.analysis.platform;
 import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.testing.EqualsTester;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
+import com.google.devtools.build.lib.analysis.config.CommonOptions;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.common.options.Options;
@@ -43,19 +45,33 @@ public final class PlatformValueKeyTest {
   }
 
   @Test
-  public void equalKeysFromDistinctOptions_areInternedAndHashEqually() {
+  public void equalAliasesOfDistinctOptions_areInterned() {
     BuildOptions first = options(true, "foo", "bar");
     BuildOptions second = options(true, "foo", "bar");
-    // Each configuration builds its own alias map, so equal keys hold distinct map instances.
-    assertThat(first.get(CoreOptions.class).getCommandLineFlagAliases())
-        .isNotSameInstanceAs(second.get(CoreOptions.class).getCommandLineFlagAliases());
 
-    PlatformValue.Key firstKey = PlatformValue.key(PLATFORM, first);
-    PlatformValue.Key secondKey = PlatformValue.key(PLATFORM, second);
+    assertThat(second.get(CoreOptions.class).getCommandLineFlagAliases())
+        .isSameInstanceAs(first.get(CoreOptions.class).getCommandLineFlagAliases());
+    assertThat(PlatformValue.key(PLATFORM, second))
+        .isSameInstanceAs(PlatformValue.key(PLATFORM, first));
+  }
 
-    assertThat(secondKey).isEqualTo(firstKey);
-    assertThat(secondKey.hashCode()).isEqualTo(firstKey.hashCode());
-    assertThat(secondKey).isSameInstanceAs(firstKey);
+  @Test
+  public void equalKeysWithDistinctAliasMaps_areInternedAndHashEqually() {
+    BuildOptions options = options(true, "foo", "bar");
+    ImmutableMap<String, Label> aliases =
+        options.get(CoreOptions.class).getCommandLineFlagAliases();
+    // An equal map that isn't the interned instance.
+    ImmutableMap<String, Label> aliasesCopy =
+        ImmutableMap.<String, Label>builder().putAll(aliases).buildOrThrow();
+    assertThat(aliasesCopy).isNotSameInstanceAs(aliases);
+    BuildOptions noConfigOptions = CommonOptions.noConfigOptions(options);
+
+    PlatformValue.Key first = PlatformValue.Key.create(PLATFORM, aliases, noConfigOptions);
+    PlatformValue.Key second = PlatformValue.Key.create(PLATFORM, aliasesCopy, noConfigOptions);
+
+    assertThat(second).isEqualTo(first);
+    assertThat(second.hashCode()).isEqualTo(first.hashCode());
+    assertThat(second).isSameInstanceAs(first);
   }
 
   @Test

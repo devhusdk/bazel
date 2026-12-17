@@ -20,10 +20,12 @@ import static java.util.Map.Entry.comparingByKey;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Interner;
 import com.google.common.collect.Streams;
 import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.LabelListConverter;
 import com.google.devtools.build.lib.analysis.config.CoreOptionConverters.LabelToStringEntryConverter;
 import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.concurrent.BlazeInterners;
 import com.google.devtools.build.lib.util.RegexFilter;
 import com.google.devtools.common.options.Converter;
 import com.google.devtools.common.options.Converters;
@@ -1173,6 +1175,13 @@ public class CoreOptions extends FragmentOptions implements Cloneable {
     return false;
   }
 
+  // Configurations usually share their aliases, which keys such as PlatformValue.Key hold and
+  // compare. Interning makes those comparisons identity checks rather than walks over every alias.
+  // equals() ignores iteration order, but interning can't reorder a map in practice:
+  // getNormalized(), which BuildOptions applies to every fragment, sorts the aliases.
+  private static final Interner<ImmutableMap<String, Label>> commandLineFlagAliasesInterner =
+      BlazeInterners.newWeakInterner();
+
   private volatile ImmutableMap<String, Label> commandLineFlagAliasesMap = null;
 
   public ImmutableMap<String, Label> getCommandLineFlagAliases() {
@@ -1180,7 +1189,8 @@ public class CoreOptions extends FragmentOptions implements Cloneable {
     if (commandLineFlagAliasesMap == null) {
       synchronized (this) {
         if (commandLineFlagAliasesMap == null) {
-          commandLineFlagAliasesMap = ImmutableMap.copyOf(commandLineFlagAliases);
+          commandLineFlagAliasesMap =
+              commandLineFlagAliasesInterner.intern(ImmutableMap.copyOf(commandLineFlagAliases));
         }
       }
     }
