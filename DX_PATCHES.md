@@ -252,6 +252,12 @@ On top:
   invalidates the action. Before, the dangling symlink failed to resolve and the action was
   reported as modified on every command. Backport of bazelbuild/bazel#31730. Drop once a Bazel
   release carries it.
+- `@local_config_xcode` runs the default `xcodebuild -version` query and every installed Xcode's
+  `xcodebuild -version -sdk` query at the same time from one script, calls each Xcode's
+  `usr/bin/xcodebuild` without an `xcrun` lookup, and on macOS runs the `xcode-locator` that Bazel
+  ships in `@bazel_tools` (`tools/osx/xcode-locator-prebuilt`) instead of compiling one. It
+  compiles as before when that file is missing. The generated BUILD file is unchanged. Not filed
+  upstream yet; upstream moved the rule to apple_support.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
