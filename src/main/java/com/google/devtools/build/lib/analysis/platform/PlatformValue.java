@@ -58,24 +58,48 @@ public record PlatformValue(PlatformInfo platformInfo, Optional<ParsedFlagsValue
         CommonOptions.noConfigOptions(options));
   }
 
-  /**
-   * Key definition.
-   *
-   * @param label The platform label.
-   * @param flagAliasMappings {@code --flag_alias} maps that apply to this build.
-   * @param noConfigOptions The options of the no-config configuration in which the platform is
-   *     analyzed.
-   */
+  /** Key definition. */
   @AutoCodec
-  public record Key(
-      Label label, ImmutableMap<String, Label> flagAliasMappings, BuildOptions noConfigOptions)
-      implements SkyKey {
+  public static final class Key implements SkyKey {
     private static final SkyKeyInterner<Key> interner = new SkyKeyInterner<>();
+
+    private final Label label;
+    private final ImmutableMap<String, Label> flagAliasMappings;
+    private final BuildOptions noConfigOptions;
+    private final int hashCode;
+
+    private Key(
+        Label label, ImmutableMap<String, Label> flagAliasMappings, BuildOptions noConfigOptions) {
+      this.label = requireNonNull(label, "label");
+      this.flagAliasMappings = requireNonNull(flagAliasMappings, "flagAliasMappings");
+      this.noConfigOptions = requireNonNull(noConfigOptions, "noConfigOptions");
+      // ImmutableMap doesn't cache its hash code, so hashing the alias map walks every entry and
+      // allocates an iterator. Builds get an alias for each MODULE.bazel flag_alias() of their
+      // dependencies, and this key is hashed on every lookup of a platform, so only the map's
+      // size goes into the hash. equals() still compares the whole map.
+      this.hashCode =
+          31 * (31 * label.hashCode() + flagAliasMappings.size()) + noConfigOptions.hashCode();
+    }
 
     @AutoCodec.Instantiator
     static Key create(
         Label label, ImmutableMap<String, Label> flagAliasMappings, BuildOptions noConfigOptions) {
       return interner.intern(new Key(label, flagAliasMappings, noConfigOptions));
+    }
+
+    /** The platform label. */
+    public Label label() {
+      return label;
+    }
+
+    /** {@code --flag_alias} maps that apply to this build. */
+    public ImmutableMap<String, Label> flagAliasMappings() {
+      return flagAliasMappings;
+    }
+
+    /** The options of the no-config configuration in which the platform is analyzed. */
+    public BuildOptions noConfigOptions() {
+      return noConfigOptions;
     }
 
     @Override
@@ -86,6 +110,34 @@ public record PlatformValue(PlatformInfo platformInfo, Optional<ParsedFlagsValue
     @Override
     public SkyKeyInterner<Key> getSkyKeyInterner() {
       return interner;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) {
+        return true;
+      }
+      return o instanceof Key key
+          && hashCode == key.hashCode
+          && label.equals(key.label)
+          && noConfigOptions.equals(key.noConfigOptions)
+          && flagAliasMappings.equals(key.flagAliasMappings);
+    }
+
+    @Override
+    public int hashCode() {
+      return hashCode;
+    }
+
+    @Override
+    public String toString() {
+      return "Key[label="
+          + label
+          + ", flagAliasMappings="
+          + flagAliasMappings
+          + ", noConfigOptions="
+          + noConfigOptions
+          + "]";
     }
   }
 }

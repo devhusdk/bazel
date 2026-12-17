@@ -238,6 +238,10 @@ On top:
 - Install base garbage collection also deletes `<md5>.tmp.*` directories older than
   `--experimental_install_base_gc_max_age`, left behind by a client killed while extracting, once
   no client holds the install base lock. Before, they were never deleted. Not filed upstream yet.
+- `PlatformValue.Key` caches its hash code and hashes only the size of its `--flag_alias` map, so
+  a platform lookup no longer walks every alias of the build (upstream c81d8eb and 05ff55a on
+  master, adapted to the no-config options key field of #31309). Drop once a Bazel release
+  carries it.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
