@@ -1893,7 +1893,29 @@ public final class LocalRepoContentsCacheTest {
 
   private static JavaIoFileSystem crashingWhileLinking(
       AtomicBoolean crash, AtomicReference<PathFragment> crashedLink) {
+    return crashingWhileLinking(crash, crashedLink, new AtomicReference<>(Duration.ZERO));
+  }
+
+  /**
+   * A file system on which the server dies when it next creates a symlink, and whose clock runs
+   * {@code clockOffset} ahead when garbage collection reads it from the mtime of the cache root it
+   * touches. The times of every other file stay as the operating system sets them.
+   */
+  private static JavaIoFileSystem crashingWhileLinking(
+      AtomicBoolean crash,
+      AtomicReference<PathFragment> crashedLink,
+      AtomicReference<Duration> clockOffset) {
     return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      @Override
+      public void setLastModifiedTime(PathFragment path, long newTime) throws IOException {
+        if (newTime == Path.NOW_SENTINEL_TIME
+            && path.getBaseName().equals(LocalRepoContentsCache.LAYOUT_DIR)
+            && !clockOffset.get().isZero()) {
+          newTime = Instant.now().plus(clockOffset.get()).toEpochMilli();
+        }
+        super.setLastModifiedTime(path, newTime);
+      }
+
       @Override
       public void createSymbolicLink(
           PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
@@ -1964,7 +1986,9 @@ public final class LocalRepoContentsCacheTest {
     assumeUnixPermissions();
     var crash = new AtomicBoolean();
     var crashedLink = new AtomicReference<PathFragment>();
-    Path outputBase = TestUtils.createUniqueTmpDir(crashingWhileLinking(crash, crashedLink));
+    var clockOffset = new AtomicReference<>(Duration.ZERO);
+    Path outputBase =
+        TestUtils.createUniqueTmpDir(crashingWhileLinking(crash, crashedLink, clockOffset));
     var gcServer = newCache(outputBase, /* readOnly= */ true);
     var first = fetchIntoCache(gcServer, outputBase, "first");
     var second = fetchIntoCache(gcServer, outputBase, "second");
@@ -1987,7 +2011,9 @@ public final class LocalRepoContentsCacheTest {
     assertThat(leftover.isDirectory(Symlinks.NOFOLLOW)).isTrue();
     assertThat(otherServer.getCandidateRepos(predeclaredInputHash(third))).isEmpty();
 
-    leftover.setLastModifiedTime(1);
+    // Renaming the contents aside set their ctime to when the server died, which a process can't
+    // set back. Once the clock has run past that by ORPHAN_MIN_AGE, the sweep deletes them.
+    clockOffset.set(LocalRepoContentsCache.ORPHAN_MIN_AGE.plusMinutes(1));
     collectIdle(newCache(outputBase, /* readOnly= */ true));
 
     assertThat(leftover.exists(Symlinks.NOFOLLOW)).isFalse();

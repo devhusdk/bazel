@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.Comparator.comparingLong;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
@@ -160,7 +161,7 @@ public final class LocalRepoContentsCache {
    * or when garbage collection fails to move it to the trash after deleting its recorded inputs
    * file.
    */
-  private static final Duration ORPHAN_MIN_AGE = Duration.ofHours(1);
+  @VisibleForTesting static final Duration ORPHAN_MIN_AGE = Duration.ofHours(1);
 
   /**
    * How often a server moving a repo into the cache tries to create the lock file of the new entry,
