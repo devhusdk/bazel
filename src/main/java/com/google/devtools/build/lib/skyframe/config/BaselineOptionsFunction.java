@@ -89,6 +89,12 @@ public final class BaselineOptionsFunction implements SkyFunction {
       if (remappedAdjustedBaselineOptions == null) {
         return null;
       }
+      // Keep the platform of the baseline itself, so that a configuration whose output directory
+      // names its platform ambiguously, by the short name of the label, still has the platform in
+      // its hash when the platform isn't the baseline's.
+      remappedAdjustedBaselineOptions = remappedAdjustedBaselineOptions.clone();
+      remappedAdjustedBaselineOptions.get(PlatformOptions.class).platforms =
+          mappedBaselineOptions.get(PlatformOptions.class).platforms;
     }
 
     return BaselineOptionsValue.create(remappedAdjustedBaselineOptions);

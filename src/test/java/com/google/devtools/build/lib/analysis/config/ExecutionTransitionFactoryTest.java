@@ -443,4 +443,72 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
     assertThat(execConfig.isExecConfiguration()).isTrue();
     assertThat(execConfig.getOutputDirectoryName()).isEqualTo("mock_platform_path_string-opt-exec");
   }
+
+  private void writeSameNamedPlatforms() throws Exception {
+    scratch.file(
+        "a/BUILD",
+        """
+        constraint_setting(name = "side")
+        constraint_value(name = "a", constraint_setting = ":side")
+        constraint_value(name = "b", constraint_setting = ":side")
+        platform(name = "linux", constraint_values = [":a"])
+        """);
+    scratch.file(
+        "b/BUILD",
+        """
+        platform(name = "linux", constraint_values = ["//a:b"])
+        """);
+    scratch.file(
+        "test/lib.bzl",
+        """
+        my_rule = rule(
+            implementation = lambda ctx: [],
+            attrs = {
+                "exec_deps": attr.label_list(cfg = "exec"),
+            },
+        )
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load(":lib.bzl", "my_rule")
+        my_rule(name = "on_a", exec_compatible_with = ["//a:a"], exec_deps = [":child"])
+        my_rule(name = "on_b", exec_compatible_with = ["//a:b"], exec_deps = [":child"])
+        my_rule(name = "child")
+        """);
+  }
+
+  private String execOutputDirectoryName(String parent) throws Exception {
+    return getConfiguration(getDirectPrerequisite(getConfiguredTarget(parent), "//test:child"))
+        .getOutputDirectoryName();
+  }
+
+  @Test
+  public void sameNamedExecPlatformsGetDistinctOutputDirectories() throws Exception {
+    writeSameNamedPlatforms();
+    useConfiguration(
+        "--experimental_platform_in_output_dir",
+        "--experimental_use_platforms_in_output_dir_legacy_heuristic",
+        "--extra_execution_platforms=//a:linux,//b:linux");
+
+    String onA = execOutputDirectoryName("//test:on_a");
+    String onB = execOutputDirectoryName("//test:on_b");
+
+    assertThat(onA).startsWith("linux-opt-exec");
+    assertThat(onB).startsWith("linux-opt-exec");
+    assertThat(onA).isNotEqualTo(onB);
+  }
+
+  @Test
+  public void hostExecPlatformKeepsItsBareOutputDirectory() throws Exception {
+    writeSameNamedPlatforms();
+    useConfiguration(
+        "--experimental_platform_in_output_dir",
+        "--experimental_use_platforms_in_output_dir_legacy_heuristic",
+        "--host_platform=//a:linux",
+        "--extra_execution_platforms=//a:linux,//b:linux");
+
+    assertThat(execOutputDirectoryName("//test:on_a")).isEqualTo("linux-opt-exec");
+    assertThat(execOutputDirectoryName("//test:on_b")).startsWith("linux-opt-exec-ST-");
+  }
 }

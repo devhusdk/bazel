@@ -254,10 +254,14 @@ public final class OutputPathMnemonicComputer {
       return;
     }
 
-    ctx.checkedAddToMnemonic(
-        computePlatformName(platformOptions.computeTargetPlatform(), coreOptions),
-        "CPU/Platform descriptor");
-    ctx.markAsExplicitInOutputPathFor("platforms");
+    Label platform = platformOptions.computeTargetPlatform();
+    ctx.checkedAddToMnemonic(computePlatformName(platform, coreOptions), "CPU/Platform descriptor");
+    // The legacy heuristic names a platform by the name of its label or the CPU, which platforms in
+    // other packages share, so it leaves the platform in the ST-hash when it isn't the baseline's.
+    if (coreOptions.getPlatformCpuNameOverride(platform).isPresent()
+        || !coreOptions.usePlatformsInOutputDirLegacyHeuristic) {
+      ctx.markAsExplicitInOutputPathFor("platforms");
+    }
   }
 
   private static String computePlatformName(Label platform, CoreOptions options) {

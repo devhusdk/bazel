@@ -774,12 +774,9 @@ public final class BuildConfigurationFunctionTest extends BuildViewTestCase {
 
     ConfiguredTarget d3 = (ConfiguredTarget) getMyInfoFromTarget(t1).getValue("d3");
     assertThat(getMnemonic(d3)).contains(d3Path);
-    if (limitOutputDirToPlatforms.isEmpty()
-        || limitOutputDirToPlatforms.contains("//platforms:p3")) {
-      assertThat(getMnemonic(d3)).doesNotContain("-ST-");
-    } else {
-      assertThat(getMnemonic(d3)).contains("-ST-");
-    }
+    // Neither p3 nor its CPU names the platform alone, and p3 isn't the baseline platform, so the
+    // platform is in the hash.
+    assertThat(getMnemonic(d3)).contains("-ST-");
   }
 
   @Test

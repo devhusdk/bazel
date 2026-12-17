@@ -145,6 +145,12 @@ On top:
   their `toolchain_type` or constraints are native `alias` targets without a `select()`. With the
   flag off, `target_settings` are dependencies analyzed in the toolchain's configuration, as in
   9.4.0-dx7 (9.4.0-dx8 evaluated them in the target configuration regardless of the flag).
+- With `--experimental_platform_in_output_dir` and the legacy heuristic, which name an output
+  directory by the short name of the platform (`//a:linux` and `//b:linux` both give `linux`), a
+  configuration whose platform isn't the baseline's (the target platform of the command line, or
+  the host platform for exec configurations) has the platform label in its `-ST-<hash>`. Two
+  configurations that differ only in same-named platforms no longer share an output directory and
+  produce conflicting actions. The baseline platform keeps the bare name. Not filed upstream yet.
 - `--experimental_static_exec_baseline` (default off): exec configurations' `-exec-ST-<hash>` is
   computed against the exec transition applied to default options instead of to the top-level
   options, so the same exec configuration gets the same output directory whatever the command
