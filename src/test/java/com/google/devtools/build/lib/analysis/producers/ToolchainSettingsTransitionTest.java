@@ -32,10 +32,9 @@ import org.junit.runners.JUnit4;
 /** Tests for {@link ToolchainSettingsTransition} on toolchain dependencies. */
 @RunWith(JUnit4.class)
 public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
-  private static final String FLAG = "--experimental_toolchain_propagate_settings";
-  private static final Label DROPPED = Label.parseCanonicalUnchecked("//flags:dropped");
+  private static final String FLAG = "--experimental_toolchain_reset_settings";
+  private static final Label RESET = Label.parseCanonicalUnchecked("//flags:reset");
   private static final Label KEPT = Label.parseCanonicalUnchecked("//flags:kept");
-  private static final Label NESTED = Label.parseCanonicalUnchecked("//flags/sub:nested");
 
   @Before
   public void writeToolchains() throws Exception {
@@ -52,13 +51,13 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
         """
         load(":defs.bzl", "string_flag")
 
-        string_flag(name = "dropped", build_setting_default = "default")
+        string_flag(name = "reset", build_setting_default = "default")
 
         string_flag(name = "kept", build_setting_default = "default")
 
         config_setting(
-            name = "dropped_is_set",
-            flag_values = {":dropped": "set"},
+            name = "reset_is_set",
+            flag_values = {":reset": "set"},
         )
         """);
     scratch.file(
@@ -96,7 +95,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
         platform(
             name = "flagged",
             constraint_values = [":os_linux"],
-            flags = ["--//flags:dropped=set"],
+            flags = ["--//flags:reset=set"],
         )
 
         platform(
@@ -139,7 +138,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
 
         toolchain(
             name = "filtered",
-            propagate_settings = ["//flags:kept", "//flags/sub/..."],
+            reset_settings = ["//flags:reset", "//flags/sub/..."],
             toolchain = ":filtered_impl",
             toolchain_type = ":filtered_type",
         )
@@ -151,7 +150,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
         )
 
         DATA = select({
-            "//flags:dropped_is_set": "set",
+            "//flags:reset_is_set": "set",
             "//conditions:default": "default",
         })
 
@@ -215,10 +214,10 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
   }
 
   @Test
-  public void droppedSettings_shareToolchain() throws Exception {
-    configure(FLAG, "--//flags:dropped=one");
+  public void resetSettings_shareToolchain() throws Exception {
+    configure(FLAG, "--//flags:reset=one", "--//flags/sub:nested=one");
     ConfiguredTargetKey one = toolchainKey("//consumers:filtered");
-    configure(FLAG, "--//flags:dropped=two");
+    configure(FLAG, "--//flags:reset=two", "--//flags/sub:nested=two");
     ConfiguredTargetKey two = toolchainKey("//consumers:filtered");
     configure(FLAG);
     ConfiguredTargetKey none = toolchainKey("//consumers:filtered");
@@ -230,23 +229,20 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
   }
 
   @Test
-  public void listedSettings_splitToolchain() throws Exception {
-    configure(FLAG, "--//flags:kept=one", "--//flags/sub:nested=one", "--//flags:dropped=one");
+  public void unlistedSettings_splitToolchain() throws Exception {
+    configure(FLAG, "--//flags:kept=one", "--//flags/sub:nested=one", "--//flags:reset=one");
     ConfiguredTargetKey one = toolchainKey("//consumers:filtered");
-    configure(FLAG, "--//flags:kept=two", "--//flags/sub:nested=one", "--//flags:dropped=one");
+    configure(FLAG, "--//flags:kept=two", "--//flags/sub:nested=one", "--//flags:reset=one");
     ConfiguredTargetKey keptTwo = toolchainKey("//consumers:filtered");
-    configure(FLAG, "--//flags:kept=one", "--//flags/sub:nested=two", "--//flags:dropped=one");
-    ConfiguredTargetKey nestedTwo = toolchainKey("//consumers:filtered");
 
     assertThat(one.getConfigurationKey().getOptions().getStarlarkOptions())
-        .containsExactly(KEPT, "one", NESTED, "one");
+        .containsExactly(KEPT, "one");
     assertThat(keptTwo).isNotEqualTo(one);
-    assertThat(nestedTwo).isNotEqualTo(one);
   }
 
   @Test
   public void executionPlatforms_keepToolchainsApart() throws Exception {
-    configure(FLAG, "--//flags:dropped=one");
+    configure(FLAG, "--//flags:reset=one");
 
     ConfiguredTargetKey linux = toolchainKey("//consumers:filtered");
     ConfiguredTargetKey mac = toolchainKey("//consumers:filtered_mac");
@@ -265,7 +261,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
     ConfiguredTargetKey toolchain = toolchainKey("//consumers:filtered");
 
     assertThat(toolchain.getConfigurationKey().getOptions().getStarlarkOptions())
-        .containsExactly(DROPPED, "set");
+        .containsExactly(RESET, "set");
     assertThat(toolchainData("//consumers:filtered")).isEqualTo("set");
   }
 
@@ -276,7 +272,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
         """
         platforms:
           //platforms:mapped
-            --//flags:dropped=set
+            --//flags:reset=set
         """);
     invalidatePackages(false);
     configure(FLAG, "--platforms=//platforms:mapped");
@@ -285,16 +281,16 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
   }
 
   @Test
-  public void droppedSetting_selectsDefault() throws Exception {
-    configure(FLAG, "--//flags:dropped=set");
+  public void resetSetting_selectsDefault() throws Exception {
+    configure(FLAG, "--//flags:reset=set");
 
     assertThat(toolchainData("//consumers:filtered")).isEqualTo("default");
     assertThat(toolchainData("//consumers:unfiltered")).isEqualTo("set");
   }
 
   @Test
-  public void unsetPropagateSettings_keepsConfiguration() throws Exception {
-    configure(FLAG, "--//flags:dropped=set");
+  public void unsetResetSettings_keepsConfiguration() throws Exception {
+    configure(FLAG, "--//flags:reset=set");
 
     assertThat(toolchainKey("//consumers:unfiltered").getConfigurationKey())
         .isEqualTo(getConfiguredTarget("//consumers:unfiltered").getConfigurationKey());
@@ -302,7 +298,7 @@ public final class ToolchainSettingsTransitionTest extends BuildViewTestCase {
 
   @Test
   public void flagDisabled_keepsConfiguration() throws Exception {
-    configure("--//flags:dropped=set");
+    configure("--//flags:reset=set");
 
     assertThat(toolchainKey("//consumers:filtered").getConfigurationKey())
         .isEqualTo(getConfiguredTarget("//consumers:filtered").getConfigurationKey());

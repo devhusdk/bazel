@@ -93,7 +93,7 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
     assertThat(unloadedToolchainContext).hasTargetPlatform("//platforms:linux");
   }
 
-  private void writePropagateSettingsToolchains() throws Exception {
+  private void writeResetSettingsToolchains() throws Exception {
     scratch.file(
         "extra/BUILD",
         """
@@ -102,7 +102,7 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
         toolchain(
             name = "mac_toolchain",
             exec_compatible_with = ["//constraints:mac"],
-            propagate_settings = ["//flags:mac", "//flags/shared/..."],
+            reset_settings = ["//flags:mac", "//flags/shared/..."],
             toolchain = ":shared_impl",
             toolchain_type = "//toolchain:test_toolchain",
         )
@@ -110,7 +110,7 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
         toolchain(
             name = "linux_toolchain",
             exec_compatible_with = ["//constraints:linux"],
-            propagate_settings = ["//flags:linux"],
+            reset_settings = ["//flags:linux"],
             toolchain = ":linux_impl",
             toolchain_type = "//toolchain:test_toolchain",
         )
@@ -118,7 +118,7 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
         toolchain(
             name = "optional_shared_toolchain",
             exec_compatible_with = ["//constraints:mac"],
-            propagate_settings = ["//flags:optional"],
+            reset_settings = ["//flags/shared/...", "//flags:optional"],
             toolchain = ":shared_impl",
             toolchain_type = "//toolchain:optional_toolchain",
         )
@@ -141,7 +141,7 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
         """);
   }
 
-  private UnloadedToolchainContext resolvePropagateSettings(
+  private UnloadedToolchainContext resolveResetSettings(
       String execPlatform, String... options) throws Exception {
     useConfiguration(options);
     ToolchainContextKey key =
@@ -156,44 +156,44 @@ public class ToolchainResolutionFunctionTest extends ToolchainTestCase {
   }
 
   @Test
-  public void resolve_propagateSettings_unionsSettingsOfSelectedPlatform() throws Exception {
-    writePropagateSettingsToolchains();
+  public void resolve_resetSettings_keepsEntriesEveryDeclarationLists() throws Exception {
+    writeResetSettingsToolchains();
 
     UnloadedToolchainContext context =
-        resolvePropagateSettings(
+        resolveResetSettings(
             "//platforms:mac",
             "--platforms=//platforms:linux",
-            "--experimental_toolchain_propagate_settings");
+            "--experimental_toolchain_reset_settings");
 
-    assertThat(context.toolchainPropagateSettings())
+    assertThat(context.toolchainResetSettings())
         .containsExactly(
             Label.parseCanonicalUnchecked("//extra:shared_impl"),
-            ImmutableList.of("@@//flags/shared/...", "@@//flags:mac", "@@//flags:optional"));
+            ImmutableList.of("@@//flags/shared/..."));
   }
 
   @Test
-  public void resolve_propagateSettings_unsetDeclarationKeepsAllSettings() throws Exception {
-    writePropagateSettingsToolchains();
+  public void resolve_resetSettings_unsetDeclarationKeepsAllSettings() throws Exception {
+    writeResetSettingsToolchains();
 
     UnloadedToolchainContext context =
-        resolvePropagateSettings(
+        resolveResetSettings(
             "//platforms:linux",
             "--platforms=//platforms:linux",
-            "--experimental_toolchain_propagate_settings");
+            "--experimental_toolchain_reset_settings");
 
     assertThat(context).hasResolvedToolchain("//extra:linux_impl");
-    assertThat(context.toolchainPropagateSettings()).isEmpty();
+    assertThat(context.toolchainResetSettings()).isEmpty();
   }
 
   @Test
-  public void resolve_propagateSettings_flagDisabled() throws Exception {
-    writePropagateSettingsToolchains();
+  public void resolve_resetSettings_flagDisabled() throws Exception {
+    writeResetSettingsToolchains();
 
     UnloadedToolchainContext context =
-        resolvePropagateSettings("//platforms:mac", "--platforms=//platforms:linux");
+        resolveResetSettings("//platforms:mac", "--platforms=//platforms:linux");
 
     assertThat(context).hasResolvedToolchain("//extra:shared_impl");
-    assertThat(context.toolchainPropagateSettings()).isEmpty();
+    assertThat(context.toolchainResetSettings()).isEmpty();
   }
 
   @Test

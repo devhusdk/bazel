@@ -117,7 +117,7 @@ public abstract class Util {
       for (ResolvedToolchainContext toolchainContext : toolchainContexts.contextMap().values()) {
         if (toolchainContext != null) {
           // This logic should stay up to date with the dep creation logic in
-          // DependencyProducer. Toolchains whose declaration sets propagate_settings are not in the
+          // DependencyProducer. Toolchains whose declaration sets reset_settings are not in the
           // target configuration, so take the configuration of each toolchain prerequisite.
           for (ConfiguredTargetAndData toolchain : toolchainContext.prerequisiteTargets()) {
             maybeImplicitDeps.add(

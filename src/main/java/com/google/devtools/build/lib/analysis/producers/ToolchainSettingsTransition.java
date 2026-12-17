@@ -29,19 +29,19 @@ import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.EventHandler;
 
 /**
- * Drops the Starlark options that a toolchain's {@code propagate_settings} doesn't match from the
- * configuration of the target that requested the toolchain.
+ * Resets the Starlark options that a toolchain's {@code reset_settings} matches to their defaults
+ * in the configuration of the target that requested the toolchain.
  *
- * <p>The scope of a dropped option is dropped too, since it is part of the configuration checksum
- * and would otherwise keep targets that differ only in dropped options from sharing a toolchain.
+ * <p>The scope of a reset option is dropped too, since it is part of the configuration checksum
+ * and would otherwise keep targets that differ only in reset options from sharing a toolchain.
  */
 final class ToolchainSettingsTransition implements PatchTransition {
-  private final ImmutableList<String> propagateSettings;
+  private final ImmutableList<String> resetSettings;
   private final CustomFlagMatcher matcher;
 
-  ToolchainSettingsTransition(ImmutableList<String> propagateSettings) {
-    this.propagateSettings = propagateSettings;
-    this.matcher = CustomFlagMatcher.of(propagateSettings);
+  ToolchainSettingsTransition(ImmutableList<String> resetSettings) {
+    this.resetSettings = resetSettings;
+    this.matcher = CustomFlagMatcher.of(resetSettings);
   }
 
   @Override
@@ -52,21 +52,21 @@ final class ToolchainSettingsTransition implements PatchTransition {
   @Override
   public BuildOptions patch(BuildOptionsView options, EventHandler eventHandler) {
     BuildOptions fromOptions = options.underlying();
-    ImmutableSet<Label> dropped =
+    ImmutableSet<Label> reset =
         Sets.union(
                 fromOptions.getStarlarkOptions().keySet(),
                 fromOptions.getScopeTypeMap().keySet())
             .stream()
-            .filter(setting -> !matcher.matches(setting))
+            .filter(matcher::matches)
             .collect(toImmutableSet());
-    if (dropped.isEmpty()) {
+    if (reset.isEmpty()) {
       return fromOptions;
     }
     BuildOptions.Builder builder = fromOptions.toBuilder();
-    dropped.forEach(builder::removeStarlarkOption);
+    reset.forEach(builder::removeStarlarkOption);
     BuildOptions toOptions = builder.build();
     // In legacy mode the output directory only reflects options listed as affected by a Starlark
-    // transition, so the dropped options must be listed to keep this configuration's outputs apart.
+    // transition, so the reset options must be listed to keep this configuration's outputs apart.
     if (toOptions
         .get(CoreOptions.class)
         .outputDirectoryNamingScheme
@@ -81,16 +81,16 @@ final class ToolchainSettingsTransition implements PatchTransition {
   @Override
   public boolean equals(Object other) {
     return other instanceof ToolchainSettingsTransition that
-        && propagateSettings.equals(that.propagateSettings);
+        && resetSettings.equals(that.resetSettings);
   }
 
   @Override
   public int hashCode() {
-    return propagateSettings.hashCode();
+    return resetSettings.hashCode();
   }
 
   @Override
   public String toString() {
-    return String.format("ToolchainSettingsTransition{propagateSettings=%s}", propagateSettings);
+    return String.format("ToolchainSettingsTransition{resetSettings=%s}", resetSettings);
   }
 }

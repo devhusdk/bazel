@@ -229,7 +229,7 @@ public class ToolchainResolutionFunction implements SkyFunction {
     // Determine the potential set of toolchains.
     Table<ConfiguredTargetKey, ToolchainTypeInfo, Label> resolvedToolchains =
         HashBasedTable.create();
-    Table<ConfiguredTargetKey, ToolchainTypeInfo, ImmutableList<String>> propagateSettings =
+    Table<ConfiguredTargetKey, ToolchainTypeInfo, ImmutableList<String>> resetSettings =
         HashBasedTable.create();
     SequencedSet<ToolchainTypeInfo> missingMandatoryToolchains = new LinkedHashSet<>();
     for (SingleToolchainResolutionKey key : registeredToolchainKeys) {
@@ -249,10 +249,10 @@ public class ToolchainResolutionFunction implements SkyFunction {
         resolvedToolchains.putAll(
             findPlatformsAndLabels(requiredToolchainType, singleToolchainResolutionValue));
         singleToolchainResolutionValue
-            .propagateSettings()
+            .resetSettings()
             .forEach(
                 (executionPlatformKey, settings) ->
-                    propagateSettings.put(executionPlatformKey, requiredToolchainType, settings));
+                    resetSettings.put(executionPlatformKey, requiredToolchainType, settings));
       } else if (key.toolchainType().mandatory()) {
         // Save the missing type and continue looping to check for more.
         missingMandatoryToolchains.add(key.toolchainTypeInfo());
@@ -307,37 +307,41 @@ public class ToolchainResolutionFunction implements SkyFunction {
     Map<ToolchainTypeInfo, Label> toolchains =
         resolvedToolchains.row(selectedExecutionPlatformKey.get());
     builder.setToolchainTypeToResolved(ImmutableSetMultimap.copyOf(toolchains.entrySet()));
-    builder.setToolchainPropagateSettings(
-        toolchainPropagateSettings(
-            toolchains, propagateSettings.row(selectedExecutionPlatformKey.get())));
+    builder.setToolchainResetSettings(
+        toolchainResetSettings(
+            toolchains, resetSettings.row(selectedExecutionPlatformKey.get())));
   }
 
   /**
-   * Returns the union of the settings that the declarations of each resolved toolchain propagate.
-   * A toolchain that one of its declarations lets see every setting is left out.
+   * Returns the entries that every declaration of each resolved toolchain resets, so a toolchain
+   * resolved for several types only loses a setting that all of them reset. A toolchain that one of
+   * its declarations resets nothing for is left out.
    */
-  private static ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings(
+  private static ImmutableMap<Label, ImmutableList<String>> toolchainResetSettings(
       Map<ToolchainTypeInfo, Label> toolchains,
-      Map<ToolchainTypeInfo, ImmutableList<String>> propagateSettings) {
-    if (propagateSettings.isEmpty()) {
+      Map<ToolchainTypeInfo, ImmutableList<String>> resetSettings) {
+    if (resetSettings.isEmpty()) {
       return ImmutableMap.of();
     }
     Map<Label, TreeSet<String>> settingsByToolchain = new LinkedHashMap<>();
     Set<Label> unfiltered = new HashSet<>();
     for (Map.Entry<ToolchainTypeInfo, Label> toolchain : toolchains.entrySet()) {
-      ImmutableList<String> settings = propagateSettings.get(toolchain.getKey());
+      ImmutableList<String> settings = resetSettings.get(toolchain.getKey());
       if (settings == null) {
         unfiltered.add(toolchain.getValue());
       } else {
-        settingsByToolchain
-            .computeIfAbsent(toolchain.getValue(), unused -> new TreeSet<>())
-            .addAll(settings);
+        TreeSet<String> common = settingsByToolchain.get(toolchain.getValue());
+        if (common == null) {
+          settingsByToolchain.put(toolchain.getValue(), new TreeSet<>(settings));
+        } else {
+          common.retainAll(settings);
+        }
       }
     }
     ImmutableMap.Builder<Label, ImmutableList<String>> result = ImmutableMap.builder();
     settingsByToolchain.forEach(
         (label, settings) -> {
-          if (!unfiltered.contains(label)) {
+          if (!unfiltered.contains(label) && !settings.isEmpty()) {
             result.put(label, ImmutableList.copyOf(settings));
           }
         });

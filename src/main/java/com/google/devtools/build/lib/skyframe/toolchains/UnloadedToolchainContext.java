@@ -45,11 +45,11 @@ public interface UnloadedToolchainContext extends ToolchainContext, SkyValue {
   ImmutableSet<Label> resolvedToolchainLabels();
 
   /**
-   * Maps the resolved toolchains whose every declaration sets {@code propagate_settings} to the
-   * union of those settings, when {@code --experimental_toolchain_propagate_settings} is set.
-   * Resolved toolchains missing from this map see every Starlark setting.
+   * Maps the resolved toolchains whose every declaration sets {@code reset_settings} to the
+   * entries all of those declarations list, when {@code --experimental_toolchain_reset_settings}
+   * is set. Resolved toolchains missing from this map see every Starlark setting as set.
    */
-  ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings();
+  ImmutableMap<Label, ImmutableList<String>> toolchainResetSettings();
 
   /** Returns the error, if any, that occurred in resolving this toolchain context. */
   @Nullable

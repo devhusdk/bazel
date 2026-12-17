@@ -277,7 +277,7 @@ public class ToolchainTest extends BuildViewTestCase {
             + "\"toolchains =\" to a toolchain() instead of the expected toolchain_type()?");
   }
 
-  private void writeToolchainWithPropagateSettings(String propagateSettings) throws Exception {
+  private void writeToolchainWithResetSettings(String resetSettings) throws Exception {
     scratch.file(
         "toolchain/toolchain_def.bzl",
         """
@@ -303,47 +303,47 @@ public class ToolchainTest extends BuildViewTestCase {
 
             toolchain_def(name = "toolchain_def1")
             """,
-            propagateSettings));
+            resetSettings));
   }
 
   @Test
-  public void testToolchain_propagateSettingsCanonicalized() throws Exception {
-    writeToolchainWithPropagateSettings(
+  public void testToolchain_resetSettingsCanonicalized() throws Exception {
+    writeToolchainWithResetSettings(
         """
-        propagate_settings = ["//flags:b", "//flags/sub/...", "@//flags:a", "//flags:b"],
+        reset_settings = ["//flags:b", "//flags/sub/...", "@//flags:a", "//flags:b"],
         """);
 
     DeclaredToolchainInfo provider =
         PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
 
-    assertThat(provider.propagateSettings())
+    assertThat(provider.resetSettings())
         .containsExactly("@@//flags/sub/...", "@@//flags:a", "@@//flags:b")
         .inOrder();
   }
 
   @Test
-  public void testToolchain_propagateSettingsEmpty() throws Exception {
-    writeToolchainWithPropagateSettings("propagate_settings = [],");
+  public void testToolchain_resetSettingsEmpty() throws Exception {
+    writeToolchainWithResetSettings("reset_settings = [],");
 
     DeclaredToolchainInfo provider =
         PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
 
-    assertThat(provider.propagateSettings()).isEmpty();
+    assertThat(provider.resetSettings()).isEmpty();
   }
 
   @Test
-  public void testToolchain_propagateSettingsUnset() throws Exception {
-    writeToolchainWithPropagateSettings("");
+  public void testToolchain_resetSettingsUnset() throws Exception {
+    writeToolchainWithResetSettings("");
 
     DeclaredToolchainInfo provider =
         PlatformProviderUtils.declaredToolchainInfo(getConfiguredTarget("//toolchain:toolchain1"));
 
-    assertThat(provider.propagateSettings()).isNull();
+    assertThat(provider.resetSettings()).isNull();
   }
 
   @Test
-  public void testToolchain_propagateSettingsRelativeLabel() throws Exception {
-    writeToolchainWithPropagateSettings("propagate_settings = [\":flag\"],");
+  public void testToolchain_resetSettingsRelativeLabel() throws Exception {
+    writeToolchainWithResetSettings("reset_settings = [\":flag\"],");
 
     reporter.removeHandler(failFastHandler);
 
@@ -352,13 +352,13 @@ public class ToolchainTest extends BuildViewTestCase {
   }
 
   @Test
-  public void testToolchain_propagateSettingsInvalidLabel() throws Exception {
-    writeToolchainWithPropagateSettings("propagate_settings = [\"//flags:a:b\"],");
+  public void testToolchain_resetSettingsInvalidLabel() throws Exception {
+    writeToolchainWithResetSettings("reset_settings = [\"//flags:a:b\"],");
 
     reporter.removeHandler(failFastHandler);
 
     assertThat(getConfiguredTarget("//toolchain:toolchain1")).isNull();
     assertContainsEvent(
-        "in propagate_settings attribute of toolchain rule //toolchain:toolchain1");
+        "in reset_settings attribute of toolchain rule //toolchain:toolchain1");
   }
 }

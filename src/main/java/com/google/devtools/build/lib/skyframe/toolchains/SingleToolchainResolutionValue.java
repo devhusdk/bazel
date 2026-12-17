@@ -41,20 +41,20 @@ import java.util.List;
  *     for the requested toolchain type, keyed by the execution platforms (as {@link
  *     ConfiguredTargetKey}). Ordering is not preserved, if the caller cares about the order of
  *     platforms it must take care of that directly.
- * @param propagateSettings Returns the Starlark settings that reach the resolved toolchain, keyed
- *     by the execution platforms whose toolchain declaration sets {@code propagate_settings}, when
- *     {@code --experimental_toolchain_propagate_settings} is set.
+ * @param resetSettings Returns the Starlark settings that the resolved toolchain sees at their
+ *     defaults, keyed by the execution platforms whose toolchain declaration sets {@code
+ *     reset_settings}, when {@code --experimental_toolchain_reset_settings} is set.
  */
 @AutoCodec
 public record SingleToolchainResolutionValue(
     ToolchainTypeInfo toolchainType,
     ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels,
-    ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> propagateSettings)
+    ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> resetSettings)
     implements SkyValue {
   public SingleToolchainResolutionValue {
     requireNonNull(toolchainType, "toolchainType");
     requireNonNull(availableToolchainLabels, "availableToolchainLabels");
-    requireNonNull(propagateSettings, "propagateSettings");
+    requireNonNull(resetSettings, "resetSettings");
   }
 
   // A key representing the input data.
@@ -137,9 +137,9 @@ public record SingleToolchainResolutionValue(
   static SingleToolchainResolutionValue create(
       ToolchainTypeInfo toolchainType,
       ImmutableMap<ConfiguredTargetKey, Label> availableToolchainLabels,
-      ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> propagateSettings) {
+      ImmutableMap<ConfiguredTargetKey, ImmutableList<String>> resetSettings) {
     return new SingleToolchainResolutionValue(
-        toolchainType, availableToolchainLabels, propagateSettings);
+        toolchainType, availableToolchainLabels, resetSettings);
   }
 
 }

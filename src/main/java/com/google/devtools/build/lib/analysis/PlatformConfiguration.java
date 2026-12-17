@@ -37,7 +37,7 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
   private final ImmutableList<String> extraToolchains;
   private final RegexFilter toolchainResolutionDebugRegexFilter;
   private final boolean analyzeToolchainDeclarationsOnce;
-  private final boolean toolchainPropagateSettings;
+  private final boolean toolchainResetSettings;
 
   public PlatformConfiguration(BuildOptions options) {
     this(options.get(PlatformOptions.class));
@@ -50,7 +50,7 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
     this.extraToolchains = ImmutableList.copyOf(platformOptions.extraToolchains);
     this.toolchainResolutionDebugRegexFilter = platformOptions.toolchainResolutionDebug;
     this.analyzeToolchainDeclarationsOnce = platformOptions.analyzeToolchainDeclarationsOnce;
-    this.toolchainPropagateSettings = platformOptions.toolchainPropagateSettings;
+    this.toolchainResetSettings = platformOptions.toolchainResetSettings;
   }
 
   @Override
@@ -110,9 +110,9 @@ public class PlatformConfiguration extends Fragment implements PlatformConfigura
     return analyzeToolchainDeclarationsOnce;
   }
 
-  /** Whether toolchain dependencies drop the Starlark options their propagate_settings omit. */
-  public boolean toolchainPropagateSettings() {
-    return toolchainPropagateSettings;
+  /** Whether toolchain dependencies reset the Starlark options their reset_settings match. */
+  public boolean toolchainResetSettings() {
+    return toolchainResetSettings;
   }
 
   /**

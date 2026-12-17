@@ -76,12 +76,12 @@ public class Toolchain implements RuleConfiguredTargetFactory {
               + "target_compatible_with");
       return null;
     }
-    ImmutableList<String> propagateSettings = null;
+    ImmutableList<String> resetSettings = null;
     if (ruleContext
         .attributes()
-        .isAttributeValueExplicitlySpecified(ToolchainRule.PROPAGATE_SETTINGS_ATTR)) {
-      propagateSettings = convertPropagateSettings(ruleContext);
-      if (propagateSettings == null) {
+        .isAttributeValueExplicitlySpecified(ToolchainRule.RESET_SETTINGS_ATTR)) {
+      resetSettings = convertResetSettings(ruleContext);
+      if (resetSettings == null) {
         return null;
       }
     }
@@ -95,7 +95,7 @@ public class Toolchain implements RuleConfiguredTargetFactory {
               .addAnalyzedTargetSettings(analyzedTargetSettings)
               .resolvedToolchainLabel(resolvedToolchainLabel)
               .targetLabel(ruleContext.getLabel())
-              .propagateSettings(propagateSettings);
+              .resetSettings(resetSettings);
       if (targetToExecConstraints) {
         registeredToolchain = registeredToolchainBuilder.buildWithTargetToExecConstraints();
       } else {
@@ -127,19 +127,19 @@ public class Toolchain implements RuleConfiguredTargetFactory {
   }
 
   /**
-   * Returns the sorted canonical forms of the {@code propagate_settings} entries, or null after
+   * Returns the sorted canonical forms of the {@code reset_settings} entries, or null after
    * reporting an attribute error.
    */
   @Nullable
-  private static ImmutableList<String> convertPropagateSettings(RuleContext ruleContext) {
+  private static ImmutableList<String> convertResetSettings(RuleContext ruleContext) {
     CustomFlagConverter converter = new CustomFlagConverter();
     ImmutableSortedSet.Builder<String> converted = ImmutableSortedSet.naturalOrder();
     boolean valid = true;
     for (String setting :
-        ruleContext.attributes().get(ToolchainRule.PROPAGATE_SETTINGS_ATTR, Types.STRING_LIST)) {
+        ruleContext.attributes().get(ToolchainRule.RESET_SETTINGS_ATTR, Types.STRING_LIST)) {
       if (!setting.startsWith("//") && !setting.startsWith("@")) {
         ruleContext.attributeError(
-            ToolchainRule.PROPAGATE_SETTINGS_ATTR,
+            ToolchainRule.RESET_SETTINGS_ATTR,
             String.format("'%s' is not an absolute label or //pkg/... pattern", setting));
         valid = false;
         continue;
@@ -147,7 +147,7 @@ public class Toolchain implements RuleConfiguredTargetFactory {
       try {
         converted.add(converter.convert(setting, ruleContext.getPackageContext()));
       } catch (OptionsParsingException e) {
-        ruleContext.attributeError(ToolchainRule.PROPAGATE_SETTINGS_ATTR, e.getMessage());
+        ruleContext.attributeError(ToolchainRule.RESET_SETTINGS_ATTR, e.getMessage());
         valid = false;
       }
     }

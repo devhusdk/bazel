@@ -174,17 +174,17 @@ final class DependencyProducer
       boolean isBaseTargetToolchain = DependencyKind.isBaseTargetToolchain(kind);
       Label executionPlatformLabel =
           parameters.getExecutionPlatformLabel(execGroup, isBaseTargetToolchain);
-      ImmutableList<String> propagateSettings =
-          parameters.getToolchainPropagateSettings(execGroup, isBaseTargetToolchain, toLabel);
-      if (propagateSettings == null) {
+      ImmutableList<String> resetSettings =
+          parameters.getToolchainResetSettings(execGroup, isBaseTargetToolchain, toLabel);
+      if (resetSettings == null) {
         return computePrerequisites(
             AttributeConfiguration.ofUnary(configurationKey), executionPlatformLabel);
       }
       // The transition keeps the configuration that toolchain resolution ran in apart from the
-      // dropped settings, and reapplies platform-based flags or platform mappings.
+      // reset settings, and reapplies platform-based flags or platform mappings.
       toolchainExecutionPlatformLabel = executionPlatformLabel;
       ConfigurationTransition toolchainTransition =
-          new ToolchainSettingsTransition(propagateSettings);
+          new ToolchainSettingsTransition(resetSettings);
       sink.acceptTransition(kind, toLabel, toolchainTransition);
       return new TransitionApplier(
           toLabel,

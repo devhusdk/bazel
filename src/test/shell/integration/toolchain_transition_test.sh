@@ -528,9 +528,9 @@ EOF
   expect_not_log "Targets were missing from graph"
 }
 
-function write_propagate_settings_pkg() {
+function write_reset_settings_pkg() {
   local -r pkg="${1}"
-  local -r propagate_settings="${2}"
+  local -r reset_settings="${2}"
   mkdir -p "${pkg}"
   cat > "${pkg}/defs.bzl" <<EOF
 def _flag_impl(ctx):
@@ -577,7 +577,7 @@ toolchain_type(name = "type")
 
 toolchain(
     name = "toolchain",
-    ${propagate_settings}
+    ${reset_settings}
     toolchain = ":impl",
     toolchain_type = ":type",
 )
@@ -606,35 +606,44 @@ function count_toolchain_configurations() {
   grep -c "^//${pkg}:impl " output
 }
 
-function test_toolchain_propagate_settings_shares_toolchain() {
+function test_toolchain_reset_settings_shares_toolchain() {
   local -r pkg="${FUNCNAME[0]}"
-  write_propagate_settings_pkg "${pkg}" "propagate_settings = [],"
+  write_reset_settings_pkg "${pkg}" \
+    "reset_settings = [\"//${pkg}:dropped\"],"
 
   assert_equals 2 "$(count_toolchain_configurations "${pkg}")"
   assert_equals 1 "$(count_toolchain_configurations "${pkg}" \
-    --experimental_toolchain_propagate_settings)"
+    --experimental_toolchain_reset_settings)"
 
-  bazel cquery --experimental_toolchain_propagate_settings --noimplicit_deps \
+  bazel cquery --experimental_toolchain_reset_settings --noimplicit_deps \
     --extra_toolchains="//${pkg}:toolchain" "deps(//${pkg}:a)" > output \
     2> "$TEST_log" || fail "cquery failed"
   assert_not_contains "^//${pkg}:impl " output
 }
 
-function test_toolchain_propagate_settings_keeps_listed_setting() {
+function test_toolchain_reset_settings_keeps_unlisted_setting() {
   local -r pkg="${FUNCNAME[0]}"
-  write_propagate_settings_pkg "${pkg}" \
-    "propagate_settings = [\"//${pkg}:dropped\"],"
+  write_reset_settings_pkg "${pkg}" \
+    "reset_settings = [\"//${pkg}/other/...\"],"
 
   assert_equals 2 "$(count_toolchain_configurations "${pkg}" \
-    --experimental_toolchain_propagate_settings)"
+    --experimental_toolchain_reset_settings)"
 }
 
-function test_toolchain_propagate_settings_unset() {
+function test_toolchain_reset_settings_empty() {
   local -r pkg="${FUNCNAME[0]}"
-  write_propagate_settings_pkg "${pkg}" ""
+  write_reset_settings_pkg "${pkg}" "reset_settings = [],"
 
   assert_equals 2 "$(count_toolchain_configurations "${pkg}" \
-    --experimental_toolchain_propagate_settings)"
+    --experimental_toolchain_reset_settings)"
+}
+
+function test_toolchain_reset_settings_unset() {
+  local -r pkg="${FUNCNAME[0]}"
+  write_reset_settings_pkg "${pkg}" ""
+
+  assert_equals 2 "$(count_toolchain_configurations "${pkg}" \
+    --experimental_toolchain_reset_settings)"
 }
 
 run_suite "toolchain transition tests"

@@ -38,7 +38,7 @@ public abstract class UnloadedToolchainContextImpl implements SkyValue, Unloaded
         .setToolchainTypes(ImmutableSet.of())
         .setRequestedLabelToToolchainType(ImmutableMap.of())
         .setToolchainTypeToResolved(ImmutableSetMultimap.of())
-        .setToolchainPropagateSettings(ImmutableMap.of())
+        .setToolchainResetSettings(ImmutableMap.of())
         .setErrorData(null);
   }
 
@@ -74,8 +74,8 @@ public abstract class UnloadedToolchainContextImpl implements SkyValue, Unloaded
         ImmutableMap<Label, ToolchainTypeInfo> requestedLabelToToolchainType);
 
     /** Maps resolved toolchains to the Starlark settings that reach them. */
-    Builder setToolchainPropagateSettings(
-        ImmutableMap<Label, ImmutableList<String>> toolchainPropagateSettings);
+    Builder setToolchainResetSettings(
+        ImmutableMap<Label, ImmutableList<String>> toolchainResetSettings);
 
     /** Stores an exception that occurred during resolution of this toolchain. */
     Builder setErrorData(NoMatchingPlatformData errorData);

@@ -176,10 +176,10 @@ public final class PrerequisiteParameters {
    * setting.
    */
   @Nullable
-  public ImmutableList<String> getToolchainPropagateSettings(
+  public ImmutableList<String> getToolchainResetSettings(
       String execGroup, boolean isBaseTargetToolchain, Label toolchain) {
     var context = isBaseTargetToolchain ? baseTargetToolchainContexts : toolchainContexts;
-    return context.getToolchainContext(execGroup).toolchainPropagateSettings().get(toolchain);
+    return context.getToolchainContext(execGroup).toolchainResetSettings().get(toolchain);
   }
 
   public TransitiveDependencyState transitiveState() {

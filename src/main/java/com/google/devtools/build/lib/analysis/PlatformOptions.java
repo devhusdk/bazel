@@ -146,18 +146,18 @@ public class PlatformOptions extends FragmentOptions {
   public boolean analyzeToolchainDeclarationsOnce;
 
   @Option(
-      name = "experimental_toolchain_propagate_settings",
+      name = "experimental_toolchain_reset_settings",
       defaultValue = "false",
       documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
       effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.AFFECTS_OUTPUTS},
       metadataTags = {OptionMetadataTag.EXPERIMENTAL},
       help =
           """
-          If enabled, a resolved toolchain whose toolchain() sets propagate_settings is analyzed in
-          the configuration of the target that requested it without the Starlark options that
-          propagate_settings doesn't match.
+          If enabled, a resolved toolchain whose toolchain() sets reset_settings is analyzed in
+          the configuration of the target that requested it, with the Starlark options that
+          reset_settings matches reset to their defaults.
           """)
-  public boolean toolchainPropagateSettings;
+  public boolean toolchainResetSettings;
 
 
   @Option(

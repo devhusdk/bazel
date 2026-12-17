@@ -112,7 +112,7 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
             platforms,
             targetPlatform,
             toolchains.registeredToolchains(),
-            platformConfiguration.toolchainPropagateSettings());
+            platformConfiguration.toolchainResetSettings());
 
     debugPrinter.finishDebugging();
 
@@ -156,13 +156,13 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
       Map<ConfiguredTargetKey, PlatformInfo> platforms,
       PlatformInfo targetPlatform,
       ImmutableList<DeclaredToolchainInfo> toolchains,
-      boolean toolchainPropagateSettings)
+      boolean toolchainResetSettings)
       throws ToolchainResolutionFunctionException, InterruptedException {
     // Platforms may exist multiple times in availableExecutionPlatformKeys. The Set lets this code
     // check whether a platform has already been seen during processing.
     Set<ConfiguredTargetKey> platformKeysSeen = new HashSet<>();
     ImmutableMap.Builder<ConfiguredTargetKey, Label> builder = ImmutableMap.builder();
-    ImmutableMap.Builder<ConfiguredTargetKey, ImmutableList<String>> propagateSettings =
+    ImmutableMap.Builder<ConfiguredTargetKey, ImmutableList<String>> resetSettings =
         ImmutableMap.builder();
 
     // Pre-filter for the correct toolchain type. This simplifies the loop and makes debugging
@@ -232,8 +232,10 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
 
         debugPrinter.reportCompatibleExecutionPlatform(executionPlatformKey.getLabel());
         builder.put(executionPlatformKey, toolchain.resolvedToolchainLabel());
-        if (toolchainPropagateSettings && toolchain.propagateSettings() != null) {
-          propagateSettings.put(executionPlatformKey, toolchain.propagateSettings());
+        if (toolchainResetSettings
+            && toolchain.resetSettings() != null
+            && !toolchain.resetSettings().isEmpty()) {
+          resetSettings.put(executionPlatformKey, toolchain.resetSettings());
         }
         platformKeysSeen.add(executionPlatformKey);
       }
@@ -249,7 +251,7 @@ public class SingleToolchainResolutionFunction implements SkyFunction {
         resolvedToolchainLabels, targetPlatform.label(), toolchainType.toolchainType());
 
     return SingleToolchainResolutionValue.create(
-        toolchainTypeInfo, resolvedToolchainLabels, propagateSettings.buildOrThrow());
+        toolchainTypeInfo, resolvedToolchainLabels, resetSettings.buildOrThrow());
   }
 
   /**

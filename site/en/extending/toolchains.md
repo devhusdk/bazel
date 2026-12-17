@@ -426,42 +426,43 @@ are linked into the final artifact, and so need to be built for the same
 platform, whereas the compiler is a tool invoked during the build, and needs to
 be able to run on the execution platform.
 
-#### Limiting the settings a toolchain sees {:#propagate-settings}
+#### Resetting the settings a toolchain doesn't read {:#reset-settings}
 
 By default a toolchain is configured with every Starlark build setting of its
 parent. Two parents that differ only in a setting the toolchain never reads
 still get two copies of the toolchain and of everything it depends on.
 
-With `--experimental_toolchain_propagate_settings`, a `toolchain` can list the
-build settings that its toolchain target sees in `propagate_settings`. Entries
-are labels of build settings or `//pkg/...` patterns, which match every build
-setting in `pkg` and its subpackages, the same as
-`--experimental_propagate_custom_flag` does for the exec transition:
+With `--experimental_toolchain_reset_settings`, a `toolchain` can list the
+build settings that its toolchain target sees at their defaults in
+`reset_settings`. Entries are labels of build settings or `//pkg/...`
+patterns, which match every build setting in `pkg` and its subpackages, the
+same as `--experimental_propagate_custom_flag` does for the exec transition:
 
 ```python
 toolchain(
     name = "bar_linux_toolchain",
     toolchain = ":barc_linux",
     toolchain_type = ":toolchain_type",
-    propagate_settings = [
-        "//bar_tools/config:opt_level",
-        "//bar_tools/features/...",
+    reset_settings = [
+        "//app/config:feature_x",
+        "//lint/...",
     ],
 )
 ```
 
 Toolchain resolution, including `target_settings`, still runs in the parent's
 configuration. The dependency from the parent to the toolchain target then
-resets every Starlark build setting that the list doesn't match to its
-default, so `select()` in the toolchain and its dependencies sees the default
-value. Native options, the execution platform, and the flags of the target
-platform (from `flags` or `platform_mappings`) are kept. An empty list resets
-every Starlark build setting. Without `propagate_settings`, or without the
-flag, the toolchain sees all of them.
+resets every Starlark build setting that the list matches to its default, so
+`select()` in the toolchain and its dependencies sees the default value. Every
+other setting reaches the toolchain as set, so leaving a setting out of the
+list only costs a copy of the toolchain. Native options, the execution
+platform, and the flags of the target platform (from `flags` or
+`platform_mappings`) are kept. Without `reset_settings`, with an empty list, or
+without the flag, the toolchain sees every setting as set.
 
 If a target resolves the same toolchain target for several toolchain types,
-the toolchain sees the settings listed by any of them, and all settings if any
-of those `toolchain` targets doesn't set `propagate_settings`.
+the toolchain only resets the entries that all of those `toolchain` targets
+list, and nothing if any of them doesn't set `reset_settings`.
 
 ## Registering and building with toolchains {:#registering-building-toolchains}
 

@@ -145,12 +145,13 @@ On top:
   their `toolchain_type` or constraints are native `alias` targets without a `select()`. With the
   flag off, `target_settings` are dependencies analyzed in the toolchain's configuration, as in
   9.4.0-dx7 (9.4.0-dx8 evaluated them in the target configuration regardless of the flag).
-- `--experimental_toolchain_propagate_settings` (default off): `toolchain(propagate_settings = [...])`
+- `--experimental_toolchain_reset_settings` (default off): `toolchain(reset_settings = [...])`
   lists the Starlark build settings, as labels or `//pkg/...` patterns, that the toolchain target
-  sees. Resolution stays in the consumer's configuration; the edge to the toolchain then drops
-  every other Starlark setting, keeping platform flags and `platform_mappings`, so consumers that
-  differ only in dropped settings share one toolchain. Unset keeps all settings. Not filed
-  upstream yet.
+  sees at their defaults. Resolution stays in the consumer's configuration; the edge to the
+  toolchain then resets the listed settings, keeping every other setting, platform flags and
+  `platform_mappings`, so consumers that differ only in reset settings share one toolchain. A
+  setting missing from the list only costs a copy of the toolchain. Unset resets nothing. Not
+  filed upstream yet.
 - `--experimental_static_exec_baseline` (default off): exec configurations' `-exec-ST-<hash>` is
   computed against the exec transition applied to default options instead of to the top-level
   options, so the same exec configuration gets the same output directory whatever the command
