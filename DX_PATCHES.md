@@ -212,6 +212,10 @@ On top:
   outlive their interrupted callers, and cancelling a download waits for its move into the repo.
   Before, a refetch could fail with "Directory not empty" or be undone by late downloads. Not
   filed upstream yet.
+- A module extension that fails is evaluated again by the next command (#33115). Before, its
+  error was cached until its inputs changed, so a download refused by
+  `--repository_disable_download` failed every later command, including those that allow
+  downloads.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
