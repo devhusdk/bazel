@@ -62,6 +62,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.Version;
 import com.google.devtools.build.skyframe.WalkableGraph;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
@@ -528,9 +529,7 @@ public class FilesystemValueChecker {
       return false;
     }
     try {
-      FileArtifactValue fileMetadata =
-          ActionOutputMetadataStore.fileArtifactValueFromArtifact(
-              file, null, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
+      FileArtifactValue fileMetadata = localFileArtifactValue(file);
       // Remote metadata may record that the file has been materialized in the local filesystem as
       // a requested top-level output without its generating action having been reexecuted (e.g. by
       // the completion function after an action cache hit). If the file is missing now, the action
@@ -563,6 +562,24 @@ public class FilesystemValueChecker {
       // This is an unexpected failure getting a digest or symlink target.
       modifiedOutputsReceiver.reportModifiedOutputFile(/* maybeModifiedTime= */ -1, file);
       return true;
+    }
+  }
+
+  /**
+   * Returns the metadata of the file system object at the artifact's path, treating a dangling
+   * symlink like a missing file.
+   *
+   * <p>A symlink output whose target only exists remotely, e.g. one created by a symlink action
+   * pointing at an output that was never downloaded, resolves to nothing locally. Its contents are
+   * then just as absent as those of a missing output, so trusted remote metadata covers it the same
+   * way instead of invalidating the action on every invocation.
+   */
+  private FileArtifactValue localFileArtifactValue(Artifact file) throws IOException {
+    try {
+      return ActionOutputMetadataStore.fileArtifactValueFromArtifact(
+          file, null, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
+    } catch (FileNotFoundException e) {
+      return FileArtifactValue.MISSING_FILE_MARKER;
     }
   }
 

@@ -1522,6 +1522,50 @@ public final class FilesystemValueCheckerTest {
   }
 
   @Test
+  public void testRemoteArtifactBehindDanglingSymlink(@TestParameter boolean trustRemote)
+      throws Exception {
+    // Test that a remote artifact materialized as a symlink to a file that only exists remotely,
+    // like the output of a symlink action whose target was never downloaded, is treated like a
+    // missing remote artifact: trusted remote metadata keeps the generating action clean.
+    SkyKey actionKey = ActionLookupData.create(ACTION_LOOKUP_KEY, 0);
+
+    Artifact out = createDerivedArtifact("foo");
+    Artifact target = createDerivedArtifact("target");
+    differencer.inject(
+        ImmutableMap.of(
+            actionKey, actionValueWithMetadata(out, createRemoteMetadata("foo-content"))));
+
+    EvaluationContext evaluationContext =
+        EvaluationContext.newBuilder()
+            .setKeepGoing(false)
+            .setParallelism(1)
+            .setEventHandler(NullEventHandler.INSTANCE)
+            .build();
+    assertThat(evaluator.evaluate(ImmutableList.of(actionKey), evaluationContext).hasError())
+        .isFalse();
+
+    out.getPath().createSymbolicLink(target.getPath());
+
+    var dirtyActionKeys =
+        new FilesystemValueChecker(
+                /* tsgm= */ null,
+                SyscallCache.NO_CACHE,
+                XattrProviderOverrider.NO_OVERRIDE,
+                FSVC_THREADS_FOR_TEST)
+            .getDirtyActionValues(
+                evaluator.getValues(),
+                /* batchStatter= */ null,
+                ModifiedFileSet.EVERYTHING_MODIFIED,
+                trustRemote ? OutputChecker.TRUST_ALL : OutputChecker.TRUST_LOCAL_ONLY,
+                (ignored, ignored2) -> {});
+    if (trustRemote) {
+      assertThat(dirtyActionKeys).isEmpty();
+    } else {
+      assertThat(dirtyActionKeys).containsExactly(actionKey);
+    }
+  }
+
+  @Test
   public void testRemoteArtifactMaterializedAsToplevelOutputThenDeleted() throws Exception {
     // Test that a remote artifact recorded as materialized in the local filesystem as a top-level
     // output invalidates the generating action when the local file is deleted, even if remote
