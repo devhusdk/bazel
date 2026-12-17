@@ -327,8 +327,9 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
    */
   private static boolean isConfigIndependentDep(@Nullable Target dep) {
     return dep instanceof Rule rule
-        // Constraint values are always analyzed without a configuration, whereas toolchain types
-        // are analyzed in the configuration of the toolchain.
+        // Constraint values and toolchain types are always analyzed without a configuration
+        // (toolchain types since #32216). A toolchain type with a select() is still treated as
+        // depending on the configuration, as before #32216, which is only conservative.
         && (isNativeRule(rule, ConstraintValueRule.RULE_NAME)
             || (isNativeRule(rule, TOOLCHAIN_TYPE_RULE_NAME)
                 && !dependsOnConfiguration(rule, ImmutableSet.of())));

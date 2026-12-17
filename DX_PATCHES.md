@@ -131,6 +131,10 @@ On top:
 - Toolchain resolution only analyzes the registered toolchains of the requested toolchain type,
   skipping native `toolchain` declarations of other types (bazelbuild/bazel#31046). Drop once a
   Bazel release carries it.
+- `toolchain_type` targets are analyzed without a configuration, like `constraint_value`, so each
+  toolchain type is analyzed once instead of once per configuration that requests it (#32216,
+  merged on master). cquery shows them in the null configuration. Drop once a Bazel release
+  carries it.
 - Propagate analysis phase flags such as `--check_visibility` to the no-config configuration
   (#31309; its Skycache codec commit has no counterpart in 9.4.0) and expand the registered
   toolchains once per `--extra_toolchains` instead of once per configuration (#31592).
