@@ -389,6 +389,70 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
 
     self.RunBazel(['--output_base=' + output_base, 'shutdown'])
 
+  def testRemoteHitInMemoryKeepsAMarkerCopyBesideTheExternalDirectory(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile('input.txt', ['input'])
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    repo_name = os.path.basename(self.RepoDir('my_repo'))
+
+    # Only the remote repo contents cache gets the repo.
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    output_base = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    repo_dir = os.path.join(output_base, 'external', repo_name)
+    marker = os.path.join(output_base, 'external', '@%s.marker' % repo_name)
+    in_memory_marker = os.path.join(
+        output_base, 'remote_repo_markers', repo_name
+    )
+
+    def run(command):
+      _, _, stderr = self.RunBazel([
+          '--output_base=' + output_base,
+          command,
+          '@my_repo//:haha',
+          '--repo_contents_cache=' + repo_contents_cache,
+      ])
+      self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    # A query keeps the hit in memory: the repo directory holds only prefetched
+    # files and has no marker file, but the copy names the repo's inputs.
+    run('query')
+    self.assertFalse(os.path.islink(repo_dir))
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'data.txt')))
+    self.assertFalse(os.path.exists(marker))
+    self.AssertFileContentContains(in_memory_marker, 'FILE:@@//input.txt ')
+
+    # Moving the hit into the local repo contents cache drops the copy: the
+    # recorded inputs now sit beside the cache entry the repo links to.
+    run('build')
+    run('query')
+    self.assertTrue(os.path.islink(repo_dir))
+    self.AssertFileContentContains(
+        os.path.realpath(repo_dir) + '.recorded_inputs', 'FILE:@@//input.txt '
+    )
+    self.assertFalse(os.path.exists(in_memory_marker))
+
+    self.RunBazel(['--output_base=' + output_base, 'shutdown'])
+
   def testNotCachedWhenPredeclaredInputsChange(self):
     self.ScratchFile(
         'MODULE.bazel',

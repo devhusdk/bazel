@@ -93,8 +93,14 @@ import javax.annotation.Nullable;
  */
 public final class RemoteExternalOverlayFileSystem extends FileSystem
     implements LazyMaterializer, LostRepoFileRecorder {
+  public static final String IN_MEMORY_MARKERS_DIRECTORY_NAME = "remote_repo_markers";
+
   private final PathFragment externalDirectory;
   private final int externalDirectorySegmentCount;
+  // Holds a copy of the marker file of each repo kept in memory, named after the repo, so that
+  // tools reading the output base can see the inputs of repos without a marker file in
+  // externalDirectory. Bazel itself never reads it.
+  private final PathFragment inMemoryMarkersDirectory;
   private final FileSystem nativeFs;
   private final RemoteExternalFileSystem externalFs;
   private final TaskDeduplicator<String, Void, Void> materializations = new TaskDeduplicator<>();
@@ -133,6 +139,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     super(nativeFs.getDigestFunction());
     this.externalDirectory = externalDirectory;
     this.externalDirectorySegmentCount = externalDirectory.segmentCount();
+    this.inMemoryMarkersDirectory =
+        externalDirectory.getParentDirectory().getChild(IN_MEMORY_MARKERS_DIRECTORY_NAME);
     this.nativeFs = nativeFs;
     this.externalFs = new RemoteExternalFileSystem(nativeFs.getDigestFunction());
   }
@@ -230,6 +238,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     materializedRepos.remove(repoName);
     markerFileContents.remove(repoName);
     inMemoryRepoExpirations.remove(repoName);
+    deleteInMemoryMarker(repoName);
   }
 
   /** Invalidates the {@link SkyFunctions#REPOSITORY_DIRECTORY} nodes of the given repos. */
@@ -254,6 +263,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     deleteTree(repoDir);
     materializedRepos.remove(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
+    deleteInMemoryMarker(repo.getName());
     var expiration = Instant.now().plus(remoteCacheTtl);
     var childMap =
         remoteContents.getChildrenList().stream()
@@ -291,7 +301,26 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // materialized. This doubles as a presence marker for the in-memory repo contents.
     markerFileContents.put(repo.getName(), markerFile);
     inMemoryRepoExpirations.put(repo.getName(), expiration);
+    writeInMemoryMarker(repo.getName(), markerFile);
     return true;
+  }
+
+  private void writeInMemoryMarker(String repoName, String markerFile) throws IOException {
+    var markers = nativeFs.getPath(inMemoryMarkersDirectory);
+    markers.createDirectoryAndParents();
+    var marker = markers.getChild(repoName);
+    var sibling = markers.getChild(repoName + ".tmp");
+    FileSystemUtils.writeContentAsLatin1(sibling, markerFile);
+    sibling.renameTo(marker);
+  }
+
+  private void deleteInMemoryMarker(String repoName) {
+    try {
+      nativeFs.getPath(inMemoryMarkersDirectory.getChild(repoName)).delete();
+    } catch (IOException e) {
+      // A leftover copy only names inputs of a repo that is no longer in memory, which readers
+      // can't tell apart from a repo that still is. They then watch more inputs than needed.
+    }
   }
 
   /**
@@ -520,6 +549,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     FileSystemUtils.writeContentAsLatin1(
         markerFileSibling, markerFileContents.remove(repo.getName()));
     markerFileSibling.renameTo(markerFile);
+    deleteInMemoryMarker(repo.getName());
   }
 
   /** Shows the ongoing materialization of a repo served from memory in the progress bar. */
@@ -764,6 +794,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         materializedRepos.remove(repoName);
         markerFileContents.remove(repoName);
         inMemoryRepoExpirations.remove(repoName);
+        deleteInMemoryMarker(repoName);
       }
       // Fall back to the native file system if the repo has been materialized, deleted, or never
       // injected.

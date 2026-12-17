@@ -216,6 +216,9 @@ On top:
   error was cached until its inputs changed, so a download refused by
   `--repository_disable_download` failed every later command, including those that allow
   downloads.
+- A remote repo contents cache hit kept in memory writes a copy of its marker file to
+  `<output_base>/remote_repo_markers/<repo>`, removed once the repo is materialized or evicted,
+  so tools can read the inputs of a repo that has no marker in `external/`. Not filed upstream.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
