@@ -1309,13 +1309,33 @@ public final class LocalRepoContentsCache {
   }
 
   /** Deletes the stored remote hits that were stored before {@code cutoff}. */
-  private static void deleteOldRemoteHits(Path entryDir, Instant cutoff) throws IOException {
-    for (Path file : entryDir.getDirectoryEntries()) {
-      if (file.getBaseName().endsWith(REMOTE_HIT_SUFFIX)
-          && Instant.ofEpochMilli(getLastModifiedTimeOrZero(file)).isBefore(cutoff)) {
-        var unused = file.delete();
-      }
+  private void deleteOldRemoteHits(Path entryDir, Instant cutoff)
+      throws IOException, InterruptedException {
+    var oldHits =
+        entryDir.getDirectoryEntries().stream()
+            .filter(file -> isRemoteHitStoredBefore(file, cutoff))
+            .collect(toImmutableList());
+    if (oldHits.isEmpty()) {
+      return;
     }
+    try {
+      changeRemoteHits(
+          () -> {
+            for (Path hit : oldHits) {
+              if (isRemoteHitStoredBefore(hit, cutoff)) {
+                var unused = hit.delete();
+              }
+            }
+          });
+    } catch (InterruptedIOException e) {
+      Thread.interrupted();
+      throw new InterruptedException(e.getMessage());
+    }
+  }
+
+  private static boolean isRemoteHitStoredBefore(Path file, Instant cutoff) {
+    return file.getBaseName().endsWith(REMOTE_HIT_SUFFIX)
+        && Instant.ofEpochMilli(getLastModifiedTimeOrZero(file)).isBefore(cutoff);
   }
 
   /**

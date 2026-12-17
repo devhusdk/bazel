@@ -40,6 +40,7 @@ import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
@@ -916,19 +917,47 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       // target.
       prefetch(symlinks);
     } catch (BulkTransferException e) {
+      String rootRepo = repoOf(root.asFragment());
       throw remoteReadFailure(
-          path.getSegment(externalDirectorySegmentCount), "the files below " + path, e);
+          reposOwningLostFiles(
+              rootRepo != null ? rootRepo : path.getSegment(externalDirectorySegmentCount), e),
+          "the files below " + path,
+          e);
     }
   }
 
-  /**
-   * Returns the failure to report for a download of files of the given in-memory repo. If the
-   * remote cache has lost them or is unreachable, the repo is evicted after the command and the
-   * command is retried, which fetches the repo again.
-   */
-  private IOException remoteReadFailure(String repoName, String files, BulkTransferException e) {
+  private ImmutableSet<String> reposOwningLostFiles(String fallbackRepo, BulkTransferException e) {
+    var repos = ImmutableSet.<String>builder();
     if (e.allCausedByCacheNotFoundException()) {
-      recordLostFiles(repoName);
+      for (Throwable suppressed : e.getSuppressed()) {
+        var execPath = ((CacheNotFoundException) suppressed).getExecPath();
+        String repo = execPath == null ? null : repoOf(execPath);
+        if (repo != null) {
+          repos.add(repo);
+        }
+      }
+    }
+    var lostRepos = repos.build();
+    return lostRepos.isEmpty() ? ImmutableSet.of(fallbackRepo) : lostRepos;
+  }
+
+  @Nullable
+  private String repoOf(PathFragment path) {
+    return path.startsWith(externalDirectory)
+            && path.segmentCount() > externalDirectorySegmentCount
+        ? path.getSegment(externalDirectorySegmentCount)
+        : null;
+  }
+
+  /**
+   * Returns the failure to report for a download of files of the given in-memory repos. If the
+   * remote cache has lost them or is unreachable, the repos are evicted after the command and the
+   * command is retried, which fetches the repos again.
+   */
+  private IOException remoteReadFailure(
+      ImmutableSet<String> repoNames, String files, BulkTransferException e) {
+    if (e.allCausedByCacheNotFoundException()) {
+      repoNames.forEach(this::recordLostFiles);
       return new DetailedIOException(
           files + " is no longer available in the remote cache",
           e,
@@ -937,7 +966,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
     if (RemoteRepoContentsCacheImpl.isUnreachable(e)) {
       // The lookup of the repo in the retry finds the remote cache unreachable and fetches it.
-      reposWithLostFiles.add(repoName);
+      reposWithLostFiles.addAll(repoNames);
       unreachableBuildRequestId = buildRequestId;
       return new DetailedIOException(
           "%s can't be read as the remote cache is unreachable: %s"
@@ -1458,7 +1487,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         throw new InterruptedIOException("interrupted while waiting for remote file transfer");
       } catch (BulkTransferException e) {
         throw remoteReadFailure(
-            repoName,
+            ImmutableSet.of(repoName),
             "%s/%s with digest %s"
                 .formatted(
                     externalDirectory.getBaseName(), relativePath, DigestUtil.toString(digest)),
