@@ -44,7 +44,6 @@ import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
-import com.google.devtools.build.lib.remote.LazyMaterializer;
 import com.google.devtools.build.lib.repository.RepositoryFailedEvent;
 import com.google.devtools.build.lib.repository.RepositoryFetchProgress;
 import com.google.devtools.build.lib.rules.repository.RepoRecordedInput;
@@ -76,6 +75,7 @@ import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Dict;
 import net.starlark.java.eval.EvalException;
@@ -91,6 +91,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
 
   private final BlazeDirectories directories;
   private final LocalRepoContentsCache repoContentsCache;
+  private final RemoteRepoContentsCache.LocalHitStore localRemoteHits;
   private final Supplier<ImmutableMap<String, String>> repoEnvSupplier;
   private final Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier;
 
@@ -110,6 +111,31 @@ public final class RepositoryFetchFunction implements SkyFunction {
     this.nonstrictRepoEnvSupplier = nonstrictRepoEnvSupplier;
     this.directories = directories;
     this.repoContentsCache = repoContentsCache;
+    this.localRemoteHits =
+        new RemoteRepoContentsCache.LocalHitStore() {
+          @Override
+          public ImmutableMap<String, byte[]> read(String predeclaredInputHash) {
+            return repoContentsCache.readRemoteHits(predeclaredInputHash);
+          }
+
+          @Override
+          public void write(String predeclaredInputHash, String key, byte[] hit)
+              throws IOException {
+            repoContentsCache.writeRemoteHit(predeclaredInputHash, key, hit);
+          }
+
+          @Override
+          public void update(
+              String predeclaredInputHash, String key, UnaryOperator<byte[]> update)
+              throws IOException {
+            repoContentsCache.updateRemoteHit(predeclaredInputHash, key, update);
+          }
+
+          @Override
+          public void delete(String predeclaredInputHash, String key) throws IOException {
+            repoContentsCache.deleteRemoteHit(predeclaredInputHash, key);
+          }
+        };
   }
 
   public void setTimeoutScaling(double timeoutScaling) {
@@ -295,21 +321,18 @@ public final class RepositoryFetchFunction implements SkyFunction {
         try {
           boolean cacheHit =
               remoteRepoContentsCache.lookupCache(
-                  repositoryName, repoRoot, digestWriter.predeclaredInputHash, env);
+                  repositoryName,
+                  repoRoot,
+                  digestWriter.predeclaredInputHash,
+                  env,
+                  repoContentsCache.isEnabled() ? localRemoteHits : null);
           if (env.valuesMissing()) {
             return null;
           }
           if (cacheHit) {
-            if (repoContentsCache.isEnabled()
-                && !repoContentsCache.keepsRemoteHitInMemory(repositoryName.getName())) {
-              // Shares the repo with every other output base, which would otherwise download and
-              // keep its own copy.
-              if (repoRoot.getFileSystem() instanceof LazyMaterializer lazyMaterializer) {
-                lazyMaterializer.ensureMaterialized(repositoryName, "the repo contents cache");
-              }
-              if (!moveToLocalRepoContentsCache(env, repositoryName, repoRoot, digestWriter)) {
-                return null;
-              }
+            if (repoContentsCache.isEnabled()) {
+              repoContentsCache.recordRemoteHit(
+                  repositoryName.getName(), digestWriter.predeclaredInputHash);
             }
             return new Success(Root.fromPath(repoRoot), excludeRepoFromVendoring);
           }
@@ -332,6 +355,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
       // repository as valid even though it is in an inconsistent state. Clear the marker file and
       // only recreate it after fetching is done to prevent this scenario.
       DigestWriter.clearMarkerFile(directories, repositoryName);
+      repoContentsCache.forgetRemoteHit(repositoryName.getName());
       FetchResult result = fetchAndHandleEvents(repoDefinition, repoRoot, env, repositoryName);
       if (result == null) {
         return null;
@@ -372,7 +396,34 @@ public final class RepositoryFetchFunction implements SkyFunction {
               env.getListener());
         }
         if (repoContentsCache.isEnabled() && replantSymlinksResult.safeForLocalCache()) {
-          if (!moveToLocalRepoContentsCache(env, repositoryName, repoRoot, digestWriter)) {
+          CandidateRepo newCacheEntry;
+          try {
+            newCacheEntry =
+                repoContentsCache.moveToCache(
+                    repositoryName.getName(),
+                    repoRoot,
+                    digestWriter.markerPath,
+                    digestWriter.predeclaredInputHash,
+                    env.getListener());
+          } catch (IOException e) {
+            throw new RepositoryFunctionException(
+                new IOException(
+                    "error moving repo %s into the repo contents cache: %s"
+                        .formatted(repositoryName, e.getMessage()),
+                    e),
+                Transience.TRANSIENT);
+          }
+          Path cachedRepoDir = newCacheEntry.contentsDir();
+          RootedPath cachedRepoDirRootedPath =
+              RootedPath.toRootedPath(
+                  Root.absoluteRoot(cachedRepoDir.getFileSystem()), cachedRepoDir);
+          // Don't forget to register a FileValue on the cache repo dir, so that we know to
+          // refetch if the cache entry gets GC'd from under us or the entire cache is deleted.
+          // The FileValue also depends on the parent directories of the entry, which is only safe
+          // since those in the repo contents cache are never invalidated and thus can't be locked
+          // in as non-existent before a refetch recreates them, see
+          // ExternalFilesHelper.FileType.REPO_CONTENTS_CACHE_DIRS.
+          if (env.getValue(FileValue.key(cachedRepoDirRootedPath)) == null) {
             return null;
           }
         }
@@ -400,44 +451,6 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     repositoryName)));
 
     return new Success(Root.fromPath(repoRoot), excludeRepoFromVendoring);
-  }
-
-  /**
-   * Moves the repo at {@code repoRoot}, whose marker file is up to date, into the local repo
-   * contents cache and links it from there.
-   *
-   * @return false if a Skyframe restart is needed
-   */
-  private boolean moveToLocalRepoContentsCache(
-      Environment env, RepositoryName repositoryName, Path repoRoot, DigestWriter digestWriter)
-      throws InterruptedException, RepositoryFunctionException {
-    CandidateRepo newCacheEntry;
-    try {
-      newCacheEntry =
-          repoContentsCache.moveToCache(
-              repositoryName.getName(),
-              repoRoot,
-              digestWriter.markerPath,
-              digestWriter.predeclaredInputHash,
-              env.getListener());
-    } catch (IOException e) {
-      throw new RepositoryFunctionException(
-          new IOException(
-              "error moving repo %s into the repo contents cache: %s"
-                  .formatted(repositoryName, e.getMessage()),
-              e),
-          Transience.TRANSIENT);
-    }
-    Path cachedRepoDir = newCacheEntry.contentsDir();
-    RootedPath cachedRepoDirRootedPath =
-        RootedPath.toRootedPath(Root.absoluteRoot(cachedRepoDir.getFileSystem()), cachedRepoDir);
-    // Don't forget to register a FileValue on the cache repo dir, so that we know to
-    // refetch if the cache entry gets GC'd from under us or the entire cache is deleted.
-    // The FileValue also depends on the parent directories of the entry, which is only safe
-    // since those in the repo contents cache are never invalidated and thus can't be locked
-    // in as non-existent before a refetch recreates them, see
-    // ExternalFilesHelper.FileType.REPO_CONTENTS_CACHE_DIRS.
-    return env.getValue(FileValue.key(cachedRepoDirRootedPath)) != null;
   }
 
   @Nullable

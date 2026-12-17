@@ -15,6 +15,7 @@
 # pylint: disable=g-long-ternary
 # pylint: disable=g-bad-todo
 
+import glob
 import hashlib
 import json
 import os
@@ -226,7 +227,7 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'BUILD')))
 
     # After cleaning out local repo contents cache: cached, hits the remote
-    # cache and adds the repo to the local repo contents cache
+    # cache
     self.RunBazel(['clean', '--expunge'])
     # Deleting the cache fails on Windows, so we just use a different directory.
     _, _, stderr = self.RunBazel([
@@ -235,7 +236,7 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
         '--repo_contents_cache=' + repo_contents_cache + '2',
     ])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-    self.assertTrue(os.path.exists(os.path.join(repo_dir, 'BUILD')))
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'BUILD')))
 
     # After expunging, without using any repo contents cache: not cached
     self.RunBazel(['clean', '--expunge'])
@@ -247,6 +248,20 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'BUILD')))
 
+  def _MyRepoEntries(self, repo_contents_cache):
+    """Returns the contents directories of the cache entries of my_repo."""
+    return [
+        os.path.join(root, name.removesuffix('.recorded_inputs'))
+        for root, _, files in os.walk(repo_contents_cache)
+        for name in files
+        if name.endswith('.recorded_inputs')
+        and os.path.exists(
+            os.path.join(
+                root, name.removesuffix('.recorded_inputs'), 'data.txt'
+            )
+        )
+    ]
+
   def testRemoteHitSharedWithOtherOutputBases(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -255,12 +270,25 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
             'repo(name = "my_repo")',
         ],
     )
-    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cp $< $@",',
+            ')',
+        ],
+    )
     self.ScratchFile(
         'repo.bzl',
         [
             'def _repo_impl(rctx):',
-            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            (
+                '  rctx.file("BUILD", "exports_files([\'data.txt\'])\\n'
+                "filegroup(name='haha')\")"
+            ),
             '  rctx.file("data.txt", "data")',
             '  print("JUST FETCHED")',
             '  return rctx.repo_metadata(reproducible=True)',
@@ -276,58 +304,175 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
     output_base_a = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
     output_base_b = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    repo_dir_a = os.path.join(output_base_a, 'external', repo_name)
 
-    def cache_entries():
-      return [
-          os.path.join(root, name)
-          for root, _, files in os.walk(repo_contents_cache)
-          for name in files
-          if name.endswith('.recorded_inputs')
-      ]
-
-    def linked_entry(output_base):
-      repo_dir = os.path.join(output_base, 'external', repo_name)
-      try:
-        target = os.readlink(repo_dir)
-      except OSError:
-        self.fail('%s is not a symlink or junction' % repo_dir)
-      return os.path.realpath(target)
-
-    # A remote hit in output base A moves the repo into the local repo contents
-    # cache instead of keeping it in A.
+    # A local action in output base A reads a file of the remote hit, so the
+    # same command completes the repo in A and adds it to the local repo
+    # contents cache. The server of A then exits, which loses nothing.
     _, _, stderr = self.RunBazel([
         '--output_base=' + output_base_a,
         'build',
-        '@my_repo//:haha',
+        '//:gen',
         '--repo_contents_cache=' + repo_contents_cache,
     ])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-    entries_after_a = cache_entries()
-    entry_a = linked_entry(output_base_a)
-    self.assertTrue(entry_a.startswith(os.path.realpath(repo_contents_cache)))
-    self.AssertFileContentContains(os.path.join(entry_a, 'data.txt'), 'data')
+    self.RunBazel(['--output_base=' + output_base_a, 'shutdown'])
+    self.assertFalse(os.path.islink(repo_dir_a))
+    self.AssertFileContentContains(os.path.join(repo_dir_a, 'data.txt'), 'data')
+    entries = self._MyRepoEntries(repo_contents_cache)
+    self.assertLen(entries, 1)
+    self.AssertFileContentContains(os.path.join(entries[0], 'data.txt'), 'data')
+    data_inode_a = os.stat(os.path.join(repo_dir_a, 'data.txt')).st_ino
 
-    # Output base B links the same entry without the remote cache.
+    # Output base B, in a server of its own, links that entry without the
+    # remote cache.
     _, _, stderr = self.RunBazel([
         '--output_base=' + output_base_b,
         'build',
-        '@my_repo//:haha',
+        '//:gen',
         '--repo_contents_cache=' + repo_contents_cache,
         '--remote_cache=',
     ])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-    self.assertCountEqual(cache_entries(), entries_after_a)
-    self.assertEqual(linked_entry(output_base_b), entry_a)
+    self.assertEqual(self._MyRepoEntries(repo_contents_cache), entries)
+    self.assertEqual(
+        os.path.realpath(os.path.join(output_base_b, 'external', repo_name)),
+        os.path.realpath(entries[0]),
+    )
+
+    # A, restarted, still uses its own complete copy, which it can't get from
+    # the remote cache again.
+    _, _, stderr = self.RunBazel([
+        '--output_base=' + output_base_a,
+        'build',
+        '//:gen',
+        '--repo_contents_cache=' + repo_contents_cache,
+        '--remote_cache=',
+    ])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertFalse(os.path.islink(repo_dir_a))
+    self.assertEqual(
+        os.stat(os.path.join(repo_dir_a, 'data.txt')).st_ino, data_inode_a
+    )
 
     self.RunBazel(['--output_base=' + output_base_a, 'shutdown'])
     self.RunBazel(['--output_base=' + output_base_b, 'shutdown'])
 
-  def testQueryKeepsRemoteHitInMemoryUntilAnalysisUsesIt(self):
+  def testRemoteHitStaysInMemoryUntilReadFromDisk(self):
     self.ScratchFile(
         'MODULE.bazel',
         [
             'repo = use_repo_rule("//:repo.bzl", "repo")',
             'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cp $< $@",',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            (
+                '  rctx.file("BUILD", "exports_files([\'data.txt\'])\\n'
+                "filegroup(name='haha')\")"
+            ),
+            '  rctx.file("data.txt", "data")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    repo_name = os.path.basename(self.RepoDir('my_repo'))
+
+    # Only the remote repo contents cache gets the repo, and the remote cache
+    # the result of the action reading it.
+    _, _, stderr = self.RunBazel(['build', '//:gen'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    output_base = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    repo_dir = os.path.join(output_base, 'external', repo_name)
+    marker = os.path.join(output_base, 'external', '@%s.marker' % repo_name)
+
+    def run(command, target):
+      _, _, stderr = self.RunBazel([
+          '--output_base=' + output_base,
+          command,
+          target,
+          '--repo_contents_cache=' + repo_contents_cache,
+      ])
+      self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    def in_memory():
+      return not self._MyRepoEntries(repo_contents_cache) and not os.path.exists(
+          os.path.join(repo_dir, 'data.txt')
+      )
+
+    # Neither a query, nor an analysis of the repo's targets, nor an action
+    # whose result comes from the remote cache reads its files from disk, so
+    # the remote hit stays in memory.
+    run('query', '@my_repo//:haha')
+    self.assertTrue(in_memory())
+    run('build', '@my_repo//:haha')
+    self.assertTrue(in_memory())
+    run('build', '//:gen')
+    self.assertTrue(in_memory())
+    self.assertFalse(os.path.exists(marker))
+
+    # A new server injects the repo from the hit stored in the local repo
+    # contents cache, which also holds the BUILD file that the query read.
+    stored_hits = []
+    for stored_hit in glob.glob(
+        os.path.join(repo_contents_cache, '**', '*.remote_hit'),
+        recursive=True,
+    ):
+      with open(stored_hit, 'rb') as f:
+        stored_hits.append(f.read())
+    self.assertTrue(
+        any(b"filegroup(name='haha')" in stored_hit for stored_hit in stored_hits)
+    )
+    self.RunBazel(['--output_base=' + output_base, 'shutdown'])
+    run('build', '//:gen')
+    self.assertTrue(in_memory())
+
+    # A local action reads a file of the repo, so the same command completes
+    # the repo in place and adds it to the local repo contents cache.
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cat $< > $@ && echo changed >> $@",',
+            ')',
+        ],
+    )
+    run('build', '//:gen')
+    self.assertFalse(os.path.islink(repo_dir))
+    self.AssertFileContentContains(os.path.join(repo_dir, 'data.txt'), 'data')
+    self.assertTrue(os.path.exists(marker))
+    self.assertLen(self._MyRepoEntries(repo_contents_cache), 1)
+
+    self.RunBazel(['--output_base=' + output_base, 'shutdown'])
+
+  def testRemoteHitMaterializedByRepoRuleSharedWithOtherOutputBases(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'other_repo = use_repo_rule("//:other_repo.bzl", "other_repo")',
+            'other_repo(name = "other")',
         ],
     )
     self.ScratchFile('BUILD.bazel')
@@ -342,6 +487,15 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
             'repo = repository_rule(_repo_impl)',
         ],
     )
+    self.ScratchFile(
+        'other_repo.bzl',
+        [
+            'def _other_repo_impl(rctx):',
+            '  rctx.path(Label("@my_repo//:data.txt"))',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            'other_repo = repository_rule(_other_repo_impl)',
+        ],
+    )
     repo_name = os.path.basename(self.RepoDir('my_repo'))
 
     # Only the remote repo contents cache gets the repo.
@@ -352,40 +506,18 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     output_base = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
     repo_dir = os.path.join(output_base, 'external', repo_name)
 
-    def cache_entries():
-      return [
-          os.path.join(root, name)
-          for root, _, files in os.walk(repo_contents_cache)
-          for name in files
-          if name.endswith('.recorded_inputs')
-      ]
-
-    def run(command, target):
-      _, _, stderr = self.RunBazel([
-          '--output_base=' + output_base,
-          command,
-          target,
-          '--repo_contents_cache=' + repo_contents_cache,
-      ])
-      self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-
-    # A query reads the remote hit's files without moving it into the local
-    # repo contents cache.
-    run('query', '@my_repo//:haha')
-    self.assertEqual(cache_entries(), [])
+    # The repo rule of another repo materializes the remote hit in full, which
+    # adds it to the local repo contents cache too.
+    _, _, stderr = self.RunBazel([
+        '--output_base=' + output_base,
+        'build',
+        '@other//:haha',
+        '--repo_contents_cache=' + repo_contents_cache,
+    ])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
     self.assertFalse(os.path.islink(repo_dir))
-    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'data.txt')))
-
-    # A build analyzes a target of the repo. If it looks the repo up again, the
-    # hit moves right away; otherwise the next lookup, even in a query, moves it.
-    run('build', '@my_repo//:haha')
-    run('query', '@my_repo//:haha')
-    self.assertTrue(
-        os.path.realpath(repo_dir).startswith(
-            os.path.realpath(repo_contents_cache)
-        )
-    )
     self.AssertFileContentContains(os.path.join(repo_dir, 'data.txt'), 'data')
+    self.assertLen(self._MyRepoEntries(repo_contents_cache), 1)
 
     self.RunBazel(['--output_base=' + output_base, 'shutdown'])
 
@@ -397,13 +529,26 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
             'repo(name = "my_repo")',
         ],
     )
-    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cp $< $@",',
+            ')',
+        ],
+    )
     self.ScratchFile('input.txt', ['input'])
     self.ScratchFile(
         'repo.bzl',
         [
             'def _repo_impl(rctx):',
-            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            (
+                '  rctx.file("BUILD", "exports_files([\'data.txt\'])\\n'
+                "filegroup(name='haha')\")"
+            ),
             '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
             '  print("JUST FETCHED")',
             '  return rctx.repo_metadata(reproducible=True)',
@@ -424,11 +569,11 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
         output_base, 'remote_repo_markers', repo_name
     )
 
-    def run(command):
+    def run(command, target='@my_repo//:haha'):
       _, _, stderr = self.RunBazel([
           '--output_base=' + output_base,
           command,
-          '@my_repo//:haha',
+          target,
           '--repo_contents_cache=' + repo_contents_cache,
       ])
       self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
@@ -441,14 +586,11 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertFalse(os.path.exists(marker))
     self.AssertFileContentContains(in_memory_marker, 'FILE:@@//input.txt ')
 
-    # Moving the hit into the local repo contents cache drops the copy: the
-    # recorded inputs now sit beside the cache entry the repo links to.
-    run('build')
-    run('query')
-    self.assertTrue(os.path.islink(repo_dir))
-    self.AssertFileContentContains(
-        os.path.realpath(repo_dir) + '.recorded_inputs', 'FILE:@@//input.txt '
-    )
+    # Materializing the hit, once a local action read it, drops the copy: the
+    # repo now has a marker file of its own.
+    run('build', '//:gen')
+    self.assertFalse(os.path.islink(repo_dir))
+    self.AssertFileContentContains(marker, 'FILE:@@//input.txt ')
     self.assertFalse(os.path.exists(in_memory_marker))
 
     self.RunBazel(['--output_base=' + output_base, 'shutdown'])

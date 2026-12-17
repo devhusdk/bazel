@@ -36,6 +36,7 @@ import com.google.devtools.build.lib.actions.ActionInputPrefetcher;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.concurrent.TaskDeduplicator;
+import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
@@ -71,9 +72,12 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -113,6 +117,19 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private final ConcurrentHashMap<String, Instant> inMemoryRepoExpirations =
       new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
+  // The contents of the files of in-memory repos that Bazel read without them being prefetched,
+  // e.g. BUILD files, by digest. A later read is served from here rather than downloaded again.
+  private final ConcurrentHashMap<String, ConcurrentHashMap<Digest, byte[]>> readContents =
+      new ConcurrentHashMap<>();
+  // Contents by digest from the stored hit that an in-memory repo was injected from, which are
+  // checked against their digest when first read and then move to readContents.
+  private final ConcurrentHashMap<String, ConcurrentHashMap<Digest, byte[]>> unverifiedContents =
+      new ConcurrentHashMap<>();
+  // The stored hit that keeps an in-memory repo beyond this server, if any.
+  private final ConcurrentHashMap<String, StoredHitRecord> storedHitRecords =
+      new ConcurrentHashMap<>();
+  // The in-memory repos with read contents that their store doesn't have yet.
+  private final Set<String> reposWithNewReads = ConcurrentHashMap.newKeySet();
   // A materialization writes to the native directory of its repo until its task ends, which may be
   // after the future of the task has been cancelled. It holds the read locks of both
   // allReposMaterializationLock and the lock of its repo in repoMaterializationLocks for as long as
@@ -134,6 +151,10 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   // Identifies the cache that the in-memory repos were injected from.
   @Nullable private String cacheId;
+
+  // The build request in which a read from an in-memory repo found the remote cache unreachable.
+  // Kept across commands as the retries of a command share its build request.
+  @Nullable private volatile String unreachableBuildRequestId;
 
   public RemoteExternalOverlayFileSystem(PathFragment externalDirectory, FileSystem nativeFs) {
     super(nativeFs.getDigestFunction());
@@ -224,8 +245,50 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     if (!markerFileContents.containsKey(repoName)) {
       return false;
     }
-    reposWithLostFiles.add(repoName);
+    recordLostFiles(repoName);
     return true;
+  }
+
+  /**
+   * Evicts the given in-memory repo after the command, and deletes the stored hit it was injected
+   * from or recorded in, as that would otherwise inject the lost files again in later commands and
+   * servers.
+   */
+  private void recordLostFiles(String repoName) {
+    reposWithLostFiles.add(repoName);
+    var record = storedHitRecords.get(repoName);
+    if (record == null) {
+      return;
+    }
+    try {
+      record.delete();
+    } catch (IOException e) {
+      var currentReporter = reporter;
+      if (currentReporter != null) {
+        currentReporter.handle(
+            Event.warn(
+                "Failed to delete the stored remote repo contents cache hit for @%s: %s"
+                    .formatted(repoName, e.getMessage())));
+      }
+    }
+  }
+
+  /**
+   * Whether the given in-memory repo is evicted after this command as the remote cache has lost
+   * files of it or was unreachable when they were read.
+   */
+  public boolean hasLostFiles(String repoName) {
+    return reposWithLostFiles.contains(repoName);
+  }
+
+  /**
+   * Whether a read from an in-memory repo found the remote cache unreachable in this command or an
+   * earlier attempt of it.
+   */
+  public boolean isRemoteUnreachable() {
+    var currentBuildRequestId = buildRequestId;
+    return currentBuildRequestId != null
+        && currentBuildRequestId.equals(unreachableBuildRequestId);
   }
 
   /** Removes the contents of the given repo from the in-memory overlay file system. */
@@ -238,7 +301,24 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     materializedRepos.remove(repoName);
     markerFileContents.remove(repoName);
     inMemoryRepoExpirations.remove(repoName);
+    forgetReadContents(repoName);
     deleteInMemoryMarker(repoName);
+  }
+
+  private void forgetReadContents(String repoName) {
+    readContents.remove(repoName);
+    unverifiedContents.remove(repoName);
+    storedHitRecords.remove(repoName);
+    reposWithNewReads.remove(repoName);
+  }
+
+  /** The stored hit that keeps an in-memory repo beyond the server. */
+  public interface StoredHitRecord {
+    /** Adds the contents of files read from the repo, by digest, to the stored hit. */
+    void addContents(Map<Digest, byte[]> contents) throws IOException;
+
+    /** Deletes the stored hit, as the remote cache has lost blobs of the repo. */
+    void delete() throws IOException;
   }
 
   /** Invalidates the {@link SkyFunctions#REPOSITORY_DIRECTORY} nodes of the given repos. */
@@ -259,12 +339,41 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   public boolean injectRemoteRepo(RepositoryName repo, Tree remoteContents, String markerFile)
       throws IOException, InterruptedException {
+    return injectRemoteRepo(
+        repo,
+        remoteContents,
+        markerFile,
+        Instant.now().plus(remoteCacheTtl),
+        ImmutableMap.of(),
+        /* prefetchedContents= */ null,
+        /* storedHitRecord= */ null);
+  }
+
+  /**
+   * Injects the given remote contents, possibly prefetching some files, and returns true on
+   * success or false if the remote cache has lost a file to prefetch.
+   *
+   * @param expiration the instant after which the remote cache may no longer hold the blobs
+   * @param storedContents contents by digest from a stored hit, which are used instead of
+   *     downloaded if a file to prefetch or read has that digest and they match it
+   * @param prefetchedContents if not null, receives the contents of the prefetched files by digest
+   * @param storedHitRecord if not null, the stored hit that keeps the repo beyond this server
+   */
+  public boolean injectRemoteRepo(
+      RepositoryName repo,
+      Tree remoteContents,
+      String markerFile,
+      Instant expiration,
+      Map<Digest, byte[]> storedContents,
+      @Nullable Map<Digest, byte[]> prefetchedContents,
+      @Nullable StoredHitRecord storedHitRecord)
+      throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
-    deleteTree(repoDir);
+    deleteExcludingMaterializations(repoDir, () -> externalFs.deleteTree(repoDir));
     materializedRepos.remove(repo.getName());
+    forgetReadContents(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
     deleteInMemoryMarker(repo.getName());
-    var expiration = Instant.now().plus(remoteCacheTtl);
     var childMap =
         remoteContents.getChildrenList().stream()
             .collect(
@@ -282,10 +391,32 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         symlinksToPrefetch::add,
         expiration);
     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
+    var digests = new LinkedHashMap<PathFragment, Digest>();
+    for (var file : filesToPrefetch) {
+      var metadata = externalFs.getMetadata(file);
+      digests.put(file, DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()));
+    }
+    var filesOnDisk = keepPrefetchedFilesOnDisk(repoDir, digests);
+    var repoUnverifiedContents = new ConcurrentHashMap<>(storedContents);
+    var filesToDownload = new ArrayList<PathFragment>();
+    for (var fileAndDigest : digests.entrySet()) {
+      var file = fileAndDigest.getKey();
+      var digest = fileAndDigest.getValue();
+      repoUnverifiedContents.remove(digest);
+      if (filesOnDisk.contains(file)) {
+        continue;
+      }
+      byte[] contents = storedContents.get(digest);
+      if (contents != null && cache.digestUtil.compute(contents).equals(digest)) {
+        writePrefetchedFile(file, contents);
+      } else {
+        filesToDownload.add(file);
+      }
+    }
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
       // would be more efficient.
-      prefetch(filesToPrefetch);
+      prefetch(filesToDownload);
     } catch (BulkTransferException e) {
       if (e.allCausedByCacheNotFoundException()) {
         // The cache has lost the prefetched files, which should be treated just like a cache miss.
@@ -294,15 +425,148 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       }
       throw e;
     }
+    if (prefetchedContents != null) {
+      for (var fileAndDigest : digests.entrySet()) {
+        prefetchedContents.put(
+            fileAndDigest.getValue(),
+            FileSystemUtils.readContent(nativeFs.getPath(fileAndDigest.getKey())));
+      }
+    }
     // Create the repo directory on disk so that readdir reflects the overlaid state of the external
     // directory.
     nativeFs.createDirectoryAndParents(repoDir);
+    readContents.put(repo.getName(), new ConcurrentHashMap<>());
+    unverifiedContents.put(repo.getName(), repoUnverifiedContents);
+    if (storedHitRecord != null) {
+      storedHitRecords.put(repo.getName(), storedHitRecord);
+    }
     // Keep the marker file contents in memory so that it can be written out when the repo is
     // materialized. This doubles as a presence marker for the in-memory repo contents.
     markerFileContents.put(repo.getName(), markerFile);
     inMemoryRepoExpirations.put(repo.getName(), expiration);
     writeInMemoryMarker(repo.getName(), markerFile);
     return true;
+  }
+
+  /**
+   * Deletes everything in the native directory of a repo except the files to prefetch that are
+   * already there with their digest, e.g. from an earlier server, and returns those. Keeping them
+   * saves writing them again.
+   */
+  private Set<PathFragment> keepPrefetchedFilesOnDisk(
+      PathFragment repoDir, Map<PathFragment, Digest> digests) throws IOException {
+    var parents = new HashSet<PathFragment>();
+    for (var file : digests.keySet()) {
+      for (var parent = file.getParentDirectory();
+          !parent.equals(repoDir);
+          parent = parent.getParentDirectory()) {
+        parents.add(parent);
+      }
+    }
+    var kept = new HashSet<PathFragment>();
+    deleteExcludingMaterializations(
+        repoDir,
+        () -> {
+          var path = nativeFs.getPath(repoDir);
+          if (path.isDirectory(Symlinks.NOFOLLOW)) {
+            deleteAllExcept(path, digests, parents, kept);
+          } else {
+            path.deleteTree();
+          }
+        });
+    return kept;
+  }
+
+  private void deleteAllExcept(
+      Path dir,
+      Map<PathFragment, Digest> digests,
+      Set<PathFragment> parents,
+      Set<PathFragment> kept)
+      throws IOException {
+    dir.setWritable(true);
+    for (var dirent : dir.readdir(Symlinks.NOFOLLOW)) {
+      var child = dir.getChild(dirent.getName());
+      var fragment = child.asFragment();
+      if (dirent.getType() == Dirent.Type.DIRECTORY && parents.contains(fragment)) {
+        deleteAllExcept(child, digests, parents, kept);
+        continue;
+      }
+      var digest = digests.get(fragment);
+      if (dirent.getType() == Dirent.Type.FILE
+          && digest != null
+          && child.getFileSize() == digest.getSizeBytes()
+          && DigestUtil.buildDigest(child.getDigest(), digest.getSizeBytes()).equals(digest)) {
+        child.chmod(getMaterializationPermissions(fragment, 0444));
+        kept.add(fragment);
+        continue;
+      }
+      child.deleteTree();
+    }
+  }
+
+  /** Returns the in-memory repos with read contents that their store doesn't have yet. */
+  public ImmutableSet<String> getReposWithNewReads() {
+    return ImmutableSet.copyOf(reposWithNewReads);
+  }
+
+  /**
+   * Adds the contents of the files read from the given in-memory repo to its stored hit if that
+   * doesn't have them yet. If this fails, a later call tries again.
+   */
+  public void storeNewReadContents(String repoName) throws IOException {
+    if (!reposWithNewReads.remove(repoName)) {
+      return;
+    }
+    var record = storedHitRecords.get(repoName);
+    var contents = readContents.get(repoName);
+    if (record == null
+        || contents == null
+        || !markerFileContents.containsKey(repoName)
+        || reposWithLostFiles.contains(repoName)) {
+      return;
+    }
+    try {
+      record.addContents(ImmutableMap.copyOf(contents));
+    } catch (IOException e) {
+      reposWithNewReads.add(repoName);
+      throw e;
+    }
+  }
+
+  /**
+   * Returns the contents with the given digest of a file read earlier from the given in-memory
+   * repo or stored with the hit it was injected from, or null if there are none.
+   */
+  @Nullable
+  private byte[] getReadContents(String repoName, Digest digest) {
+    var repoReadContents = readContents.get(repoName);
+    if (repoReadContents == null) {
+      return null;
+    }
+    byte[] contents = repoReadContents.get(digest);
+    if (contents != null) {
+      return contents;
+    }
+    var repoUnverifiedContents = unverifiedContents.get(repoName);
+    contents = repoUnverifiedContents == null ? null : repoUnverifiedContents.remove(digest);
+    // A corrupted copy is downloaded again instead.
+    if (contents == null || !cache.digestUtil.compute(contents).equals(digest)) {
+      return null;
+    }
+    repoReadContents.put(digest, contents);
+    return contents;
+  }
+
+  /** Writes a file to prefetch from contents known locally, as the prefetcher would. */
+  private void writePrefetchedFile(PathFragment file, byte[] contents) throws IOException {
+    var path = nativeFs.getPath(file);
+    path.getParentDirectory().createDirectoryAndParents();
+    // Renamed into place, as the file may be a read-only one prefetched earlier.
+    var temporary =
+        path.getParentDirectory().getChild(path.getBaseName() + "." + UUID.randomUUID());
+    FileSystemUtils.writeContent(temporary, contents);
+    temporary.chmod(getMaterializationPermissions(file, 0444));
+    temporary.renameTo(path);
   }
 
   private void writeInMemoryMarker(String repoName, String markerFile) throws IOException {
@@ -549,6 +813,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     FileSystemUtils.writeContentAsLatin1(
         markerFileSibling, markerFileContents.remove(repo.getName()));
     markerFileSibling.renameTo(markerFile);
+    forgetReadContents(repo.getName());
     deleteInMemoryMarker(repo.getName());
   }
 
@@ -645,10 +910,43 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       }
     }
     collectAndCreateDirectories(root, files, symlinks, new HashSet<>());
-    prefetch(files);
-    // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
-    // target.
-    prefetch(symlinks);
+    try {
+      prefetch(files);
+      // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
+      // target.
+      prefetch(symlinks);
+    } catch (BulkTransferException e) {
+      throw remoteReadFailure(
+          path.getSegment(externalDirectorySegmentCount), "the files below " + path, e);
+    }
+  }
+
+  /**
+   * Returns the failure to report for a download of files of the given in-memory repo. If the
+   * remote cache has lost them or is unreachable, the repo is evicted after the command and the
+   * command is retried, which fetches the repo again.
+   */
+  private IOException remoteReadFailure(String repoName, String files, BulkTransferException e) {
+    if (e.allCausedByCacheNotFoundException()) {
+      recordLostFiles(repoName);
+      return new DetailedIOException(
+          files + " is no longer available in the remote cache",
+          e,
+          FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
+          SkyFunctionException.Transience.TRANSIENT);
+    }
+    if (RemoteRepoContentsCacheImpl.isUnreachable(e)) {
+      // The lookup of the repo in the retry finds the remote cache unreachable and fetches it.
+      reposWithLostFiles.add(repoName);
+      unreachableBuildRequestId = buildRequestId;
+      return new DetailedIOException(
+          "%s can't be read as the remote cache is unreachable: %s"
+              .formatted(files, e.getMessage()),
+          e,
+          FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
+          SkyFunctionException.Transience.TRANSIENT);
+    }
+    return e;
   }
 
   private void collectAndCreateDirectories(
@@ -687,6 +985,28 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         default -> throw new IOException("Unsupported file type: " + dirent);
       }
     }
+  }
+
+  /**
+   * Whether files of the given repo exist on the native file system besides those that injecting it
+   * prefetches, e.g. because a local action read them or the repo has been materialized. The
+   * targets of prefetched symlinks count as such files if their own path isn't prefetched.
+   */
+  public boolean hasFilesOnDisk(String repoName) throws IOException {
+    var repoDir = nativeFs.getPath(externalDirectory.getChild(repoName));
+    return repoDir.isDirectory(Symlinks.NOFOLLOW) && hasFilesOnDisk(repoDir);
+  }
+
+  private static boolean hasFilesOnDisk(Path dir) throws IOException {
+    for (var dirent : dir.readdir(Symlinks.NOFOLLOW)) {
+      var child = dir.getChild(dirent.getName());
+      if (dirent.getType() == Dirent.Type.DIRECTORY
+          ? hasFilesOnDisk(child)
+          : !shouldPrefetch(child.asFragment())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -794,6 +1114,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         materializedRepos.remove(repoName);
         markerFileContents.remove(repoName);
         inMemoryRepoExpirations.remove(repoName);
+        forgetReadContents(repoName);
         deleteInMemoryMarker(repoName);
       }
       // Fall back to the native file system if the repo has been materialized, deleted, or never
@@ -1094,6 +1415,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         // The file has been downloaded before, e.g. as an input of an action.
         return nativeFs.getInputStream(path);
       }
+      var repoName = relativePath.getSegment(0);
+      var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
+      byte[] knownContents = getReadContents(repoName, digest);
+      if (knownContents != null) {
+        return new ByteArrayInputStream(knownContents);
+      }
       reporter.post(
           new ExtendedEventHandler.FetchProgress() {
             @Override
@@ -1111,7 +1438,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
               return false;
             }
           });
-      var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
       try {
         var contentFuture =
             cache.downloadBlob(
@@ -1120,22 +1446,23 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
                 /* execPath= */ null,
                 digest);
         waitForBulkTransfer(ImmutableList.of(contentFuture));
-        return new ByteArrayInputStream(contentFuture.get());
+        byte[] contents = contentFuture.get();
+        var repoReadContents = readContents.get(repoName);
+        if (repoReadContents != null) {
+          repoReadContents.put(digest, contents);
+          reposWithNewReads.add(repoName);
+        }
+        return new ByteArrayInputStream(contents);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new InterruptedIOException("interrupted while waiting for remote file transfer");
       } catch (BulkTransferException e) {
-        if (e.allCausedByCacheNotFoundException()) {
-          reposWithLostFiles.add(relativePath.getSegment(0));
-          throw new DetailedIOException(
-              "%s/%s with digest %s is no longer available in the remote cache"
-                  .formatted(
-                      externalDirectory.getBaseName(), relativePath, DigestUtil.toString(digest)),
-              e,
-              FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
-              SkyFunctionException.Transience.TRANSIENT);
-        }
-        throw e;
+        throw remoteReadFailure(
+            repoName,
+            "%s/%s with digest %s"
+                .formatted(
+                    externalDirectory.getBaseName(), relativePath, DigestUtil.toString(digest)),
+            e);
       } catch (ExecutionException e) {
         throw new IllegalStateException("waitForBulkTransfer should have thrown", e);
       } finally {

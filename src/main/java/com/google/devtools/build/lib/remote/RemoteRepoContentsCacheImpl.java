@@ -25,6 +25,7 @@ import static com.google.devtools.build.lib.remote.util.Utils.getFromFuture;
 import static com.google.devtools.build.lib.remote.util.Utils.waitForBulkTransfer;
 import static com.google.devtools.build.lib.unsafe.StringUnsafe.getInternalStringBytes;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
 
 import build.bazel.remote.execution.v2.Action;
@@ -42,9 +43,11 @@ import com.google.common.base.Splitter;
 import com.google.common.base.Throwables;
 import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
@@ -70,17 +73,31 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.protobuf.ByteString;
 import io.grpc.Status;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.SortedMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 /**
@@ -146,6 +163,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private final boolean canFindMissingBlobs;
   private final Duration remoteTimeout;
   private final ScheduledExecutorService timeoutScheduler;
+  private final Duration remoteCacheTtl;
+  private final String cacheId;
   private final Action baseAction;
   private final Digest commandDigest;
 
@@ -157,6 +176,20 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
    */
   private final AtomicBoolean unreachable = new AtomicBoolean();
 
+  /**
+   * The request that checks whether the remote cache answers, sent once per command before the
+   * first stored hit is used, as using one doesn't contact the remote cache otherwise.
+   */
+  private final AtomicReference<ListenableFuture<ImmutableSet<Digest>>> reachabilityProbe =
+      new AtomicReference<>();
+
+  /**
+   * The stored hits read in this command by predeclared inputs hash, so that a Skyframe restart of
+   * a lookup doesn't read and parse them again.
+   */
+  private final ConcurrentHashMap<String, ImmutableMap<String, StoredHit>> storedHits =
+      new ConcurrentHashMap<>();
+
   public RemoteRepoContentsCacheImpl(
       BlazeDirectories directories,
       CombinedCache cache,
@@ -167,7 +200,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       boolean verboseFailures,
       boolean canFindMissingBlobs,
       Duration remoteTimeout,
-      ScheduledExecutorService timeoutScheduler) {
+      ScheduledExecutorService timeoutScheduler,
+      Duration remoteCacheTtl,
+      String cacheId) {
     this.directories = directories;
     this.cache = cache;
     this.buildRequestId = buildRequestId;
@@ -179,6 +214,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     this.canFindMissingBlobs = canFindMissingBlobs;
     this.remoteTimeout = remoteTimeout;
     this.timeoutScheduler = timeoutScheduler;
+    this.remoteCacheTtl = remoteCacheTtl;
+    this.cacheId = cacheId;
     this.baseAction =
         Action.newBuilder()
             .setCommandDigest(digestUtil.compute(COMMAND))
@@ -255,17 +292,26 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   }
 
   @Override
+  public boolean isUnreachable() {
+    return unreachable.get();
+  }
+
+  @Override
   public boolean lookupCache(
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
-      SkyFunction.Environment env)
+      SkyFunction.Environment env,
+      @Nullable LocalHitStore localHits)
       throws IOException, InterruptedException {
     if (unreachable.get()) {
       return false;
     }
     try {
-      return doLookupCache(repoName, repoDir, predeclaredInputHash, env);
+      // Without a request that tells whether the remote cache answers, as for an HTTP cache, a
+      // stored hit can't be used safely, so none is stored or used.
+      return doLookupCache(
+          repoName, repoDir, predeclaredInputHash, env, canFindMissingBlobs ? localHits : null);
     } catch (IOException e) {
       String unreachableNote = maybeMarkUnreachable(e);
       if (unreachableNote.isEmpty() && isUnreachable(e)) {
@@ -282,7 +328,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
-      SkyFunction.Environment env)
+      SkyFunction.Environment env,
+      @Nullable LocalHitStore localHits)
       throws IOException, InterruptedException {
     if (!(repoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem remoteFs)) {
       return false;
@@ -307,6 +354,59 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         }
       }
     }
+    if (remoteFs.isRemoteUnreachable()) {
+      // A read from an in-memory repo found the remote cache unreachable in an earlier attempt of
+      // this command, which was retried to fetch the repos instead.
+      unreachable.set(true);
+      return false;
+    }
+    if (localHits != null) {
+      var storedHitsByKey = readStoredHits(localHits, predeclaredInputHash);
+      for (var keyAndStored : storedHitsByKey.entrySet()) {
+        var stored = keyAndStored.getValue();
+        // The blobs of a stored hit are only known to exist in the cache it was looked up in, and
+        // only until the TTL that started with that lookup ends, as for a repo kept in memory. The
+        // TTL of this server applies if it is shorter than that of the server that stored the hit.
+        var expiration = stored.lookedUp().plus(remoteCacheTtl);
+        if (stored.expiration().isBefore(expiration)) {
+          expiration = stored.expiration();
+        }
+        if (!stored.cacheId().equals(storedHitCacheId()) || !Instant.now().isBefore(expiration)) {
+          continue;
+        }
+        var storedRecordedInputs =
+            DigestWriter.readMarkerFile(stored.markerFile(), predeclaredInputHash);
+        if (storedRecordedInputs.isEmpty()) {
+          continue;
+        }
+        var outdatedReason =
+            RepoRecordedInput.isAnyValueOutdated(env, directories, storedRecordedInputs.get());
+        if (env.valuesMissing()) {
+          return false;
+        }
+        if (outdatedReason.isPresent()) {
+          continue;
+        }
+        checkReachable(context);
+        var record = storedHitRecord(localHits, predeclaredInputHash, keyAndStored.getKey());
+        if (remoteFs.injectRemoteRepo(
+            repoName,
+            stored.tree(),
+            stored.markerFile(),
+            expiration,
+            stored.contents(),
+            /* prefetchedContents= */ null,
+            record)) {
+          return true;
+        }
+        // The remote cache has lost blobs of the repo, which the lookup below finds as well.
+        record.delete();
+      }
+    }
+    // Taken before the remote cache confirms that it holds the blobs, so the TTL ends no later than
+    // the one the remote cache guarantees.
+    var lookedUp = Instant.now();
+    var expiration = lookedUp.plus(remoteCacheTtl);
     var finalEntry = fetchFinalCacheEntry(env, context, predeclaredInputHash);
     if (env.valuesMissing() || finalEntry == null) {
       return false;
@@ -365,7 +465,210 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return false;
     }
 
-    return remoteFs.injectRemoteRepo(repoName, repoContents, markerFileContent);
+    var prefetchedContents = localHits == null ? null : new LinkedHashMap<Digest, byte[]>();
+    var key = digestUtil.compute(markerFileContent.getBytes(ISO_8859_1)).getHash();
+    if (!remoteFs.injectRemoteRepo(
+        repoName,
+        repoContents,
+        markerFileContent,
+        expiration,
+        ImmutableMap.of(),
+        prefetchedContents,
+        localHits == null ? null : storedHitRecord(localHits, predeclaredInputHash, key))) {
+      return false;
+    }
+    if (localHits != null) {
+      var stored =
+          new StoredHit(
+              storedHitCacheId(),
+              lookedUp,
+              expiration,
+              markerFileContent,
+              repoContents,
+              ImmutableMap.copyOf(prefetchedContents));
+      try {
+        storedHits.remove(predeclaredInputHash);
+        localHits.write(predeclaredInputHash, key, stored.serialize());
+      } catch (IOException e) {
+        // Only a later lookup in another server or output base gets slower.
+        env.getListener()
+            .handle(
+                Event.warn(
+                    "Failed to store the remote repo contents cache hit for %s locally: %s"
+                        .formatted(repoName, e.getMessage())));
+      }
+    }
+    return true;
+  }
+
+  /** Returns the stored hits for the given hash that can be parsed, by key. */
+  private ImmutableMap<String, StoredHit> readStoredHits(
+      LocalHitStore localHits, String predeclaredInputHash) {
+    var cached = storedHits.get(predeclaredInputHash);
+    if (cached != null) {
+      return cached;
+    }
+    var parsed = ImmutableMap.<String, StoredHit>builder();
+    for (var keyAndBytes : localHits.read(predeclaredInputHash).entrySet()) {
+      var stored = StoredHit.parse(keyAndBytes.getValue());
+      if (stored != null) {
+        parsed.put(keyAndBytes.getKey(), stored);
+      }
+    }
+    var result = parsed.buildOrThrow();
+    storedHits.put(predeclaredInputHash, result);
+    return result;
+  }
+
+  /**
+   * Throws if the remote cache doesn't answer within {@code --remote_timeout}, which a lookup that
+   * uses a stored hit wouldn't notice otherwise. Only whether it answers matters, not the answer.
+   */
+  private void checkReachable(RemoteActionExecutionContext context)
+      throws IOException, InterruptedException {
+    var probe = reachabilityProbe.get();
+    if (probe == null) {
+      var newProbe = SettableFuture.<ImmutableSet<Digest>>create();
+      if (reachabilityProbe.compareAndSet(null, newProbe)) {
+        newProbe.setFuture(
+            withRemoteTimeout(cache.findMissingDigests(context, ImmutableList.of(commandDigest))));
+      }
+      probe = reachabilityProbe.get();
+    }
+    // Lookups of other repos wait for the same probe, which an interrupt of this one keeps.
+    var unused = getFromFuture(probe, /* cancelOnInterrupt= */ false);
+  }
+
+  /**
+   * Returns the stored hit with the given key, which adds the contents of the files read from an
+   * in-memory repo to it, so that another server or output base that injects the repo from it
+   * doesn't download them again.
+   */
+  private RemoteExternalOverlayFileSystem.StoredHitRecord storedHitRecord(
+      LocalHitStore localHits, String predeclaredInputHash, String key) {
+    return new RemoteExternalOverlayFileSystem.StoredHitRecord() {
+      @Override
+      public void addContents(Map<Digest, byte[]> readContents) throws IOException {
+        storedHits.remove(predeclaredInputHash);
+        localHits.update(
+            predeclaredInputHash,
+            key,
+            storedBytes -> {
+              // A copy that can't be read stays as it is. The repo is then looked up in the
+              // remote cache again, which stores a new hit.
+              var stored = StoredHit.parse(storedBytes);
+              if (stored == null) {
+                return null;
+              }
+              var contents = new LinkedHashMap<>(stored.contents());
+              readContents.forEach(contents::putIfAbsent);
+              return new StoredHit(
+                      stored.cacheId(),
+                      stored.lookedUp(),
+                      stored.expiration(),
+                      stored.markerFile(),
+                      stored.tree(),
+                      ImmutableMap.copyOf(contents))
+                  .serialize();
+            });
+      }
+
+      @Override
+      public void delete() throws IOException {
+        storedHits.remove(predeclaredInputHash);
+        localHits.delete(predeclaredInputHash, key);
+      }
+    };
+  }
+
+  /**
+   * Identifies the remote cache of a stored hit. Unlike a repo kept in memory, a stored hit
+   * outlives the server, and so a change of the digest function, which is a startup option.
+   */
+  private String storedHitCacheId() {
+    return cacheId + "\n" + digestUtil.getDigestFunction();
+  }
+
+  /**
+   * A hit of the remote cache as stored locally: the marker file and the tree of the repo, the
+   * contents of the files that injecting it prefetches and of those that Bazel read later by their
+   * digest, when the remote cache was asked for it and when its blobs may expire. The contents are
+   * only checked against their digest when used.
+   */
+  private record StoredHit(
+      String cacheId,
+      Instant lookedUp,
+      Instant expiration,
+      String markerFile,
+      Tree tree,
+      ImmutableMap<Digest, byte[]> contents) {
+    private static final int FORMAT_VERSION = 2;
+
+    byte[] serialize() {
+      var bytes = new ByteArrayOutputStream();
+      try (var out = new DataOutputStream(bytes)) {
+        out.writeInt(FORMAT_VERSION);
+        writeBytes(out, cacheId.getBytes(UTF_8));
+        out.writeLong(lookedUp.toEpochMilli());
+        out.writeLong(expiration.toEpochMilli());
+        writeBytes(out, markerFile.getBytes(ISO_8859_1));
+        writeBytes(out, tree.toByteArray());
+        out.writeInt(contents.size());
+        for (var digestAndContents : contents.entrySet()) {
+          writeBytes(out, digestAndContents.getKey().getHash().getBytes(ISO_8859_1));
+          out.writeLong(digestAndContents.getKey().getSizeBytes());
+          writeBytes(out, digestAndContents.getValue());
+        }
+      } catch (IOException e) {
+        throw new IllegalStateException("ByteArrayOutputStream is not expected to throw", e);
+      }
+      return bytes.toByteArray();
+    }
+
+    /** Returns null for a stored hit of another format, or one that is cut short. */
+    @Nullable
+    static StoredHit parse(byte[] bytes) {
+      try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+        if (in.readInt() != FORMAT_VERSION) {
+          return null;
+        }
+        var cacheId = new String(readBytes(in), UTF_8);
+        var lookedUp = Instant.ofEpochMilli(in.readLong());
+        var expiration = Instant.ofEpochMilli(in.readLong());
+        var markerFile = new String(readBytes(in), ISO_8859_1);
+        var tree = Tree.parseFrom(readBytes(in));
+        int count = in.readInt();
+        if (count < 0) {
+          return null;
+        }
+        var contents = ImmutableMap.<Digest, byte[]>builderWithExpectedSize(count);
+        for (int i = 0; i < count; i++) {
+          var hash = new String(readBytes(in), ISO_8859_1);
+          var digest = DigestUtil.buildDigest(hash, in.readLong());
+          contents.put(digest, readBytes(in));
+        }
+        if (in.available() != 0) {
+          return null;
+        }
+        return new StoredHit(
+            cacheId, lookedUp, expiration, markerFile, tree, contents.buildKeepingLast());
+      } catch (IOException e) {
+        return null;
+      }
+    }
+
+    private static void writeBytes(DataOutputStream out, byte[] bytes) throws IOException {
+      out.writeInt(bytes.length);
+      out.write(bytes);
+    }
+
+    private static byte[] readBytes(DataInputStream in) throws IOException {
+      int length = in.readInt();
+      if (length < 0 || length > in.available()) {
+        throw new EOFException();
+      }
+      return in.readNBytes(length);
+    }
   }
 
   /** Returns the digests of the files in the given tree that would have to be downloaded. */
@@ -722,8 +1025,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     return "";
   }
 
-  private static boolean isUnreachable(Throwable e) {
+  static boolean isUnreachable(Throwable e) {
+    // An HTTP cache fails with the exceptions of the connection, which have no gRPC status.
     if (e instanceof CircuitBreakerException
+        || e instanceof ConnectException
+        || e instanceof NoRouteToHostException
+        || e instanceof UnknownHostException
+        || e instanceof SocketTimeoutException
+        || e instanceof ClosedChannelException
         || RemoteRetrierUtils.causedByStatus(e, Status.Code.UNAVAILABLE)
         || RemoteRetrierUtils.causedByStatus(e, Status.Code.DEADLINE_EXCEEDED)) {
       return true;

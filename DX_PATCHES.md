@@ -16,13 +16,25 @@ On top:
   date, `--remote_cache_ttl` hasn't passed and the cache options are unchanged. Commands after
   `--nokeep_state_after_build` no longer wait for several round trips per repo. In-memory repos
   are dropped when the remote cache, instance name, remote executor or disk cache changes.
-- With the local repo contents cache enabled, a remote repo contents cache hit is downloaded once
-  into the local repo contents cache and linked from there, like a repo fetched locally, so other
-  output bases share it instead of each keeping its own copy under `external/`. In a command that
-  doesn't analyze, such as `query`, which loads the repos of every `select()` branch, a hit stays
-  in memory and only the files read are downloaded. Once a later command of the same server
-  analyzes a target that depends on such a repo, the next command moves it into the local cache.
-  Repos also stay in memory when `--repo_contents_cache=` disables the local cache.
+- With the local repo contents cache enabled, a remote repo contents cache hit still stays in
+  memory and only the files read are downloaded, since analysis fetches the repos of every
+  toolchain it considers and every target it configures, including those whose actions never run.
+  If a command reads files of such a repo from disk, as inputs of a local action or by
+  materializing it for a repo rule, the end of the same command downloads the rest of it in place
+  and hard links it into the local repo contents cache, so other output bases share it instead of
+  downloading it again. The repo stays where it is under `external/`, with a marker file of its own.
+  A repo whose files are never read shows up, as upstream, as an `external/<repo>` directory that
+  holds only its prefetched `.bzl`, `REPO.bazel` and `.bazelignore` files, and without a marker
+  file there. A command that is interrupted or finds the remote cache unreachable leaves its hits
+  for the next command of the server to share.
+- A remote repo contents cache hit is also stored in the local repo contents cache as
+  `<hash>/<key>.remote_hit`: its marker file, Tree, the files injecting it prefetches and the end
+  of its `--remote_cache_ttl`. The end of each command adds the files that Bazel read from the
+  repos it keeps in memory, such as BUILD files, which it no longer downloads again either. Until
+  the end of the TTL, other servers and output bases with the same remote cache options inject the
+  repo from it with no remote call, as a server already does with the repos it keeps in memory.
+  A file lost from the remote cache meanwhile is handled as for those repos. Garbage collection
+  deletes stored hits older than `--repo_contents_cache_gc_max_age`.
 - Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
   is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
   skipped for the rest of the command, with a single warning.
