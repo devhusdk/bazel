@@ -45,19 +45,76 @@ def _search_sdk_output(output, sdkname):
     """Returns the SDK version given xcodebuild stdout and an sdkname."""
     return _search_string(output, "(%s" % sdkname, ")")
 
-def _xcode_version_output(repository_ctx, name, version, aliases, developer_dir, timeout):
+def _shell_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+def _execute_concurrently(repository_ctx, commands, timeout):
+    """Runs commands at the same time and returns their results.
+
+    repository_ctx.execute runs one process at a time, and each xcodebuild
+    query takes seconds to start, so querying every installed Xcode in turn
+    adds those seconds up. This runs all the commands from one shell script
+    and collects each one's output from files.
+
+    Args:
+      repository_ctx: The repository context.
+      commands: A list of (arguments, environment) pairs. The environment
+          entries are added to the inherited environment, like the environment
+          argument of repository_ctx.execute.
+      timeout: The timeout in seconds for all the commands together.
+    Returns:
+      A list with a struct per command, in order, with the return_code, stdout
+      and stderr fields of an exec_result. A command that hasn't finished when
+      the script times out gets the script's result, like a timed out
+      repository_ctx.execute call.
+    """
+    tmpdir = "xcode-queries"
+    script = []
+    for i, command in enumerate(commands):
+        arguments, environment = command
+        prefix = "%s/%d" % (tmpdir, i)
+        command_line = " ".join(
+            ["%s=%s" % (k, _shell_quote(v)) for k, v in environment.items()] +
+            [_shell_quote(a) for a in arguments],
+        )
+        script.append("(%s >%s.stdout 2>%s.stderr; echo $? >%s.rc) &" % (
+            command_line,
+            prefix,
+            prefix,
+            prefix,
+        ))
+    script.append("wait")
+    repository_ctx.file(tmpdir + "/run.sh", "\n".join(script) + "\n")
+    script_result = repository_ctx.execute(["/bin/sh", tmpdir + "/run.sh"], timeout)
+    results = []
+    for i in range(len(commands)):
+        prefix = "%s/%d" % (tmpdir, i)
+        rc_path = repository_ctx.path(prefix + ".rc")
+        return_code = None
+        if rc_path.exists:
+            return_code = repository_ctx.read(rc_path, watch = "no").strip()
+        if return_code and return_code.isdigit():
+            results.append(struct(
+                return_code = int(return_code),
+                stdout = repository_ctx.read(prefix + ".stdout", watch = "no"),
+                stderr = repository_ctx.read(prefix + ".stderr", watch = "no"),
+            ))
+        else:
+            results.append(struct(
+                return_code = script_result.return_code,
+                stdout = script_result.stdout,
+                stderr = script_result.stderr,
+            ))
+    repository_ctx.delete(tmpdir)
+    return results
+
+def _xcode_version_output(name, version, aliases, developer_dir, xcodebuild_result):
     """Returns a string containing an xcode_version build target."""
     build_contents = ""
     decorated_aliases = []
     error_msg = ""
     for alias in aliases:
         decorated_aliases.append("'%s'" % alias)
-    repository_ctx.report_progress("Fetching SDK information for Xcode %s" % version)
-    xcodebuild_result = repository_ctx.execute(
-        ["xcrun", "xcodebuild", "-version", "-sdk"],
-        timeout,
-        {"DEVELOPER_DIR": developer_dir},
-    )
     if (xcodebuild_result.return_code != 0):
         error_msg = (
             "Invoking xcodebuild failed, developer dir: {devdir} ," +
@@ -197,22 +254,12 @@ def run_xcode_locator(repository_ctx, xcode_locator_src_label):
 
 def _darwin_build_file(repository_ctx):
     """Evaluates local system state to create xcode_config and xcode_version targets."""
-    repository_ctx.report_progress("Fetching the default Xcode version")
     env = repository_ctx.os.environ
 
     if "BAZEL_OSX_EXECUTE_TIMEOUT" in env:
         timeout = int(env["BAZEL_OSX_EXECUTE_TIMEOUT"])
     else:
         timeout = OSX_EXECUTE_TIMEOUT
-
-    xcodebuild_result = repository_ctx.execute([
-        "env",
-        "-i",
-        "DEVELOPER_DIR={}".format(env.get("DEVELOPER_DIR", default = "")),
-        "xcrun",
-        "xcodebuild",
-        "-version",
-    ], timeout)
 
     (toolchains, xcodeloc_err) = run_xcode_locator(
         repository_ctx,
@@ -221,6 +268,24 @@ def _darwin_build_file(repository_ctx):
 
     if xcodeloc_err:
         return VERSION_CONFIG_STUB + "\n# Error: " + xcodeloc_err + "\n"
+
+    repository_ctx.report_progress(
+        "Fetching the default Xcode version and SDK information for %d Xcodes" % len(toolchains),
+    )
+    default_query = ([
+        "env",
+        "-i",
+        "DEVELOPER_DIR={}".format(env.get("DEVELOPER_DIR", default = "")),
+        "xcrun",
+        "xcodebuild",
+        "-version",
+    ], {})
+    sdk_queries = [
+        (["xcrun", "xcodebuild", "-version", "-sdk"], {"DEVELOPER_DIR": toolchain.developer_dir})
+        for toolchain in toolchains
+    ]
+    query_results = _execute_concurrently(repository_ctx, [default_query] + sdk_queries, timeout)
+    xcodebuild_result = query_results[0]
 
     default_xcode_version = ""
     default_xcode_build_version = ""
@@ -239,18 +304,17 @@ load("@apple_support//xcode:available_xcodes.bzl", "available_xcodes")
 load("@apple_support//xcode:xcode_version.bzl", "xcode_version")
 """
 
-    for toolchain in toolchains:
+    for toolchain, sdk_result in zip(toolchains, query_results[1:]):
         version = toolchain.version
         aliases = toolchain.aliases
         developer_dir = toolchain.developer_dir
         target_name = "version%s" % version.replace(".", "_")
         buildcontents += _xcode_version_output(
-            repository_ctx,
             target_name,
             version,
             aliases,
             developer_dir,
-            timeout,
+            sdk_result,
         )
         target_label = "':%s'" % target_name
         target_names.append(target_label)
