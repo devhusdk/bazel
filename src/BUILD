@@ -115,6 +115,7 @@ JAVA_TOOLS = [
                "//tools:embedded_tools_srcs",
            ] + select({
                "//src/conditions:darwin": [
+                   "//tools/osx:xcode-locator",
                    "//tools/osx:xcode_locator.m",
                ],
                "//conditions:default": [],

@@ -49,6 +49,11 @@ output_paths = [
     ('*def_parser.exe', lambda x: 'tools/def_parser/def_parser.exe'),
     ('*zipper.exe', lambda x: 'tools/zip/zipper/zipper.exe'),
     ('*zipper', lambda x: 'tools/zip/zipper/zipper'),
+    # Not tools/osx/xcode-locator: that is a genrule output in tools/osx/BUILD.
+    (
+        '*/bin/tools/osx/xcode-locator',
+        lambda x: 'tools/osx/xcode-locator-prebuilt',
+    ),
     ('*xcode*xcode-locator', lambda x: 'tools/objc/xcode-locator'),
     ('*src/tools/xcode/*', lambda x: 'tools/objc/' + os.path.basename(x)),
     # --experimental_sibling_repository_layout=false

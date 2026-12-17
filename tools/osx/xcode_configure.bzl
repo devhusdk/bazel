@@ -168,37 +168,11 @@ load("@apple_support//xcode:xcode_config.bzl", "xcode_config")
 xcode_config(name = 'host_xcodes')
 """
 
-def run_xcode_locator(repository_ctx, xcode_locator_src_label):
-    """Generates xcode-locator from source and runs it.
-
-    Builds xcode-locator in the current repository directory.
-    Returns the standard output of running xcode-locator with -v, which will
-    return information about locally installed Xcode toolchains and the versions
-    they are associated with.
-
-    This should only be invoked on a darwin OS, as xcode-locator cannot be built
-    otherwise.
-
-    Args:
-      repository_ctx: The repository context.
-      xcode_locator_src_label: The label of the source file for xcode-locator.
-    Returns:
-      A 2-tuple containing:
-      output: A list representing installed xcode toolchain information. Each
-          element of the list is a struct containing information for one installed
-          toolchain. This is an empty list if there was an error building or
-          running xcode-locator.
-      err: An error string describing the error that occurred when attempting
-          to build and run xcode-locator, or None if the run was successful.
-    """
+def _build_xcode_locator(repository_ctx, xcode_locator_src_label, timeout):
+    """Compiles xcode-locator-bin and returns None, or an error message."""
     repository_ctx.report_progress("Building xcode-locator")
     xcodeloc_src_path = str(repository_ctx.path(xcode_locator_src_label))
     env = repository_ctx.os.environ
-    if "BAZEL_OSX_EXECUTE_TIMEOUT" in env:
-        timeout = int(env["BAZEL_OSX_EXECUTE_TIMEOUT"])
-    else:
-        timeout = OSX_EXECUTE_TIMEOUT
-
     xcrun_result = repository_ctx.execute([
         "env",
         "-i",
@@ -232,7 +206,52 @@ def run_xcode_locator(repository_ctx, xcode_locator_src_label):
             err = xcrun_result.stderr,
             out = xcrun_result.stdout,
         )
-        return ([], error_msg.replace("\n", " "))
+        return error_msg.replace("\n", " ")
+    return None
+
+def run_xcode_locator(repository_ctx, xcode_locator_src_label, xcode_locator_prebuilt_label = None):
+    """Generates xcode-locator from source and runs it.
+
+    Builds xcode-locator in the current repository directory, or links the
+    prebuilt one there if there is one.
+    Returns the standard output of running xcode-locator with -v, which will
+    return information about locally installed Xcode toolchains and the versions
+    they are associated with.
+
+    This should only be invoked on a darwin OS, as xcode-locator cannot be built
+    otherwise.
+
+    Args:
+      repository_ctx: The repository context.
+      xcode_locator_src_label: The label of the source file for xcode-locator.
+      xcode_locator_prebuilt_label: The label of an xcode-locator built from
+          that source, or None. Bazel ships one in @bazel_tools when it is
+          built for macOS; compiling it here takes seconds, most of them in
+          xcrun's lookup of the macOS SDK and clang.
+    Returns:
+      A 2-tuple containing:
+      output: A list representing installed xcode toolchain information. Each
+          element of the list is a struct containing information for one installed
+          toolchain. This is an empty list if there was an error building or
+          running xcode-locator.
+      err: An error string describing the error that occurred when attempting
+          to build and run xcode-locator, or None if the run was successful.
+    """
+    env = repository_ctx.os.environ
+    if "BAZEL_OSX_EXECUTE_TIMEOUT" in env:
+        timeout = int(env["BAZEL_OSX_EXECUTE_TIMEOUT"])
+    else:
+        timeout = OSX_EXECUTE_TIMEOUT
+
+    prebuilt = None
+    if xcode_locator_prebuilt_label:
+        prebuilt = repository_ctx.path(xcode_locator_prebuilt_label)
+    if prebuilt and prebuilt.exists:
+        repository_ctx.symlink(prebuilt, "xcode-locator-bin")
+    else:
+        error_msg = _build_xcode_locator(repository_ctx, xcode_locator_src_label, timeout)
+        if error_msg:
+            return ([], error_msg)
 
     repository_ctx.report_progress("Running xcode-locator")
     xcode_locator_result = repository_ctx.execute(
@@ -274,9 +293,13 @@ def _darwin_build_file(repository_ctx):
     else:
         timeout = OSX_EXECUTE_TIMEOUT
 
+    prebuilt_label = None
+    if repository_ctx.attr.xcode_locator_prebuilt:
+        prebuilt_label = Label(repository_ctx.attr.xcode_locator_prebuilt)
     (toolchains, xcodeloc_err) = run_xcode_locator(
         repository_ctx,
         Label(repository_ctx.attr.xcode_locator),
+        prebuilt_label,
     )
 
     if xcodeloc_err:
@@ -390,6 +413,7 @@ xcode_autoconf = repository_rule(
     configure = True,
     attrs = {
         "xcode_locator": attr.string(),
+        "xcode_locator_prebuilt": attr.string(),
         "remote_xcode": attr.string(),
     },
 )
@@ -403,7 +427,12 @@ def xcode_configure(xcode_locator_label, remote_xcode_label = None):
     )
 
 def _xcode_configure_extension_impl(module_ctx):
-    xcode_configure("@bazel_tools//tools/osx:xcode_locator.m")
+    xcode_autoconf(
+        name = "local_config_xcode",
+        xcode_locator = "@bazel_tools//tools/osx:xcode_locator.m",
+        # Only in a Bazel built for macOS; see embedded_tools in src/BUILD.
+        xcode_locator_prebuilt = "@bazel_tools//tools/osx:xcode-locator-prebuilt",
+    )
     return module_ctx.extension_metadata(reproducible = True)
 
 xcode_configure_extension = module_extension(implementation = _xcode_configure_extension_impl)
