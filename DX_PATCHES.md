@@ -288,6 +288,11 @@ On top:
 - After a build that found an action conflict, the next build that checks and finds none forgets
   the earlier conflict, so later unchanged builds skip the check again. Before, every build of the
   server checked once it had seen one conflict. Upstream: #33560.
+- A build whose action conflict check didn't cover every top-level target, because it was
+  interrupted or stopped by an error under `--nokeep_going`, makes the next build check again.
+  Before, the next unchanged build skipped the check and could run conflicting actions. A conflict
+  found under `--keep_going` is kept if the build is interrupted while it runs exclusive tests.
+  Upstream: #33563.
 - Target pattern evaluation applies each run of consecutive negative patterns in one pass over
   the targets, in `TargetPatternPhaseFunction` (targets to build and tests to run) and in
   `TargetPatternUtil` (`register_toolchains` and `register_execution_platforms`). Before, each
@@ -307,4 +312,4 @@ On top:
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
-  #33171, #33095, #33089, #33445, #31730, #33554, #33555, #33560.
+  #33171, #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
