@@ -1228,7 +1228,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         }
       };
 
-  private static boolean isAnalysisPhaseActionLookupKey(SkyKey key) {
+  static boolean isAnalysisPhaseActionLookupKey(SkyKey key) {
     return key instanceof ActionLookupKey && !(key instanceof ActionTemplateExpansionKey);
   }
 
