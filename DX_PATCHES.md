@@ -324,6 +324,11 @@ On top:
   can't be opened through the junction, but runfiles trees contain a copy of it. Not filed upstream
   yet. Other `declare_symlink` outputs are restored from a cache in the same way; before, the action
   failed with "is not a symlink" if the target was an existing file.
+- When the previous outputs of an action can't be deleted before it runs, Bazel destroys the idle
+  persistent workers and deletes them again. On Windows a worker from an earlier build can run or
+  have loaded such an output, for example when the tool behind a worker is rebuilt. Before, the
+  action failed with `failed to delete output files before executing action ... (Permission
+  denied)`. Upstream: none
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

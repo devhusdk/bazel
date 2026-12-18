@@ -417,6 +417,24 @@ java_test(
 )
 
 java_test(
+    name = "OutputsInUseTest",
+    srcs = ["OutputsInUseTest.java"],
+    tags = [
+        "no_windows",
+    ],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/actions",
+        "//src/main/java/com/google/devtools/build/lib/unix",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//src/test/java/com/google/devtools/build/lib/buildtool/util",
+        "//third_party:guava",
+        "//third_party:junit4",
+        "//third_party:truth",
+    ],
+)
+
+java_test(
     name = "PackageGroupIntegrationTest",
     srcs = ["PackageGroupIntegrationTest.java"],
     tags = [
