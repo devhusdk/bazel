@@ -350,6 +350,67 @@ public final class LoadingPhaseRunnerTest {
   }
 
   @Test
+  public void testManyNegativePatternsLeaveOnlyTheUnlistedTargets() throws Exception {
+    List<String> rules = new ArrayList<>();
+    List<String> patterns = new ArrayList<>();
+    List<String> kept = new ArrayList<>();
+    patterns.add("//many:all");
+    for (int i = 0; i < 2000; i++) {
+      rules.add(String.format("fake_cc_test(name = 't%d', srcs = ['t%d.cc'])", i, i));
+      if (i % 100 == 0) {
+        kept.add("//many:t" + i);
+      } else {
+        patterns.add("-//many:t" + i);
+      }
+    }
+    tester.addFile("many/BUILD", rules.toArray(new String[0]));
+
+    TargetPatternPhaseValue result =
+        assertNoErrors(tester.loadTests(patterns.toArray(new String[0])));
+
+    List<Label> expected = getLabels(kept.toArray(new String[0]));
+    assertThat(result.getTargetLabels()).containsExactlyElementsIn(expected);
+    assertThat(result.getTestsToRunLabels()).containsExactlyElementsIn(expected);
+  }
+
+  @Test
+  public void testPositivePatternAfterNegativesAddsTargetsBack() throws Exception {
+    tester.addFile(
+        "cc/BUILD",
+        """
+        fake_cc_test(name = "a", srcs = ["a.cc"])
+        fake_cc_test(name = "b", srcs = ["b.cc"])
+        fake_cc_test(name = "c", srcs = ["c.cc"])
+        fake_cc_test(name = "d", srcs = ["d.cc"])
+        """);
+
+    TargetPatternPhaseValue result =
+        assertNoErrors(
+            tester.loadTests(
+                "//cc:all", "-//cc:a", "-//cc:b", "-//cc:c", "//cc:a", "-//cc:d", "//cc:c"));
+
+    assertThat(result.getTargetLabels()).containsExactlyElementsIn(getLabels("//cc:a", "//cc:c"));
+    assertThat(result.getTestsToRunLabels())
+        .containsExactlyElementsIn(getLabels("//cc:a", "//cc:c"));
+  }
+
+  @Test
+  public void testNegativePatternsApplyOnlyToEarlierPositives() throws Exception {
+    tester.addFile(
+        "cc/BUILD",
+        """
+        fake_cc_test(name = "a", srcs = ["a.cc"])
+        fake_cc_test(name = "b", srcs = ["b.cc"])
+        """);
+
+    TargetPatternPhaseValue result =
+        assertNoErrors(tester.loadTests("-//cc:a", "-//cc:b", "//cc:all", "-//cc:b"));
+
+    assertThat(result.getTargetLabels()).containsExactlyElementsIn(getLabels("//cc:a"));
+    assertThat(result.getTestsToRunLabels()).containsExactlyElementsIn(getLabels("//cc:a"));
+  }
+
+  @Test
   public void testTestMinusAllTests() throws Exception {
     tester.addFile(
         "test/BUILD",

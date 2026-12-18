@@ -18,7 +18,6 @@ import static com.google.common.collect.ImmutableSetMultimap.flatteningToImmutab
 import static java.util.Objects.requireNonNull;
 
 import com.google.common.base.Preconditions;
-import com.google.common.base.Predicates;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -361,13 +360,19 @@ final class TargetPatternPhaseFunction implements SkyFunction {
     ResolvedTargets.Builder<Target> builder = ResolvedTargets.builder();
     builder.mergeError(hasError);
 
+    // Runs of negative patterns are applied together: one filter per negative is quadratic when a
+    // command line lists thousands of them.
+    List<ImmutableSet<Target>> negatives = new ArrayList<>();
     for (ExpandedPattern expansion : expandedPatterns) {
       if (expansion.pattern().isNegative()) {
-        builder.filter(Predicates.not(Predicates.in(expansion.resolvedTargets().getTargets())));
+        negatives.add(expansion.resolvedTargets().getTargets());
       } else {
+        builder.filterOutAll(negatives);
+        negatives.clear();
         builder.merge(expansion.resolvedTargets());
       }
     }
+    builder.filterOutAll(negatives);
 
     ResolvedTargets<Target> result =
         builder.filter(TargetUtils.tagFilter(options.getBuildTargetFilter())).build();
@@ -452,6 +457,7 @@ final class TargetPatternPhaseFunction implements SkyFunction {
     }
 
     ResolvedTargets.Builder<Target> testTargetsBuilder = ResolvedTargets.builder();
+    List<ImmutableSet<Target>> negatives = new ArrayList<>();
     int suiteKeyIndex = 0;
     for (TargetPatternKey pattern : patternSkyKeys) {
       TargetPatternValue value;
@@ -481,7 +487,7 @@ final class TargetPatternPhaseFunction implements SkyFunction {
                 env,
                 expandedSuitesValue.getLabels().getTargets(),
                 expandedSuitesValue.getLabels().hasError());
-        testTargetsBuilder.filter(Predicates.not(Predicates.in(negativeTargets.getTargets())));
+        negatives.add(negativeTargets.getTargets());
         testTargetsBuilder.mergeError(negativeTargets.hasError());
       } else {
         ResolvedTargets<Target> positiveTargets =
@@ -489,10 +495,13 @@ final class TargetPatternPhaseFunction implements SkyFunction {
                 env,
                 expandedSuitesValue.getLabels().getTargets(),
                 expandedSuitesValue.getLabels().hasError());
+        testTargetsBuilder.filterOutAll(negatives);
+        negatives.clear();
         testTargetsBuilder.addAll(positiveTargets.getTargets());
         testTargetsBuilder.mergeError(positiveTargets.hasError());
       }
     }
+    testTargetsBuilder.filterOutAll(negatives);
 
     testTargetsBuilder.filter(testFilter);
     return testTargetsBuilder.build();

@@ -28,7 +28,9 @@ import com.google.devtools.build.lib.skyframe.TargetPatternValue.TargetPatternKe
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 /** Utility class to help with evaluating target patterns. */
@@ -55,6 +57,8 @@ public class TargetPatternUtil {
     // Use an ArrayList so that we can add and remove results based on negative patterns.
     List<Label> labels = valuesMissing ? null : new ArrayList<>();
 
+    // Labels of consecutive negative patterns are removed together, in one pass over the results.
+    Set<Label> negatives = new HashSet<>();
     for (TargetPatternKey pattern : targetPatternKeys) {
       try {
         TargetPatternValue value =
@@ -63,15 +67,17 @@ public class TargetPatternUtil {
           continue;
         }
         if (pattern.isNegative()) {
-          // Remove from the results.
-          labels.removeAll(value.getTargets().getTargets());
+          negatives.addAll(value.getTargets().getTargets());
         } else {
-          // Add to results.
+          removeAll(labels, negatives);
           labels.addAll(value.getTargets().getTargets());
         }
       } catch (TargetParsingException e) {
         throw new InvalidTargetPatternException(pattern.getPattern(), e);
       }
+    }
+    if (labels != null) {
+      removeAll(labels, negatives);
     }
 
     // Values can also go missing in the loop above: with --keep_going and during error bubbling,
@@ -83,6 +89,13 @@ public class TargetPatternUtil {
     }
 
     return ImmutableSet.copyOf(labels);
+  }
+
+  private static void removeAll(List<Label> labels, Set<Label> negatives) {
+    if (!negatives.isEmpty()) {
+      labels.removeAll(negatives);
+      negatives.clear();
+    }
   }
 
   // TODO(bazel-team): look into moving this into SignedTargetPattern itself.
