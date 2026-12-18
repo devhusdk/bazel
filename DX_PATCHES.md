@@ -289,6 +289,13 @@ On top:
   negative rebuilt the whole set, so `//...` followed by 18k negatives spent 25-40 s on one
   thread. Results, their order and later positive patterns that add targets back are unchanged.
   Upstream: #32639 covers the build and test patterns; `TargetPatternUtil` is not filed.
+- `--experimental_aspects_inherit_exec_compatible_with` (default off) makes an aspect select its
+  execution platforms with the execution constraints of the target it is applied to (the rule's
+  and the target's `exec_compatible_with`) merged with its own. The default exec group, automatic
+  exec groups and the exec groups the aspect declares all get them. Before, an aspect only used
+  its own constraints, so a test that wanted a lint aspect on a foreign exec platform had to put
+  that platform first with `--extra_execution_platforms`, which forked the exec configuration of
+  every tool under the test. Upstream: none.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

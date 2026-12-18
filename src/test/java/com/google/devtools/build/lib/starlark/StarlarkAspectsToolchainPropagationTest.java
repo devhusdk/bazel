@@ -2767,6 +2767,76 @@ var_supplier(
     assertThat(t3AspectResult).containsExactly("my_aspect on @@//test:t3");
   }
 
+  /** How an aspect asks for the toolchain whose execution platform the test checks. */
+  private enum AspectToolchainRequest {
+    DEFAULT_EXEC_GROUP(
+        "toolchains = ['//rule:toolchain_type_1']", false, "//platforms:platform_2"),
+    MERGED_WITH_ASPECT_CONSTRAINTS(
+        "toolchains = ['//rule:toolchain_type_1'],"
+            + " exec_compatible_with = ['//platforms:constraint_1']",
+        false,
+        "//test:both"),
+    DECLARED_EXEC_GROUP(
+        "exec_groups = {'gp': exec_group(toolchains = ['//rule:toolchain_type_1'],"
+            + " exec_compatible_with = ['//platforms:constraint_1'])}",
+        false,
+        "//test:both"),
+    AUTOMATIC_EXEC_GROUP(
+        "toolchains = ['//rule:toolchain_type_1']", true, "//platforms:platform_2");
+
+    final String aspectArgs;
+    final boolean autoExecGroups;
+    final String platformWithInheritance;
+
+    AspectToolchainRequest(
+        String aspectArgs, boolean autoExecGroups, String platformWithInheritance) {
+      this.aspectArgs = aspectArgs;
+      this.autoExecGroups = autoExecGroups;
+      this.platformWithInheritance = platformWithInheritance;
+    }
+  }
+
+  @Test
+  public void aspectsInheritExecCompatibleWith_aspectToolchainExecPlatform(
+      @TestParameter AspectToolchainRequest request, @TestParameter boolean inherit)
+      throws Exception {
+    scratch.file(
+        "test/defs.bzl",
+        "def _impl(target, ctx):",
+        "  return []",
+        "my_aspect = aspect(implementation = _impl, " + request.aspectArgs + ")",
+        "def _rule_impl(ctx):",
+        "  pass",
+        "r1 = rule(implementation = _rule_impl)");
+    scratch.file(
+        "test/BUILD",
+        """
+        load('//test:defs.bzl', 'r1')
+        platform(
+            name = "both",
+            constraint_values = ["//platforms:constraint_1", "//platforms:constraint_2"],
+        )
+        r1(name = 't1', exec_compatible_with = ['//platforms:constraint_2'])
+        """);
+    useConfiguration(
+        "--extra_toolchains=//toolchain:foo_toolchain",
+        "--extra_execution_platforms=//platforms:platform_1,//platforms:platform_2,//test:both",
+        "--incompatible_auto_exec_groups=" + request.autoExecGroups,
+        "--experimental_aspects_inherit_exec_compatible_with=" + inherit);
+
+    var unused = update(ImmutableList.of("//test:defs.bzl%my_aspect"), "//test:t1");
+
+    var aspectKey =
+        Iterables.getOnlyElement(getAspectKeys("//test:t1", "//test:defs.bzl%my_aspect"));
+    var toolchainExecPlatforms =
+        stream(getDirectDeps(aspectKey))
+            .filter(k -> isConfiguredTarget(k, "//toolchain:foo"))
+            .map(k -> ((ConfiguredTargetKey) k).getExecutionPlatformLabel().toString())
+            .collect(toImmutableList());
+    assertThat(toolchainExecPlatforms)
+        .containsExactly(inherit ? request.platformWithInheritance : "//platforms:platform_1");
+  }
+
   private Sequence<?> getAspectResult(
       Map<AspectKey, ConfiguredAspect> aspectsMap,
       String aspectName,

@@ -24,6 +24,7 @@ import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.packages.StarlarkInfo;
 import com.google.devtools.build.lib.packages.StarlarkProvider;
+import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import com.google.testing.junit.testparameterinjector.TestParameters;
 import org.junit.Before;
@@ -557,5 +558,137 @@ public class AspectAutoExecGroupsTest extends BuildViewTestCase {
         .isEqualTo(Label.parseCanonical("//platforms:platform_1"));
     assertThat(aspectAction.getOwner().getExecutionPlatform().label())
         .isEqualTo(Label.parseCanonical("//platforms:platform_2"));
+  }
+
+  /** How an aspect creates the action whose execution platform the test checks. */
+  private enum AspectActionExecGroup {
+    DEFAULT_EXEC_GROUP("", "", "//platforms:platform_1", "//platforms:platform_2"),
+    MERGED_WITH_ASPECT_CONSTRAINTS(
+        "exec_compatible_with = ['//exec:arm'],",
+        "",
+        "//exec:platform_1_arm",
+        "//exec:platform_2_arm"),
+    DECLARED_EXEC_GROUP(
+        "exec_groups = {'eg': exec_group(exec_compatible_with = ['//exec:arm'])},",
+        "exec_group = 'eg',",
+        "//exec:platform_1_arm",
+        "//exec:platform_2_arm"),
+    AUTOMATIC_EXEC_GROUP(
+        "toolchains = ['//exec:any_type'],",
+        "toolchain = '//exec:any_type',",
+        "//platforms:platform_1",
+        "//platforms:platform_2");
+
+    final String aspectArgs;
+    final String actionArgs;
+    final String platformWithoutInheritance;
+    final String platformWithInheritance;
+
+    AspectActionExecGroup(
+        String aspectArgs,
+        String actionArgs,
+        String platformWithoutInheritance,
+        String platformWithInheritance) {
+      this.aspectArgs = aspectArgs;
+      this.actionArgs = actionArgs;
+      this.platformWithoutInheritance = platformWithoutInheritance;
+      this.platformWithInheritance = platformWithInheritance;
+    }
+  }
+
+  @Test
+  public void aspectsInheritExecCompatibleWith_aspectActionExecPlatform(
+      @TestParameter AspectActionExecGroup execGroup, @TestParameter boolean inherit)
+      throws Exception {
+    scratch.file(
+        "exec/BUILD",
+        """
+        load("//rule:test_toolchain.bzl", "test_toolchain")
+
+        constraint_setting(name = "cpu")
+
+        constraint_value(
+            name = "arm",
+            constraint_setting = ":cpu",
+        )
+
+        platform(
+            name = "platform_1_arm",
+            constraint_values = ["//platforms:constraint_1", ":arm"],
+        )
+
+        platform(
+            name = "platform_2_arm",
+            constraint_values = ["//platforms:constraint_2", ":arm"],
+        )
+
+        toolchain_type(name = "any_type")
+
+        test_toolchain(name = "any")
+
+        toolchain(
+            name = "any_toolchain",
+            toolchain = ":any",
+            toolchain_type = ":any_type",
+        )
+        """);
+    scratch.file(
+        "test/aspect.bzl",
+        "def _impl(target, ctx):",
+        "  out = ctx.actions.declare_file(ctx.label.name + '_aspect_out')",
+        "  ctx.actions.run_shell(outputs = [out], command = 'echo', " + execGroup.actionArgs + ")",
+        "  return []",
+        "custom_aspect = aspect(",
+        "  implementation = _impl,",
+        "  attr_aspects = ['deps'],",
+        "  " + execGroup.aspectArgs,
+        ")");
+    scratch.file(
+        "test/defs.bzl",
+        """
+        load("//test:aspect.bzl", "custom_aspect")
+
+        def _impl(ctx):
+            return []
+
+        custom_rule = rule(
+            implementation = _impl,
+            attrs = {
+                "deps": attr.label_list(aspects = [custom_aspect]),
+            },
+        )
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load("//test:defs.bzl", "custom_rule")
+
+        custom_rule(
+            name = "custom_rule_dep",
+            exec_compatible_with = ["//platforms:constraint_2"],
+        )
+
+        custom_rule(
+            name = "custom_rule_name",
+            deps = ["custom_rule_dep"],
+        )
+        """);
+    useConfiguration(
+        "--extra_toolchains=//exec:any_toolchain",
+        "--extra_execution_platforms=//platforms:platform_1,//platforms:platform_2,"
+            + "//exec:platform_1_arm,//exec:platform_2_arm",
+        "--incompatible_auto_exec_groups",
+        "--experimental_aspects_inherit_exec_compatible_with=" + inherit);
+
+    var unused = getConfiguredTarget("//test:custom_rule_name");
+    Action aspectAction =
+        (Action) getAspect("//test:aspect.bzl%custom_aspect").getActions().get(0);
+
+    assertThat(aspectAction.getOwner().getExecutionPlatform().label())
+        .isEqualTo(
+            Label.parseCanonical(
+                inherit
+                    ? execGroup.platformWithInheritance
+                    : execGroup.platformWithoutInheritance));
   }
 }

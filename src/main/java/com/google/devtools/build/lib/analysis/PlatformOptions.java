@@ -145,6 +145,20 @@ public class PlatformOptions extends FragmentOptions {
           """)
   public boolean analyzeToolchainDeclarationsOnce;
 
+  @Option(
+      name = "experimental_aspects_inherit_exec_compatible_with",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If enabled, an aspect applied to a target selects its execution platforms with the
+          target's execution constraints (the rule's and the target's `exec_compatible_with`) in
+          addition to its own. This applies to the aspect's default exec group, its automatic
+          exec groups and the exec groups it declares.
+          """)
+  public boolean aspectsInheritExecCompatibleWith;
 
   @Option(
       name = "incompatible_use_toolchain_resolution_for_java_rules",

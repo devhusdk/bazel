@@ -147,7 +147,7 @@ public final class ToolchainContextUtil {
    * Returns the target-specific execution platform constraints, based on the rule definition and
    * any constraints added by the target, including those added for the target on the command line.
    */
-  private static ImmutableSet<Label> getExecutionPlatformConstraints(
+  public static ImmutableSet<Label> getExecutionPlatformConstraints(
       Rule rule, @Nullable PlatformConfiguration platformConfiguration) {
     if (platformConfiguration == null) {
       return ImmutableSet.of(); // See NoConfigTransition.

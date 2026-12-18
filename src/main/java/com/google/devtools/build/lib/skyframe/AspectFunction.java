@@ -41,6 +41,7 @@ import com.google.devtools.build.lib.analysis.ExecGroupCollection;
 import com.google.devtools.build.lib.analysis.ExecGroupCollection.InvalidExecGroupException;
 import com.google.devtools.build.lib.analysis.IncompatiblePlatformProvider;
 import com.google.devtools.build.lib.analysis.InconsistentAspectOrderException;
+import com.google.devtools.build.lib.analysis.PlatformConfiguration;
 import com.google.devtools.build.lib.analysis.ResolvedToolchainContext;
 import com.google.devtools.build.lib.analysis.TargetAndConfiguration;
 import com.google.devtools.build.lib.analysis.ToolchainCollection;
@@ -633,6 +634,7 @@ final class AspectFunction implements SkyFunction {
       UnloadedToolchainContextsInputs unloadedToolchainContextsInputs =
           getUnloadedToolchainContextsInputs(
               aspect.getDefinition(),
+              targetAndConfiguration.getTarget(),
               key.getConfigurationKey(),
               targetAndConfiguration.getConfiguration());
       state.execGroupCollectionBuilder = unloadedToolchainContextsInputs;
@@ -810,6 +812,7 @@ final class AspectFunction implements SkyFunction {
 
   private static UnloadedToolchainContextsInputs getUnloadedToolchainContextsInputs(
       AspectDefinition aspectDefinition,
+      Target target,
       @Nullable BuildConfigurationKey configurationKey,
       @Nullable BuildConfigurationValue configuration) {
     if (configuration == null) {
@@ -819,11 +822,31 @@ final class AspectFunction implements SkyFunction {
     }
 
     boolean useAutoExecGroups = shouldUseAutoExecGroups(aspectDefinition, configuration);
+    ImmutableSet<Label> execCompatibleWith = aspectDefinition.execCompatibleWith();
+    ImmutableMultimap<String, Label> execGroupExecWith = ImmutableMultimap.of();
+    ImmutableSet<Label> targetExecCompatibleWith =
+        getInheritedExecConstraints(target, configuration);
+    if (!targetExecCompatibleWith.isEmpty()) {
+      execCompatibleWith =
+          ImmutableSet.<Label>builder()
+              .addAll(execCompatibleWith)
+              .addAll(targetExecCompatibleWith)
+              .build();
+      // Declared exec groups don't copy the default exec group's constraints, so they get the
+      // target's constraints here. Automatic exec groups and groups that copy from the default
+      // get them from execCompatibleWith.
+      ImmutableMultimap.Builder<String, Label> execGroupExecWithBuilder =
+          ImmutableMultimap.builder();
+      for (String execGroup : aspectDefinition.execGroups().keySet()) {
+        execGroupExecWithBuilder.putAll(execGroup, targetExecCompatibleWith);
+      }
+      execGroupExecWith = execGroupExecWithBuilder.build();
+    }
     var processedExecGroups =
         DeclaredExecGroup.process(
             aspectDefinition.execGroups(),
-            aspectDefinition.execCompatibleWith(),
-            /* execGroupExecWith= */ ImmutableMultimap.of(),
+            execCompatibleWith,
+            execGroupExecWith,
             aspectDefinition.getToolchainTypes(),
             useAutoExecGroups);
     // Note: `configuration.getOptions().hasNoConfig()` is handled early in #compute.
@@ -831,11 +854,30 @@ final class AspectFunction implements SkyFunction {
         processedExecGroups,
         ToolchainContextUtil.createDefaultToolchainContextKey(
             configurationKey,
-            aspectDefinition.execCompatibleWith(),
+            execCompatibleWith,
             /* debugTarget= */ false,
             /* useAutoExecGroups= */ useAutoExecGroups,
             aspectDefinition.getToolchainTypes(),
             /* parentExecutionPlatformLabel= */ null));
+  }
+
+  /**
+   * Returns the execution constraints of the target that the aspect inherits under {@code
+   * --experimental_aspects_inherit_exec_compatible_with}, or an empty set.
+   */
+  private static ImmutableSet<Label> getInheritedExecConstraints(
+      Target target, BuildConfigurationValue configuration) {
+    PlatformConfiguration platformConfiguration =
+        configuration.getFragment(PlatformConfiguration.class);
+    if (platformConfiguration == null
+        || !platformConfiguration.aspectsInheritExecCompatibleWith()) {
+      return ImmutableSet.of();
+    }
+    Rule rule = target.getAssociatedRule();
+    if (rule == null) {
+      return ImmutableSet.of();
+    }
+    return ToolchainContextUtil.getExecutionPlatformConstraints(rule, platformConfiguration);
   }
 
   private static boolean shouldUseAutoExecGroups(
