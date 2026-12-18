@@ -265,8 +265,8 @@ On top:
   returning a partial diff, and an exception in a check reaches the command instead of only the
   thread's uncaught exception handler. Not filed upstream yet.
 - Action conflict checking remembers up to 16 top-level target sets found free of conflicts,
-  until a configured target or aspect is evaluated, a dirtied one is left unevaluated, a build
-  fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
+  until a configured target or aspect is evaluated, a dirtied one is left unevaluated, one is
+  deleted from the graph, a build fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
   without changes no longer checks every build. Before, only the latest checked set was
   remembered. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
