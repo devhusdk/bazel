@@ -91,8 +91,9 @@ public class WindowsFileSystem extends JavaIoFileSystem {
       File link = getIoFile(linkPath);
       File target = getIoFile(targetPath);
 
-      if (!createSymbolicLinks && existingFile) {
-        // If symlinks aren't enabled and the target is an existing file, fall back to a copy. Keep
+      if (!createSymbolicLinks && existingFile && type != SymlinkTargetType.DIRECTORY) {
+        // If symlinks aren't enabled and the target is an existing file, fall back to a copy, unless
+        // the caller asks for a junction (see FileSystemUtils#createUnresolvedSymbolicLink). Keep
         // the modification time so that callers can tell an up-to-date copy from a stale one.
         Files.copy(target.toPath(), link.toPath());
         Files.setLastModifiedTime(link.toPath(), FileTime.fromMillis(stat.getLastModifiedTime()));

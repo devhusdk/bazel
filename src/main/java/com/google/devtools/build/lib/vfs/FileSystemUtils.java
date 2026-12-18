@@ -348,6 +348,23 @@ public class FileSystemUtils {
     link.createSymbolicLink(target);
   }
 
+  /**
+   * Creates a symbolic link that stays a link whether or not its target exists.
+   *
+   * <p>Without native support for symlinks, {@link Path#createSymbolicLink(PathFragment)} copies an
+   * existing file. That is wrong for a link whose target isn't tracked: the result would depend on
+   * whether the target has already been created, and the copy would go stale. The target is
+   * declared to be a directory instead, as that always results in a link (a junction on Windows).
+   * If the target is a file, the link can be read and deleted, but the file can't be opened through
+   * it.
+   */
+  @ThreadSafe
+  public static void createUnresolvedSymbolicLink(
+      Path link, PathFragment target, SymlinkTargetType type) throws IOException {
+    boolean nativeSymlinks = link.getFileSystem().supportsSymbolicLinksNatively(link.asFragment());
+    link.createSymbolicLink(target, nativeSymlinks ? type : SymlinkTargetType.DIRECTORY);
+  }
+
   public static ByteSource asByteSource(final Path path) {
     return new ByteSource() {
       @Override public InputStream openStream() throws IOException {

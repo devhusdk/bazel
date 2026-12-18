@@ -24,8 +24,9 @@ import java.io.IOException;
 
 /**
  * An in-memory file system that can emulate symlinks like WindowsFileSystem does without
- * --windows_enable_symlinks: files are copied and everything else gets a junction, for which a
- * regular symlink stands in. By default, symlinks are supported natively.
+ * --windows_enable_symlinks: files are copied, unless the target is declared to be a directory, and
+ * everything else gets a junction, for which a regular symlink stands in. By default, symlinks are
+ * supported natively.
  */
 public class EmulatedSymlinksFileSystem extends InMemoryFileSystem {
   private boolean emulateSymlinks = false;
@@ -48,7 +49,7 @@ public class EmulatedSymlinksFileSystem extends InMemoryFileSystem {
       PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
       throws IOException {
     Path target = getPath(linkPath.getParentDirectory().getRelative(targetFragment));
-    if (emulateSymlinks && target.isFile()) {
+    if (emulateSymlinks && type != SymlinkTargetType.DIRECTORY && target.isFile()) {
       FileSystemUtils.copyFile(target, getPath(linkPath));
     } else {
       super.createSymbolicLink(linkPath, targetFragment, type);
