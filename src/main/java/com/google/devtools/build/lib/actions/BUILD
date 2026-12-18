@@ -64,6 +64,7 @@ java_library(
         "ActionKeyComputer.java",
         "ActionLogBufferPathGenerator.java",
         "ActionLookupValue.java",
+        "ActionOutputsInUseEvent.java",
         "ActionProgressEvent.java",
         "ActionRegistry.java",
         "ActionResultReceivedEvent.java",
