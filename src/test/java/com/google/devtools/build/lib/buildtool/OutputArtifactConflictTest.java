@@ -975,6 +975,33 @@ public class OutputArtifactConflictTest extends BuildIntegrationTestCase {
   }
 
   @Test
+  public void deletedConfiguredTarget_checkedAgainWhenEvaluatedAgain() throws Exception {
+    assume().that(minimizeMemory).isFalse();
+    write("foo/BUILD", "genrule(name = 'foo', outs = ['foo.out'], cmd = 'touch $@')");
+    // The source file makes the package depend on the lookup of the package bar/sub.
+    write(
+        "bar/BUILD",
+        "genrule(name = 'bar', srcs = ['sub/in.txt'], outs = ['bar.out'], cmd = 'touch $@')");
+    write("bar/sub/in.txt");
+    buildTarget("//foo");
+    buildTarget("//bar");
+    buildTarget("//foo");
+    assertThat(eventListener.analysisGraphStatsEvents).isEqualTo(3);
+
+    // Deletes the package lookup of bar/sub and everything that depends on it, including //bar,
+    // without dirtying anything. //bar is analyzed again in this build, so it must be checked.
+    addOptions("--deleted_packages=//bar/sub");
+    buildTarget("//bar");
+    assertThat(eventListener.analysisGraphStatsEvents).isEqualTo(4);
+
+    buildTarget("//foo");
+    buildTarget("//bar");
+    buildTarget("//foo");
+    assertThat(eventListener.analysisGraphStatsEvents).isEqualTo(6);
+    events.assertNoWarningsOrErrors();
+  }
+
+  @Test
   public void conflictIntroducedWhileBuildingOtherTargets_detected(@TestParameter boolean keepGoing)
       throws Exception {
     addOptions("--keep_going=" + keepGoing);

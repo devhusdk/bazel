@@ -127,6 +127,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 
@@ -186,6 +187,14 @@ public final class SkyframeBuildView {
    */
   private final ArrayDeque<ImmutableSet<ActionLookupKey>> conflictFreeTopLevelKeySets =
       new ArrayDeque<>();
+
+  /**
+   * Whether an action lookup node was deleted since {@link #conflictFreeTopLevelKeySets} was last
+   * cleared. A deleted node is evaluated again without being dirtied first, possibly to a new
+   * version, and in the merged analysis and execution phase that happens after the decision to
+   * check. Set from invalidation threads, so the sets are ignored rather than cleared there.
+   */
+  private final AtomicBoolean actionLookupNodeDeleted = new AtomicBoolean();
 
   /** The set added to {@link #conflictFreeTopLevelKeySets} by the current command, if any. */
   @Nullable private ImmutableSet<ActionLookupKey> conflictFreeTopLevelKeySetOfThisCommand;
@@ -1339,7 +1348,8 @@ public final class SkyframeBuildView {
     }
 
     if (!largestTopLevelKeySetCheckedForConflicts.containsAll(newKeys)
-        && conflictFreeTopLevelKeySets.stream().noneMatch(keys -> keys.containsAll(newKeys))) {
+        && (actionLookupNodeDeleted.get()
+            || conflictFreeTopLevelKeySets.stream().noneMatch(keys -> keys.containsAll(newKeys)))) {
       // Example sequence:
       // 1.  Build (x y z), and there is a conflict. We store (x y z) as the largest checked key
       //     set, and record the fact that there were bad actions.
@@ -1390,10 +1400,12 @@ public final class SkyframeBuildView {
   private void updateConflictFreeTopLevelKeySets(
       @Nullable ImmutableSet<ActionLookupKey> conflictFreeTopLevelKeys,
       boolean actionLookupValuesChanged) {
-    if (actionLookupValuesChanged) {
+    boolean deleted = actionLookupNodeDeleted.getAndSet(false);
+    if (actionLookupValuesChanged || deleted) {
       conflictFreeTopLevelKeySets.clear();
     }
-    if (conflictFreeTopLevelKeys == null) {
+    // A node deleted during this build may have been part of this check.
+    if (conflictFreeTopLevelKeys == null || deleted) {
       return;
     }
     conflictFreeTopLevelKeySets.removeIf(conflictFreeTopLevelKeys::containsAll);
@@ -1569,6 +1581,13 @@ public final class SkyframeBuildView {
         // is provisional--if the key is later evaluated and the value found to be clean, then we
         // remove it from the set.
         dirtiedActionLookupKeys.add((ActionLookupKey) skyKey);
+      }
+    }
+
+    @Override
+    public void deleted(SkyKey skyKey) {
+      if (skyKey instanceof ActionLookupKey) {
+        actionLookupNodeDeleted.set(true);
       }
     }
 
