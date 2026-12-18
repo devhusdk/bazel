@@ -17,12 +17,15 @@ package com.google.devtools.build.lib.worker;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat.JSON;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.eventbus.EventBus;
+import com.google.devtools.build.lib.actions.Action;
+import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.buildtool.BuildRequest;
@@ -288,6 +291,23 @@ public class WorkerModuleTest {
     module.buildStarting(buildStartingEvent(request));
     // Trash is not cleaned upon subsequent builds.
     assertThat(staleTrash.exists()).isTrue();
+  }
+
+  @Test
+  public void actionOutputsInUse_destroysIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+    module.workerPool.returnWorker(workerKey, worker);
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+
+    module.actionOutputsInUse(new ActionOutputsInUseEvent(mock(Action.class)));
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
   }
 
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {
