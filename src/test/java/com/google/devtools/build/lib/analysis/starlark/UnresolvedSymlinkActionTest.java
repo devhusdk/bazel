@@ -15,10 +15,12 @@ package com.google.devtools.build.lib.analysis.starlark;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.actions.util.ActionsTestUtil.NULL_ACTION_OWNER;
+import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionExecutionContext.LostInputsCheck;
+import com.google.devtools.build.lib.actions.ActionInputMap;
 import com.google.devtools.build.lib.actions.ActionInputPrefetcher;
 import com.google.devtools.build.lib.actions.ActionResult;
 import com.google.devtools.build.lib.actions.Artifact;
@@ -33,27 +35,39 @@ import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.exec.util.TestExecutorBuilder;
+import com.google.devtools.build.lib.remote.RemoteActionFileSystem;
+import com.google.devtools.build.lib.remote.RemoteActionInputFetcher;
 import com.google.devtools.build.lib.skyframe.serialization.testutils.SerializationDepsUtils;
 import com.google.devtools.build.lib.skyframe.serialization.testutils.SerializationTester;
+import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
+import com.google.testing.junit.testparameterinjector.TestParameter;
+import com.google.testing.junit.testparameterinjector.TestParameterInjector;
+import javax.annotation.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 
 /** Tests {@link UnresolvedSymlinkAction}. */
-@RunWith(JUnit4.class)
+@RunWith(TestParameterInjector.class)
 public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
 
   private Path output;
   private Artifact.DerivedArtifact outputArtifact;
   private UnresolvedSymlinkAction action;
+
+  @Override
+  protected FileSystem createFileSystem() {
+    return new EmulatedSymlinksFileSystem();
+  }
 
   @Before
   public final void setUp() throws Exception {
@@ -136,29 +150,44 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
 
   @Test
   public void testSymlink() throws Exception {
-    Executor executor = new TestExecutorBuilder(fileSystem, directories).build();
-    ActionResult actionResult =
-        action.execute(
-            new ActionExecutionContext(
-                executor,
-                /* inputMetadataProvider= */ null,
-                ActionInputPrefetcher.NONE,
-                actionKeyContext,
-                /* outputMetadataStore= */ null,
-                /* rewindingEnabled= */ false,
-                LostInputsCheck.NONE,
-                /* fileOutErr= */ null,
-                new StoredEventHandler(),
-                /* clientEnv= */ ImmutableMap.of(),
-                /* actionFileSystem= */ null,
-                DiscoveredModulesPruner.DEFAULT,
-                SyscallCache.NO_CACHE,
-                ThreadStateReceiver.NULL_INSTANCE));
+    ActionResult actionResult = execute(action, /* actionFileSystem= */ null);
     assertThat(actionResult.spawnResults()).isEmpty();
     assertThat(output.isSymbolicLink()).isTrue();
     assertThat(output.readSymbolicLink()).isEqualTo(PathFragment.create("../some/relative/path"));
     assertThat(action.getPrimaryInput()).isNull();
     assertThat(action.getPrimaryOutput()).isEqualTo(outputArtifact);
+  }
+
+  @Test
+  public void testEmulatedSymlink_sameLinkBeforeAndAfterTargetIsCreated(
+      @TestParameter SymlinkTargetType targetType, @TestParameter boolean useActionFileSystem)
+      throws Exception {
+    ((EmulatedSymlinksFileSystem) fileSystem).setEmulateSymlinks(true);
+    PathFragment target = PathFragment.create("../some/relative/path");
+    UnresolvedSymlinkAction action =
+        UnresolvedSymlinkAction.create(
+            NULL_ACTION_OWNER,
+            outputArtifact,
+            target.getPathString(),
+            targetType,
+            "Creating unresolved symlink");
+
+    execute(action, useActionFileSystem ? createActionFileSystem() : null);
+    assertThat(output.readSymbolicLink()).isEqualTo(target);
+
+    output.delete();
+    Path targetPath = output.getParentDirectory().getRelative(target);
+    targetPath.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(targetPath, "content");
+
+    FileSystem actionFileSystem = useActionFileSystem ? createActionFileSystem() : null;
+    execute(action, actionFileSystem);
+    // This is the file system on disk, whether or not the action used its own.
+    assertThat(output.readSymbolicLink()).isEqualTo(target);
+    if (useActionFileSystem) {
+      assertThat(actionFileSystem.getPath(output.asFragment()).readSymbolicLink())
+          .isEqualTo(target);
+    }
   }
 
   @Test
@@ -178,6 +207,39 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
               assertThat(inAction.getProgressMessage()).isEqualTo(outAction.getProgressMessage());
             })
         .runTests();
+  }
+
+  private FileSystem createActionFileSystem() throws Exception {
+    FileSystem actionFileSystem =
+        new RemoteActionFileSystem(
+            fileSystem,
+            directories.getExecRoot(TestConstants.WORKSPACE_NAME).asFragment(),
+            directories.getRelativeOutputPath(),
+            new ActionInputMap(0),
+            mock(RemoteActionInputFetcher.class));
+    actionFileSystem.getPath(output.asFragment()).getParentDirectory().createDirectoryAndParents();
+    return actionFileSystem;
+  }
+
+  private ActionResult execute(
+      UnresolvedSymlinkAction action, @Nullable FileSystem actionFileSystem) throws Exception {
+    Executor executor = new TestExecutorBuilder(fileSystem, directories).build();
+    return action.execute(
+        new ActionExecutionContext(
+            executor,
+            /* inputMetadataProvider= */ null,
+            ActionInputPrefetcher.NONE,
+            actionKeyContext,
+            /* outputMetadataStore= */ null,
+            /* rewindingEnabled= */ false,
+            LostInputsCheck.NONE,
+            /* fileOutErr= */ null,
+            new StoredEventHandler(),
+            /* clientEnv= */ ImmutableMap.of(),
+            actionFileSystem,
+            DiscoveredModulesPruner.DEFAULT,
+            SyscallCache.NO_CACHE,
+            ThreadStateReceiver.NULL_INSTANCE));
   }
 
   private String computeKey(UnresolvedSymlinkAction action) {
