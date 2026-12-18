@@ -439,6 +439,7 @@ bazel_fragments["PlatformOptions"] = fragment(
         "//command_line_option:extra_toolchains",
         "//command_line_option:toolchain_resolution_debug",
         "//command_line_option:experimental_analyze_toolchain_declarations_once",
+        "//command_line_option:experimental_resolve_platform_aliases",
         "//command_line_option:incompatible_use_toolchain_resolution_for_java_rules",
     ],
 )

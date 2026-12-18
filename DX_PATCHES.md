@@ -289,6 +289,16 @@ On top:
   negative rebuilt the whole set, so `//...` followed by 18k negatives spent 25-40 s on one
   thread. Results, their order and later positive patterns that add targets back are unchanged.
   Upstream: #32639 covers the build and test patterns; `TargetPatternUtil` is not filed.
+- `--experimental_resolve_platform_aliases` (default off): a target platform named through an
+  alias, in `--platforms` or as the `--host_platform` that an empty `--platforms` falls back to, is
+  replaced by the platform the alias points to when configuration keys are built, before
+  platform-based flags and platform mappings apply. Toolchain resolution and the exec transition
+  already use the platform an alias points to, so a target reached through
+  `@bazel_tools//tools:host_platform` and through the platform it names no longer gets two
+  configurations. A mapping entry keyed by the alias no longer applies; the platform's own entry
+  does. As before, an empty `--platforms` does not apply the host platform's own `flags` or
+  mapping entry, so a host platform with those still differs from naming it in `--platforms`.
+  Upstream: none
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
