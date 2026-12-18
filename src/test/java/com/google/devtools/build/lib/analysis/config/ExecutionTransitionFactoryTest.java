@@ -27,9 +27,11 @@ import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.AttributeTransitionData;
+import com.google.devtools.build.lib.rules.apple.AppleCommandLineOptions;
 import com.google.devtools.build.lib.rules.cpp.CppOptions;
 import com.google.devtools.build.lib.testutil.FakeAttributeMapper;
 import com.google.devtools.common.options.OptionMetadataTag;
+import com.google.devtools.common.options.Options;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import com.google.testing.junit.testparameterinjector.TestParameters;
 import java.util.Map;
@@ -402,6 +404,58 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             new StoredEventHandler());
 
     assertThat(result.get(CppOptions.class).generateLlvmLcov).isFalse();
+  }
+
+  private BuildOptions execOptionsFrom(String... args) throws Exception {
+    PatchTransition transition = getExecTransition(EXECUTION_PLATFORM);
+    BuildOptions options =
+        BuildOptions.of(targetConfig.getOptions().getFragmentClasses(), args);
+    options.get(CoreOptions.class).starlarkExecConfig =
+        targetConfig.getOptions().get(CoreOptions.class).starlarkExecConfig;
+    return transition.patch(
+        new BuildOptionsView(options, transition.requiresOptionFragments()),
+        new StoredEventHandler());
+  }
+
+  /** Without --experimental_exclude_xcode_from_exec_config, tools use the target's Xcode. */
+  @Test
+  public void xcodeCopiedToExecByDefault() throws Exception {
+    BuildOptions result =
+        execOptionsFrom(
+            "--xcode_version=15.4",
+            "--xcode_version_config=//xcodes:custom",
+            "--platforms=//platform:target");
+
+    AppleCommandLineOptions apple = result.get(AppleCommandLineOptions.class);
+    assertThat(apple.xcodeVersion).isEqualTo("15.4");
+    assertThat(apple.xcodeVersionConfig)
+        .isEqualTo(Label.parseCanonicalUnchecked("//xcodes:custom"));
+  }
+
+  /**
+   * With --experimental_exclude_xcode_from_exec_config, the Xcode a transition picks for the
+   * target doesn't reach the exec configuration, so its tools share the regular one.
+   */
+  @Test
+  public void xcodeResetInExecWithExcludeFlag() throws Exception {
+    BuildOptions result =
+        execOptionsFrom(
+            "--experimental_exclude_xcode_from_exec_config",
+            "--xcode_version=15.4",
+            "--xcode_version_config=//xcodes:custom",
+            "--platforms=//platform:target");
+
+    AppleCommandLineOptions apple = result.get(AppleCommandLineOptions.class);
+    AppleCommandLineOptions defaults = Options.getDefaults(AppleCommandLineOptions.class);
+    assertThat(apple.xcodeVersion).isNull();
+    // Also checks that builtin_exec_platforms.bzl's copy of the default label is current.
+    assertThat(apple.xcodeVersionConfig).isEqualTo(defaults.xcodeVersionConfig);
+    assertThat(apple.excludeXcodeFromExecConfig).isTrue();
+    assertThat(result)
+        .isEqualTo(
+            execOptionsFrom(
+                "--experimental_exclude_xcode_from_exec_config",
+                "--platforms=//platform:target"));
   }
 
   @Test

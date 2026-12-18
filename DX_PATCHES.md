@@ -160,6 +160,11 @@ On top:
   `expect_failure` analysis tests share the regular exec configuration.
 - The exec transition resets `--experimental_generate_llvm_lcov` instead of copying it, so tools
   of targets that set it share the regular exec configuration.
+- `--experimental_exclude_xcode_from_exec_config` (default off): the exec transition resets
+  `--xcode_version` and `--xcode_version_config` to their defaults instead of copying them, so
+  tools use the executor default Xcode and targets whose transitions only pick another Xcode or
+  `xcode_config` share their tools' exec configuration. An execution platform that needs a
+  specific Xcode sets it with `platform(flags = ...)`. Not filed upstream yet.
 - A `select()` branch set to `None` takes the attribute's default without being checked against
   its `values`, like an unset attribute; concatenations are still checked (#33303, #33304).
 - A `config_setting` used as a `select()` key on an attribute of a symbolic macro gets visibility
