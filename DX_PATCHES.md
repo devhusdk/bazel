@@ -258,6 +258,17 @@ On top:
   ships in `@bazel_tools` (`tools/osx/xcode-locator-prebuilt`) instead of compiling one. It
   compiles as before when that file is missing. The generated BUILD file is unchanged. Upstream
   moved the rule to apple_support; the concurrent queries are bazelbuild/apple_support#722.
+- The source and output file checks of an incremental build run on one pool of reused threads,
+  and each worker takes the keys in chunks and decides itself which to check. Before, every
+  command started a few hundred threads for these checks and fed the source scan one key at a
+  time from the main thread. A worker that is interrupted makes the check throw instead of
+  returning a partial diff, and an exception in a check reaches the command instead of only the
+  thread's uncaught exception handler. Not filed upstream yet.
+- Action conflict checking remembers up to 16 top-level target sets found free of conflicts,
+  until a configured target or aspect is evaluated, a dirtied one is left unevaluated, a build
+  fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
+  without changes no longer checks every build. Before, only the latest checked set was
+  remembered. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
