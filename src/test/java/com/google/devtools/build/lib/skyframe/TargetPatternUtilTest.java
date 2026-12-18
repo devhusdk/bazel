@@ -158,7 +158,24 @@ public class TargetPatternUtilTest extends BuildViewTestCase {
           create(
               ImmutableList.of("//wildcard/deep/...", "-//wildcard/deep/b/..."),
               "//wildcard/deep/a",
-              "//wildcard/deep/c"));
+              "//wildcard/deep/c"),
+          create(
+              ImmutableList.of(
+                  "//wildcard/single:all",
+                  "-//wildcard/single:a",
+                  "-//wildcard/single:b",
+                  "//wildcard/single:a"),
+              "//wildcard/single:a",
+              "//wildcard/single:c"),
+          create(
+              ImmutableList.of(
+                  "//wildcard/deep/...",
+                  "-//wildcard/deep/a",
+                  "-//wildcard/deep/b/...",
+                  "//wildcard/deep/b:b_1",
+                  "-//wildcard/deep/c",
+                  "-//wildcard/deep/b:b_2"),
+              "//wildcard/deep/b:b_1"));
     }
 
     private static void createBuildFiles(Scratch scratch) throws IOException {

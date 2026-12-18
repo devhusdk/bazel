@@ -269,6 +269,12 @@ On top:
   deleted from the graph, a build fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
   without changes no longer checks every build. Before, only the latest checked set was
   remembered. Not filed upstream yet.
+- Target pattern evaluation applies each run of consecutive negative patterns in one pass over
+  the targets, in `TargetPatternPhaseFunction` (targets to build and tests to run) and in
+  `TargetPatternUtil` (`register_toolchains` and `register_execution_platforms`). Before, each
+  negative rebuilt the whole set, so `//...` followed by 18k negatives spent 25-40 s on one
+  thread. Results, their order and later positive patterns that add targets back are unchanged.
+  Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

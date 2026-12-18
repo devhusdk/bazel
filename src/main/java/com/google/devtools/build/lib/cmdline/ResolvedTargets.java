@@ -17,8 +17,12 @@ import com.google.common.base.Predicate;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.annotation.concurrent.Immutable;
 
@@ -160,6 +164,47 @@ public final class ResolvedTargets<T> {
         } else {
           remove(target);
         }
+      }
+      return this;
+    }
+
+    /**
+     * Removes every target that is in any of {@code negatives}. The result, including the order of
+     * the filtered targets, is the same as calling {@code
+     * filter(Predicates.not(Predicates.in(negative)))} for each negative in order, but it takes one
+     * pass over the targets instead of one per negative.
+     */
+    @CanIgnoreReturnValue
+    public Builder<T> filterOutAll(List<? extends Collection<T>> negatives) {
+      // A target lands in the filtered set when the first negative that contains it is applied, so
+      // the filtered set is grouped by that negative's index.
+      Map<T, Integer> firstNegative = new HashMap<>();
+      for (int i = 0; i < negatives.size(); i++) {
+        for (T target : negatives.get(i)) {
+          if (targets.contains(target)) {
+            firstNegative.putIfAbsent(target, i);
+          }
+        }
+      }
+      if (firstNegative.isEmpty()) {
+        return this;
+      }
+      List<List<T>> removedByNegative = new ArrayList<>(negatives.size());
+      for (int i = 0; i < negatives.size(); i++) {
+        removedByNegative.add(new ArrayList<>());
+      }
+      Set<T> oldTargets = targets;
+      targets = Sets.newLinkedHashSetWithExpectedSize(oldTargets.size() - firstNegative.size());
+      for (T target : oldTargets) {
+        Integer negative = firstNegative.get(target);
+        if (negative == null) {
+          targets.add(target);
+        } else {
+          removedByNegative.get(negative).add(target);
+        }
+      }
+      for (List<T> removed : removedByNegative) {
+        filteredTargets.addAll(removed);
       }
       return this;
     }
