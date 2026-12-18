@@ -58,6 +58,9 @@ Cherry-picked as they are; drop each once a release carries it.
   string keys and no delta encoding, so its format gets a version of its own, 2601. The first build
   after switching from or to a Bazel without this starts with an empty action cache. Not measured
   here. Replaces the early version of the fix that 9.4.0-dx47 carried.
+- Close an action's stdout and stderr files before the Skyframe restart that looks up an input
+  found after execution (b8742c07c7). They stayed open until garbage collection, and on Windows the
+  next build could fail with "Couldn't delete action output directory".
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
