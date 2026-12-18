@@ -166,10 +166,28 @@ bazel_fragments["AndroidConfiguration.Options"] = fragment(
 
 # AndroidLocalTestConfiguration$Options: no exec configs
 
+# The default of --xcode_version_config. ExecutionTransitionFactoryTest checks that they match.
+_DEFAULT_XCODE_VERSION_CONFIG = Label("@bazel_tools//tools/cpp:host_xcodes")
+
+def _apple_options(settings):
+    ans = {
+        "//command_line_option:macos_minimum_os": settings["//command_line_option:host_macos_minimum_os"],
+        "//command_line_option:apple_platform_type": "macos",
+        "//command_line_option:apple configuration distinguisher": "unknown",
+    }
+    if settings["//command_line_option:experimental_exclude_xcode_from_exec_config"]:
+        # Which Xcode a tool needs depends on the execution platform, not on the Xcode that a
+        # transition picked for the target. Copying them forks the exec configuration per Xcode.
+        ans["//command_line_option:xcode_version"] = None
+        ans["//command_line_option:xcode_version_config"] = _DEFAULT_XCODE_VERSION_CONFIG
+    else:
+        ans["//command_line_option:xcode_version"] = settings["//command_line_option:xcode_version"]
+        ans["//command_line_option:xcode_version_config"] = settings["//command_line_option:xcode_version_config"]
+    return ans
+
 bazel_fragments["AppleCommandLineOptions"] = fragment(
     propagate = [
-        "//command_line_option:xcode_version_config",
-        "//command_line_option:xcode_version",
+        "//command_line_option:experimental_exclude_xcode_from_exec_config",
         "//command_line_option:ios_sdk_version",
         "//command_line_option:watchos_sdk_version",
         "//command_line_option:tvos_sdk_version",
@@ -180,16 +198,18 @@ bazel_fragments["AppleCommandLineOptions"] = fragment(
         "//command_line_option:incompatible_enable_apple_toolchain_resolution",
         "//command_line_option:use_platforms_in_apple_crosstool_transition",
     ],
+    inputs = [
+        "//command_line_option:xcode_version",
+        "//command_line_option:xcode_version_config",
+    ],
     outputs = [
         "//command_line_option:macos_minimum_os",
         "//command_line_option:apple_platform_type",
         "//command_line_option:apple configuration distinguisher",
+        "//command_line_option:xcode_version",
+        "//command_line_option:xcode_version_config",
     ],
-    func = lambda settings: {
-        "//command_line_option:macos_minimum_os": settings["//command_line_option:host_macos_minimum_os"],
-        "//command_line_option:apple_platform_type": "macos",
-        "//command_line_option:apple configuration distinguisher": "unknown",
-    },
+    func = _apple_options,
 )
 
 bazel_fragments["BazelPythonConfiguration$Options"] = fragment(

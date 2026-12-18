@@ -302,6 +302,22 @@ public class AppleCommandLineOptions extends FragmentOptions {
   public Label xcodeVersionConfig;
 
   @Option(
+      name = "experimental_exclude_xcode_from_exec_config",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
+      effectTags = {OptionEffectTag.LOSES_INCREMENTAL_STATE, OptionEffectTag.LOADING_AND_ANALYSIS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If true, the exec transition resets `--xcode_version` and `--xcode_version_config` to
+          their defaults instead of copying them from the configuration it starts from. Tools
+          then use the executor default Xcode, and targets whose transitions only pick another
+          Xcode share their tools' exec configuration. An execution platform that needs a
+          specific Xcode can set these flags with `platform(flags = ...)`.
+          """)
+  public boolean excludeXcodeFromExecConfig;
+
+  @Option(
       name = "experimental_include_xcode_execution_requirements",
       defaultValue = "false",
       documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
