@@ -244,12 +244,15 @@ On top:
   carries it. Configurations with the same `--flag_alias` values also share one interned alias
   map, so comparing these keys is an identity check instead of a walk over every alias
   (upstream 5d8de65 on master).
-- A symlink output whose target only exists remotely, such as a `ctx.actions.symlink` to an
-  output that `--remote_download_outputs` never downloaded, counts as a missing output when the
-  output tree is checked, so trusted remote metadata keeps its action clean. Before, the dangling
-  symlink failed to resolve, the action was reported as modified on every command and its reverse
-  dependencies were dirtied. Not filed upstream yet.
+- A symlink output whose target is a trusted remote output that was never downloaded, such as a
+  `ctx.actions.symlink` under `--remote_download_toplevel` or `minimal`, keeps its action clean
+  while the raw symlink target still equals the recorded resolved path, the target is still
+  absent and its nearest existing parent is a canonical directory. Re-pointing the symlink, even
+  at another missing path, expired metadata or a deleted materialized top-level output still
+  invalidates the action. Before, the dangling symlink failed to resolve and the action was
+  reported as modified on every command. Backport of bazelbuild/bazel#31730. Drop once a Bazel
+  release carries it.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
-  #33171, #33095, #33089, #33445.
+  #33171, #33095, #33089, #33445, #31730.

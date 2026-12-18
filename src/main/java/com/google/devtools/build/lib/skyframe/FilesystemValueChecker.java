@@ -45,6 +45,7 @@ import com.google.devtools.build.lib.skyframe.TreeArtifactValue.ArchivedRepresen
 import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
 import com.google.devtools.build.lib.vfs.BatchStat;
 import com.google.devtools.build.lib.vfs.Dirent;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileStatusWithDigest;
 import com.google.devtools.build.lib.vfs.ModifiedFileSet;
 import com.google.devtools.build.lib.vfs.Path;
@@ -529,7 +530,9 @@ public class FilesystemValueChecker {
       return false;
     }
     try {
-      FileArtifactValue fileMetadata = localFileArtifactValue(file);
+      FileArtifactValue fileMetadata =
+          ActionOutputMetadataStore.fileArtifactValueFromArtifact(
+              file, null, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
       // Remote metadata may record that the file has been materialized in the local filesystem as
       // a requested top-level output without its generating action having been reexecuted (e.g. by
       // the completion function after an action cache hit). If the file is missing now, the action
@@ -559,27 +562,51 @@ public class FilesystemValueChecker {
       }
       return false;
     } catch (IOException e) {
+      if (e instanceof FileNotFoundException) {
+        if (canTrustDanglingSymlink(file, lastKnownData, outputChecker)) {
+          return false;
+        }
+        if (lastKnownData.isRemote() && lastKnownData.wasMaterializedAsToplevelOutput()) {
+          lastKnownData.setMaterializedAsToplevelOutput(false);
+        }
+      }
       // This is an unexpected failure getting a digest or symlink target.
       modifiedOutputsReceiver.reportModifiedOutputFile(/* maybeModifiedTime= */ -1, file);
       return true;
     }
   }
 
-  /**
-   * Returns the metadata of the file system object at the artifact's path, treating a dangling
-   * symlink like a missing file.
-   *
-   * <p>A symlink output whose target only exists remotely, e.g. one created by a symlink action
-   * pointing at an output that was never downloaded, resolves to nothing locally. Its contents are
-   * then just as absent as those of a missing output, so trusted remote metadata covers it the same
-   * way instead of invalidating the action on every invocation.
-   */
-  private FileArtifactValue localFileArtifactValue(Artifact file) throws IOException {
+  private static boolean canTrustDanglingSymlink(
+      Artifact file, FileArtifactValue metadata, OutputChecker outputChecker) {
+    PathFragment resolvedPath = metadata.getResolvedPath();
+    if (!metadata.isRemote()
+        || resolvedPath == null
+        || metadata.wasMaterializedAsToplevelOutput()
+        || !outputChecker.shouldTrustMetadata(file, metadata)) {
+      return false;
+    }
     try {
-      return ActionOutputMetadataStore.fileArtifactValueFromArtifact(
-          file, null, xattrProviderOverrider.getXattrProvider(syscallCache), tsgm);
-    } catch (FileNotFoundException e) {
-      return FileArtifactValue.MISSING_FILE_MARKER;
+      Path path = file.getPath();
+      if (!path.getFileSystem().hasExactSymlinkTarget(path.asFragment(), resolvedPath)) {
+        return false;
+      }
+      Path target = path.getFileSystem().getPath(resolvedPath);
+      if (target.statIfFound(Symlinks.NOFOLLOW) != null) {
+        return false;
+      }
+      // The terminal remote target may be absent, but changing an existing parent
+      // into a symlink must not redirect the recorded canonical destination.
+      for (Path parent = target.getParentDirectory();
+          parent != null;
+          parent = parent.getParentDirectory()) {
+        FileStatus parentStat = parent.statIfFound(Symlinks.NOFOLLOW);
+        if (parentStat != null) {
+          return parentStat.isDirectory() && parent.resolveSymbolicLinks().equals(parent);
+        }
+      }
+      return false;
+    } catch (IOException e) {
+      return false;
     }
   }
 
