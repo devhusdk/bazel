@@ -109,9 +109,9 @@ public class FilesystemValueChecker {
   /**
    * The threads that run the checks of every instance. A command checks the source files and then
    * the outputs, and both used to start a pool of their own, so a no-op build spent much of its
-   * checking time starting a few hundred threads. Each check still runs at most as many tasks at
-   * a time as it did threads before. Idle threads stay for a few minutes, about the time between
-   * two builds of an edit-build loop, and then exit.
+   * checking time starting a few hundred threads. Each check still runs at most as many tasks at a
+   * time as it did threads before. Idle threads stay for a few minutes, about the time between two
+   * builds of an edit-build loop, and then exit.
    */
   private static final ExecutorService CHECKER_POOL =
       new ThreadPoolExecutor(
@@ -730,7 +730,6 @@ public class FilesystemValueChecker {
     // which of them to check, made the calling thread the bottleneck of the scan.
     SkyKey[] keyArray = keys.toArray(SkyKey[]::new);
     AtomicInteger nextKeyIndex = new AtomicInteger();
-    AtomicBoolean workerInterrupted = new AtomicBoolean();
     final AtomicInteger numKeysChecked = new AtomicInteger(0);
     MutableBatchDirtyResult batchResult = new MutableBatchDirtyResult(numKeysChecked);
     ElapsedTimeReceiver elapsedTimeReceiver =
@@ -738,7 +737,7 @@ public class FilesystemValueChecker {
           if (elapsedTimeNanos > 0) {
             logger.atInfo().log(
                 "Spent %d nanoseconds checking %d filesystem nodes (%d scanned)",
-                elapsedTimeNanos, numKeysChecked.get(), keys.size());
+                elapsedTimeNanos, numKeysChecked.get(), keyArray.length);
           }
         };
     Runnable worker =
@@ -760,9 +759,8 @@ public class FilesystemValueChecker {
                     numKeysChecked,
                     batchResult);
               } catch (InterruptedException e) {
-                // Exit fast. The keys this worker leaves unchecked make the result incomplete, so
-                // the calling thread throws even if it wasn't interrupted itself.
-                workerInterrupted.set(true);
+                // Exit fast; runInParallel throws because of the interrupt bit.
+                Thread.currentThread().interrupt();
                 return;
               }
             }
@@ -772,9 +770,6 @@ public class FilesystemValueChecker {
       runInParallel(
           Collections.nCopies(
               Math.min(numThreads, Math.ceilDiv(keyArray.length, KEYS_PER_CHUNK)), worker));
-    }
-    if (workerInterrupted.get()) {
-      throw new InterruptedException();
     }
     return batchResult.toImmutable();
   }
@@ -825,13 +820,27 @@ public class FilesystemValueChecker {
    * Runs the tasks on {@link #CHECKER_POOL} and waits for all of them.
    *
    * <p>On an interrupt, the running tasks are interrupted and waited for before this throws.
+   *
+   * <p>The tasks stop early when interrupted and return with the interrupt bit set. This throws if
+   * any task did so, even if the calling thread wasn't interrupted, because the tasks that stopped
+   * early leave the result incomplete.
    */
   private static void runInParallel(Collection<Runnable> tasks) throws InterruptedException {
     CheckerVisitor visitor = new CheckerVisitor();
+    AtomicBoolean taskInterrupted = new AtomicBoolean();
     for (Runnable task : tasks) {
-      visitor.execute(task);
+      visitor.execute(
+          () -> {
+            task.run();
+            if (Thread.currentThread().isInterrupted()) {
+              taskInterrupted.set(true);
+            }
+          });
     }
     visitor.awaitQuiescence(/* interruptWorkers= */ true);
+    if (taskInterrupted.get()) {
+      throw new InterruptedException();
+    }
   }
 
   private static final class CheckerVisitor extends AbstractQueueVisitor {

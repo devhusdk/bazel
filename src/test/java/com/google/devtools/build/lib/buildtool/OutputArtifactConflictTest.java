@@ -1002,9 +1002,12 @@ public class OutputArtifactConflictTest extends BuildIntegrationTestCase {
   }
 
   @Test
-  public void conflictIntroducedWhileBuildingOtherTargets_detected(@TestParameter boolean keepGoing)
-      throws Exception {
+  public void conflictIntroducedWhileBuildingOtherTargets_detected(
+      @TestParameter boolean keepGoing, @TestParameter boolean keepDirtyNodes) throws Exception {
     addOptions("--keep_going=" + keepGoing);
+    // By default, the dirty //foo:first is deleted before the last build, which also makes it
+    // check. Keeping it covers the case where nothing but the dirtying does.
+    addOptions("--version_window_for_dirty_node_gc=" + (keepDirtyNodes ? -1 : 0));
     writeConflictBzl();
     write(
         "foo/BUILD",
