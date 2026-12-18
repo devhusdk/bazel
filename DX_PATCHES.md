@@ -106,8 +106,10 @@ On top:
   reports a clear error, #33098); stop using the remote repo contents cache once the remote cache
   is unreachable (#32930, #33089); treat local repo contents cache entries without contents as
   misses (#33101, #33102, merged on master).
-- Don't crash when rewinding is asked to recover a lost repo file; guard symlink action targets
-  against rewinding (#32517).
+- Don't crash when rewinding is asked to recover a lost repo file: fail with
+  `LOST_INPUT_IS_SOURCE` (code 2, given its name back as upstream does) before checking whether
+  rewinding is enabled, and fetch the repo again; other lost source files still crash (#33099).
+  Guard symlink action targets against rewinding (#32517).
 - Propagate analysis failures of toolchains with `--allow_analysis_failures` (#32421, #33095).
 - Use the actual target's key when an aspect follows an alias (#33171).
 - Remote downloader: check the blob digest before reading it (#33187), and use its own circuit
