@@ -91,15 +91,16 @@ final class WorkerExecRoot {
     // can be left without changes (e.g., a symlink that already points to the right destination).
     // We're traversing from workDir's parent directory because external repositories can now be
     // symlinked as siblings of workDir when --experimental_sibling_repository_layout is in effect.
-    SandboxHelpers.cleanExisting(
-        workDir.getParentDirectory(),
-        inputs,
-        inputsToCreate,
-        dirsToCreate,
-        workDir,
-        treeDeleter,
-        sandboxContents,
-        workerFiles);
+    boolean keptUnneededFiles =
+        SandboxHelpers.cleanExisting(
+            workDir.getParentDirectory(),
+            inputs,
+            inputsToCreate,
+            dirsToCreate,
+            workDir,
+            treeDeleter,
+            sandboxContents,
+            workerFiles);
 
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
@@ -107,9 +108,13 @@ final class WorkerExecRoot {
     createInputs(inputsToCreate, inputs, workDir);
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
-    if (useInMemoryTracking) {
+    // Files that the worker held open and no input needs are not in the content map, so the next
+    // cleanup traverses the sandbox to delete them.
+    if (useInMemoryTracking && !keptUnneededFiles) {
       sandboxContents = SandboxHelpers.createContentMap(workDir, inputs, outputs);
       sandboxContentsTimestamp = System.currentTimeMillis();
+    } else {
+      sandboxContents = null;
     }
   }
 

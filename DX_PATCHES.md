@@ -205,6 +205,15 @@ On top:
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
   through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
   JDK ran from the hard links of `hardlink-sandbox`. Not filed upstream yet.
+- Worker sandboxes that stage inputs as copies or hard links (Windows) leave a file that no input
+  of the request needs in place while the worker holds it open, and delete the rest of its
+  directory. The next request's cleanup tries again; with in-memory tracking it traverses the
+  sandbox to do so. Before, a Scalac worker holding a classpath jar of an earlier request open
+  failed the next request with "IOException while preparing the execution environment of a
+  worker: ... header_error_prone_annotations-2.50.0.jar (Permission denied)", since Windows can't
+  delete or rename an open file, nor rename a directory that contains one. An open input whose
+  content changed still fails. `WindowsFileSystem.delete` throws `FileAccessException` for
+  access denied, like the other file systems. Not filed upstream yet.
 - Spawns with the `low-local-priority` execution requirement wait for local resources behind
   every other local spawn; a slot that no regular request fits still goes to them. rules_dx sets
   it on lint mnemonics with `--modify_execution_info`, so critical path compiles don't queue
