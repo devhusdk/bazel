@@ -109,6 +109,13 @@ public class WorkerPoolImpl implements WorkerPool {
   }
 
   @Override
+  public void destroyIdleWorkers() {
+    for (WorkerKeyPool pool : pools.values()) {
+      pool.destroyIdleWorkers();
+    }
+  }
+
+  @Override
   public ImmutableSet<Integer> getIdleWorkers() throws InterruptedException {
     return pools.values().stream()
         .flatMap(p -> p.getIdleWorkers().stream())
@@ -244,6 +251,12 @@ public class WorkerPoolImpl implements WorkerPool {
         // to preserve the existing behavior.
       }
       return evictedWorkerIds;
+    }
+
+    private synchronized void destroyIdleWorkers() {
+      for (Worker worker : idleWorkers) {
+        invalidateWorker(worker, /* shouldShrinkPool= */ false);
+      }
     }
 
     private synchronized int getNumActive() {
