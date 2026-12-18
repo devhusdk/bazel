@@ -283,6 +283,9 @@ On top:
   deleted from the graph, a build fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
   without changes no longer checks every build. Before, only the latest checked set was
   remembered. Upstream: #33555.
+- After a build that found an action conflict, the next build that checks and finds none forgets
+  the earlier conflict, so later unchanged builds skip the check again. Before, every build of the
+  server checked once it had seen one conflict. Upstream: #33560.
 - Target pattern evaluation applies each run of consecutive negative patterns in one pass over
   the targets, in `TargetPatternPhaseFunction` (targets to build and tests to run) and in
   `TargetPatternUtil` (`register_toolchains` and `register_execution_platforms`). Before, each
@@ -302,4 +305,4 @@ On top:
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
-  #33171, #33095, #33089, #33445, #31730, #33554, #33555.
+  #33171, #33095, #33089, #33445, #31730, #33554, #33555, #33560.
