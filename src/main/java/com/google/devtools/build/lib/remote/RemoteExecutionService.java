@@ -17,6 +17,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.transform;
@@ -132,6 +133,7 @@ import com.google.devtools.build.lib.vfs.OsPathPolicy;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.worker.WorkerKey;
 import com.google.devtools.build.lib.worker.WorkerOptions;
@@ -986,7 +988,13 @@ public class RemoteExecutionService {
     }
   }
 
-  private void createSymlinks(Iterable<SymlinkMetadata> symlinks) throws IOException {
+  private void createSymlinks(Iterable<SymlinkMetadata> symlinks, Spawn spawn)
+      throws IOException {
+    ImmutableSet<Path> declaredSymlinks =
+        spawn.getOutputFiles().stream()
+            .filter(ActionInput::isSymlink)
+            .map(output -> execRoot.getRelative(output.getExecPath()))
+            .collect(toImmutableSet());
     for (SymlinkMetadata symlink : symlinks) {
       Preconditions.checkNotNull(
               symlink.path().getParentDirectory(),
@@ -998,15 +1006,27 @@ public class RemoteExecutionService {
       // BwoB may no longer eagerly create these directories), we don't delete the directory
       // beforehand.
       try {
-        symlink.path().createSymbolicLink(symlink.target());
+        createSymlink(symlink, declaredSymlinks);
       } catch (IOException e) {
         if (!symlink.path().isDirectory(Symlinks.NOFOLLOW)) {
           throw e;
         }
         // Retry after deleting the directory.
         symlink.path().delete();
-        symlink.path().createSymbolicLink(symlink.target());
+        createSymlink(symlink, declaredSymlinks);
       }
+    }
+  }
+
+  private static void createSymlink(SymlinkMetadata symlink, ImmutableSet<Path> declaredSymlinks)
+      throws IOException {
+    if (declaredSymlinks.contains(symlink.path())) {
+      FileSystemUtils.createUnresolvedSymbolicLink(
+          symlink.path(), symlink.target(), SymlinkTargetType.UNSPECIFIED);
+    } else {
+      // The output is declared as a file or directory, so it may be a copy if symlinks have to be
+      // emulated.
+      symlink.path().createSymbolicLink(symlink.target());
     }
   }
 
@@ -1478,7 +1498,7 @@ public class RemoteExecutionService {
 
     // Create the symbolic links after all downloads are finished, because dangling symlinks
     // might not be supported on all platforms.
-    createSymlinks(symlinks);
+    createSymlinks(symlinks, action.getSpawn());
 
     if (result.success()) {
       // Check that all mandatory outputs are created.
@@ -1697,7 +1717,8 @@ public class RemoteExecutionService {
             tmpPath.createDirectory();
             FileSystemUtils.copyTreesBelow(sourcePath, tmpPath);
           } else if (outputArtifact.isSymlink()) {
-            FileSystemUtils.ensureSymbolicLink(tmpPath, sourcePath.readSymbolicLink());
+            FileSystemUtils.createUnresolvedSymbolicLink(
+                tmpPath, sourcePath.readSymbolicLink(), SymlinkTargetType.UNSPECIFIED);
           } else {
             FileSystemUtils.copyFile(sourcePath, tmpPath);
           }

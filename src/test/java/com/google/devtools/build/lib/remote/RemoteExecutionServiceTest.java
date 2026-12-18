@@ -133,6 +133,7 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
@@ -1378,6 +1379,36 @@ public class RemoteExecutionServiceTest {
     assertThat(path.isSymbolicLink()).isTrue();
     assertThat(path.readSymbolicLink()).isEqualTo(PathFragment.create("../../foo"));
     assertThat(context.isLockOutputFilesCalled()).isTrue();
+  }
+
+  @Test
+  public void downloadOutputs_emulatedSymlinksToExistingFile_linkOnlyIfDeclared() throws Exception {
+    fs.setEmulateSymlinks(true);
+    FileSystemUtils.writeContent(execRoot.getRelative("outputs/target"), UTF_8, "content");
+    ActionResult.Builder builder = ActionResult.newBuilder();
+    builder.addOutputSymlinksBuilder().setPath("outputs/link").setTarget("target");
+    builder.addOutputSymlinksBuilder().setPath("outputs/file").setTarget("target");
+    RemoteActionResult result =
+        RemoteActionResult.createFromCache(CachedActionResult.remote(builder.build()));
+    Spawn spawn =
+        newSpawn(
+            ImmutableMap.of(),
+            ImmutableSet.of(
+                ActionsTestUtil.createUnresolvedSymlinkArtifact(artifactRoot, "link"),
+                ActionsTestUtil.createArtifact(artifactRoot, "file")));
+    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
+    RemoteExecutionService service = newRemoteExecutionService();
+    RemoteAction action = service.buildRemoteAction(spawn, context);
+    when(remoteOutputChecker.shouldDownloadOutput(ArgumentMatchers.<PathFragment>any(), any()))
+        .thenReturn(true);
+
+    service.downloadOutputs(action, result);
+
+    assertThat(execRoot.getRelative("outputs/link").readSymbolicLink())
+        .isEqualTo(PathFragment.create("target"));
+    Path file = execRoot.getRelative("outputs/file");
+    assertThat(file.isSymbolicLink()).isFalse();
+    assertThat(readContent(file, UTF_8)).isEqualTo("content");
   }
 
   @Test

@@ -66,7 +66,6 @@ import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.actions.SpawnResult.Status;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperException;
-import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.Event;
@@ -103,7 +102,7 @@ import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SyscallCache;
-import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
 import com.google.devtools.common.options.Options;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
@@ -141,7 +140,7 @@ public class RemoteSpawnCacheTest {
 
   @Mock private Predicate<ActionAnalysisMetadata> wasRewound;
 
-  private FileSystem fs;
+  private EmulatedSymlinksFileSystem fs;
   private boolean renameReplacesDirectories = true;
   private DigestUtil digestUtil;
   private Path execRoot;
@@ -311,6 +310,13 @@ public class RemoteSpawnCacheTest {
   }
 
   private static Spawn pathMappedSpawnWithTreeOutput(String configSegment, ArtifactRoot root) {
+    return pathMappedSpawnWithOutput(
+        configSegment,
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
+            root, "%s/bin/dir".formatted(configSegment)));
+  }
+
+  private static Spawn pathMappedSpawnWithOutput(String configSegment, Artifact output) {
     return new SimpleSpawn(
         new FakeOwner("Mnemonic", "Progress Message", "//dummy:label"),
         ImmutableList.of("tool"),
@@ -320,9 +326,7 @@ public class RemoteSpawnCacheTest {
             Order.STABLE_ORDER,
             ActionInputHelper.fromPath("bazel-bin/%s/bin/input".formatted(configSegment))),
         /* tools= */ NestedSetBuilder.emptySet(Order.STABLE_ORDER),
-        /* outputs= */ ImmutableSet.of(
-            ActionsTestUtil.createTreeArtifactWithGeneratingAction(
-                root, "%s/bin/dir".formatted(configSegment))),
+        /* outputs= */ ImmutableSet.of(output),
         /* mandatoryOutputs= */ null,
         ResourceSet.ZERO,
         execPath ->
@@ -380,7 +384,7 @@ public class RemoteSpawnCacheTest {
   public final void setUp() throws Exception {
     MockitoAnnotations.initMocks(this);
     fs =
-        new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256) {
+        new EmulatedSymlinksFileSystem() {
           @Override
           public void renameTo(PathFragment sourcePath, PathFragment targetPath)
               throws IOException {
@@ -1010,6 +1014,53 @@ public class RemoteSpawnCacheTest {
         .isEqualTo("hello");
     onUploadComplete.get().run();
     assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+  }
+
+  @Test
+  public void pathMappedActionWithEmulatedSymlinkOutputIsDeduplicated() throws Exception {
+    // arrange
+    fs.setEmulateSymlinks(true);
+    RemoteSpawnCache cache = createRemoteSpawnCache();
+
+    ArtifactRoot outputRoot = ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-bin");
+    Artifact firstLink =
+        ActionsTestUtil.createUnresolvedSymlinkArtifact(outputRoot, "k8-fastbuild/bin/link");
+    Spawn firstSpawn = pathMappedSpawnWithOutput("k8-fastbuild", firstLink);
+    FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
+    firstFakeFileCache.createScratchInput(firstSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext firstPolicy =
+        createSpawnExecutionContext(firstSpawn, execRoot, firstFakeFileCache, outErr);
+
+    Artifact secondLink =
+        ActionsTestUtil.createUnresolvedSymlinkArtifact(outputRoot, "k8-opt/bin/link");
+    Spawn secondSpawn = pathMappedSpawnWithOutput("k8-opt", secondLink);
+    FakeActionInputFileCache secondFakeFileCache = new FakeActionInputFileCache(execRoot);
+    secondFakeFileCache.createScratchInput(secondSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext secondPolicy =
+        createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
+
+    RemoteExecutionService remoteExecutionService = cache.getRemoteExecutionService();
+    Mockito.doCallRealMethod().when(remoteExecutionService).waitForAndReuseOutputs(any(), any());
+    Mockito.doNothing().when(remoteExecutionService).uploadOutputs(any(), any(), any(), any());
+
+    // act
+    Path target = execRoot.getRelative("target");
+    try (CacheHandle firstCacheHandle = cache.lookup(firstSpawn, firstPolicy)) {
+      firstLink.getPath().createSymbolicLink(target);
+      firstCacheHandle.store(
+          new SpawnResult.Builder()
+              .setExitCode(0)
+              .setStatus(Status.SUCCESS)
+              .setRunnerName("test")
+              .build());
+    }
+    FileSystemUtils.writeContent(target, UTF_8, "hello");
+    CacheHandle secondCacheHandle = cache.lookup(secondSpawn, secondPolicy);
+
+    // assert
+    assertThat(secondCacheHandle.hasResult()).isTrue();
+    assertThat(secondCacheHandle.getResult().getRunnerName()).isEqualTo("deduplicated");
+    assertThat(secondLink.getPath().readSymbolicLink()).isEqualTo(target.asFragment());
   }
 
   @Test
