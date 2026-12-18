@@ -1360,11 +1360,17 @@ public final class RemoteModule extends BlazeModule {
       }
     }
 
-    builder.setActionExecutionSalt(computeActionExecutionSalt(remoteOptions));
+    Path execRoot = env.getExecRoot();
+    builder.setActionExecutionSalt(
+        computeActionExecutionSalt(
+            remoteOptions,
+            /* emulatedSymlinks= */ !execRoot
+                .getFileSystem()
+                .supportsSymbolicLinksNatively(execRoot.asFragment())));
   }
 
   @VisibleForTesting
-  static String computeActionExecutionSalt(RemoteOptions remoteOptions) {
+  static String computeActionExecutionSalt(RemoteOptions remoteOptions, boolean emulatedSymlinks) {
     Fingerprint fp = new Fingerprint();
 
     // When building without a remote cache following a build with one, cached actions may reference
@@ -1382,6 +1388,12 @@ public final class RemoteModule extends BlazeModule {
     // shouldn't be too bad, as we don't expect the defaults to change very often.
     fp.addStringMap(
         remoteOptions != null ? remoteOptions.getRemoteDefaultExecProperties() : ImmutableMap.of());
+
+    // Symlink outputs are copies if the file system emulates symlinks. Only added in that case so
+    // that the entries of all other hosts stay valid.
+    if (emulatedSymlinks) {
+      fp.addBoolean(true);
+    }
 
     return fp.hexDigestAndReset();
   }

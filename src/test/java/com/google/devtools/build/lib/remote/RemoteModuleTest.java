@@ -50,9 +50,11 @@ import com.google.devtools.build.lib.authandtls.StaticCredentials;
 import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperEnvironment;
 import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialModule;
 import com.google.devtools.build.lib.authandtls.credentialhelper.GetCredentialsResponse;
+import com.google.devtools.build.lib.buildtool.BuildRequest;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.exec.BinTools;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
+import com.google.devtools.build.lib.exec.ExecutorBuilder;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.remote.circuitbreaker.CircuitBreakerFactory;
 import com.google.devtools.build.lib.remote.circuitbreaker.FailureCircuitBreaker;
@@ -84,10 +86,13 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
 import com.google.devtools.common.options.Options;
 import com.google.devtools.common.options.OptionsParser;
 import com.google.devtools.common.options.OptionsParsingResult;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.testing.junit.testparameterinjector.TestParameter;
+import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import io.grpc.BindableService;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
@@ -109,10 +114,9 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 
 /** Tests for {@link RemoteModule}. */
-@RunWith(JUnit4.class)
+@RunWith(TestParameterInjector.class)
 public final class RemoteModuleTest {
   private static final String EXECUTION_SERVER_NAME = "execution-server";
   private static final String CACHE_SERVER_NAME = "cache-server";
@@ -163,8 +167,15 @@ public final class RemoteModuleTest {
   private static BlazeWorkspace createTestWorkspace(
       RemoteModule remoteModule, WorkspaceInitializer workspaceInitializer)
       throws IOException, AbruptExitException {
+    return createTestWorkspace(
+        remoteModule, workspaceInitializer, new InMemoryFileSystem(DigestHashFunction.SHA256));
+  }
+
+  private static BlazeWorkspace createTestWorkspace(
+      RemoteModule remoteModule, WorkspaceInitializer workspaceInitializer, FileSystem fileSystem)
+      throws IOException, AbruptExitException {
     String productName = "bazel";
-    Scratch scratch = new Scratch(new InMemoryFileSystem(DigestHashFunction.SHA256));
+    Scratch scratch = new Scratch(fileSystem);
     ServerDirectories serverDirectories =
         new ServerDirectories(
             scratch.dir("install"), scratch.dir("output"), scratch.dir("user_root"));
@@ -1066,12 +1077,12 @@ public final class RemoteModuleTest {
             "--remote_cache=grpc://cache1",
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance1");
-    String baseSalt = RemoteModule.computeActionExecutionSalt(baseOptions);
-    assertThat(RemoteModule.computeActionExecutionSalt(null)).isNotEqualTo(baseSalt);
-    assertThat(RemoteModule.computeActionExecutionSalt(parseRemoteOptions()))
+    String baseSalt = computeNativeSymlinksSalt(baseOptions);
+    assertThat(computeNativeSymlinksSalt(null)).isNotEqualTo(baseSalt);
+    assertThat(computeNativeSymlinksSalt(parseRemoteOptions()))
         .isNotEqualTo(baseSalt);
     assertThat(
-            RemoteModule.computeActionExecutionSalt(
+            computeNativeSymlinksSalt(
                 parseRemoteOptions(
                     "--remote_cache=grpc://cache1",
                     "--remote_default_exec_properties=OSFamily=linux")))
@@ -1082,21 +1093,21 @@ public final class RemoteModuleTest {
             "--remote_cache=grpc://cache1",
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance2");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedInstanceName)).isEqualTo(baseSalt);
+    assertThat(computeNativeSymlinksSalt(changedInstanceName)).isEqualTo(baseSalt);
 
     RemoteOptions changedRemoteCache =
         parseRemoteOptions(
             "--remote_cache=grpc://cache2",
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance1");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedRemoteCache)).isEqualTo(baseSalt);
+    assertThat(computeNativeSymlinksSalt(changedRemoteCache)).isEqualTo(baseSalt);
 
     RemoteOptions changedRemoteExecutor =
         parseRemoteOptions(
             "--remote_cache=grpc://cache1",
             "--remote_executor=grpc://exec2",
             "--remote_instance_name=instance1");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedRemoteExecutor)).isEqualTo(baseSalt);
+    assertThat(computeNativeSymlinksSalt(changedRemoteExecutor)).isEqualTo(baseSalt);
 
     RemoteOptions changedRemoteDownloader =
         parseRemoteOptions(
@@ -1104,7 +1115,7 @@ public final class RemoteModuleTest {
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance1",
             "--experimental_remote_downloader=grpc://downloader1");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedRemoteDownloader))
+    assertThat(computeNativeSymlinksSalt(changedRemoteDownloader))
         .isEqualTo(baseSalt);
 
     RemoteOptions changedBytestreamPrefix =
@@ -1113,7 +1124,7 @@ public final class RemoteModuleTest {
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance1",
             "--remote_bytestream_uri_prefix=host/instance2");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedBytestreamPrefix))
+    assertThat(computeNativeSymlinksSalt(changedBytestreamPrefix))
         .isEqualTo(baseSalt);
 
     RemoteOptions changedRemoteProxy =
@@ -1122,6 +1133,32 @@ public final class RemoteModuleTest {
             "--remote_executor=grpc://exec1",
             "--remote_instance_name=instance1",
             "--remote_proxy=unix:/socket2");
-    assertThat(RemoteModule.computeActionExecutionSalt(changedRemoteProxy)).isEqualTo(baseSalt);
+    assertThat(computeNativeSymlinksSalt(changedRemoteProxy)).isEqualTo(baseSalt);
+  }
+
+  @Test
+  public void computeActionExecutionSalt_emulatedSymlinks_changes() throws Exception {
+    RemoteOptions options = parseRemoteOptions("--remote_cache=grpc://cache1");
+    assertThat(RemoteModule.computeActionExecutionSalt(options, /* emulatedSymlinks= */ true))
+        .isNotEqualTo(computeNativeSymlinksSalt(options));
+  }
+
+  @Test
+  public void executorInit_setsActionExecutionSaltForSymlinkMode(
+      @TestParameter boolean emulatedSymlinks) throws Exception {
+    var fileSystem = new EmulatedSymlinksFileSystem();
+    fileSystem.setEmulateSymlinks(emulatedSymlinks);
+    CommandEnvironment env =
+        beforeCommand(createTestWorkspace(remoteModule, scratch -> {}, fileSystem));
+    ExecutorBuilder builder = new ExecutorBuilder();
+
+    remoteModule.executorInit(env, mock(BuildRequest.class), builder);
+
+    assertThat(builder.getActionExecutionSalt())
+        .isEqualTo(RemoteModule.computeActionExecutionSalt(remoteOptions, emulatedSymlinks));
+  }
+
+  private static String computeNativeSymlinksSalt(RemoteOptions options) {
+    return RemoteModule.computeActionExecutionSalt(options, /* emulatedSymlinks= */ false);
   }
 }

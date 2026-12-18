@@ -95,7 +95,6 @@ import com.google.devtools.build.lib.analysis.SymlinkEntry;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
 import com.google.devtools.build.lib.analysis.constraints.ConstraintConstants;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
-import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
@@ -134,7 +133,6 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
-import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
@@ -142,7 +140,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.SyscallCache;
-import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import com.google.devtools.common.options.Options;
 import com.google.protobuf.ByteString;
@@ -219,7 +217,7 @@ public class RemoteExecutionServiceTest {
           .build();
 
   RemoteOptions remoteOptions;
-  private FileSystem fs;
+  private EmulatedSymlinksFileSystem fs;
   private Path execRoot;
   private ArtifactRoot sourceRoot;
   private ArtifactRoot artifactRoot;
@@ -237,7 +235,7 @@ public class RemoteExecutionServiceTest {
 
     remoteOptions = Options.getDefaults(RemoteOptions.class);
 
-    fs = new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256);
+    fs = new EmulatedSymlinksFileSystem();
 
     execRoot = fs.getPath("/execroot/_main");
     execRoot.createDirectoryAndParents();
@@ -474,6 +472,20 @@ public class RemoteExecutionServiceTest {
     RemoteAction remoteAction = service.buildRemoteAction(spawn, context);
 
     CacheSalt expected = CacheSalt.newBuilder().setMayBeExecutedRemotely(false).build();
+    assertThat(remoteAction.getAction().getSalt()).isEqualTo(expected.toByteString());
+  }
+
+  @Test
+  public void buildRemoteAction_generateActionSalt_emulatedSymlinks() throws Exception {
+    fs.setEmulateSymlinks(true);
+    Spawn spawn = new SpawnBuilder("dummy").build();
+    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
+    RemoteExecutionService service = newRemoteExecutionService();
+
+    RemoteAction remoteAction = service.buildRemoteAction(spawn, context);
+
+    CacheSalt expected =
+        CacheSalt.newBuilder().setMayBeExecutedRemotely(true).setEmulatedSymlinks(true).build();
     assertThat(remoteAction.getAction().getSalt()).isEqualTo(expected.toByteString());
   }
 
