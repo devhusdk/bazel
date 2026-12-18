@@ -40,4 +40,10 @@ message CacheSalt {
   // Ensures that a scrubbed spawn can never collide with a non-scrubbed one.
   // See the documentation for the --experimental_remote_scrub_config flag.
   ScrubSalt scrub_salt = 3;
+
+  // Whether the host file system emulates symlinks to files with copies, as on
+  // Windows without --windows_enable_symlinks. The inputs of a spawn have the
+  // same digests either way, but it can observe the difference. Left unset
+  // otherwise, so that the cache keys of all other hosts don't change.
+  bool emulated_symlinks = 4;
 }

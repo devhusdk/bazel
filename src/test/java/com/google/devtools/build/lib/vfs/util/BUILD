@@ -29,6 +29,7 @@ java_library(
     testonly = 1,
     srcs = [
         "CaseInsensitiveFileSystem.java",
+        "EmulatedSymlinksFileSystem.java",
         "FileSystems.java",
         "FsApparatus.java",
     ],
