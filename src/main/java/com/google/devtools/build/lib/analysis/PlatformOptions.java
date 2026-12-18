@@ -145,6 +145,23 @@ public class PlatformOptions extends FragmentOptions {
           """)
   public boolean analyzeToolchainDeclarationsOnce;
 
+  @Option(
+      name = "experimental_resolve_platform_aliases",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.TOOLCHAIN,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS, OptionEffectTag.AFFECTS_OUTPUTS},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If enabled, a target platform named through an alias is replaced by the platform the
+          alias points to before platform-based flags and platform mappings are applied, so
+          --platforms naming an alias and --platforms naming the platform itself yield one
+          configuration. With an empty --platforms, the --host_platform it falls back to is
+          resolved the same way, so @bazel_tools//tools:host_platform and an alias --host_platform
+          give the label of the platform they name. Toolchain resolution and the exec transition
+          already use the platform an alias points to.
+          """)
+  public boolean resolvePlatformAliases;
 
   @Option(
       name = "incompatible_use_toolchain_resolution_for_java_rules",
