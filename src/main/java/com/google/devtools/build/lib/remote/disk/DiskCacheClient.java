@@ -32,7 +32,6 @@ import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.remote.Store;
 import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
-import com.google.devtools.build.lib.remote.common.LazyFileOutputStream;
 import com.google.devtools.build.lib.remote.common.MaybePathBacked;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.Blob;
@@ -77,7 +76,7 @@ public class DiskCacheClient {
   private final Path tmpRoot;
   private final boolean checkActionResultIntegrity;
 
-  // Every write fsyncs a temporary file and renames it into place, and both block a carrier
+  // Held while an entry is written, fsynced and renamed into place, all of which block a carrier
   // thread. Unbounded, a cold cache runs hundreds of them at once: the fsyncs queue on the
   // filesystem journal and the renames on the directory locks, stalling all other I/O on the disk.
   private final Semaphore writePermits;
@@ -148,11 +147,10 @@ public class DiskCacheClient {
   }
 
   /**
-   * Moves an existing file into the cache.
+   * Moves an existing file into the cache, after flushing its contents to stable storage.
    *
-   * <p>The caller must ensure that the digest is correct, the file has been recently modified and
-   * its contents have been synced. This method should only be called by the remote worker
-   * implementation.
+   * <p>The caller must ensure that the digest is correct and the file has been recently modified.
+   * This method should only be called by the combined cache and remote worker implementations.
    */
   public void captureFile(Path src, Digest digest, Store store)
       throws IOException, InterruptedException {
@@ -165,35 +163,21 @@ public class DiskCacheClient {
 
     writePermits.acquire();
     try {
-      target.getParentDirectory().createDirectoryAndParents();
-      FileSystemUtils.renameToleratingConcurrentCreation(src, target);
-    } finally {
-      writePermits.release();
-    }
-  }
-
-  /**
-   * Moves a file written through {@code out} into the cache, after syncing and closing {@code out}.
-   *
-   * <p>The caller must ensure that the digest is correct and the file has been recently modified.
-   * This method should only be called by the combined cache implementation.
-   */
-  public void captureFile(LazyFileOutputStream out, Path src, Digest digest, Store store)
-      throws IOException, InterruptedException {
-    Path target = toPath(digest, store);
-
-    if (refresh(target)) {
-      out.close();
-      src.delete();
-      return;
-    }
-
-    writePermits.acquire();
-    try {
       // Fsync src before we rename it to avoid data loss in the case of machine crashes (the OS
-      // may reorder the writes and the rename).
-      out.syncIfPossible();
-      out.close();
+      // may reorder the writes and the rename). It is opened for writing, since Windows only
+      // flushes a file through a handle with write access.
+      try (OutputStream out = src.getOutputStream(/* append= */ true)) {
+        if (out instanceof FileOutputStream fos) {
+          fos.getFD().sync();
+        }
+      }
+      // Opening src for appending recreates it if it was deleted while waiting for a permit.
+      if (store == Store.CAS && src.getFileSize() != digest.getSizeBytes()) {
+        throw new IOException(
+            String.format(
+                "%s has %d bytes instead of the %d of %s",
+                src, src.getFileSize(), digest.getSizeBytes(), digest.getHash()));
+      }
       target.getParentDirectory().createDirectoryAndParents();
       FileSystemUtils.renameToleratingConcurrentCreation(src, target);
     } finally {
