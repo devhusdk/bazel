@@ -640,7 +640,10 @@ public class CombinedCache extends AbstractReferenceCounted {
               download,
               (unused) -> {
                 try {
-                  diskCacheClient.captureFile(tempOut, tempPath, digest, Store.CAS);
+                  // captureFile syncs the file while it holds a disk cache write permit. Closing
+                  // it first keeps captures that wait for a permit from holding file descriptors.
+                  tempOut.close();
+                  diskCacheClient.captureFile(tempPath, digest, Store.CAS);
                 } catch (IOException e) {
                   return immediateFailedFuture(e);
                 }

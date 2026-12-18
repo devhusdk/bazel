@@ -303,14 +303,13 @@ public class DiskCacheClientTest {
     assertThat(writing.await(10, SECONDS)).isTrue();
     Digest digest = getDigest("contents");
     Path temp = client.getTempPath();
-    var out = new LazyFileOutputStream(temp);
-    out.write("contents".getBytes(UTF_8));
+    FileSystemUtils.writeContent(temp, UTF_8, "contents");
     var captured = new CountDownLatch(1);
     try (var executor = Executors.newSingleThreadExecutor()) {
       var capture =
           executor.submit(
               () -> {
-                client.captureFile(out, temp, digest, Store.CAS);
+                client.captureFile(temp, digest, Store.CAS);
                 captured.countDown();
                 return null;
               });
@@ -329,13 +328,41 @@ public class DiskCacheClientTest {
   public void captureFile_whenMissing_movesFileIntoCas() throws Exception {
     Digest digest = getDigest("contents");
     Path temp = client.getTempPath();
-    var out = new LazyFileOutputStream(temp);
-    out.write("contents".getBytes(UTF_8));
+    FileSystemUtils.writeContent(temp, UTF_8, "contents");
 
-    client.captureFile(out, temp, digest, Store.CAS);
+    client.captureFile(temp, digest, Store.CAS);
 
     assertThat(FileSystemUtils.readContent(getCasPath(digest), UTF_8)).isEqualTo("contents");
     assertThat(temp.exists()).isFalse();
+  }
+
+  @Test
+  public void captureFile_onNativeFileSystem_movesFileIntoCas() throws Exception {
+    var nativeClient =
+        new DiskCacheClient(
+            TestUtils.createUniqueTmpDir(FileSystems.getNativeFileSystem()),
+            DIGEST_UTIL,
+            /* checkActionResultIntegrity= */ true);
+    Digest digest = getDigest("contents");
+    Path temp = nativeClient.getTempPath();
+    FileSystemUtils.writeContent(temp, UTF_8, "contents");
+
+    nativeClient.captureFile(temp, digest, Store.CAS);
+
+    assertThat(FileSystemUtils.readContent(nativeClient.toPath(digest, Store.CAS), UTF_8))
+        .isEqualTo("contents");
+    assertThat(temp.exists()).isFalse();
+    nativeClient.close();
+  }
+
+  @Test
+  public void captureFile_whenFileDeleted_throws() throws Exception {
+    Digest digest = getDigest("contents");
+    Path temp = client.getTempPath();
+
+    assertThrows(IOException.class, () -> client.captureFile(temp, digest, Store.CAS));
+
+    assertThat(getCasPath(digest).exists()).isFalse();
   }
 
   @Test
@@ -343,10 +370,9 @@ public class DiskCacheClientTest {
     Digest digest = getDigest("contents");
     Path path = populateCas(digest, "contents");
     Path temp = client.getTempPath();
-    var out = new LazyFileOutputStream(temp);
-    out.write("contents".getBytes(UTF_8));
+    FileSystemUtils.writeContent(temp, UTF_8, "contents");
 
-    client.captureFile(out, temp, digest, Store.CAS);
+    client.captureFile(temp, digest, Store.CAS);
 
     assertThat(temp.exists()).isFalse();
     assertThat(path.getLastModifiedTime()).isNotEqualTo(0);
