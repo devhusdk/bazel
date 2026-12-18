@@ -863,7 +863,8 @@ final class AspectFunction implements SkyFunction {
 
   /**
    * Returns the execution constraints of the target that the aspect inherits under {@code
-   * --experimental_aspects_inherit_exec_compatible_with}, or an empty set.
+   * --experimental_aspects_inherit_exec_compatible_with}, or an empty set. These are the
+   * constraints the target selects its own execution platform with.
    */
   private static ImmutableSet<Label> getInheritedExecConstraints(
       Target target, BuildConfigurationValue configuration) {
@@ -874,7 +875,9 @@ final class AspectFunction implements SkyFunction {
       return ImmutableSet.of();
     }
     Rule rule = target.getAssociatedRule();
-    if (rule == null) {
+    // A rule without toolchain resolution, such as toolchain(), doesn't select an execution
+    // platform for itself; its exec_compatible_with describes something else.
+    if (rule == null || !rule.useToolchainResolution()) {
       return ImmutableSet.of();
     }
     return ToolchainContextUtil.getExecutionPlatformConstraints(rule, platformConfiguration);

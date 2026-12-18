@@ -2837,6 +2837,48 @@ var_supplier(
         .containsExactly(inherit ? request.platformWithInheritance : "//platforms:platform_1");
   }
 
+  @Test
+  public void aspectsInheritExecCompatibleWith_ruleWithoutToolchainResolutionNotInherited()
+      throws Exception {
+    scratch.file(
+        "test/defs.bzl",
+        """
+        def _impl(target, ctx):
+          return []
+
+        my_aspect = aspect(implementation = _impl, toolchains = ['//rule:toolchain_type_1'])
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        constraint_setting(name = "unmatched_setting")
+        constraint_value(name = "unmatched", constraint_setting = ":unmatched_setting")
+        toolchain(
+            name = "unmatched_toolchain",
+            exec_compatible_with = [":unmatched"],
+            toolchain = "//toolchain:foo",
+            toolchain_type = "//rule:toolchain_type_2",
+        )
+        """);
+    useConfiguration(
+        "--extra_toolchains=//toolchain:foo_toolchain",
+        "--extra_execution_platforms=//platforms:platform_1,//platforms:platform_2",
+        "--experimental_aspects_inherit_exec_compatible_with");
+
+    var unused =
+        update(ImmutableList.of("//test:defs.bzl%my_aspect"), "//test:unmatched_toolchain");
+
+    var aspectKey =
+        Iterables.getOnlyElement(
+            getAspectKeys("//test:unmatched_toolchain", "//test:defs.bzl%my_aspect"));
+    var toolchainExecPlatforms =
+        stream(getDirectDeps(aspectKey))
+            .filter(k -> isConfiguredTarget(k, "//toolchain:foo"))
+            .map(k -> ((ConfiguredTargetKey) k).getExecutionPlatformLabel().toString())
+            .collect(toImmutableList());
+    assertThat(toolchainExecPlatforms).containsExactly("//platforms:platform_1");
+  }
+
   private Sequence<?> getAspectResult(
       Map<AspectKey, ConfiguredAspect> aspectsMap,
       String aspectName,
