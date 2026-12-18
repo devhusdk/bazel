@@ -117,6 +117,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import com.google.devtools.common.options.OptionDefinition;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -170,6 +171,27 @@ public final class SkyframeBuildView {
   private ImmutableSet<ActionLookupKey> largestTopLevelKeySetCheckedForConflicts =
       ImmutableSet.of();
   private boolean foundActionConflictInLatestCheck;
+
+  /**
+   * Top-level key sets that were checked and found free of action conflicts since the action
+   * lookup graph last changed, most recent last.
+   *
+   * <p>{@link #largestTopLevelKeySetCheckedForConflicts} only holds the latest set, so alternating
+   * between disjoint sets of targets, as in {@code bazel build //a} followed by {@code bazel build
+   * //b} and {@code bazel build //a}, re-checked every build even though nothing changed. A set
+   * stays here only while none of the action lookup values its check saw can have changed: it is
+   * dropped once a value is evaluated to a new version, once values are dirtied but not evaluated
+   * again in the same command, once a check finds a conflict and once the analysis cache is
+   * dropped.
+   */
+  private final ArrayDeque<ImmutableSet<ActionLookupKey>> conflictFreeTopLevelKeySets =
+      new ArrayDeque<>();
+
+  /** The set added to {@link #conflictFreeTopLevelKeySets} by the current command, if any. */
+  @Nullable private ImmutableSet<ActionLookupKey> conflictFreeTopLevelKeySetOfThisCommand;
+
+  /** Bounds the memory and the subset checks spent on {@link #conflictFreeTopLevelKeySets}. */
+  private static final int MAX_CONFLICT_FREE_TOP_LEVEL_KEY_SETS = 16;
 
   private final StarlarkTransitionCache starlarkTransitionCache = new StarlarkTransitionCache();
 
@@ -386,6 +408,7 @@ public final class SkyframeBuildView {
       ImmutableSet<ConfiguredTarget> topLevelTargets, ImmutableSet<AspectKey> topLevelAspects) {
     // TODO(bazel-team): Consider clearing packages too to save more memory.
     skyframeAnalysisWasDiscarded = true;
+    forgetConflictFreeTopLevelKeySets();
     try (SilentCloseable c = Profiler.instance().profile("skyframeExecutor.clearAnalysisCache")) {
       skyframeExecutor.clearAnalysisCache(topLevelTargets, topLevelAspects);
     }
@@ -427,14 +450,17 @@ public final class SkyframeBuildView {
 
     ImmutableMap<ActionAnalysisMetadata, ActionConflictException> interTargetConflicts =
         ImmutableMap.of();
+    var newKeys =
+        ImmutableSet.<ActionLookupKey>builderWithExpectedSize(ctKeys.size() + aspectKeys.size())
+            .addAll(ctKeys)
+            .addAll(aspectKeys)
+            .build();
+    boolean checkedForConflicts = false;
+    boolean actionLookupValuesChanged = someActionLookupValueEvaluated;
     try (SilentCloseable c =
         Profiler.instance().profile("skyframeExecutor.findArtifactConflicts")) {
-      var newKeys =
-          ImmutableSet.<ActionLookupKey>builderWithExpectedSize(ctKeys.size() + aspectKeys.size())
-              .addAll(ctKeys)
-              .addAll(aspectKeys)
-              .build();
       if (shouldCheckForConflicts(checkForActionConflicts, newKeys)) {
+        checkedForConflicts = true;
         largestTopLevelKeySetCheckedForConflicts = newKeys;
         // This operation is somewhat expensive, so we only do it if the graph might have changed in
         // some way -- either we analyzed a new target or we invalidated an old one or are building
@@ -459,6 +485,8 @@ public final class SkyframeBuildView {
 
     // Intra-target conflict would mean an error in evaluationResult.
     if (!evaluationResult.hasError() && interTargetConflicts.isEmpty()) {
+      updateConflictFreeTopLevelKeySets(
+          checkedForConflicts ? newKeys : null, actionLookupValuesChanged);
       return new SkyframeAnalysisResult(
           /* hasLoadingError= */ false,
           /* hasAnalysisError= */ false,
@@ -486,6 +514,10 @@ public final class SkyframeBuildView {
             .putAll(errorProcessingResult.actionConflicts()) // Intra-target conflicts.
             .buildOrThrow();
     foundActionConflictInLatestCheck = !actionConflicts.isEmpty();
+    // The keys aren't known to be conflict free, and the error may have stopped the evaluation of
+    // values that changed.
+    updateConflictFreeTopLevelKeySets(
+        /* conflictFreeTopLevelKeys= */ null, /* actionLookupValuesChanged= */ true);
     ViewCreationFailedException noKeepGoingExceptionDueToConflict = null;
     // Sometimes there are action conflicts, but the actions aren't actually required to run by the
     // build. In such cases, the conflict should still be reported to the user.
@@ -643,6 +675,8 @@ public final class SkyframeBuildView {
           TestExecException {
     Stopwatch analysisWorkTimer = Stopwatch.createStarted();
     EvaluationResult<SkyValue> mainEvaluationResult;
+    // Whether the conflict check of this build, if any, ran for every key and found no conflict.
+    boolean mainEvaluationSucceeded = false;
 
     var newKeys =
         ImmutableSet.<ActionLookupKey>builderWithExpectedSize(
@@ -738,6 +772,7 @@ public final class SkyframeBuildView {
                   keepGoing,
                   executors.executionParallelism(),
                   executor);
+          mainEvaluationSucceeded = !mainEvaluationResult.hasError();
         } finally {
           if (shouldClearSyscallCache) {
             skyframeExecutor.clearSyscallCache();
@@ -753,6 +788,14 @@ public final class SkyframeBuildView {
           if (shouldCheckForConflicts(checkForActionConflicts, newKeys)) {
             largestTopLevelKeySetCheckedForConflicts = newKeys;
           }
+          updateConflictFreeTopLevelKeySets(
+              conflictCheckingMode == WITH_TRAVERSAL
+                      && mainEvaluationSucceeded
+                      && !shouldDiscardAnalysisCache
+                  ? newKeys
+                  : null,
+              /* actionLookupValuesChanged= */ someActionLookupValueEvaluated
+                  || !mainEvaluationSucceeded);
           someActionLookupValueEvaluated = false;
         }
 
@@ -1295,7 +1338,8 @@ public final class SkyframeBuildView {
       return true;
     }
 
-    if (!largestTopLevelKeySetCheckedForConflicts.containsAll(newKeys)) {
+    if (!largestTopLevelKeySetCheckedForConflicts.containsAll(newKeys)
+        && conflictFreeTopLevelKeySets.stream().noneMatch(keys -> keys.containsAll(newKeys))) {
       // Example sequence:
       // 1.  Build (x y z), and there is a conflict. We store (x y z) as the largest checked key
       //     set, and record the fact that there were bad actions.
@@ -1304,8 +1348,8 @@ public final class SkyframeBuildView {
       //     largest checked key set.
       // 3.  Null-build (y z), so again we don't evaluate or dirty anything, and the previous build
       //     had no conflicts, so no other condition is true. But because (y z) is not a subset of
-      //     (x z) and we only keep the most recent largest checked key set, we don't know if (y z)
-      //     are conflict free, so we check.
+      //     (x z), the only set checked since the conflict was found, we don't know if (y z) are
+      //     conflict free, so we check.
       return true;
     }
 
@@ -1315,9 +1359,8 @@ public final class SkyframeBuildView {
     // - if no target was evaluated nor dirtied and build sequence is (x y) [no conflict], (z),
     //   where z is in the transitive closure of (x y), then we shouldn't check.
     // - if no target was evaluated nor dirtied and build sequence is (x y) [no conflict], (w), (x),
-    //   then the last build shouldn't conflict-check because (x y) was checked earlier. But it
-    //   does, because after the second build we store (w) as the largest checked set, and (x) is
-    //   not a subset of that.
+    //   then the last build doesn't conflict-check: (x y) is still in conflictFreeTopLevelKeySets
+    //   because no action lookup value was evaluated or dirtied since it was checked.
 
     // Case when we DON'T need to re-check:
     // - a configured target is deleted. Deletion can only resolve conflicts, not introduce any, and
@@ -1333,6 +1376,37 @@ public final class SkyframeBuildView {
     // We only delete the old 'x' value in (5), and we don't evaluate nor dirty anything, nor was
     // (4) bad. So there's no reason to re-check just because we deleted something.
     return false;
+  }
+
+  /**
+   * Updates {@link #conflictFreeTopLevelKeySets} at the end of the analysis of a build.
+   *
+   * @param conflictFreeTopLevelKeys the top-level keys of the build, if this build checked them
+   *     for conflicts completely and found none
+   * @param actionLookupValuesChanged whether action lookup values may have been evaluated to new
+   *     versions since the previous call, which may have changed the action graphs of the sets
+   *     checked before
+   */
+  private void updateConflictFreeTopLevelKeySets(
+      @Nullable ImmutableSet<ActionLookupKey> conflictFreeTopLevelKeys,
+      boolean actionLookupValuesChanged) {
+    if (actionLookupValuesChanged) {
+      conflictFreeTopLevelKeySets.clear();
+    }
+    if (conflictFreeTopLevelKeys == null) {
+      return;
+    }
+    conflictFreeTopLevelKeySets.removeIf(conflictFreeTopLevelKeys::containsAll);
+    if (conflictFreeTopLevelKeySets.size() == MAX_CONFLICT_FREE_TOP_LEVEL_KEY_SETS) {
+      conflictFreeTopLevelKeySets.removeFirst();
+    }
+    conflictFreeTopLevelKeySets.addLast(conflictFreeTopLevelKeys);
+    conflictFreeTopLevelKeySetOfThisCommand = conflictFreeTopLevelKeys;
+  }
+
+  private void forgetConflictFreeTopLevelKeySets() {
+    conflictFreeTopLevelKeySets.clear();
+    conflictFreeTopLevelKeySetOfThisCommand = null;
   }
 
   public ArtifactFactory getArtifactFactory() {
@@ -1426,6 +1500,8 @@ public final class SkyframeBuildView {
   void clearLegacyData() {
     artifactFactory.clear();
     starlarkTransitionCache.clear();
+    // The analysis graph is dropped with the legacy data.
+    forgetConflictFreeTopLevelKeySets();
   }
 
   /**
@@ -1449,6 +1525,16 @@ public final class SkyframeBuildView {
 
   /** Clear the invalidated action lookup nodes detected during loading and analysis phases. */
   public void clearInvalidatedActionLookupKeys() {
+    if (!dirtiedActionLookupKeys.isEmpty()) {
+      // These values stay dirty and a later build may evaluate them to new versions, which this
+      // set no longer records. Only the set checked in this command is known not to contain any of
+      // them, since its whole graph was evaluated.
+      conflictFreeTopLevelKeySets.clear();
+      if (conflictFreeTopLevelKeySetOfThisCommand != null) {
+        conflictFreeTopLevelKeySets.add(conflictFreeTopLevelKeySetOfThisCommand);
+      }
+    }
+    conflictFreeTopLevelKeySetOfThisCommand = null;
     dirtiedActionLookupKeys = Sets.newConcurrentHashSet();
     starlarkTransitionCache.clear();
   }
