@@ -22,6 +22,7 @@ import static com.google.devtools.build.lib.vfs.Dirent.Type.FILE;
 import static com.google.devtools.build.lib.vfs.Dirent.Type.SYMLINK;
 import static com.google.devtools.build.lib.vfs.PathFragment.HIERARCHICAL_COMPARATOR;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -265,8 +266,12 @@ public final class SandboxHelpers {
    * inputsToCreate} and {@code dirsToCreate} to not contain existing inputs and dir. Existing
    * directories or files that are either not needed {@code inputs} or doesn't have the right
    * content or symlink target path are removed.
+   *
+   * @return whether files that no input needs were left in place because they are open; see
+   *     {@link #deleteUnneeded}
    */
-  public static void cleanExisting(
+  @CanIgnoreReturnValue
+  public static boolean cleanExisting(
       Path root,
       SandboxInputs inputs,
       Set<PathFragment> inputsToCreate,
@@ -274,7 +279,7 @@ public final class SandboxHelpers {
       Path workDir,
       TreeDeleter treeDeleter)
       throws IOException, InterruptedException {
-    cleanExisting(
+    return cleanExisting(
         root,
         inputs,
         inputsToCreate,
@@ -284,7 +289,8 @@ public final class SandboxHelpers {
         /* sandboxContents= */ null);
   }
 
-  public static void cleanExisting(
+  @CanIgnoreReturnValue
+  public static boolean cleanExisting(
       Path root,
       SandboxInputs inputs,
       Set<PathFragment> inputsToCreate,
@@ -293,7 +299,7 @@ public final class SandboxHelpers {
       TreeDeleter treeDeleter,
       @Nullable SandboxContents sandboxContents)
       throws IOException, InterruptedException {
-    cleanExisting(
+    return cleanExisting(
         root,
         inputs,
         inputsToCreate,
@@ -318,8 +324,15 @@ public final class SandboxHelpers {
    * while the worker lives, since their digests are part of the worker key, so a copy of one is
    * also kept if its size and modification time match its source. Any other copy is deleted and
    * copied again.
+   *
+   * <p>For the same reason, a file that no input needs anymore is left in place if it is open; see
+   * {@link #deleteUnneeded}.
+   *
+   * @return whether such files were left in place. They are not in {@code sandboxContents}, so a
+   *     caller that tracks the sandbox contents in memory must traverse it the next time instead.
    */
-  public static void cleanExisting(
+  @CanIgnoreReturnValue
+  public static boolean cleanExisting(
       Path root,
       SandboxInputs inputs,
       Set<PathFragment> inputsToCreate,
@@ -353,7 +366,7 @@ public final class SandboxHelpers {
       }
     }
     if (sandboxContents == null) {
-      cleanRecursively(
+      return cleanRecursively(
           root,
           inputs,
           inputsToCreate,
@@ -363,7 +376,7 @@ public final class SandboxHelpers {
           treeDeleter,
           workerFiles);
     } else {
-      cleanRecursivelyWithInMemoryContents(
+      return cleanRecursivelyWithInMemoryContents(
           root,
           inputs,
           inputsToCreate,
@@ -378,9 +391,9 @@ public final class SandboxHelpers {
 
   /**
    * Deletes unnecessary files/directories and updates the sets if something on disk is already
-   * correct and doesn't need any changes.
+   * correct and doesn't need any changes. Returns whether it left unneeded files in place.
    */
-  private static void cleanRecursivelyWithInMemoryContents(
+  private static boolean cleanRecursivelyWithInMemoryContents(
       Path root,
       SandboxInputs inputs,
       Set<PathFragment> inputsToCreate,
@@ -393,6 +406,7 @@ public final class SandboxHelpers {
       throws IOException, InterruptedException {
     Path execroot = workDir.getParentDirectory();
     Preconditions.checkNotNull(stashContents);
+    boolean keptUnneeded = false;
     for (var dirent : stashContents.fileMap().entrySet()) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
@@ -416,8 +430,10 @@ public final class SandboxHelpers {
       }
       if (shouldKeep) {
         Preconditions.checkState(inputsToCreate.remove(pathRelativeToWorkDir));
-      } else {
+      } else if (inputsToCreate.contains(pathRelativeToWorkDir)) {
         absPath.delete();
+      } else {
+        keptUnneeded |= deleteUnneeded(absPath, /* isDirectory= */ false, treeDeleter);
       }
     }
     for (var dirent : stashContents.dirMap().entrySet()) {
@@ -428,28 +444,30 @@ public final class SandboxHelpers {
       PathFragment pathRelativeToWorkDir = getPathRelativeToWorkDir(absPath, workDir, execroot);
       if (dirsToCreate.contains(pathRelativeToWorkDir)
           || prefixDirs.contains(pathRelativeToWorkDir)) {
-        cleanRecursivelyWithInMemoryContents(
-            absPath,
-            inputs,
-            inputsToCreate,
-            dirsToCreate,
-            workDir,
-            prefixDirs,
-            treeDeleter,
-            dirent.getValue(),
-            workerFiles);
+        keptUnneeded |=
+            cleanRecursivelyWithInMemoryContents(
+                absPath,
+                inputs,
+                inputsToCreate,
+                dirsToCreate,
+                workDir,
+                prefixDirs,
+                treeDeleter,
+                dirent.getValue(),
+                workerFiles);
         dirsToCreate.remove(pathRelativeToWorkDir);
       } else {
-        treeDeleter.deleteTree(absPath);
+        keptUnneeded |= deleteUnneeded(absPath, /* isDirectory= */ true, treeDeleter);
       }
     }
+    return keptUnneeded;
   }
 
   /**
    * Deletes unnecessary files/directories and updates the sets if something on disk is already
-   * correct and doesn't need any changes.
+   * correct and doesn't need any changes. Returns whether it left unneeded files in place.
    */
-  private static void cleanRecursively(
+  private static boolean cleanRecursively(
       Path root,
       SandboxInputs inputs,
       Set<PathFragment> inputsToCreate,
@@ -460,6 +478,7 @@ public final class SandboxHelpers {
       Set<PathFragment> workerFiles)
       throws IOException, InterruptedException {
     Path execroot = workDir.getParentDirectory();
+    boolean keptUnneeded = false;
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
@@ -501,28 +520,81 @@ public final class SandboxHelpers {
       } else if (DIRECTORY.equals(dirent.getType())) {
         if (dirsToCreate.contains(pathRelativeToWorkDir)
             || prefixDirs.contains(pathRelativeToWorkDir)) {
-          cleanRecursively(
-              absPath,
-              inputs,
-              inputsToCreate,
-              dirsToCreate,
-              workDir,
-              prefixDirs,
-              treeDeleter,
-              workerFiles);
+          keptUnneeded |=
+              cleanRecursively(
+                  absPath,
+                  inputs,
+                  inputsToCreate,
+                  dirsToCreate,
+                  workDir,
+                  prefixDirs,
+                  treeDeleter,
+                  workerFiles);
           dirsToCreate.remove(pathRelativeToWorkDir);
         } else {
-          if (treeDeleter == null) {
-            // TODO(bazel-team): Use async tree deleter for workers too
-            absPath.deleteTree();
-          } else {
-            treeDeleter.deleteTree(absPath);
-          }
+          keptUnneeded |= deleteUnneeded(absPath, /* isDirectory= */ true, treeDeleter);
         }
       } else if (!inputsToCreate.contains(pathRelativeToWorkDir)) {
-        absPath.delete();
+        keptUnneeded |= deleteUnneeded(absPath, /* isDirectory= */ false, treeDeleter);
       }
     }
+    return keptUnneeded;
+  }
+
+  /**
+   * Deletes {@code path}, a file or a directory tree in a sandbox that no input or directory of
+   * the sandbox needs. Returns whether it left part of it in place.
+   *
+   * <p>Where inputs are staged as copies or hard links ({@link #stagesInputFilesAsCopies}), a
+   * persistent worker may still hold an input of an earlier request open, e.g. a classpath jar
+   * that Scalac caches. Windows can neither delete nor rename a file that is open without {@code
+   * FILE_SHARE_DELETE}, and not rename a directory that contains one. Such files and their parent
+   * directories are left in place, and everything else is deleted. That is safe because no input
+   * of this request is at their paths, and the next cleanup of the sandbox tries again. Inputs
+   * staged as symlinks don't need this: deleting a symlink doesn't touch its open target.
+   */
+  private static boolean deleteUnneeded(
+      Path path, boolean isDirectory, @Nullable TreeDeleter treeDeleter) throws IOException {
+    try {
+      if (!isDirectory) {
+        path.delete();
+      } else if (treeDeleter == null) {
+        // TODO(bazel-team): Use async tree deleter for workers too
+        path.deleteTree();
+      } else {
+        treeDeleter.deleteTree(path);
+      }
+      return false;
+    } catch (FileAccessException e) {
+      if (!stagesInputFilesAsCopies(path)) {
+        throw e;
+      }
+      logger.atInfo().atMostEvery(1, MINUTES).withCause(e).log(
+          "Keeping open files of %s in the sandbox", path);
+    }
+    // A tree deleter may have deleted part of the tree before it failed.
+    return !isDirectory || !deleteTreeKeepingOpenFiles(path);
+  }
+
+  /**
+   * Deletes the tree at {@code path} except for files that can't be deleted because they are open,
+   * and their parent directories. Returns whether all of it was deleted.
+   */
+  private static boolean deleteTreeKeepingOpenFiles(Path path) throws IOException {
+    boolean deletedAll = true;
+    if (path.isDirectory(Symlinks.NOFOLLOW)) {
+      for (Path child : path.getDirectoryEntries()) {
+        deletedAll &= deleteTreeKeepingOpenFiles(child);
+      }
+    }
+    if (deletedAll) {
+      try {
+        path.delete();
+      } catch (FileAccessException e) {
+        return false;
+      }
+    }
+    return deletedAll;
   }
 
   private static PathFragment getPathRelativeToWorkDir(Path absPath, Path workDir, Path execroot) {

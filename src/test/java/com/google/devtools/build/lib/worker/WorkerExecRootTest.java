@@ -14,12 +14,16 @@
 package com.google.devtools.build.lib.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.exec.TreeDeleter;
+import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -246,7 +250,8 @@ public class WorkerExecRootTest {
 
   /**
    * A file system that, like Windows without symlink support, stages copies instead of symlinks and
-   * cannot delete files that a running process holds open.
+   * cannot delete or rename files that a running process holds open, nor rename directories that
+   * contain them. Like {@code WindowsFileSystem}, it throws a {@link FileAccessException}.
    */
   private static final class CopyingFileSystem extends InMemoryFileSystem {
     private final Set<PathFragment> openFiles = new HashSet<>();
@@ -273,9 +278,17 @@ public class WorkerExecRootTest {
     @Override
     public boolean delete(PathFragment path) throws IOException {
       if (openFiles.contains(path)) {
-        throw new IOException(path + " (Permission denied)");
+        throw new FileAccessException(path + " (Permission denied)");
       }
       return super.delete(path);
+    }
+
+    @Override
+    public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
+      if (openFiles.stream().anyMatch(open -> open.startsWith(sourcePath))) {
+        throw new FileAccessException(sourcePath + " -> " + targetPath + " (Permission denied)");
+      }
+      super.renameTo(sourcePath, targetPath);
     }
   }
 
@@ -481,5 +494,117 @@ public class WorkerExecRootTest {
         .isEqualTo("lib");
     assertThat(FileSystemUtils.readContent(workDir.getRelative("app.jar"), ISO_8859_1))
         .isEqualTo("new");
+  }
+
+  /**
+   * Stages the inputs of two requests of a Scalac-like worker that holds a classpath jar of the
+   * first request open, then of a third request after it closed the jar. Only the first request
+   * has inputs under {@code maven/}.
+   */
+  private void keepsUnneededOpenFilesUntilClosed(
+      CopyingFileSystem fileSystem, boolean useInMemoryTracking, TreeDeleter treeDeleter)
+      throws Exception {
+    SandboxHelper laterRequests =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
+            .addWorkerFile("worker.exe")
+            .addAndCreateInputFile("src/b.scala", "src/b.scala", "b");
+    SandboxHelper firstRequest =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("worker.exe", "worker.exe", "worker")
+            .addWorkerFile("worker.exe")
+            .addAndCreateInputFile("src/a.scala", "src/a.scala", "a")
+            .addAndCreateInputFile("maven/com/a/a.jar", "maven/com/a/a.jar", "a")
+            .addAndCreateInputFile("maven/com/b/b.jar", "maven/com/b/b.jar", "b");
+    WorkerExecRoot workerExecRoot =
+        new WorkerExecRoot(workDir, ImmutableList.of(), useInMemoryTracking);
+    workerExecRoot.createFileSystem(
+        firstRequest.getWorkerFiles(),
+        firstRequest.getSandboxInputs(),
+        firstRequest.getSandboxOutputs(),
+        treeDeleter);
+    fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
+    fileSystem.openFiles.add(workDir.getRelative("maven/com/a/a.jar").asFragment());
+
+    workerExecRoot.createFileSystem(
+        laterRequests.getWorkerFiles(),
+        laterRequests.getSandboxInputs(),
+        laterRequests.getSandboxOutputs(),
+        treeDeleter);
+
+    assertThat(workDir.getRelative("maven/com/a/a.jar").exists()).isTrue();
+    assertThat(workDir.getRelative("maven/com/b").exists()).isFalse();
+    assertThat(workDir.getRelative("src/a.scala").exists()).isFalse();
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("src/b.scala"), ISO_8859_1))
+        .isEqualTo("b");
+
+    // The worker closes the jar, so the next cleanup deletes it, also with in-memory tracking.
+    fileSystem.openFiles.remove(workDir.getRelative("maven/com/a/a.jar").asFragment());
+    workerExecRoot.createFileSystem(
+        laterRequests.getWorkerFiles(),
+        laterRequests.getSandboxInputs(),
+        laterRequests.getSandboxOutputs(),
+        treeDeleter);
+
+    assertThat(workDir.getRelative("maven").exists()).isFalse();
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
+        .isEqualTo("worker");
+  }
+
+  @Test
+  public void keepsUnneededOpenFilesUntilClosed() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    keepsUnneededOpenFilesUntilClosed(
+        fileSystem, /* useInMemoryTracking= */ false, new SynchronousTreeDeleter());
+  }
+
+  @Test
+  public void keepsUnneededOpenFilesUntilClosed_withInMemoryTracking() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    keepsUnneededOpenFilesUntilClosed(
+        fileSystem, /* useInMemoryTracking= */ true, new SynchronousTreeDeleter());
+  }
+
+  @Test
+  public void keepsUnneededOpenFilesUntilClosed_withAsynchronousTreeDeleter() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    AsynchronousTreeDeleter treeDeleter =
+        new AsynchronousTreeDeleter(execRoot.getRelative("sandbox/_trash"));
+    try {
+      keepsUnneededOpenFilesUntilClosed(fileSystem, /* useInMemoryTracking= */ false, treeDeleter);
+    } finally {
+      treeDeleter.shutdown();
+    }
+  }
+
+  @Test
+  public void failsToReplaceChangedOpenInput() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("lib.jar", "lib.jar", "old");
+    WorkerExecRoot workerExecRoot = new WorkerExecRoot(workDir, ImmutableList.of(), false);
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+    fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
+    FileSystemUtils.writeContentAsLatin1(execRoot.getRelative("lib.jar"), "new");
+
+    // The open copy can't be kept, since the input changed, and can't be replaced.
+    assertThrows(
+        FileAccessException.class,
+        () ->
+            workerExecRoot.createFileSystem(
+                sandboxHelper.getWorkerFiles(),
+                sandboxHelper
+                    .getSandboxInputs()
+                    .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
+                sandboxHelper.getSandboxOutputs(),
+                new SynchronousTreeDeleter()));
   }
 }
