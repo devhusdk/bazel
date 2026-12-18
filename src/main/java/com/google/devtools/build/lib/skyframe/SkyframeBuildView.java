@@ -173,9 +173,12 @@ public final class SkyframeBuildView {
       ImmutableSet.of();
   private boolean foundActionConflictInLatestCheck;
 
+  /** Bounds the memory and the subset checks spent on {@link #conflictFreeTopLevelKeySets}. */
+  private static final int MAX_CONFLICT_FREE_TOP_LEVEL_KEY_SETS = 16;
+
   /**
-   * Top-level key sets that were checked and found free of action conflicts since the action
-   * lookup graph last changed, most recent last.
+   * Top-level key sets that were checked and found free of action conflicts since the action lookup
+   * graph last changed, most recent last.
    *
    * <p>{@link #largestTopLevelKeySetCheckedForConflicts} only holds the latest set, so alternating
    * between disjoint sets of targets, as in {@code bazel build //a} followed by {@code bazel build
@@ -184,23 +187,25 @@ public final class SkyframeBuildView {
    * dropped once a value is evaluated to a new version, once values are dirtied but not evaluated
    * again in the same command, once a check finds a conflict and once the analysis cache is
    * dropped.
+   *
+   * <p>Only accessed from the thread running the command, or from {@link #clearAnalysisCache} while
+   * that thread waits for the evaluation that calls it.
    */
   private final ArrayDeque<ImmutableSet<ActionLookupKey>> conflictFreeTopLevelKeySets =
       new ArrayDeque<>();
 
   /**
    * Whether an action lookup node was deleted since {@link #conflictFreeTopLevelKeySets} was last
-   * cleared. A deleted node is evaluated again without being dirtied first, possibly to a new
-   * version, and in the merged analysis and execution phase that happens after the decision to
-   * check. Set from invalidation threads, so the sets are ignored rather than cleared there.
+   * cleared. A deleted node that is requested again is evaluated without being dirtied first, and
+   * in the merged analysis and execution phase only after the decision to check, so the sets are
+   * dropped after a deletion rather than relying on deletions not introducing conflicts (see {@link
+   * #shouldCheckForConflicts}). Set from invalidation threads, so the sets are ignored rather than
+   * cleared there.
    */
   private final AtomicBoolean actionLookupNodeDeleted = new AtomicBoolean();
 
   /** The set added to {@link #conflictFreeTopLevelKeySets} by the current command, if any. */
   @Nullable private ImmutableSet<ActionLookupKey> conflictFreeTopLevelKeySetOfThisCommand;
-
-  /** Bounds the memory and the subset checks spent on {@link #conflictFreeTopLevelKeySets}. */
-  private static final int MAX_CONFLICT_FREE_TOP_LEVEL_KEY_SETS = 16;
 
   private final StarlarkTransitionCache starlarkTransitionCache = new StarlarkTransitionCache();
 
@@ -507,6 +512,10 @@ public final class SkyframeBuildView {
           packageRoots);
     }
 
+    // The keys aren't known to be conflict free, and the error may have stopped the evaluation of
+    // values that changed. This comes before the error processing, which may throw.
+    updateConflictFreeTopLevelKeySets(
+        /* conflictFreeTopLevelKeys= */ null, /* actionLookupValuesChanged= */ true);
     ErrorProcessingResult errorProcessingResult =
         SkyframeErrorProcessor.processAnalysisErrors(
             evaluationResult,
@@ -523,10 +532,6 @@ public final class SkyframeBuildView {
             .putAll(errorProcessingResult.actionConflicts()) // Intra-target conflicts.
             .buildOrThrow();
     foundActionConflictInLatestCheck = !actionConflicts.isEmpty();
-    // The keys aren't known to be conflict free, and the error may have stopped the evaluation of
-    // values that changed.
-    updateConflictFreeTopLevelKeySets(
-        /* conflictFreeTopLevelKeys= */ null, /* actionLookupValuesChanged= */ true);
     ViewCreationFailedException noKeepGoingExceptionDueToConflict = null;
     // Sometimes there are action conflicts, but the actions aren't actually required to run by the
     // build. In such cases, the conflict should still be reported to the user.
@@ -1385,14 +1390,16 @@ public final class SkyframeBuildView {
     //   5.  Null-build (y z) again
     // We only delete the old 'x' value in (5), and we don't evaluate nor dirty anything, nor was
     // (4) bad. So there's no reason to re-check just because we deleted something.
+    // conflictFreeTopLevelKeySets, which also holds sets checked before the latest one, doesn't
+    // rely on this and is ignored after a deletion.
     return false;
   }
 
   /**
    * Updates {@link #conflictFreeTopLevelKeySets} at the end of the analysis of a build.
    *
-   * @param conflictFreeTopLevelKeys the top-level keys of the build, if this build checked them
-   *     for conflicts completely and found none
+   * @param conflictFreeTopLevelKeys the top-level keys of the build, if this build checked them for
+   *     conflicts completely and found none
    * @param actionLookupValuesChanged whether action lookup values may have been evaluated to new
    *     versions since the previous call, which may have changed the action graphs of the sets
    *     checked before

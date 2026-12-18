@@ -391,6 +391,22 @@ public final class FilesystemValueCheckerTest {
   }
 
   @Test
+  public void getDirtyActionValues_workerInterrupted_throwsInsteadOfReturningPartialResult()
+      throws Exception {
+    SpecialArtifact treeArtifact = createTreeArtifact("dir");
+    treeArtifact.getPath().createDirectoryAndParents();
+    ActionExecutionValue actionExecutionValue =
+        actionValueWithTreeArtifacts(
+            ImmutableList.of(),
+            ImmutableList.of(createArchivedTreeArtifactWithContent(treeArtifact)));
+    // Something other than the caller interrupts the worker.
+    fs.statHook = path -> Thread.currentThread().interrupt();
+
+    assertThrows(InterruptedException.class, () -> getDirtyActionValues(actionExecutionValue));
+    assertThat(Thread.interrupted()).isFalse();
+  }
+
+  @Test
   public void getDirtyActionValues_editedArchivedFileForTreeArtifact_reportsChange()
       throws Exception {
     SpecialArtifact treeArtifact = createTreeArtifact("dir");
@@ -2186,7 +2202,8 @@ public final class FilesystemValueCheckerTest {
           if (path.getBaseName().equals("f0")) {
             statBlocked.countDown();
             try {
-              new CountDownLatch(1).await();
+              // Bounded so that a worker that isn't interrupted doesn't outlive the test.
+              new CountDownLatch(1).await(TestUtils.WAIT_TIMEOUT_SECONDS, SECONDS);
             } catch (InterruptedException e) {
               workerInterrupted.countDown();
               Thread.currentThread().interrupt();
