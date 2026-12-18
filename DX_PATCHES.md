@@ -277,12 +277,12 @@ On top:
   command started a few hundred threads for these checks and fed the source scan one key at a
   time from the main thread. A worker that is interrupted makes the check throw instead of
   returning a partial diff, and an exception in a check reaches the command instead of only the
-  thread's uncaught exception handler. Not filed upstream yet.
+  thread's uncaught exception handler. Upstream: #33554.
 - Action conflict checking remembers up to 16 top-level target sets found free of conflicts,
   until a configured target or aspect is evaluated, a dirtied one is left unevaluated, one is
   deleted from the graph, a build fails or the analysis cache is dropped. Alternating `bazel build //a` and `bazel build //b`
   without changes no longer checks every build. Before, only the latest checked set was
-  remembered. Not filed upstream yet.
+  remembered. Upstream: #33555.
 - Target pattern evaluation applies each run of consecutive negative patterns in one pass over
   the targets, in `TargetPatternPhaseFunction` (targets to build and tests to run) and in
   `TargetPatternUtil` (`register_toolchains` and `register_execution_platforms`). Before, each
@@ -292,4 +292,4 @@ On top:
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
-  #33171, #33095, #33089, #33445, #31730.
+  #33171, #33095, #33089, #33445, #31730, #33554, #33555.
