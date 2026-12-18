@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.eventbus.EventBus;
 import com.google.common.primitives.Bytes;
+import com.google.common.testing.GcFinalization;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -60,6 +61,7 @@ import io.grpc.Status;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.nio.channels.ClosedByInterruptException;
 import java.time.Duration;
@@ -746,6 +748,22 @@ public final class RemoteRepoContentsCacheImplTest {
     overlay.storeNewReadContents("repo");
 
     assertThat(localHits.read("predeclared-hash-repo")).isEmpty();
+  }
+
+  @Test
+  public void lookupCache_inMemoryRepoKeptAcrossCommands_releasesCommandCache() throws Exception {
+    writeFile("repo", "BUILD.bazel", "filegroup(name = 'f')\n");
+    upload("repo");
+    assertThat(lookup("repo")).isTrue();
+    var command = new WeakReference<>(repoContentsCache);
+
+    restartCommand(Duration.ofMinutes(1), "cache");
+
+    GcFinalization.awaitClear(command);
+    assertThat(readFile("repo", "BUILD.bazel")).isEqualTo("filegroup(name = 'f')\n");
+    overlay.storeNewReadContents("repo");
+    var stored = Iterables.getOnlyElement(localHits.read("predeclared-hash-repo").values());
+    assertThat(Bytes.indexOf(stored, "filegroup(name = 'f')\n".getBytes(UTF_8))).isAtLeast(0);
   }
 
   @Test

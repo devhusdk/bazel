@@ -79,6 +79,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
@@ -549,39 +550,59 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
    */
   private RemoteExternalOverlayFileSystem.StoredHitRecord storedHitRecord(
       LocalHitStore localHits, String predeclaredInputHash, String key) {
-    return new RemoteExternalOverlayFileSystem.StoredHitRecord() {
-      @Override
-      public void addContents(Map<Digest, byte[]> readContents) throws IOException {
-        storedHits.remove(predeclaredInputHash);
-        localHits.update(
-            predeclaredInputHash,
-            key,
-            storedBytes -> {
-              // A copy that can't be read stays as it is. The repo is then looked up in the
-              // remote cache again, which stores a new hit.
-              var stored = StoredHit.parse(storedBytes);
-              if (stored == null) {
-                return null;
-              }
-              var contents = new LinkedHashMap<>(stored.contents());
-              readContents.forEach(contents::putIfAbsent);
-              return new StoredHit(
-                      stored.cacheId(),
-                      stored.lookedUp(),
-                      stored.expiration(),
-                      stored.markerFile(),
-                      stored.tree(),
-                      ImmutableMap.copyOf(contents))
-                  .serialize();
-            });
-      }
+    return new LocalStoredHitRecord(
+        localHits, predeclaredInputHash, key, new WeakReference<>(storedHits));
+  }
 
-      @Override
-      public void delete() throws IOException {
-        storedHits.remove(predeclaredInputHash);
-        localHits.delete(predeclaredInputHash, key);
+  /**
+   * Outlives the command, as the in-memory repo it records does, so it must not hold this cache,
+   * which keeps the command's remote cache client and reporter alive. The parsed stored hits of
+   * the command are only held weakly, as only that command reads them.
+   */
+  private record LocalStoredHitRecord(
+      LocalHitStore localHits,
+      String predeclaredInputHash,
+      String key,
+      WeakReference<ConcurrentHashMap<String, ImmutableMap<String, StoredHit>>> parsedHits)
+      implements RemoteExternalOverlayFileSystem.StoredHitRecord {
+    @Override
+    public void addContents(Map<Digest, byte[]> readContents) throws IOException {
+      forgetParsedHits();
+      localHits.update(
+          predeclaredInputHash,
+          key,
+          storedBytes -> {
+            // A copy that can't be read stays as it is. The repo is then looked up in the
+            // remote cache again, which stores a new hit.
+            var stored = StoredHit.parse(storedBytes);
+            if (stored == null) {
+              return null;
+            }
+            var contents = new LinkedHashMap<>(stored.contents());
+            readContents.forEach(contents::putIfAbsent);
+            return new StoredHit(
+                    stored.cacheId(),
+                    stored.lookedUp(),
+                    stored.expiration(),
+                    stored.markerFile(),
+                    stored.tree(),
+                    ImmutableMap.copyOf(contents))
+                .serialize();
+          });
+    }
+
+    @Override
+    public void delete() throws IOException {
+      forgetParsedHits();
+      localHits.delete(predeclaredInputHash, key);
+    }
+
+    private void forgetParsedHits() {
+      var hits = parsedHits.get();
+      if (hits != null) {
+        hits.remove(predeclaredInputHash);
       }
-    };
+    }
   }
 
   /**
