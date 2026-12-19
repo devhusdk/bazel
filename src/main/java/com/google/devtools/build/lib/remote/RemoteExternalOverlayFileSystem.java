@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -64,7 +65,6 @@ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.windows.WindowsPathOperations;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
-import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -394,7 +394,15 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         ImmutableMap.of(),
         /* prefetchedContents= */ null,
         /* storedHitRecord= */ null,
-        /* env= */ null);
+        /* prefetchStarter= */ null);
+  }
+
+  /** Starts the prefetch of files of a repo that is injected. */
+  @FunctionalInterface
+  public interface PrefetchStarter {
+    /** Calls {@code prefetch}, which sends the given number of requests, and returns its result. */
+    ListenableFuture<Void> start(int requests, AsyncCallable<Void> prefetch)
+        throws InterruptedException;
   }
 
   /**
@@ -406,7 +414,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    *     downloaded if a file to prefetch or read has that digest and they match it
    * @param prefetchedContents if not null, receives the contents of the prefetched files by digest
    * @param storedHitRecord if not null, the stored hit that keeps the repo beyond this server
-   * @param env if not null, gives up its Skyframe thread while files are prefetched
+   * @param prefetchStarter if not null, starts the prefetch of files instead of starting it
+   *     right away
    */
   public boolean injectRemoteRepo(
       RepositoryName repo,
@@ -416,7 +425,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       Map<Digest, byte[]> storedContents,
       @Nullable Map<Digest, byte[]> prefetchedContents,
       @Nullable StoredHitRecord storedHitRecord,
-      @Nullable SkyFunction.Environment env)
+      @Nullable PrefetchStarter prefetchStarter)
       throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
     deleteExcludingMaterializations(repoDir, () -> externalFs.deleteTree(repoDir));
@@ -454,10 +463,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
       // would be more efficient.
-      var downloads = startPrefetch(filesToDownload);
-      if (env != null) {
-        env.releaseThreadUntilDone(downloads);
-      }
+      var downloads =
+          prefetchStarter == null
+              ? startPrefetch(filesToDownload)
+              : prefetchStarter.start(
+                  filesToDownload.size(), () -> startPrefetch(filesToDownload));
       var unusedResult = getFromFuture(downloads);
     } catch (BulkTransferException e) {
       if (e.allCausedByCacheNotFoundException()) {

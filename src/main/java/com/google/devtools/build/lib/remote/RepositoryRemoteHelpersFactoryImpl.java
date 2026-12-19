@@ -39,6 +39,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
   private final boolean canFindMissingBlobs;
   private final Duration remoteTimeout;
   private final ScheduledExecutorService timeoutScheduler;
+  private final int maxConnections;
   private final Duration remoteCacheTtl;
   private final String cacheId;
 
@@ -56,6 +57,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
       boolean canFindMissingBlobs,
       Duration remoteTimeout,
       ScheduledExecutorService timeoutScheduler,
+      int maxConnections,
       Duration remoteCacheTtl,
       String cacheId) {
     this.directories = directories;
@@ -71,6 +73,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
     this.canFindMissingBlobs = canFindMissingBlobs;
     this.remoteTimeout = remoteTimeout;
     this.timeoutScheduler = timeoutScheduler;
+    this.maxConnections = maxConnections;
     this.remoteCacheTtl = remoteCacheTtl;
     this.cacheId = cacheId;
   }
@@ -106,6 +109,7 @@ class RepositoryRemoteHelpersFactoryImpl implements RepositoryRemoteHelpersFacto
         canFindMissingBlobs,
         remoteTimeout,
         timeoutScheduler,
+        maxConnections,
         remoteCacheTtl,
         cacheId);
   }
