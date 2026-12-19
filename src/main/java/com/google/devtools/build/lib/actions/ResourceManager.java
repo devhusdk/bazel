@@ -599,24 +599,21 @@ public class ResourceManager implements ResourceEstimator {
 
   private synchronized void processAllWaitingRequests()
       throws IOException, InterruptedException, UserExecException {
-    Reservation reservation = null;
+    ResourceSet reservation = null;
     reservation = processWaitingRequests(localRequests, reservation, /* reserves= */ true);
     reservation = processWaitingRequests(localLowRequests, reservation, /* reserves= */ true);
     processWaitingRequests(dynamicWorkerRequests, reservation, /* reserves= */ false);
     processWaitingRequests(dynamicStandaloneRequests, reservation, /* reserves= */ false);
   }
 
-  /** The resources a waiting request asks for, and those it is short of and so reserves. */
-  private record Reservation(ResourceSet resources, ImmutableSet<String> missing) {}
-
   /**
-   * Grants the waiting requests that fit and can't delay the request that holds {@code
-   * reservation}. Returns the reservation for the requests after these: {@code reservation}, or, if
-   * it is null and {@code reserves}, that of the first request that still waits for resources.
+   * Grants the waiting requests that fit and can't delay the one that asks for {@code reservation}.
+   * Returns the reservation for the requests after these: {@code reservation}, or, if it is null and
+   * {@code reserves}, the resources of the first request that still waits for resources.
    */
   @Nullable
-  private synchronized Reservation processWaitingRequests(
-      Deque<WaitingRequest> requests, @Nullable Reservation reservation, boolean reserves)
+  private synchronized ResourceSet processWaitingRequests(
+      Deque<WaitingRequest> requests, @Nullable ResourceSet reservation, boolean reserves)
       throws IOException, InterruptedException, UserExecException {
     Iterator<WaitingRequest> iterator = requests.iterator();
     while (iterator.hasNext()) {
@@ -644,9 +641,9 @@ public class ResourceManager implements ResourceEstimator {
    * waiting request that is short of a resource.
    */
   @Nullable
-  private synchronized Reservation reservationFor(ResourcePriority priority)
+  private synchronized ResourceSet reservationFor(ResourcePriority priority)
       throws UserExecException {
-    Reservation reservation = firstReservation(localRequests);
+    ResourceSet reservation = firstReservation(localRequests);
     if (reservation == null && priority != ResourcePriority.LOCAL) {
       reservation = firstReservation(localLowRequests);
     }
@@ -654,11 +651,11 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   @Nullable
-  private synchronized Reservation firstReservation(Deque<WaitingRequest> requests)
+  private synchronized ResourceSet firstReservation(Deque<WaitingRequest> requests)
       throws UserExecException {
     for (WaitingRequest request : requests) {
       if (request.getResourceLatch().getLatch().getCount() != 0) {
-        Reservation reservation = reservationOf(request.getResourceRequest().getResourceSet());
+        ResourceSet reservation = reservationOf(request.getResourceRequest().getResourceSet());
         if (reservation != null) {
           return reservation;
         }
@@ -668,18 +665,41 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   @Nullable
-  private synchronized Reservation reservationOf(ResourceSet resources) throws UserExecException {
-    ImmutableSet<String> missing = missingResources(resources);
-    return missing.isEmpty() ? null : new Reservation(resources, missing);
+  private synchronized ResourceSet reservationOf(ResourceSet resources) throws UserExecException {
+    return missingResources(resources).isEmpty() ? null : resources;
   }
 
-  /** Returns whether granting {@code later} now could delay the holder of {@code reservation}. */
-  private synchronized boolean couldDelay(ResourceSet later, @Nullable Reservation reservation) {
-    if (reservation == null) {
+  /**
+   * Returns whether granting {@code later} now could make the request that waits for {@code
+   * waiting} wait longer.
+   *
+   * <p>It can't if every set of granted requests whose release lets {@code waiting} start still
+   * does so afterwards. That also holds after any number of such grants, so {@code waiting} starts
+   * at the latest when the requests granted before it have finished. All resources that {@code
+   * waiting} asks for count, as {@code later} could otherwise make it short of another one.
+   */
+  private synchronized boolean couldDelay(ResourceSet later, @Nullable ResourceSet waiting)
+      throws UserExecException {
+    if (waiting == null) {
       return false;
     }
-    for (String key : reservation.missing()) {
-      if (amount(later, key) > 0 && couldDelay(later, reservation.resources(), key)) {
+    ImmutableSet<String> missing = missingResources(waiting);
+    var keys = new HashSet<>(later.getResources().keySet());
+    keys.add(LOCAL_TEST_COUNT);
+    for (String key : keys) {
+      if (amount(later, key) <= 0 || amount(waiting, key) <= 0) {
+        continue;
+      }
+      if (isScheduledByLoad(key)) {
+        if (missing.contains(key)) {
+          return true;
+        }
+        continue;
+      }
+      double toRelease = used(key) + amount(later, key) - usedLimit(waiting, key);
+      if (toRelease > 0
+          && missing.stream()
+              .noneMatch(missingKey -> mustRelease(waiting, missingKey, key, toRelease))) {
         return true;
       }
     }
@@ -687,43 +707,56 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   /**
-   * Returns whether {@code waiting}, which is short of {@code key}, could have to wait longer for
-   * it if {@code later} is granted now.
+   * Returns whether {@code waiting}, which is short of {@code missingKey}, can only start after a
+   * granted request that holds at least {@code amount} of {@code key} has finished.
    *
-   * <p>It can't if {@code waiting} has to wait for one of the larger granted requests in any case,
-   * and the smallest of those releases enough for both. Every set of granted requests whose
-   * release lets {@code waiting} start then still does so, which also holds after any number of
-   * such grants. Finding the smallest such set exactly is a subset sum problem, so if the smaller
-   * requests could free enough together, this returns true.
+   * <p>That is so if it has to wait for one of the larger granted requests, those that release
+   * enough of {@code missingKey} alone, and each of them holds that much. Finding the exact sets
+   * that release enough is a subset sum problem, so this returns false if the smaller requests
+   * could do so together.
    */
-  private synchronized boolean couldDelay(ResourceSet later, ResourceSet waiting, String key) {
-    if (cpuLoadScheduling && key.equals(ResourceSet.CPU)) {
-      // The load decides when CPUs are available, not the amounts of the granted requests.
-      return true;
+  private synchronized boolean mustRelease(
+      ResourceSet waiting, String missingKey, String key, double amount) {
+    if (isScheduledByLoad(missingKey)) {
+      return false;
     }
-    double available = amount(availableResources, key);
-    // A request for more than is available starts once nothing uses the resource.
-    double usedLimit =
-        Math.max(
-            0,
-            available
-                - amount(waiting, key)
-                    * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO));
-    double used =
-        key.equals(LOCAL_TEST_COUNT) ? usedLocalTestCount : usedResources.getOrDefault(key, 0.0);
+    double toRelease = used(missingKey) - usedLimit(waiting, missingKey);
     double smallerRequests = 0;
-    double smallestSufficient = Double.POSITIVE_INFINITY;
+    boolean hasLarger = false;
     for (ResourceSet granted : grantedResources.values()) {
-      double amount = amount(granted, key);
-      if (used - amount <= usedLimit) {
-        smallestSufficient = Math.min(smallestSufficient, amount);
+      double released = amount(granted, missingKey);
+      if (released < toRelease) {
+        smallerRequests += released;
+      } else if (amount(granted, key) < amount) {
+        return false;
       } else {
-        smallerRequests += amount;
+        hasLarger = true;
       }
     }
-    return smallestSufficient == Double.POSITIVE_INFINITY
-        || used - smallerRequests <= usedLimit
-        || used - smallestSufficient + amount(later, key) > usedLimit;
+    return hasLarger && smallerRequests < toRelease;
+  }
+
+  /** Whether the load decides when the resource is available, not what granted requests hold. */
+  private boolean isScheduledByLoad(String key) {
+    return cpuLoadScheduling && key.equals(ResourceSet.CPU);
+  }
+
+  private synchronized double used(String key) {
+    return key.equals(LOCAL_TEST_COUNT)
+        ? usedLocalTestCount
+        : usedResources.getOrDefault(key, 0.0);
+  }
+
+  /**
+   * Returns how much of a resource can be in use when {@code waiting} starts. A request for more
+   * than is available starts once nothing uses the resource.
+   */
+  private synchronized double usedLimit(ResourceSet waiting, String key) {
+    return Math.max(
+        0,
+        amount(availableResources, key)
+            - amount(waiting, key)
+                * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO));
   }
 
   private static double amount(ResourceSet resources, String key) {
