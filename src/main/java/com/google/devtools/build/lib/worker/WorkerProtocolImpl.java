@@ -17,12 +17,18 @@ import com.google.devtools.build.lib.worker.WorkerProtocol.WorkRequest;
 import com.google.devtools.build.lib.worker.WorkerProtocol.WorkResponse;
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 
 /** Represents the communication between Bazel and a persistent worker. */
 interface WorkerProtocolImpl extends Closeable {
   /** Writes the provided work request to the worker. */
   void putRequest(WorkRequest request) throws IOException;
 
-  /** Reads a response from the worker. */
+  /**
+   * Reads a response from the worker.
+   *
+   * @return null if the worker closed its output before it started another response
+   */
+  @Nullable
   WorkResponse getResponse() throws IOException;
 }
