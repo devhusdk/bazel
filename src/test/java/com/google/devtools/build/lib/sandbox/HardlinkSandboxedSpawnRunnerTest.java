@@ -296,6 +296,21 @@ public final class HardlinkSandboxedSpawnRunnerTest extends SandboxedSpawnRunner
   }
 
   @Test
+  public void cleanupSandboxBase_deletesCopiesOfInputs() throws Exception {
+    write(IN, "in");
+    String unused = run(PRINT, ImmutableMap.of(IN, "a"));
+    // Where the runner copies inputs that can't be linked, which only a file system with a low
+    // link limit makes it do.
+    Path copy = runner.linkSourcesDirectory().getChild("0");
+    copy.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(copy, UTF_8, "in");
+
+    runner.cleanupSandboxBase(sandboxBase, new SynchronousTreeDeleter());
+
+    assertThat(sandboxBase.getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
   public void withoutReuseSandboxDirectories_treesAreDeleted() throws Exception {
     runtimeWrapper.addOptions("--noreuse_sandbox_directories");
     createRunner();

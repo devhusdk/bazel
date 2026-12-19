@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.sandbox;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.actions.ActionInput;
@@ -60,6 +61,7 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
   private final LocalEnvProvider localEnvProvider;
   private final TreeDeleter treeDeleter;
   @Nullable private final HardlinkSandboxStash stash;
+  private final HardlinkSources linkSources;
 
   HardlinkSandboxedSpawnRunner(
       CommandEnvironment cmdEnv, Path sandboxBase, TreeDeleter treeDeleter) {
@@ -73,6 +75,15 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
             ? new HardlinkSandboxStash(
                 STASHED_TREES_PER_CPU * Runtime.getRuntime().availableProcessors(), treeDeleter)
             : null;
+    // Unique to the command, since the sandbox base isn't cleaned up with --sandbox_debug.
+    this.linkSources =
+        new HardlinkSources(
+            sandboxBase.getRelative(getName()).getRelative("sources-" + cmdEnv.getCommandId()));
+  }
+
+  @VisibleForTesting
+  Path linkSourcesDirectory() {
+    return linkSources.directory();
   }
 
   @Override
@@ -120,7 +131,8 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
         treeDeleter,
         getSandboxOptions().sandboxDebug,
         spawn.getMnemonic(),
-        stash);
+        stash,
+        linkSources);
   }
 
   /**

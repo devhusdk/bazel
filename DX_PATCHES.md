@@ -228,6 +228,17 @@ On top:
   set. On Windows, linking a few thousand inputs took longer than many of the Rustc actions that
   used them. An input is kept if its digest is the same. A directory that the previous spawn
   changed, which its change time tells, is emptied first. Not filed upstream yet.
+- When `hardlink-sandbox` can't link an input with a known digest, it links to a copy of it below
+  its sandbox directory, which later spawns share, instead of giving every spawn its own copy.
+  NTFS allows 1024 links per file, and every stashed tree and every tree that waits for the
+  asynchronous tree deleter holds one, so the Rust toolchain files that all Rust spawns share
+  (`process_wrapper.exe`, the stdlib) hit the limit in a large build. From then on each spawn
+  copied about 470 MB of inputs, which filled the 220 GB disk of the Windows arm64 runner
+  ("Could not copy inputs into sandbox: ... There is not enough space on the disk").
+  A copy is made once per 1023 links, and only shared by inputs of the same source and digest.
+  Spawns that need the same copy wait for it interruptibly; a failed copy is deleted; once a
+  fresh copy can't be linked either, the file system has no hard links and spawns copy on their
+  own without waiting. Not filed upstream yet.
 - On Windows, worker sandboxes stage existing regular input files as hard links, or as copies
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
   through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
