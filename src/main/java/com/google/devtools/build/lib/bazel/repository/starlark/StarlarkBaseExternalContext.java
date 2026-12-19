@@ -36,6 +36,7 @@ import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache.KeyType;
 import com.google.devtools.build.lib.bazel.repository.decompressor.DecompressorDescriptor;
 import com.google.devtools.build.lib.bazel.repository.decompressor.DecompressorValue;
+import com.google.devtools.build.lib.bazel.repository.decompressor.PathContainment;
 import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager.DownloadRefusedException;
@@ -66,6 +67,7 @@ import com.google.devtools.build.lib.util.OsUtils;
 import com.google.devtools.build.lib.util.io.OutErr;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
+import com.google.devtools.build.lib.vfs.FileSymlinkLoopException;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -182,7 +184,6 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
   /** Whether the next input to be recorded was requested together with the last recorded one. */
   private boolean requestedWithPrevious = false;
 
-  private final Set<RepoRecordedInput> inputsChangedDuringEvaluation = new HashSet<>();
   private final RepositoryRemoteExecutor remoteExecutor;
   private final List<AsyncTask> asyncTasks;
   private final boolean allowWatchingPathsOutsideWorkspace;
@@ -269,31 +270,13 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
   }
 
   /**
-   * Records the given value for the given input and returns the recorded value, which is the value
-   * observed first if the input has already been recorded.
+   * Records the given value for the given input unless the input has already been recorded.
+   *
+   * <p>A fetch or evaluation that modifies one of its own inputs is thus re-evaluated the next time
+   * Bazel runs.
    */
-  @CanIgnoreReturnValue
-  @Nullable
-  protected String recordInputWithValue(RepoRecordedInput input, @Nullable String value) {
-    var previouslyRecorded =
-        recordedInputs.putIfAbsent(input, new RecordedValue(value, requestedWithPrevious));
-    if (previouslyRecorded == null) {
-      return value;
-    }
-    String recordedValue = previouslyRecorded.value();
-    if (!Objects.equals(recordedValue, value) && inputsChangedDuringEvaluation.add(input)) {
-      env.getListener()
-          .handle(
-              Event.warn(
-                  """
-                  %s during the evaluation of %s, which will cause it to be re-evaluated the next \
-                  time Bazel is run. Report this issue to its maintainers.\
-                  """
-                      .formatted(
-                          input.describeChange(recordedValue, value),
-                          identifyingStringForLogging)));
-    }
-    return recordedValue;
+  protected void recordInputWithValue(RepoRecordedInput input, @Nullable String value) {
+    recordedInputs.putIfAbsent(input, new RecordedValue(value, requestedWithPrevious));
   }
 
   @CanIgnoreReturnValue
@@ -312,7 +295,10 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
     }
     return switch (maybeValue) {
       case MaybeValue.Invalid(String reason) -> throw new IOException(reason);
-      case MaybeValue.Valid(String value) -> recordInputWithValue(input, value);
+      case MaybeValue.Valid(String value) -> {
+        recordInputWithValue(input, value);
+        yield value;
+      }
     };
   }
 
@@ -357,12 +343,31 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
 
   protected void checkInOutputDirectory(String operation, StarlarkPath path)
       throws RepositoryFunctionException {
-    if (!path.getPath().startsWith(workingDirectory)) {
+    checkInOutputDirectory(operation, path, /* checkLeaf= */ false);
+  }
+
+  protected void checkInOutputDirectory(String operation, StarlarkPath path, boolean checkLeaf)
+      throws RepositoryFunctionException {
+    try {
+      if (!PathContainment.isWithinRoot(workingDirectory, path.getPath(), checkLeaf)) {
+        throw outsideOutputDirectoryException(operation, path);
+      }
+    } catch (FileSymlinkLoopException e) {
       throw new RepositoryFunctionException(
           Starlark.errorf(
-              "Cannot %s outside of the repository directory for path %s", operation, path),
+              "Cannot %s due to symlink loop for path %s: %s", operation, path, e.getMessage()),
           Transience.PERSISTENT);
+    } catch (IOException e) {
+      throw new RepositoryFunctionException(e, Transience.TRANSIENT);
     }
+  }
+
+  private static RepositoryFunctionException outsideOutputDirectoryException(
+      String operation, StarlarkPath path) {
+    return new RepositoryFunctionException(
+        Starlark.errorf(
+            "Cannot %s outside of the repository directory for path %s", operation, path),
+        Transience.PERSISTENT);
   }
 
   /**
@@ -870,8 +875,11 @@ When <code>sha256</code> or <code>integrity</code> is user specified, setting an
     env.getListener().post(w);
 
     try {
-      checkInOutputDirectory("write", outputPath);
+      checkInOutputDirectory("write", outputPath, /* checkLeaf= */ true);
       makeDirectories(outputPath.getPath());
+      if (outputPath.getPath().isSymbolicLink()) {
+        outputPath.getPath().delete();
+      }
     } catch (IOException e) {
       Phaser downloadPhaser = new Phaser();
       download =
@@ -1143,7 +1151,7 @@ Strip the given number of leading components from file paths on extraction. Only
             thread.getCallerLocation());
 
     StarlarkPath outputPath = getPath(output, thread);
-    checkInOutputDirectory("write", outputPath);
+    checkInOutputDirectory("write", outputPath, /* checkLeaf= */ true);
     createDirectory(outputPath.getPath());
 
     Path downloadedPath;
@@ -1417,7 +1425,7 @@ Strip the given number of leading components from file paths on extraction. Only
     maybeWatch(archivePath, ShouldWatch.fromString(watchArchive));
 
     StarlarkPath outputPath = getPath(output, thread);
-    checkInOutputDirectory("write", outputPath);
+    checkInOutputDirectory("write", outputPath, /* checkLeaf= */ true);
 
     Map<String, String> renameFilesMap =
         Dict.cast(renameFiles, String.class, String.class, "rename_files");

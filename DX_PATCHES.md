@@ -3,14 +3,13 @@ Patched Bazel 9.4.0 for rules_dx. Bazelisk: put `devhusdk/<tag>` in `.bazelversi
 The build label of release `9.4.0-dxN` is `9.4.0-dxN`. Bazel's `bazel_compatibility` check treats
 it as release 9.4.0. (9.4.0-dx1 shipped with the bare label `9.4.0`.)
 
-Base: the upstream `release-9.4.0` branch.
+Base: the upstream release 9.4.0 (tag `9.4.0`).
 
 On top:
 
-- Remote repo contents cache: reproduce directory symlinks and symlink loops when prefetching
-  into external repos, keep files in place while prefetching, only cache repos whose symlinks
-  can be reproduced, don't cache repos whose root is a symlink (bazelbuild/bazel#31442,
-  #31443, #31444, #31446, #31452).
+- Remote repo contents cache: reproduce symlink loops when prefetching into external repos, keep
+  files in place while prefetching, only cache repos whose symlinks can be reproduced, don't cache
+  repos whose root is a symlink (bazelbuild/bazel#31442, #31444, #31446, #31452).
 - A repo that the remote repo contents cache injected into memory is reused by later commands
   on the same server without asking the remote cache again, while its recorded inputs are up to
   date, `--remote_cache_ttl` hasn't passed and the cache options are unchanged. Commands after
@@ -41,7 +40,6 @@ On top:
 - Treat remote repo contents cache hits with lost files as misses, fixes "Missing digest"
   (#30218, #33001).
 - Create the parent directory of a prefetched output symlink (#32451, #33003, #33004).
-- Materialize buildozer before running it in `bazel mod tidy` (#32997, #32998).
 - Avoid false-positive normalization in `OsPathPolicy.needsToNormalize` (#32601, #32931).
 - Garbage collection for the repository cache (#33000); lookups and stores no longer recreate or
   age entries. It skips only the entries in use, which reads and stores lock through
@@ -98,10 +96,6 @@ On top:
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
 - `--rules_dx_requires_patched_bazel`: a no-op common option. rules_dx's rc files set it, so a
   Bazel without these patches fails fast with an unknown-option error.
-- Windows client: `MakeDirectories` tolerates another client creating the same directory at the
-  same time, like the POSIX client does (fixes `MakeDirectories(c:\bz) failed: (error: 183)`)
-  (#33085, #33086, merged on master and on `release-9.4.0` as #33271). Drop on the next rebase
-  onto `release-9.4.0`.
 - Repo rules and module extensions retry deleting their working directory (Windows locks)
   (#33091, #33092, merged on master, where only Windows retries).
 - Windows: fix params file quoting for MSVC (#31570); don't hang on compilation actions.
@@ -112,7 +106,6 @@ On top:
 - Don't crash when rewinding is asked to recover a lost repo file: fail with
   `LOST_INPUT_IS_SOURCE` (code 2, given its name back as upstream does) before checking whether
   rewinding is enabled, and fetch the repo again; other lost source files still crash (#33099).
-  Guard symlink action targets against rewinding (#32517).
 - Propagate analysis failures of toolchains with `--allow_analysis_failures` (#32421, #33095).
 - Use the actual target's key when an aspect follows an alias (#33171).
 - Remote downloader: check the blob digest before reading it (#33187), and use its own circuit
@@ -128,7 +121,6 @@ On top:
   #33104, merged on master).
 - Windows worker sandbox: keep unchanged input and worker-file copies (checked by digest)
   instead of deleting and copying them again for every request.
-- Only fetch `@local_config_winsdk` when a resource compiler is needed (#33062).
 - Bazel's own writes to `MODULE.bazel.lock` and the hidden lockfile no longer mark module
   extensions and their dependents dirty on the next command (#33135). With
   `--lockfile_mode=refresh`, registries are still refetched when such a write changes the
@@ -261,10 +253,6 @@ On top:
   outlive their interrupted callers, and cancelling a download waits for its move into the repo.
   Before, a refetch could fail with "Directory not empty" or be undone by late downloads. Not
   filed upstream yet.
-- A module extension that fails is evaluated again by the next command (#33115). Before, its
-  error was cached until its inputs changed, so a download refused by
-  `--repository_disable_download` failed every later command, including those that allow
-  downloads.
 - `--experimental_repository_disable_download_cache_hits` (default off): with
   `--repository_disable_download`, downloads also fail for files in the repository cache or a
   `--distdir`. Before, `query 'deps(...)'` with downloads disabled still extracted each archive in
@@ -376,13 +364,16 @@ On top:
 - A file with paths written by `ctx.actions.write` is written again when path mapping is turned on or
   off for the action. Before, the action key didn't change, so an incremental build kept the paths
   of the previous build. Not filed upstream yet.
+- A repo uploaded to the remote repo contents cache right after its fetch, which 9.4.0 then reads
+  from memory (#32967), isn't injected if it also goes into the local repo contents cache. Its
+  directory is moved there as before, instead of being downloaded again and copied file by file.
+  Not filed upstream yet.
 - `repository_ctx.watch` with several labels fetches their repos in parallel, without materializing
   them. The fetched repo records that they were requested together, so the marker file and the remote
   repo contents cache also check them in parallel. Before, both fetched the repos that a repo
   depends on one after the other, even on a cache hit. In a marker file, a `+` precedes each input
   requested together with the one before it. A Bazel without this patch fetches such a repo again.
   Not filed upstream yet.
-- Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
-  #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
-  #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
-  #33171, #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
+- Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
+  #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
+  #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.

@@ -19,8 +19,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
-#include <thread>
+#include <string>
+#include <thread>  // NOLINT (to silence Google-internal linter)
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -225,17 +227,27 @@ TEST_F(FileWindowsTest, TestMakeDirectoriesConcurrently) {
   GET_TEST_TMPDIR(tmpdir);
   ASSERT_LT(0, tmpdir.size());
 
-  for (int round = 0; round < 20; ++round) {
+  // Threads racing to create the same missing directories must all succeed. A
+  // barrier releases the threads together so that the race is likely.
+  constexpr int kThreads = 16;
+  for (int round = 0; round < 100; ++round) {
     string dir = JoinPath(tmpdir, "race" + std::to_string(round) + "/a/b");
+    std::atomic<int> waiting(kThreads);
+    bool ok[kThreads];
     std::vector<std::thread> threads;
-    bool ok[8];
-    for (int i = 0; i < 8; ++i) {
-      threads.emplace_back([&dir, &ok, i] { ok[i] = MakeDirectories(dir, 0777); });
+    for (int i = 0; i < kThreads; ++i) {
+      threads.emplace_back([&dir, &ok, &waiting, i] {
+        waiting.fetch_sub(1);
+        while (waiting.load() > 0) {
+          std::this_thread::yield();
+        }
+        ok[i] = MakeDirectories(dir, 0777);
+      });
     }
     for (std::thread& thread : threads) {
       thread.join();
     }
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kThreads; ++i) {
       EXPECT_TRUE(ok[i]) << dir << " thread " << i;
     }
   }
@@ -249,6 +261,7 @@ TEST_F(FileWindowsTest, TestMakeDirectoriesFailsOnFile) {
   string file = JoinPath(tmpdir, "not_a_dir");
   ASSERT_TRUE(WriteFile("x", 1, file, 0644));
   ASSERT_FALSE(MakeDirectories(file, 0777));
+  EXPECT_EQ(ERROR_ALREADY_EXISTS, GetLastError());
 }
 
 TEST_F(FileWindowsTest, TestCanAccess) {

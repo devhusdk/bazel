@@ -92,6 +92,7 @@ windows_resource_compiler_toolchain(
         ),
         executable = False,
     )
+
 winsdk_configure = repository_rule(
     implementation = _impl,
     local = True,

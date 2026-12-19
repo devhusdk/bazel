@@ -897,7 +897,12 @@ public final class RemoteRepoContentsCacheImplTest {
     String predeclaredInputHash = "predeclared-hash-" + name;
     FileSystemUtils.writeContent(markerFile, UTF_8, predeclaredInputHash + "\n");
     repoContentsCache.addToCache(
-        RepositoryName.create(name), repoDir, markerFile, predeclaredInputHash, events);
+        RepositoryName.create(name),
+        repoDir,
+        markerFile,
+        predeclaredInputHash,
+        /* movesToLocalCache= */ false,
+        events);
   }
 
   private Path repoDir(String name) {
