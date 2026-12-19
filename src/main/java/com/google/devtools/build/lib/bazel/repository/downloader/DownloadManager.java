@@ -69,6 +69,7 @@ public class DownloadManager {
   private final HttpDownloader bzlmodHttpDownloader;
   private final ExtendedEventHandler eventHandler;
   private boolean disableDownload = false;
+  private boolean disableDownloadCacheHits = false;
   private int retries = 0;
   @Nullable private Credentials netrcCreds;
   private CredentialFactory credentialFactory = StaticCredentials::new;
@@ -109,6 +110,11 @@ public class DownloadManager {
     this.disableDownload = disableDownload;
   }
 
+  /** Sets whether downloads fail even if the download cache or a distdir contains the file. */
+  public void setDisableDownloadCacheHits(boolean disableDownloadCacheHits) {
+    this.disableDownloadCacheHits = disableDownloadCacheHits;
+  }
+
   public void setRetries(int retries) {
     checkArgument(retries >= 0, "Invalid retries");
     this.retries = retries;
@@ -120,6 +126,10 @@ public class DownloadManager {
 
   public void setCredentialFactory(CredentialFactory credentialFactory) {
     this.credentialFactory = credentialFactory;
+  }
+
+  private static IOException downloadIsDisabled(String context) {
+    return new IOException(String.format("Failed to download %s: download is disabled.", context));
   }
 
   public Future<Path> startDownload(
@@ -261,6 +271,10 @@ public class DownloadManager {
         eventHandler.post(new CacheProgress(mainUrl.toString()));
       }
 
+      if (disableDownloadCacheHits) {
+        throw downloadIsDisabled(context);
+      }
+
       if (downloadCache.isEnabled()) {
         isCachingByProvidedChecksum = true;
 
@@ -329,7 +343,7 @@ public class DownloadManager {
     }
 
     if (disableDownload) {
-      throw new IOException(String.format("Failed to download %s: download is disabled.", context));
+      throw downloadIsDisabled(context);
     }
 
     if (rewrittenUrls.isEmpty() && !originalUrls.isEmpty()) {
