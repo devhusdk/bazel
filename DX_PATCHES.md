@@ -204,6 +204,11 @@ On top:
   leaves the repo paths unchanged. A path mapped spawn deduplicated against one in another
   configuration replaces its tree artifact directory instead of failing to rename onto it.
   Upstream: #33405, #33406, #33411, #33412.
+- `hardlink-sandbox` keeps the execroots of finished spawns during a command and only links what
+  differs for the next spawn with the same mnemonic, unless `--noreuse_sandbox_directories` is
+  set. On Windows, linking a few thousand inputs took longer than many of the Rustc actions that
+  used them. An input is kept if its digest is the same. A directory that the previous spawn
+  changed, which its change time tells, is emptied first. Not filed upstream yet.
 - On Windows, worker sandboxes stage existing regular input files as hard links, or as copies
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
   through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
@@ -362,6 +367,12 @@ On top:
 - A repo uploaded to the remote repo contents cache right after its fetch, which 9.4.0 then reads
   from memory (#32967), isn't injected if it also goes into the local repo contents cache. Its
   directory is moved there as before, instead of being downloaded again and copied file by file.
+  Not filed upstream yet.
+- `repository_ctx.watch` with several labels fetches their repos in parallel, without materializing
+  them. The fetched repo records that they were requested together, so the marker file and the remote
+  repo contents cache also check them in parallel. Before, both fetched the repos that a repo
+  depends on one after the other, even on a cache hit. In a marker file, a `+` precedes each input
+  requested together with the one before it. A Bazel without this patch fetches such a repo again.
   Not filed upstream yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
