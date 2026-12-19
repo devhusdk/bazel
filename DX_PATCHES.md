@@ -196,11 +196,6 @@ On top:
   only the macro's package. Keys that pass the old check against the consumer are still
   accepted. Not filed upstream yet.
 - `--announce_rc` redacts the values of credential flags such as `--remote_header` (#33372, #33373).
-- At most 2 disk cache writes per core run at once, so a cold disk cache doesn't run hundreds of
-  fsyncs and renames at once. Not filed upstream: in three benchmark runs on GitHub runners, cold
-  builds took 0 to 6% longer with the limit, and the latency of other disk writes, measured in
-  the last run, didn't consistently improve (TrapsterDK/bazel-bench-disk-cache-writes, runs
-  50279902665, 50285388435 and 50288372112).
 - Merkle trees for remote cache lookups: cache checks no longer wait on input uploads (#32772),
   source artifact metadata is looked up once per input (#32679), and the subtrees of external
   repos are reused across spawns (#33353). Subtrees of tree artifacts (#33409) and tracked source
