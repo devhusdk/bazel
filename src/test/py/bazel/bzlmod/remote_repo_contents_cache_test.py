@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 from absl.testing import absltest
@@ -1476,6 +1477,112 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'BUILD')))
     self.assertTrue(os.path.exists(os.path.join(other_repo_dir, 'BUILD')))
+
+  def testGlobThroughSymlinkFromUpToDateRepoIntoInMemoryRepo(self):
+    # A repo that is up to date on disk can hold an absolute symlink into a
+    # repo that is only held in memory, e.g. after the latter's directory has
+    # been lost to a garbage collection of the local repo contents cache. The
+    # former isn't refetched, so nothing materializes the latter, and both its
+    # glob and actions must still see all files of the in-memory repo through
+    # the symlink.
+    if self.IsWindows():
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks'],
+          mode='a',
+      )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'other_repo = use_repo_rule("//:other_repo.bzl", "other_repo")',
+            'other_repo(name = "other", lib = "@my_repo//:lib/libfoo.so")',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@other//:libs"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cat $(SRCS) > $@",',
+            '    tags = ["no-cache"],',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'lib/libfoo.so\'])")',
+            '  rctx.file("lib/libfoo.so", "foo")',
+            '  rctx.file("lib/sub/libbar.so.1", "bar")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'other_repo.bzl',
+        [
+            'def _other_repo_impl(rctx):',
+            '  rctx.symlink(rctx.path(rctx.attr.lib).dirname, "linked_lib")',
+            (
+                '  rctx.file("BUILD", "filegroup(name=\'libs\','
+                " srcs=glob(['linked_lib/**/*.so*']),"
+                " visibility=['//visibility:public'])\")"
+            ),
+            '  return rctx.repo_metadata()',
+            (
+                'other_repo = repository_rule(_other_repo_impl,'
+                ' attrs={"lib": attr.label()})'
+            ),
+        ],
+    )
+    repo_dir = self.RepoDir('my_repo')
+    marker = os.path.join(
+        os.path.dirname(repo_dir), '@%s.marker' % os.path.basename(repo_dir)
+    )
+    expected_libs = [
+        '@other//:linked_lib/libfoo.so',
+        '@other//:linked_lib/sub/libbar.so.1',
+    ]
+
+    # Fetching other materializes my_repo, which is also uploaded.
+    _, stdout, stderr = self.RunBazel(
+        ['query', 'labels(srcs, @other//:libs)']
+    )
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertEqual(sorted(stdout), expected_libs)
+
+    # Lose my_repo on disk, e.g. to a garbage collection of the local repo
+    # contents cache, but keep other, which stays up to date.
+    self.RunBazel(['shutdown'])
+    for root, dirs, _ in os.walk(repo_dir):
+      for d in dirs:
+        os.chmod(os.path.join(root, d), 0o755)
+    os.chmod(repo_dir, 0o755)
+    shutil.rmtree(repo_dir)
+    os.remove(marker)
+
+    # my_repo is a remote hit held in memory and other isn't refetched, yet
+    # its glob sees the files of my_repo without materializing them.
+    _, stdout, stderr = self.RunBazel(
+        ['query', 'labels(srcs, @other//:libs)']
+    )
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertEqual(sorted(stdout), expected_libs)
+    _, _, stderr = self.RunBazel(['build', '--nobuild', '@other//:libs'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'lib/libfoo.so')))
+
+    # A local action reads the files through the symlink.
+    self.RunBazel(['build', '//:gen'])
+    self.AssertFileContentContains(
+        self.Path('bazel-bin/out.txt'), 'foobar'
+    )
 
   def testUseRepoFileInBuildRule_actionUsesCache(self):
     self.ScratchFile(
