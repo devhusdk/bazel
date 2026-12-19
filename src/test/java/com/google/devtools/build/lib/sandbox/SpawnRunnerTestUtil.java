@@ -75,6 +75,12 @@ public final class SpawnRunnerTestUtil {
     /** Looks up the spawn in the cache once more. */
     public CacheRecheck onRecheckCache = () -> null;
 
+    /** Must differ between the spawns of a runner that keeps sandboxes. */
+    public int id;
+
+    /** Returns no metadata by default. */
+    public InputMetadataProvider inputMetadataProvider = mock(InputMetadataProvider.class);
+
     private final Spawn spawn;
     private final Duration timeout;
     private final FileOutErr fileOutErr;
@@ -95,7 +101,7 @@ public final class SpawnRunnerTestUtil {
 
     @Override
     public int getId() {
-      return 0;
+      return id;
     }
 
     @Override
@@ -135,7 +141,7 @@ public final class SpawnRunnerTestUtil {
 
     @Override
     public InputMetadataProvider getInputMetadataProvider() {
-      return mock(InputMetadataProvider.class);
+      return inputMetadataProvider;
     }
 
     @Override

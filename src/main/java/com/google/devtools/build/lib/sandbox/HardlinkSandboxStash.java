@@ -1,0 +1,225 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.google.devtools.build.lib.sandbox;
+
+import com.google.devtools.build.lib.exec.TreeDeleter;
+import com.google.devtools.build.lib.vfs.Dirent;
+import com.google.devtools.build.lib.vfs.FileStatus;
+import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
+
+/**
+ * Keeps the hard link trees of finished spawns, so that the next spawn with the same mnemonic only
+ * has to change what differs.
+ *
+ * <p>The contents of each tree are recorded in memory. A link is kept if the digest of the file it
+ * was made for is the digest of the new spawn's input. The record isn't written to disk, since a
+ * source file that is edited in place between two commands changes behind its links.
+ *
+ * <p>The spawns aren't isolated and can change their tree. A spawn that writes to an input through
+ * its hard link also changes the original, which no sandbox of hard links can prevent. Any other
+ * change adds, removes or replaces a directory entry, which updates the change time of that
+ * directory. So every directory is checked before reuse, and one that changed is emptied, except
+ * for its recorded subdirectories.
+ */
+final class HardlinkSandboxStash {
+
+  /**
+   * The contents of a staged tree.
+   *
+   * @param files the inputs. The digest is null for an input that must not be reused, because it
+   *     isn't a hard link to a file with a known digest.
+   * @param directories all directories, including the root as the empty path, with their change
+   *     times after staging. Parents come before their children. Any later change must result in
+   *     another change time.
+   */
+  record Contents(Map<PathFragment, byte[]> files, Map<PathFragment, Long> directories) {
+    boolean hasFile(PathFragment path, @Nullable byte[] digest) {
+      return digest != null && Arrays.equals(files.get(path), digest);
+    }
+  }
+
+  /** The parts of a reused tree that are already in place, and the directories that changed. */
+  record Reused(
+      Set<PathFragment> files,
+      Map<PathFragment, Long> directories,
+      Set<PathFragment> changedDirectories) {}
+
+  private record Tree(String mnemonic, Path root, Contents contents) {}
+
+  private final int maxTrees;
+  private final TreeDeleter treeDeleter;
+
+  /** The trees that no spawn uses, starting with the one that was added first. */
+  private final Deque<Tree> trees = new ArrayDeque<>();
+
+  HardlinkSandboxStash(int maxTrees, TreeDeleter treeDeleter) {
+    this.maxTrees = maxTrees;
+    this.treeDeleter = treeDeleter;
+  }
+
+  /** Makes the tree at {@code root}, which no process uses anymore, available to other spawns. */
+  void add(String mnemonic, Path root, Contents contents) {
+    Tree evicted = null;
+    synchronized (this) {
+      trees.addLast(new Tree(mnemonic, root, contents));
+      if (trees.size() > maxTrees) {
+        evicted = trees.removeFirst();
+      }
+    }
+    if (evicted != null) {
+      deleteSandbox(evicted);
+    }
+  }
+
+  /**
+   * Moves the best matching tree to {@code root}, which must not exist, after removing everything
+   * that isn't wanted from it.
+   *
+   * @return what is already in place, or null if {@code root} still doesn't exist, because there is
+   *     no tree whose reuse takes fewer changes than a new one
+   */
+  @Nullable
+  Reused take(
+      String mnemonic,
+      Path root,
+      Map<PathFragment, byte[]> wantedFiles,
+      Set<PathFragment> wantedDirectories) {
+    Tree tree = takeBestMatch(mnemonic, wantedFiles);
+    if (tree == null) {
+      return null;
+    }
+    try {
+      Reused reused = removeUnwanted(tree, wantedFiles, wantedDirectories);
+      // On Windows, this fails if a process that outlived its spawn still has a file open.
+      tree.root().renameTo(root);
+      deleteSandbox(tree);
+      return reused;
+    } catch (IOException e) {
+      deleteSandbox(tree);
+      return null;
+    }
+  }
+
+  @Nullable
+  private synchronized Tree takeBestMatch(String mnemonic, Map<PathFragment, byte[]> wantedFiles) {
+    Tree best = null;
+    int fewestChanges = wantedFiles.size();
+    for (Tree tree : trees) {
+      if (!tree.mnemonic().equals(mnemonic)) {
+        continue;
+      }
+      int kept = 0;
+      for (Map.Entry<PathFragment, byte[]> wanted : wantedFiles.entrySet()) {
+        if (tree.contents().hasFile(wanted.getKey(), wanted.getValue())) {
+          kept++;
+        }
+      }
+      int changes = wantedFiles.size() + tree.contents().files().size() - 2 * kept;
+      if (changes < fewestChanges) {
+        best = tree;
+        fewestChanges = changes;
+      }
+    }
+    if (best != null) {
+      trees.remove(best);
+    }
+    return best;
+  }
+
+  private Reused removeUnwanted(
+      Tree tree, Map<PathFragment, byte[]> wantedFiles, Set<PathFragment> wantedDirectories)
+      throws IOException {
+    Contents contents = tree.contents();
+    Map<PathFragment, Long> keptDirectories = new HashMap<>();
+    Set<PathFragment> changedDirectories = new HashSet<>();
+    Set<PathFragment> emptiedDirectories = new HashSet<>();
+
+    for (Map.Entry<PathFragment, Long> entry : contents.directories().entrySet()) {
+      PathFragment directory = entry.getKey();
+      PathFragment parent = directory.getParentDirectory();
+      if (parent != null && !keptDirectories.containsKey(parent)) {
+        continue;
+      }
+      Path path = tree.root().getRelative(directory);
+      if (!wantedDirectories.contains(directory)) {
+        if (!emptiedDirectories.contains(parent)) {
+          treeDeleter.deleteTree(path);
+          changedDirectories.add(parent);
+        }
+        continue;
+      }
+      FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
+      if (stat == null || !stat.isDirectory()) {
+        continue;
+      }
+      long changeTime = entry.getValue();
+      keptDirectories.put(directory, changeTime);
+      if (stat.getLastChangeTime() == changeTime) {
+        continue;
+      }
+      emptiedDirectories.add(directory);
+      changedDirectories.add(directory);
+      for (Dirent child : path.readdir(Symlinks.NOFOLLOW)) {
+        PathFragment childDirectory = directory.getChild(child.getName());
+        if (child.getType() != Dirent.Type.DIRECTORY
+            || !contents.directories().containsKey(childDirectory)
+            || !wantedDirectories.contains(childDirectory)) {
+          path.getChild(child.getName()).deleteTree();
+        }
+      }
+    }
+
+    Set<PathFragment> keptFiles = new HashSet<>();
+    for (Map.Entry<PathFragment, byte[]> entry : contents.files().entrySet()) {
+      PathFragment file = entry.getKey();
+      PathFragment parent = file.getParentDirectory();
+      if (!keptDirectories.containsKey(parent) || emptiedDirectories.contains(parent)) {
+        continue;
+      }
+      if (contents.hasFile(file, wantedFiles.get(file))) {
+        keptFiles.add(file);
+        continue;
+      }
+      Path path = tree.root().getRelative(file);
+      if (entry.getValue() != null) {
+        path.delete();
+      } else {
+        path.deleteTree();
+      }
+      changedDirectories.add(parent);
+    }
+    return new Reused(keptFiles, keptDirectories, changedDirectories);
+  }
+
+  private void deleteSandbox(Tree tree) {
+    try {
+      treeDeleter.deleteTree(tree.root().getParentDirectory());
+    } catch (IOException e) {
+      // A process that outlived its spawn may still have a file open. The sandbox base is cleaned
+      // up again at the end of the command.
+    }
+  }
+}
