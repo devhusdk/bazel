@@ -353,6 +353,11 @@ On top:
   have loaded such an output, for example when the tool behind a worker is rebuilt. Before, the
   action failed with `failed to delete output files before executing action ... (Permission
   denied)`. Upstream: none
+- A JSON worker that closes its output between two responses ends the reading of its responses as
+  a proto worker does. When the worker memory limit evicted an idle JSON multiplex worker,
+  `--worker_verbose` printed "Could not parse json work request correctly" for it; it now prints
+  that the worker closed its output stream. Output that ends inside a response is still reported
+  as unparseable. Upstream: not filed yet.
 - `--experimental_remote_cache_recheck_after=<duration>` (default 0, off): an action that missed
   the remote or disk cache at least this long ago is looked up once more after it has acquired
   local resources, right before it runs. With many jobs on few cores the wait can take minutes, in
