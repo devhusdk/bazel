@@ -260,11 +260,14 @@ ExitCode BinaryLauncherBase::LaunchProcess(const wstring& executable,
     return 0;
   }
   // Set RUNFILES_DIR if:
-  //   1. Symlink runfiles tree is enabled, or
+  //   1. Symlink runfiles tree is enabled and exists. With
+  //   --nobuild_runfile_links, only the manifest may have been built, or
   //   2. We couldn't find manifest file (which probably means we are running
   //   remotely).
   // Otherwise, set RUNFILES_MANIFEST_ONLY and RUNFILES_MANIFEST_FILE
-  if (symlink_runfiles_enabled || manifest_file.empty()) {
+  if (manifest_file.empty() ||
+      (symlink_runfiles_enabled &&
+       DoesDirectoryPathExist(runfiles_dir.c_str()))) {
     SetEnv(L"RUNFILES_DIR", runfiles_dir);
   } else {
     SetEnv(L"RUNFILES_MANIFEST_ONLY", L"1");
