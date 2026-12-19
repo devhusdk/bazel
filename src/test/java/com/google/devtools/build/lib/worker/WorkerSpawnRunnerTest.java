@@ -25,6 +25,10 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.startsWith;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -36,25 +40,33 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.ActionInputHelper;
+import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.ArtifactRoot;
+import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.ExecutionRequirements;
 import com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.PathMapper;
 import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.ResourceSet;
+import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.actions.cache.VirtualActionInput;
+import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.exec.RunfilesTreeUpdater;
 import com.google.devtools.build.lib.exec.SpawnExecutingEvent;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
+import com.google.devtools.build.lib.exec.util.FakeActionInputFileCache;
+import com.google.devtools.build.lib.exec.util.FakeOwner;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -68,6 +80,7 @@ import com.google.devtools.build.lib.worker.WorkerProtocol.WorkResponse;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.concurrent.Semaphore;
+import javax.annotation.Nullable;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -75,6 +88,7 @@ import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
@@ -189,6 +203,38 @@ public class WorkerSpawnRunnerTest {
                 spawnMetrics));
 
     assertWorkerReturnedUnused();
+  }
+
+  /**
+   * On Windows without symlink support, a runfile that doesn't exist yet when its runfiles tree is
+   * created becomes a dangling junction.
+   */
+  @Test
+  public void testExec_prefetchesInputsBeforeUpdatingRunfiles() throws Exception {
+    RunfilesTreeUpdater runfilesTreeUpdater = mock(RunfilesTreeUpdater.class);
+    WorkerSpawnRunner runner = createWorkerSpawnRunner(new WorkerOptions(), runfilesTreeUpdater);
+    Artifact runfilesTreeArtifact =
+        ActionsTestUtil.createRunfilesArtifact(
+            ArtifactRoot.asDerivedRoot(fs.getPath("/execRoot"), RootType.OUTPUT, "out"),
+            "tool.runfiles");
+    FakeActionInputFileCache inputMetadata = new FakeActionInputFileCache();
+    RunfilesTree runfilesTree = mock(RunfilesTree.class);
+    inputMetadata.putRunfilesTree(runfilesTreeArtifact, runfilesTree);
+    doReturn(NestedSetBuilder.create(Order.STABLE_ORDER, runfilesTreeArtifact))
+        .when(spawn)
+        .getToolFiles();
+    when(spawn.getMnemonic()).thenReturn("Mnemonic");
+    when(spawn.getResourceOwner()).thenReturn(new FakeOwner("Mnemonic", "message", "//foo:bar"));
+    when(context.getInputMetadataProvider()).thenReturn(inputMetadata);
+    IOException stop = new IOException("stop after updating the runfiles trees");
+    doThrow(stop).when(runfilesTreeUpdater).updateRunfiles(any());
+
+    IOException e = assertThrows(IOException.class, () -> runner.exec(spawn, context));
+
+    assertThat(e).isSameInstanceAs(stop);
+    InOrder inOrder = inOrder(context, runfilesTreeUpdater);
+    inOrder.verify(context).prefetchInputsAndWait();
+    inOrder.verify(runfilesTreeUpdater).updateRunfiles(ImmutableList.of(runfilesTree));
   }
 
   private void assertWorkerReturnedUnused() throws Exception {
@@ -601,6 +647,11 @@ public class WorkerSpawnRunnerTest {
   }
 
   private WorkerSpawnRunner createWorkerSpawnRunner(WorkerOptions workerOptions) {
+    return createWorkerSpawnRunner(workerOptions, /* runfilesTreeUpdater= */ null);
+  }
+
+  private WorkerSpawnRunner createWorkerSpawnRunner(
+      WorkerOptions workerOptions, @Nullable RunfilesTreeUpdater runfilesTreeUpdater) {
     return new WorkerSpawnRunner(
         fs.getPath("/execRoot"),
         WorkerTestUtils.createTestWorkerPool(worker),
@@ -608,7 +659,7 @@ public class WorkerSpawnRunnerTest {
         localEnvProvider,
         /* binTools= */ null,
         resourceManager,
-        /* runfilesTreeUpdater= */ null,
+        runfilesTreeUpdater,
         workerOptions,
         metricsCollector,
         new JavaClock());
