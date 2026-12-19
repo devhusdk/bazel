@@ -396,6 +396,7 @@ public final class RemoteModule extends BlazeModule {
             canFindMissingBlobs,
             remoteOptions.remoteTimeout,
             retryScheduler,
+            remoteOptions.remoteMaxConnections,
             remoteOptions.remoteCacheTtl,
             cacheId));
     if (env.getDirectories().getOutputBase().getFileSystem()

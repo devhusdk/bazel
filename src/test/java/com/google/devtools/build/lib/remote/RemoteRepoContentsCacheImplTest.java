@@ -13,12 +13,15 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -55,8 +58,16 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.skyframe.EvaluationContext;
+import com.google.devtools.build.skyframe.EvaluationResult;
+import com.google.devtools.build.skyframe.InMemoryMemoizingEvaluator;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.skyframe.SequencedRecordingDifferencer;
 import com.google.devtools.build.skyframe.SkyFunction;
+import com.google.devtools.build.skyframe.SkyFunctionName;
+import com.google.devtools.build.skyframe.SkyKey;
+import com.google.devtools.build.skyframe.SkyValue;
+import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
 import io.grpc.Status;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -65,15 +76,27 @@ import java.lang.ref.WeakReference;
 import java.net.ConnectException;
 import java.nio.channels.ClosedByInterruptException;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -95,6 +118,61 @@ public final class RemoteRepoContentsCacheImplTest {
     private volatile boolean refuseConnections;
     private volatile boolean closedByInterrupt;
     @Nullable private volatile SettableFuture<ImmutableSet<Digest>> unansweredFindMissingBlobs;
+    @Nullable private volatile Queue<Runnable> heldResponses;
+    private final AtomicInteger heldNow = new AtomicInteger();
+    private final AtomicInteger maxHeldAtOnce = new AtomicInteger();
+    private final AtomicLong longestHeldNanos = new AtomicLong();
+    @Nullable private volatile FakeTimeoutScheduler clock;
+
+    /** Keeps the response back until {@link #answerHeldResponses} if responses are held. */
+    private <T> ListenableFuture<T> maybeHold(Supplier<ListenableFuture<T>> response) {
+      var held = heldResponses;
+      if (held == null) {
+        return response.get();
+      }
+      maxHeldAtOnce.accumulateAndGet(heldNow.incrementAndGet(), Math::max);
+      var future = SettableFuture.<T>create();
+      var clock = this.clock;
+      if (clock == null) {
+        held.add(() -> answer(future, response));
+        return future;
+      }
+      // The time doesn't move on between reading it and holding the response, so responses are
+      // held in the order of their times.
+      synchronized (clock) {
+        long heldSince = clock.nowNanos();
+        held.add(
+            () -> {
+              longestHeldNanos.accumulateAndGet(clock.nowNanos() - heldSince, Math::max);
+              answer(future, response);
+            });
+      }
+      return future;
+    }
+
+    /**
+     * Answers before it returns, as InMemoryCacheClient answers some requests on another thread,
+     * so that the time can't move on before the request is done.
+     */
+    private <T> void answer(SettableFuture<T> future, Supplier<ListenableFuture<T>> response) {
+      heldNow.decrementAndGet();
+      var answer = response.get();
+      try {
+        answer.get();
+      } catch (ExecutionException e) {
+        // Passed on below.
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      future.setFuture(answer);
+    }
+
+    private void answerHeldResponses() {
+      var held = heldResponses;
+      heldResponses = null;
+      held.forEach(Runnable::run);
+      heldResponses = new ConcurrentLinkedQueue<>();
+    }
 
     @Override
     public ListenableFuture<ImmutableSet<Digest>> findMissingDigests(
@@ -104,7 +182,9 @@ public final class RemoteRepoContentsCacheImplTest {
         return fail();
       }
       var unanswered = unansweredFindMissingBlobs;
-      return unanswered == null ? super.findMissingDigests(context, digests) : unanswered;
+      return unanswered == null
+          ? maybeHold(() -> super.findMissingDigests(context, digests))
+          : unanswered;
     }
 
     @Override
@@ -116,14 +196,22 @@ public final class RemoteRepoContentsCacheImplTest {
       requests.incrementAndGet();
       return failing()
           ? fail()
-          : super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles);
+          : maybeHold(
+              () ->
+                  super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles));
     }
 
     @Override
     public ListenableFuture<Void> downloadBlob(
         RemoteActionExecutionContext context, Digest digest, OutputStream out) {
       requests.incrementAndGet();
-      return failing() ? fail() : super.downloadBlob(context, digest, out);
+      return failing() ? fail() : maybeHold(() -> super.downloadBlob(context, digest, out));
+    }
+
+    /** Downloads a blob for the prefetcher, whose response is held as a whole. */
+    private ListenableFuture<Void> downloadPrefetchedBlob(Digest digest, OutputStream out) {
+      requests.incrementAndGet();
+      return failing() ? fail() : super.downloadBlob(/* context= */ null, digest, out);
     }
 
     @Override
@@ -151,13 +239,61 @@ public final class RemoteRepoContentsCacheImplTest {
     }
   }
 
+  /** Runs the timeouts of remote calls on the test thread once its fake time is past them. */
+  private static final class FakeTimeoutScheduler {
+    private final ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
+    private final List<Map.Entry<Long, Runnable>> timeouts = new ArrayList<>();
+    private long nowNanos;
+
+    FakeTimeoutScheduler() {
+      ScheduledFuture<?> timer = mock(ScheduledFuture.class);
+      doAnswer(
+              invocation -> {
+                Runnable timeout = invocation.getArgument(0);
+                long delay = invocation.getArgument(1);
+                TimeUnit unit = invocation.getArgument(2);
+                synchronized (this) {
+                  timeouts.add(Map.entry(nowNanos + unit.toNanos(delay), timeout));
+                }
+                return timer;
+              })
+          .when(scheduler)
+          .schedule(any(Runnable.class), anyLong(), any());
+    }
+
+    synchronized long nowNanos() {
+      return nowNanos;
+    }
+
+    void advance(long nanos) {
+      var due = new ArrayList<Runnable>();
+      synchronized (this) {
+        nowNanos += nanos;
+        timeouts.removeIf(
+            timeout -> timeout.getKey() <= nowNanos && due.add(timeout.getValue()));
+      }
+      due.forEach(Runnable::run);
+    }
+  }
+
+  private static final SkyFunctionName LOOKUP = SkyFunctionName.createHermetic("LOOKUP");
+
+  private record LookupKey(String repo) implements SkyKey {
+    @Override
+    public SkyFunctionName functionName() {
+      return LOOKUP;
+    }
+  }
+
+  private record LookupValue(boolean cacheHit) implements SkyValue {}
+
   private final DigestUtil digestUtil =
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private final FailingCacheClient cacheClient = new FailingCacheClient();
   private final StoredEventHandler events = new StoredEventHandler();
-  private final ScheduledExecutorService timeoutScheduler =
-      Executors.newSingleThreadScheduledExecutor();
+  private ScheduledExecutorService timeoutScheduler = Executors.newSingleThreadScheduledExecutor();
   private Duration remoteTimeout = Duration.ofMinutes(1);
+  private int maxConnections = 100;
   private String buildRequestId = "build-request";
   private boolean canFindMissingBlobs = true;
   private final AbstractActionInputPrefetcher prefetcher =
@@ -213,34 +349,41 @@ public final class RemoteRepoContentsCacheImplTest {
         .thenAnswer(
             invocation -> {
               Iterable<? extends ActionInput> inputs = invocation.getArgument(1);
-              AbstractActionInputPrefetcher.MetadataSupplier metadataSupplier =
-                  invocation.getArgument(2);
-              for (ActionInput input : inputs) {
-                var metadata = metadataSupplier.getMetadata(input);
-                var contents = new ByteArrayOutputStream();
-                try {
-                  // CombinedCache doesn't download empty blobs, which are never uploaded.
-                  if (metadata.getSize() > 0) {
-                    cacheClient
-                        .downloadBlob(
-                            /* context= */ null,
-                            DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
-                            contents)
-                        .get();
-                  }
-                } catch (ExecutionException e) {
-                  return Futures.immediateFailedFuture(
-                      new BulkTransferException((IOException) e.getCause()));
-                }
-                var path = nativeFs.getPath(input.getExecPath());
-                path.getParentDirectory().createDirectoryAndParents();
-                FileSystemUtils.writeContent(path, contents.toByteArray());
+              if (Iterables.isEmpty(inputs)) {
+                return immediateVoidFuture();
               }
-              return immediateVoidFuture();
+              return cacheClient.maybeHold(
+                  () -> downloadPrefetchedFiles(inputs, invocation.getArgument(2)));
             });
     env = mock(SkyFunction.Environment.class);
     when(env.getListener()).thenReturn(events);
     startServer(Duration.ofMinutes(1), "cache");
+  }
+
+  private ListenableFuture<Void> downloadPrefetchedFiles(
+      Iterable<? extends ActionInput> inputs,
+      AbstractActionInputPrefetcher.MetadataSupplier metadataSupplier) {
+    try {
+      for (ActionInput input : inputs) {
+        var metadata = metadataSupplier.getMetadata(input);
+        var contents = new ByteArrayOutputStream();
+        // CombinedCache doesn't download empty blobs, which are never uploaded.
+        if (metadata.getSize() > 0) {
+          cacheClient
+              .downloadPrefetchedBlob(
+                  DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()), contents)
+              .get();
+        }
+        var path = nativeFs.getPath(input.getExecPath());
+        path.getParentDirectory().createDirectoryAndParents();
+        FileSystemUtils.writeContent(path, contents.toByteArray());
+      }
+      return immediateVoidFuture();
+    } catch (ExecutionException e) {
+      return Futures.immediateFailedFuture(new BulkTransferException((IOException) e.getCause()));
+    } catch (IOException | InterruptedException e) {
+      return Futures.immediateFailedFuture(e);
+    }
   }
 
   /** Starts a command in a new server, which has nothing in memory, as does a new output base. */
@@ -290,6 +433,7 @@ public final class RemoteRepoContentsCacheImplTest {
             canFindMissingBlobs,
             remoteTimeout,
             timeoutScheduler,
+            maxConnections,
             remoteCacheTtl,
             cacheId);
   }
@@ -355,6 +499,124 @@ public final class RemoteRepoContentsCacheImplTest {
 
     assertThat(lookup("first")).isFalse();
     assertThat(cacheClient.requests.get()).isEqualTo(requests);
+  }
+
+  // A lookup that doesn't release its thread before it waits never gets the response.
+  @Test(timeout = 30_000)
+  public void lookupCache_releasesSkyframeThreadForEveryResponse() throws Exception {
+    writeBzlFile("repo", "def f(): pass\n");
+    upload("repo");
+    startServer(Duration.ofMinutes(1), "cache");
+    var releases = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              ListenableFuture<?> future = invocation.getArgument(0);
+              if (!future.isDone()) {
+                releases.incrementAndGet();
+                cacheClient.answerHeldResponses();
+              }
+              return future.get(remoteTimeout.toSeconds(), TimeUnit.SECONDS);
+            })
+        .when(env)
+        .releaseThreadUntilDone(any());
+    cacheClient.heldResponses = new ConcurrentLinkedQueue<>();
+
+    assertThat(lookup("repo")).isTrue();
+    // The action result, the contents of the repo, its missing files and the prefetched files.
+    assertThat(releases.get()).isEqualTo(4);
+
+    releases.set(0);
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    // The check that the remote cache answers.
+    assertThat(releases.get()).isEqualTo(1);
+  }
+
+  // There is a single Skyframe thread, so lookups only overlap if they release it while they wait.
+  @Test(timeout = 30_000)
+  public void lookupCache_manyLookupsQueueBehindSlowCache_noneTimesOut() throws Exception {
+    var repos = IntStream.range(0, 8).mapToObj(i -> "repo" + i).collect(toImmutableList());
+    for (var repo : repos) {
+      writeBzlFile(repo, "def f(): pass\n");
+      upload(repo);
+    }
+    var clock = new FakeTimeoutScheduler();
+    timeoutScheduler.shutdownNow();
+    timeoutScheduler = clock.scheduler;
+    cacheClient.clock = clock;
+    maxConnections = 2;
+    startServer(Duration.ofMinutes(1), "cache");
+    var held = new LinkedBlockingQueue<Runnable>();
+    cacheClient.heldResponses = held;
+    Runnable lookupsDone = () -> {};
+    var keys = repos.stream().map(LookupKey::new).collect(toImmutableList());
+    var evaluator =
+        new InMemoryMemoizingEvaluator(
+            ImmutableMap.<SkyFunctionName, SkyFunction>of(LOOKUP, this::lookupOnWorkerThread),
+            new SequencedRecordingDifferencer());
+    var evaluationThread = Executors.newSingleThreadExecutor();
+    Future<EvaluationResult<LookupValue>> evaluation =
+        evaluationThread.submit(
+            () -> {
+              try {
+                return evaluator.evaluate(
+                    keys,
+                    EvaluationContext.newBuilder()
+                        .setParallelism(1)
+                        .setEventHandler(events)
+                        .build());
+              } finally {
+                held.add(lookupsDone);
+              }
+            });
+
+    // Answers nothing before as many requests are in flight as there are connections, then
+    // answers them in the order they were sent, each a fraction of the timeout after the last one.
+    var answering = new ArrayDeque<Runnable>();
+    while (answering.size() < maxConnections && !answering.contains(lookupsDone)) {
+      answering.add(held.take());
+    }
+    long answerDelay = remoteTimeout.toNanos() / (maxConnections + 1);
+    for (var response = answering.poll();
+        response != lookupsDone;
+        response = answering.isEmpty() ? held.take() : answering.poll()) {
+      clock.advance(answerDelay);
+      response.run();
+    }
+    var result = evaluation.get();
+    evaluationThread.shutdown();
+
+    assertThat(result.hasError()).isFalse();
+    for (var key : keys) {
+      assertThat(result.get(key)).isEqualTo(new LookupValue(true));
+    }
+    assertThat(events.getEvents()).isEmpty();
+    assertThat(cacheClient.maxHeldAtOnce.get()).isEqualTo(maxConnections);
+    assertThat(cacheClient.longestHeldNanos.get()).isLessThan(remoteTimeout.toNanos());
+    assertThat(clock.nowNanos()).isGreaterThan(remoteTimeout.toNanos());
+  }
+
+  /** Looks up a repo on a worker thread, as {@code RepositoryFetchFunction} does. */
+  @Nullable
+  private SkyValue lookupOnWorkerThread(SkyKey key, SkyFunction.Environment env)
+      throws InterruptedException {
+    var repo = ((LookupKey) key).repo();
+    try {
+      return env.getState(WorkerSkyKeyComputeState<LookupValue>::new)
+          .startOrContinueWork(
+              env,
+              "lookup-" + repo,
+              workerEnv ->
+                  new LookupValue(
+                      repoContentsCache.lookupCache(
+                          RepositoryName.create(repo),
+                          repoDir(repo),
+                          "predeclared-hash-" + repo,
+                          workerEnv,
+                          localHits)));
+    } catch (ExecutionException e) {
+      throw new IllegalStateException(e.getCause());
+    }
   }
 
   @Test
