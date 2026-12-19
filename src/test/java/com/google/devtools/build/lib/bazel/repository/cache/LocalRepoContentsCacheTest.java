@@ -1115,6 +1115,94 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
   }
 
+  /**
+   * A file system on which another server deletes a whole tree in the trash right before access
+   * number {@code deleteBefore} to a path in it.
+   */
+  private static JavaIoFileSystem deletingTrashConcurrently(
+      int deleteBefore, AtomicInteger accesses) {
+    return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      private void access(PathFragment path) throws IOException {
+        String trash = "/" + LocalRepoContentsCache.TRASH_PATH + "/";
+        String name = path.getPathString();
+        int start = name.indexOf(trash);
+        if (start < 0 || accesses.getAndIncrement() != deleteBefore) {
+          return;
+        }
+        int end = name.indexOf('/', start + trash.length());
+        new JavaIoFileSystem(DigestHashFunction.SHA256)
+            .getPath(end < 0 ? name : name.substring(0, end))
+            .deleteTree();
+      }
+
+      @Override
+      public boolean isReadable(PathFragment path) throws IOException {
+        access(path);
+        return super.isReadable(path);
+      }
+
+      @Override
+      public boolean isExecutable(PathFragment path) throws IOException {
+        access(path);
+        return super.isExecutable(path);
+      }
+
+      @Override
+      public boolean isWritable(PathFragment path) throws IOException {
+        access(path);
+        return super.isWritable(path);
+      }
+
+      @Override
+      public void setWritable(PathFragment path, boolean writable) throws IOException {
+        access(path);
+        super.setWritable(path, writable);
+      }
+
+      @Override
+      public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+        access(path);
+        return super.getDirectoryEntries(path);
+      }
+
+      @Override
+      public boolean delete(PathFragment path) throws IOException {
+        access(path);
+        return super.delete(path);
+      }
+    };
+  }
+
+  /** Runs a GC that has to evict two of three entries, and returns its accesses to the trash. */
+  private static int evictWhileAnotherServerDeletesTheTrash(int deleteBefore) throws Exception {
+    var accesses = new AtomicInteger();
+    Path outputBase =
+        TestUtils.createUniqueTmpDir(deletingTrashConcurrently(deleteBefore, accesses));
+    Path cachePath = outputBase.getChild("cache");
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    setTreeReadOnly(oldest);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertThat(trash(outputBase).getDirectoryEntries()).isEmpty();
+    return accesses.get();
+  }
+
+  @Test
+  public void gc_maxSizeEvictsOnWhenAnotherServerDeletesTheSameTrash() throws Exception {
+    int accesses = evictWhileAnotherServerDeletesTheTrash(Integer.MAX_VALUE);
+    assertThat(accesses).isGreaterThan(0);
+
+    for (int deleteBefore = 0; deleteBefore < accesses; deleteBefore++) {
+      assertThat(evictWhileAnotherServerDeletesTheTrash(deleteBefore)).isGreaterThan(deleteBefore);
+    }
+  }
+
   @Test
   public void gc_maxSizeKeepsEntriesInUseAndDeletesTheNextOnes() throws Exception {
     var cachePath = newCachePath();

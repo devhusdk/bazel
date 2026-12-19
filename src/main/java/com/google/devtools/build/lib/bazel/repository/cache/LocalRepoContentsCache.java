@@ -2174,21 +2174,26 @@ public final class LocalRepoContentsCache {
   /**
    * Deletes a tree in the trash, read-only directories included, checking for an interrupt at every
    * path: a repo can have hundreds of thousands of files, and the next command waits for the idle
-   * task to stop. What an interrupt leaves is deleted by the next collection.
+   * task to stop. What an interrupt leaves is deleted by the next collection. Another server may
+   * delete the same tree at the same time, so a path that is gone counts as deleted.
    */
   private static void deleteTrashEntry(Path path) throws InterruptedException, IOException {
-    if (path.isDirectory(Symlinks.NOFOLLOW)) {
-      // A repo rule may have left the directory unreadable, and the cache leaves it read-only.
-      if (!path.isReadable() || !path.isExecutable()) {
-        path.setReadable(true);
-        path.setExecutable(true);
+    try {
+      if (path.isDirectory(Symlinks.NOFOLLOW)) {
+        // A repo rule may have left the directory unreadable, and the cache leaves it read-only.
+        if (!path.isReadable() || !path.isExecutable()) {
+          path.setReadable(true);
+          path.setExecutable(true);
+        }
+        if (!path.isWritable()) {
+          path.setWritable(true);
+        }
+        for (Dirent child : path.readdir(Symlinks.NOFOLLOW)) {
+          deleteTrashEntry(path.getChild(child.getName()));
+        }
       }
-      if (!path.isWritable()) {
-        path.setWritable(true);
-      }
-      for (Dirent child : path.readdir(Symlinks.NOFOLLOW)) {
-        deleteTrashEntry(path.getChild(child.getName()));
-      }
+    } catch (FileNotFoundException e) {
+      return;
     }
     if (Thread.interrupted()) {
       throw new InterruptedException();
