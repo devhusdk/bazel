@@ -21,7 +21,6 @@ import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.Tree;
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -49,7 +48,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.UUID;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Semaphore;
 
 /**
  * An on-disk store for the remote action cache.
@@ -76,11 +74,6 @@ public class DiskCacheClient {
   private final Path tmpRoot;
   private final boolean checkActionResultIntegrity;
 
-  // Held while an entry is written, fsynced and renamed into place, all of which block a carrier
-  // thread. Unbounded, a cold cache runs hundreds of them at once: the fsyncs queue on the
-  // filesystem journal and the renames on the directory locks, stalling all other I/O on the disk.
-  private final Semaphore writePermits;
-
   // Disk cache operations are almost entirely I/O-bound as digests are only computed as part of
   // I/O operations, so using virtual threads is appropriate.
   @SuppressWarnings("AllowVirtualThreads")
@@ -96,19 +89,7 @@ public class DiskCacheClient {
    */
   public DiskCacheClient(Path root, DigestUtil digestUtil, boolean checkActionResultIntegrity)
       throws IOException {
-    this(
-        root,
-        digestUtil,
-        checkActionResultIntegrity,
-        /* maxConcurrentWrites= */ 2 * Runtime.getRuntime().availableProcessors());
-  }
-
-  @VisibleForTesting
-  DiskCacheClient(
-      Path root, DigestUtil digestUtil, boolean checkActionResultIntegrity, int maxConcurrentWrites)
-      throws IOException {
     this.checkActionResultIntegrity = checkActionResultIntegrity;
-    this.writePermits = new Semaphore(maxConcurrentWrites);
     Path fnRoot =
         isOldStyleDigestFunction(digestUtil.getDigestFunction())
             ? root
@@ -147,13 +128,12 @@ public class DiskCacheClient {
   }
 
   /**
-   * Moves an existing file into the cache, after flushing its contents to stable storage.
+   * Moves an existing file into the cache.
    *
    * <p>The caller must ensure that the digest is correct and the file has been recently modified.
-   * This method should only be called by the combined cache and remote worker implementations.
+   * This method should only be called by the combined cache implementation.
    */
-  public void captureFile(Path src, Digest digest, Store store)
-      throws IOException, InterruptedException {
+  public void captureFile(Path src, Digest digest, Store store) throws IOException {
     Path target = toPath(digest, store);
 
     if (refresh(target)) {
@@ -161,28 +141,8 @@ public class DiskCacheClient {
       return;
     }
 
-    writePermits.acquire();
-    try {
-      // Fsync src before we rename it to avoid data loss in the case of machine crashes (the OS
-      // may reorder the writes and the rename). It is opened for writing, since Windows only
-      // flushes a file through a handle with write access.
-      try (OutputStream out = src.getOutputStream(/* append= */ true)) {
-        if (out instanceof FileOutputStream fos) {
-          fos.getFD().sync();
-        }
-      }
-      // Opening src for appending recreates it if it was deleted while waiting for a permit.
-      if (store == Store.CAS && src.getFileSize() != digest.getSizeBytes()) {
-        throw new IOException(
-            String.format(
-                "%s has %d bytes instead of the %d of %s",
-                src, src.getFileSize(), digest.getSizeBytes(), digest.getHash()));
-      }
-      target.getParentDirectory().createDirectoryAndParents();
-      FileSystemUtils.renameToleratingConcurrentCreation(src, target);
-    } finally {
-      writePermits.release();
-    }
+    target.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.renameToleratingConcurrentCreation(src, target);
   }
 
   private ListenableFuture<Void> download(Digest digest, OutputStream out, Store store) {
@@ -420,8 +380,7 @@ public class DiskCacheClient {
     return storeRootMap.get(store).getChild(hash.substring(0, 2)).getChild(hash);
   }
 
-  public void saveFile(Digest digest, Store store, InputStream in)
-      throws IOException, InterruptedException {
+  public void saveFile(Digest digest, Store store, InputStream in) throws IOException {
     save(
         digest,
         store,
@@ -444,8 +403,7 @@ public class DiskCacheClient {
    * copy-on-write support (clonefile on macOS, copy_file_range on Linux) can serve the copy as a
    * clone, leaving the entry sharing its blocks with the file it was saved from.
    */
-  private void saveFile(Digest digest, Store store, Path file)
-      throws IOException, InterruptedException {
+  private void saveFile(Digest digest, Store store, Path file) throws IOException {
     save(
         digest,
         store,
@@ -467,8 +425,7 @@ public class DiskCacheClient {
     void write(Path temp) throws IOException;
   }
 
-  private void save(Digest digest, Store store, TempFileWriter writer)
-      throws IOException, InterruptedException {
+  private void save(Digest digest, Store store, TempFileWriter writer) throws IOException {
     Path path = toPath(digest, store);
 
     // CAS entries are content-addressed and thus automatically have the correct content if they
@@ -480,7 +437,6 @@ public class DiskCacheClient {
     // Write a temporary file first, and then rename, to avoid data corruption in case of a crash.
     Path temp = getTempPath();
 
-    writePermits.acquire();
     try {
       writer.write(temp);
       path.getParentDirectory().createDirectoryAndParents();
@@ -492,8 +448,6 @@ public class DiskCacheClient {
         e.addSuppressed(deleteErr);
       }
       throw e;
-    } finally {
-      writePermits.release();
     }
   }
 
