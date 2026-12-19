@@ -109,6 +109,7 @@ import com.google.devtools.build.lib.remote.CombinedCache.CachedActionResult;
 import com.google.devtools.build.lib.remote.RemoteExecutionService.RemoteActionResult;
 import com.google.devtools.build.lib.remote.RemoteScrubbing.Config;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemoteExecutionClient;
 import com.google.devtools.build.lib.remote.common.RemotePathResolver;
@@ -1933,6 +1934,51 @@ public class RemoteExecutionServiceTest {
     assertThat(execRoot.getRelative("outputs/file1").exists()).isTrue();
     assertThat(execRoot.getRelative("outputs/file2").exists()).isFalse();
     assertThat(context.isLockOutputFilesCalled()).isTrue();
+  }
+
+  @Test
+  public void downloadOutputs_partialDownloadFails_localOutputsAreNotShadowed() throws Exception {
+    // arrange
+    Digest d1 = cache.addContents(remoteActionExecutionContext, "remote1");
+    Digest d2 = cache.addContents(remoteActionExecutionContext, "remote2");
+    Digest d3 = cache.addException("remote3", new CacheNotFoundException(d1));
+    Tree tree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addFiles(FileNode.newBuilder().setName("file2").setDigest(d2)))
+            .build();
+    Digest dt = cache.addContents(remoteActionExecutionContext, tree.toByteArray());
+    ActionResult r =
+        ActionResult.newBuilder()
+            .setExitCode(0)
+            .addOutputFiles(OutputFile.newBuilder().setPath("outputs/file1").setDigest(d1))
+            .addOutputDirectories(
+                OutputDirectory.newBuilder().setPath("outputs/dir").setTreeDigest(dt))
+            .addOutputFiles(OutputFile.newBuilder().setPath("outputs/file3").setDigest(d3))
+            .build();
+    RemoteActionResult result = RemoteActionResult.createFromCache(CachedActionResult.remote(r));
+    Spawn spawn = newSpawnFromResult(result);
+    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
+    RemoteExecutionService service = newRemoteExecutionService();
+    RemoteAction action = service.buildRemoteAction(spawn, context);
+    createOutputDirectories(spawn);
+    when(remoteOutputChecker.shouldDownloadOutput(
+            PathFragment.create("outputs/file3"), /* treeRootExecPath= */ null))
+        .thenReturn(true);
+
+    // act
+    assertThrows(BulkTransferException.class, () -> service.downloadOutputs(action, result));
+    // The action runs locally instead.
+    Path file1 = execRoot.getRelative("outputs/file1");
+    Path file2 = execRoot.getRelative("outputs/dir/file2");
+    FileSystemUtils.writeContent(file1, UTF_8, "local1");
+    FileSystemUtils.writeContent(file2, UTF_8, "local2");
+
+    // assert
+    RemoteActionFileSystem actionFs = context.getActionFileSystem();
+    assertThat(actionFs.getDigest(file1.asFragment())).isEqualTo(file1.getDigest());
+    assertThat(actionFs.getDigest(file2.asFragment())).isEqualTo(file2.getDigest());
   }
 
   @Test
