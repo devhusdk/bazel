@@ -199,6 +199,48 @@ bool SetEnv(const wstring& env_name, const wstring& value) {
   return SetEnvironmentVariableW(env_name.c_str(), value.c_str());
 }
 
+wstring InsertIntoPathBefore(const wstring& path_env, const wstring& dir,
+                             const wstring& program) {
+  wstring normalized_dir;
+  if (!blaze_util::AsWindowsPath(dir, &normalized_dir, nullptr)) {
+    normalized_dir = dir;
+  }
+  size_t start = 0;
+  while (start < path_env.size()) {
+    size_t end = path_env.find(L';', start);
+    if (end == wstring::npos) {
+      end = path_env.size();
+    }
+    wstring entry = path_env.substr(start, end - start);
+    // Like the MSYS2 runtime, which also splits quoted entries at semicolons.
+    if (entry.size() >= 2 && entry.front() == L'"' && entry.back() == L'"') {
+      entry = entry.substr(1, entry.size() - 2);
+    }
+    if (!entry.empty()) {
+      wstring candidate = entry + L"\\" + program;
+      wstring absolute;
+      // Needed if the path is long. Fails for network paths and "c:foo", which
+      // Windows can look up as they are, so this can't use DoesFilePathExist,
+      // which dies then.
+      if (blaze_util::AsAbsoluteWindowsPath(candidate, &absolute, nullptr)) {
+        candidate = absolute;
+      }
+      DWORD attributes = GetFileAttributesW(candidate.c_str());
+      if (attributes != INVALID_FILE_ATTRIBUTES &&
+          !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        wstring normalized_entry;
+        if (blaze_util::AsWindowsPath(entry, &normalized_entry, nullptr) &&
+            _wcsicmp(normalized_entry.c_str(), normalized_dir.c_str()) == 0) {
+          return path_env;
+        }
+        return path_env.substr(0, start) + dir + L";" + path_env.substr(start);
+      }
+    }
+    start = end + 1;
+  }
+  return path_env.empty() ? dir : path_env + L";" + dir;
+}
+
 wstring GetRandomStr(size_t len) {
   static const wchar_t alphabet[] =
       L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

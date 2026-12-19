@@ -84,6 +84,13 @@ bool GetEnv(const std::wstring& env_name, std::wstring* buffer);
 // Return true if succeeded, otherwise false.
 bool SetEnv(const std::wstring& env_name, const std::wstring& value);
 
+// Insert `dir` into `path_env`, a value of PATH, before the first entry that
+// contains `program`, or at the end if no entry does, so that a lookup of
+// `program` finds the one in `dir`. Return `path_env` if that entry is `dir`.
+std::wstring InsertIntoPathBefore(const std::wstring& path_env,
+                                  const std::wstring& dir,
+                                  const std::wstring& program);
+
 // Return a random string with a given length.
 // The string consists of a-zA-Z0-9
 std::wstring GetRandomStr(size_t len);

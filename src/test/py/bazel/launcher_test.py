@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import shutil
 import stat
 import string
 import xml.etree.ElementTree
@@ -425,6 +426,37 @@ class LauncherTest(test_base.TestBase):
     _, stdout, _ = self.RunBazel(['info', 'bazel-bin'])
     bazel_bin = stdout[0]
     self._buildShBinaryTargets(bazel_bin, '.exe' if self.IsWindows() else '')
+
+  def testShBinaryRunsEnvBashWithItsOwnBash(self):
+    if not self.IsWindows():
+      self.skipTest('Only the Windows launcher changes PATH')
+    self.AddBazelDep('rules_shell')
+    self.ScratchFile(
+        'foo/BUILD',
+        [
+            'load("@rules_shell//shell:sh_binary.bzl", "sh_binary")',
+            'sh_binary(',
+            '  name = "bin",',
+            '  srcs = ["bin.sh"],',
+            ')',
+        ],
+    )
+    self.ScratchFile('foo/bin.sh', ['#!/usr/bin/env bash', 'echo own bash'])
+    # where.exe is a program that can't run the script.
+    other_dir = self.ScratchDir('other')
+    shutil.copyfile(
+        os.path.join(os.environ['SYSTEMROOT'], 'System32', 'where.exe'),
+        os.path.join(other_dir, 'bash.exe'),
+    )
+    self.RunBazel(['build', '//foo:bin'])
+    _, stdout, _ = self.RunBazel(['info', 'bazel-bin'])
+    bin_exe = os.path.join(stdout[0], 'foo', 'bin.exe')
+    for entry in [other_dir, '"%s"' % other_dir]:
+      with self.subTest(entry=entry):
+        _, stdout, _ = self.RunProgram(
+            [bin_exe], env_add={'PATH': entry + ';' + os.environ['PATH']}
+        )
+        self.assertEqual(stdout, ['own bash'])
 
   def testShBinaryArgumentPassing(self):
     self.AddBazelDep('rules_shell')

@@ -125,6 +125,73 @@ TEST_F(LaunchUtilTest, SetAndGetEnvTest) {
   ASSERT_FALSE(GetEnv(L"FOO", &value));
 }
 
+TEST_F(LaunchUtilTest, InsertIntoPathBeforeTest) {
+  wstring without = GetTmpDir() + L"\\path_without";
+  wstring with = GetTmpDir() + L"\\path_with";
+  CreateDirectoryW(without.c_str(), nullptr);
+  CreateDirectoryW((without + L"\\prog.exe").c_str(), nullptr);
+  CreateDirectoryW(with.c_str(), nullptr);
+  CreateEmptyFile(with + L"\\prog.exe");
+
+  ASSERT_EQ(L"dir", InsertIntoPathBefore(L"", L"dir", L"prog.exe"));
+  ASSERT_EQ(without + L";dir",
+            InsertIntoPathBefore(without, L"dir", L"prog.exe"));
+  ASSERT_EQ(L"dir;" + with, InsertIntoPathBefore(with, L"dir", L"prog.exe"));
+  ASSERT_EQ(
+      L";c:rel;" + without + L";dir;" + with + L";" + with,
+      InsertIntoPathBefore(L";c:rel;" + without + L";" + with + L";" + with,
+                           L"dir", L"prog.exe"));
+}
+
+TEST_F(LaunchUtilTest, InsertIntoPathBeforeQuotedEntryTest) {
+  wstring with = GetTmpDir() + L"\\path_quoted";
+  CreateDirectoryW(with.c_str(), nullptr);
+  CreateEmptyFile(with + L"\\prog.exe");
+
+  ASSERT_EQ(L"\";\"\";dir;\"" + with + L"\"",
+            InsertIntoPathBefore(L"\";\"\";\"" + with + L"\"", L"dir",
+                                 L"prog.exe"));
+}
+
+TEST_F(LaunchUtilTest, InsertIntoPathBeforeRelativeEntryTest) {
+  wstring with = GetTmpDir() + L"\\path_relative";
+  CreateDirectoryW(with.c_str(), nullptr);
+  CreateEmptyFile(with + L"\\prog.exe");
+  ASSERT_TRUE(SetCurrentDirectoryW(GetTmpDir().c_str()));
+
+  ASSERT_EQ(L"dir;path_relative",
+            InsertIntoPathBefore(L"path_relative", L"dir", L"prog.exe"));
+}
+
+TEST_F(LaunchUtilTest, InsertIntoPathBeforeLongEntryTest) {
+  wstring with = GetTmpDir();
+  while (with.size() <= MAX_PATH) {
+    with += L"\\" + wstring(50, L'x');
+    CreateDirectoryW(AsAbsoluteWindowsPath(with.c_str()).c_str(), nullptr);
+  }
+  HANDLE file = CreateFileW(
+      AsAbsoluteWindowsPath((with + L"\\prog.exe").c_str()).c_str(),
+      GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, file);
+  CloseHandle(file);
+
+  ASSERT_EQ(L"dir;" + with, InsertIntoPathBefore(with, L"dir", L"prog.exe"));
+}
+
+TEST_F(LaunchUtilTest, InsertIntoPathBeforeSameEntryTest) {
+  wstring dir = GetTmpDir() + L"\\Path_Same";
+  wstring other = GetTmpDir() + L"\\path_other";
+  CreateDirectoryW(dir.c_str(), nullptr);
+  CreateEmptyFile(dir + L"\\prog.exe");
+  CreateDirectoryW(other.c_str(), nullptr);
+  CreateEmptyFile(other + L"\\prog.exe");
+
+  wstring same = GetTmpDir() + L"/path_same\\;" + other;
+  ASSERT_EQ(same, InsertIntoPathBefore(same, dir, L"prog.exe"));
+  ASSERT_EQ(dir + L";" + other + L";" + dir,
+            InsertIntoPathBefore(other + L";" + dir, dir, L"prog.exe"));
+}
+
 TEST_F(LaunchUtilTest, NormalizePathTest) {
   wstring value;
   ASSERT_TRUE(NormalizePath(L"C:\\foo\\bar\\", &value));

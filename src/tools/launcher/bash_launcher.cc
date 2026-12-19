@@ -46,11 +46,14 @@ ExitCode BashBinaryLauncher::Launch() {
     GetEnv(L"PATH", &path_env);
     // We want to make sure the bash-adjacent tools (like coreutils) are in the
     // path somewhere (since most bash scripts are going to assume that) but we
-    // append it rather than prepending it to avoid conflicts between link.exe
-    // (the rarely-used symlink-creator from coreutils) and link.exe (the visual
-    // studio linker)
-    path_env = path_env + L";" + bash_bin_dir;
-    SetEnv(L"PATH", path_env);
+    // don't prepend it to avoid conflicts between link.exe (the rarely-used
+    // symlink-creator from coreutils) and link.exe (the visual studio linker).
+    // It must come before any other bash, though: `#!/usr/bin/env bash` starts
+    // the first one in PATH, and if that belongs to another MSYS2 or Cygwin
+    // installation, it doesn't get the environment, including the runfiles
+    // variables, since the runtime passes that outside of CreateProcess.
+    SetEnv(L"PATH",
+           InsertIntoPathBefore(path_env, bash_bin_dir, L"bash.exe"));
   } else {
     // If specified bash binary path doesn't exist, then fall back to
     // bash.exe and hope it's in PATH.

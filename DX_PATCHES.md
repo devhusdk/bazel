@@ -86,6 +86,9 @@ On top:
   workspace sharing the cache, including those without the flag, and a Bazel without the GC fix
   above, such as dx11, aborts its GC at each such entry.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
+- Windows `sh_binary` launcher: the bash it runs comes before any other `bash.exe` in `PATH`, so
+  `#!/usr/bin/env bash` starts the same one. A bash of another MSYS2 or Git installation lost the
+  environment, such as `RUNFILES_MANIFEST_FILE`. Not filed upstream yet.
 - Keep CRLF line endings when patching (#32510, #32511).
 - Windows Java launcher sets `JACOCO_MAIN_CLASS` (#32479, #32480).
 - `proguard_allowlister` in C++, accepts leading whitespace (#32999).
