@@ -18,9 +18,6 @@ import static java.util.Comparator.comparingLong;
 
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache.KeyType;
-import com.google.devtools.build.lib.util.FileSystemLock;
-import com.google.devtools.build.lib.util.FileSystemLock.LockAlreadyHeldException;
-import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.Path;
@@ -54,16 +51,20 @@ final class RepositoryCacheGarbageCollector {
 
   static final Duration GRACE_PERIOD = Duration.ofHours(24);
 
+  private final DownloadCache cache;
   private final Path root;
   private final long maxSizeBytes;
   private final Duration maxAge;
 
   /**
+   * @param cache the download cache, through which entries are locked
    * @param root the root directory of the download cache
    * @param maxSizeBytes the maximum total size of all entries, or zero for no size limit
    * @param maxAge the maximum time since the last use of an entry, or zero for no age limit
    */
-  RepositoryCacheGarbageCollector(Path root, long maxSizeBytes, Duration maxAge) {
+  RepositoryCacheGarbageCollector(
+      DownloadCache cache, Path root, long maxSizeBytes, Duration maxAge) {
+    this.cache = cache;
     this.root = root;
     this.maxSizeBytes = maxSizeBytes;
     this.maxAge = maxAge;
@@ -130,7 +131,11 @@ final class RepositoryCacheGarbageCollector {
         throw new InterruptedException();
       }
       Path lockPath = DownloadCache.entryLockPath(victim.dir());
-      try (var lock = FileSystemLock.tryGet(lockPath, LockMode.EXCLUSIVE)) {
+      try (var lock = cache.lockEntryForRemoval(lockPath)) {
+        if (lock == null) {
+          inUse++;
+          continue;
+        }
         Entry current = scanEntry(victim.dir(), graceCutoff);
         if (current == null
             || (isStillVictim(victim, current, graceCutoff)
@@ -139,8 +144,6 @@ final class RepositoryCacheGarbageCollector {
           // lock later finds the entry gone.
           deleteLockFile(lockPath);
         }
-      } catch (LockAlreadyHeldException e) {
-        inUse++;
       }
     }
     for (Entry entry : kept) {
@@ -150,11 +153,11 @@ final class RepositoryCacheGarbageCollector {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
-      try (var lock =
-          FileSystemLock.tryGet(DownloadCache.entryLockPath(entry.dir()), LockMode.EXCLUSIVE)) {
-        deleteStaleTmpFiles(entry.dir(), graceCutoff);
-      } catch (LockAlreadyHeldException e) {
-        // A process is writing to the entry, so its temporary files are deleted by a later run.
+      try (var lock = cache.lockEntryForRemoval(DownloadCache.entryLockPath(entry.dir()))) {
+        // If a process is writing to the entry, its temporary files are deleted by a later run.
+        if (lock != null) {
+          deleteStaleTmpFiles(entry.dir(), graceCutoff);
+        }
       }
     }
     if (inUse > 0) {
@@ -206,12 +209,11 @@ final class RepositoryCacheGarbageCollector {
             || entryDir.exists(Symlinks.NOFOLLOW)) {
           continue;
         }
-        try (var lock = FileSystemLock.tryGet(lockPath, LockMode.EXCLUSIVE)) {
-          if (!entryDir.exists(Symlinks.NOFOLLOW)) {
+        try (var lock = cache.lockEntryForRemoval(lockPath)) {
+          // If the lock is held, a process is about to create the entry.
+          if (lock != null && !entryDir.exists(Symlinks.NOFOLLOW)) {
             deleteLockFile(lockPath);
           }
-        } catch (LockAlreadyHeldException e) {
-          // A process is about to create the entry.
         }
       }
     }

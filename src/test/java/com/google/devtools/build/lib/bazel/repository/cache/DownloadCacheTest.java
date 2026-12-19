@@ -45,6 +45,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -497,6 +498,66 @@ public class DownloadCacheTest {
     assertThat(downloadCache.createGcIdleTask(1024, Duration.ZERO, Duration.ZERO)).isNotNull();
     assertThat(downloadCache.createGcIdleTask(0, Duration.ZERO, Duration.ZERO)).isNull();
     downloadCache.releaseSharedLock();
+  }
+
+  @Test
+  public void testClaimGcIfDue_collectsAtMostOncePerInterval() throws Exception {
+    downloadCache.setPath(TestUtils.createUniqueTmpDir(null));
+    downloadCache.acquireSharedLock();
+    downloadCache.put(hash, downloadedFile, keyType, /* canonicalId= */ null);
+    Instant now = Instant.now();
+
+    assertThat(downloadCache.claimGcIfDue(0, Duration.ZERO, now)).isNull();
+    downloadCache.claimGcIfDue(1, Duration.ZERO, now).run();
+    assertThat(downloadCache.exists(hash, keyType)).isFalse();
+
+    downloadCache.put(hash, downloadedFile, keyType, /* canonicalId= */ null);
+    assertThat(downloadCache.claimGcIfDue(1, Duration.ZERO, now)).isNull();
+
+    Instant later = now.plus(DownloadCache.GC_INTERVAL).plusSeconds(60);
+    downloadCache.claimGcIfDue(1, Duration.ZERO, later).run();
+    assertThat(downloadCache.exists(hash, keyType)).isFalse();
+    downloadCache.releaseSharedLock();
+  }
+
+  @Test
+  public void testGarbageCollectionDuringACommandOfTheSameProcess() throws Exception {
+    Path root = TestUtils.createUniqueTmpDir(null);
+    downloadCache.setPath(root);
+    downloadCache.acquireSharedLock();
+    downloadCache.put(hash, downloadedFile, keyType, /* canonicalId= */ null);
+    Path entry = keyType.getCachePath(root).getChild(hash);
+    var gc = downloadCache.claimGcIfDue(1, Duration.ZERO, Instant.now());
+
+    try (var use = downloadCache.useEntry(entry)) {
+      gc.run();
+      assertThat(downloadCache.exists(hash, keyType)).isTrue();
+    }
+    try (var removal =
+        downloadCache.lockEntryForRemoval(DownloadCache.entryLockPath(entry))) {
+      assertThat(downloadCache.getBytes(hash, keyType)).isNull();
+    }
+    assertThat(downloadCache.getBytes(hash, keyType)).isNotNull();
+    gc.run();
+    assertThat(downloadCache.exists(hash, keyType)).isFalse();
+    downloadCache.releaseSharedLock();
+  }
+
+  @Test
+  public void testClaimGcIfDue_notDueAfterIdleTask() throws Exception {
+    downloadCache.setPath(TestUtils.createUniqueTmpDir(null));
+    downloadCache.acquireSharedLock();
+    downloadCache.createGcIdleTask(1, Duration.ZERO, Duration.ZERO).run();
+
+    assertThat(downloadCache.claimGcIfDue(1, Duration.ZERO, Instant.now())).isNull();
+    downloadCache.releaseSharedLock();
+  }
+
+  @Test
+  public void testClaimGcIfDue_requiresSharedLock() throws Exception {
+    downloadCache.setPath(TestUtils.createUniqueTmpDir(null));
+
+    assertThat(downloadCache.claimGcIfDue(1, Duration.ZERO, Instant.now())).isNull();
   }
 
   @Test

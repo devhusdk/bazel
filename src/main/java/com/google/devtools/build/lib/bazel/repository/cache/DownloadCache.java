@@ -27,12 +27,14 @@ import com.google.devtools.build.lib.server.IdleTaskException;
 import com.google.devtools.build.lib.util.FileSystemLock;
 import com.google.devtools.build.lib.util.FileSystemLock.LockAlreadyHeldException;
 import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.bazel.Blake3HashFunction;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -121,6 +123,15 @@ public class DownloadCache {
    */
   public static final String TRASH_PATH = "_trash";
 
+  /**
+   * A file, relative to the root of the download cache, whose mtime is the time of the last garbage
+   * collection by any server.
+   */
+  private static final String GC_STAMP = "gc_stamp";
+
+  /** The minimum time between garbage collections at the end of commands, across all servers. */
+  public static final Duration GC_INTERVAL = Duration.ofMinutes(10);
+
   @Nullable private Path path;
   private boolean useHardlinks;
   @Nullable private FileSystemLock sharedLock;
@@ -136,15 +147,19 @@ public class DownloadCache {
     /** Null if the entry couldn't be locked, for example because the cache is read-only. */
     @Nullable private final FileSystemLock lock;
 
+    /** Whether garbage collection by this process holds the lock, exclusively. */
+    private final boolean removing;
+
     private int users;
 
-    EntryLock(@Nullable FileSystemLock lock) {
+    EntryLock(@Nullable FileSystemLock lock, boolean removing) {
       this.lock = lock;
+      this.removing = removing;
     }
   }
 
   /** A use of an entry, which keeps garbage collection from removing it until closed. */
-  private interface EntryUse extends AutoCloseable {
+  interface EntryUse extends AutoCloseable {
     @Override
     void close() throws IOException;
   }
@@ -215,10 +230,11 @@ public class DownloadCache {
   @Nullable
   public IdleTask createGcIdleTask(long maxSizeBytes, Duration maxAge, Duration idleDelay) {
     Preconditions.checkState(isEnabled());
-    if ((maxSizeBytes <= 0 && !maxAge.isPositive()) || sharedLock == null || sharedLockIsReadOnly) {
+    if (!canCollectGarbage(maxSizeBytes, maxAge)) {
       return null;
     }
-    var gc = new RepositoryCacheGarbageCollector(path, maxSizeBytes, maxAge);
+    Path stamp = path.getChild(GC_STAMP);
+    var gc = new RepositoryCacheGarbageCollector(this, path, maxSizeBytes, maxAge);
     return new IdleTask() {
       @Override
       public String displayName() {
@@ -233,12 +249,52 @@ public class DownloadCache {
       @Override
       public void run() throws InterruptedException, IdleTaskException {
         try {
+          FileSystemUtils.touchFile(stamp);
           gc.run();
         } catch (IOException e) {
           throw new IdleTaskException(e);
         }
       }
     };
+  }
+
+  /** A garbage collection of the cache; see {@link #claimGcIfDue}. */
+  @FunctionalInterface
+  public interface Gc {
+    void run() throws IOException, InterruptedException;
+  }
+
+  /**
+   * Claims a garbage collection at the end of a command, unless a server already started one in the
+   * last {@link #GC_INTERVAL}. A server that is never idle long enough to run {@link
+   * #createGcIdleTask}, such as one running commands back to back or shut down after a command,
+   * would otherwise never limit the cache.
+   *
+   * <p>Must be called while this process holds the shared lock. The returned garbage collection
+   * scans the whole cache, so the caller runs it off the command thread. It may run after the lock
+   * has been released and while this process runs further commands, as it skips entries in use.
+   *
+   * @return the garbage collection to run, or null if it isn't due, neither limit is set or this
+   *     process doesn't hold the shared lock on a writable cache
+   */
+  @Nullable
+  public Gc claimGcIfDue(long maxSizeBytes, Duration maxAge, Instant now) throws IOException {
+    if (!canCollectGarbage(maxSizeBytes, maxAge)) {
+      return null;
+    }
+    Path stamp = path.getChild(GC_STAMP);
+    FileStatus stat = stamp.statIfFound();
+    if (stat != null
+        && Instant.ofEpochMilli(stat.getLastModifiedTime()).isAfter(now.minus(GC_INTERVAL))) {
+      return null;
+    }
+    // Touched first, so that the servers finishing a command meanwhile don't collect as well.
+    FileSystemUtils.touchFile(stamp);
+    return new RepositoryCacheGarbageCollector(this, path, maxSizeBytes, maxAge)::run;
+  }
+
+  private boolean canCollectGarbage(long maxSizeBytes, Duration maxAge) {
+    return (maxSizeBytes > 0 || maxAge.isPositive()) && sharedLock != null && !sharedLockIsReadOnly;
   }
 
   static Path entryLockPath(Path entryDir) {
@@ -252,9 +308,12 @@ public class DownloadCache {
    * @return null if garbage collection is removing the entry
    */
   @Nullable
-  private synchronized EntryUse useEntry(Path entryDir) {
+  synchronized EntryUse useEntry(Path entryDir) {
     Path lockPath = entryLockPath(entryDir);
     EntryLock entryLock = entryLocks.get(lockPath);
+    if (entryLock != null && entryLock.removing) {
+      return null;
+    }
     if (entryLock == null) {
       FileSystemLock lock;
       try {
@@ -265,12 +324,37 @@ public class DownloadCache {
         // Like a cache whose LOCK_PATH can't be locked, the entry is used without a lock.
         lock = null;
       }
-      entryLock = new EntryLock(lock);
+      entryLock = new EntryLock(lock, /* removing= */ false);
       entryLocks.put(lockPath, entryLock);
     }
     entryLock.users++;
     EntryLock used = entryLock;
     return () -> releaseEntry(lockPath, used);
+  }
+
+  /**
+   * Locks an entry exclusively for garbage collection until the returned {@link EntryUse} is
+   * closed. Garbage collection may run while this process runs a command, so it has to go through
+   * {@link #entryLocks} as well.
+   *
+   * @return null if this or another process uses the entry
+   */
+  @Nullable
+  synchronized EntryUse lockEntryForRemoval(Path lockPath) throws IOException {
+    if (entryLocks.containsKey(lockPath)) {
+      return null;
+    }
+    EntryLock entryLock;
+    try {
+      entryLock =
+          new EntryLock(
+              FileSystemLock.tryGet(lockPath, LockMode.EXCLUSIVE), /* removing= */ true);
+    } catch (LockAlreadyHeldException e) {
+      return null;
+    }
+    entryLock.users++;
+    entryLocks.put(lockPath, entryLock);
+    return () -> releaseEntry(lockPath, entryLock);
   }
 
   private synchronized void releaseEntry(Path lockPath, EntryLock entryLock) throws IOException {

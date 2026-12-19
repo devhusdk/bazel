@@ -603,6 +603,20 @@ function test_gc_whole_entries() {
   assert_exists "$repo_cache_dir/contents/foo/bar"
 }
 
+function test_gc_without_idle_server() {
+  local -r old="$repo_cache_dir/content_addressable/sha256/$(printf '1%.0s' {1..64})"
+  create_cache_entry "$old" 202401010000
+  echo 'filegroup(name="foo")' > BUILD
+
+  bazel build --repository_cache="$repo_cache_dir" \
+    --experimental_repository_cache_gc_max_age=7d \
+    --experimental_repository_cache_gc_idle_delay=1h \
+    //:foo >& $TEST_log || fail "Expected build to succeed"
+  bazel shutdown
+
+  [[ ! -e "$old" ]] || fail "Expected $old to be garbage collected"
+}
+
 function test_gc_skips_only_entries_in_use() {
   local -r cas_dir="$repo_cache_dir/content_addressable/sha256"
   local -r used="$cas_dir/$(printf '1%.0s' {1..64})"
