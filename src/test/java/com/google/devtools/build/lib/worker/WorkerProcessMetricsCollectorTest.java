@@ -445,6 +445,50 @@ public class WorkerProcessMetricsCollectorTest {
   }
 
   @Test
+  public void testCollectMetrics_emptySnapshot_marksWorkersThatExecutedActionsKilled()
+      throws Exception {
+    WorkerProcessStatus status = new WorkerProcessStatus();
+    status.maybeUpdateStatus(Status.ALIVE);
+    spyCollector.registerWorker(
+        WORKER_ID_1,
+        PROCESS_ID_1,
+        status,
+        JAVAC_MNEMONIC,
+        /* isMultiplex= */ true,
+        /* isSandboxed= */ false,
+        WORKER_KEY_HASH_1,
+        /* cgroup= */ null);
+    spyCollector.onWorkerFinishExecution(PROCESS_ID_1);
+    Instant collectionTime = DEFAULT_CLOCK_START_INSTANT.plusSeconds(10);
+    doReturn(ResourceSnapshot.createEmpty(collectionTime))
+        .when(spyCollector)
+        .collectResourceUsage();
+
+    ImmutableList<WorkerProcessMetrics> metrics = spyCollector.getLiveWorkerProcessMetrics();
+
+    assertThat(metrics).isEmpty();
+    assertThat(status.get()).isEqualTo(Status.KILLED_UNKNOWN);
+  }
+
+  @Test
+  public void testCollectResourceUsage_linuxAndDarwin_exitedProcess_returnsEmptySnapshot() {
+    Instant collectionTime = DEFAULT_CLOCK_START_INSTANT.plusSeconds(10);
+    clock.setTime(collectionTime.toEpochMilli());
+    when(psInfoCollector.collectResourceUsage(any(), any()))
+        .thenReturn(ResourceSnapshot.createEmpty(collectionTime));
+    when(cgroupsInfoCollector.collectResourceUsage(any(), any()))
+        .thenReturn(ResourceSnapshot.createEmpty(collectionTime));
+
+    for (boolean useCgroups : new boolean[] {false, true}) {
+      spyCollector.setUseCgroupsOnLinux(useCgroups);
+      assertThat(spyCollector.collectResourceUsage(OS.LINUX, ImmutableSet.of(PROCESS_ID_1)))
+          .isEqualTo(ResourceSnapshot.createEmpty(collectionTime));
+    }
+    assertThat(spyCollector.collectResourceUsage(OS.DARWIN, ImmutableSet.of(PROCESS_ID_1)))
+        .isEqualTo(ResourceSnapshot.createEmpty(collectionTime));
+  }
+
+  @Test
   public void testCollectResourceUsage_darwin_usingPs() {
     Instant collectionTime = DEFAULT_CLOCK_START_INSTANT.plusSeconds(10);
     clock.setTime(collectionTime.toEpochMilli());
