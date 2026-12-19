@@ -314,6 +314,19 @@ public class RepositoryOptions extends OptionsBase {
   public boolean disableDownload;
 
   @Option(
+      name = "experimental_repository_disable_download_cache_hits",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      help =
+          """
+          If set along with `--repository_disable_download`, `ctx.download{,_and_extract}` also
+          fails for files that the repository cache or a `--distdir` contains. A query then doesn't
+          extract repos that are missing. Repos in the repo contents cache are still used.
+          """)
+  public boolean disableDownloadCacheHits;
+
+  @Option(
       name = "experimental_repository_downloader_retries",
       defaultValue = "5",
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,

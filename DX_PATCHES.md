@@ -258,6 +258,11 @@ On top:
   error was cached until its inputs changed, so a download refused by
   `--repository_disable_download` failed every later command, including those that allow
   downloads.
+- `--experimental_repository_disable_download_cache_hits` (default off): with
+  `--repository_disable_download`, downloads also fail for files in the repository cache or a
+  `--distdir`. Before, `query 'deps(...)'` with downloads disabled still extracted each archive in
+  the repository cache, including toolchains of other hosts, into the repo contents cache. Not
+  filed upstream.
 - A remote repo contents cache hit kept in memory writes a copy of its marker file to
   `<output_base>/remote_repo_markers/<repo>`, removed once the repo is materialized or evicted,
   so tools can read the inputs of a repo that has no marker in `external/`. Not filed upstream.

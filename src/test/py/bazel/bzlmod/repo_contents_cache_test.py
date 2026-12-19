@@ -15,6 +15,7 @@
 # pylint: disable=g-bad-todo
 # pylint: disable=g-long-ternary
 
+import hashlib
 import json
 import os
 import pathlib
@@ -582,6 +583,66 @@ class RepoContentsCacheTest(test_base.TestBase):
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
     self.assertNotIn('WARNING', stderr)
+
+  def testDisableDownloadCacheHits(self):
+    archive = self.ScratchFile('archive/data.txt', ['data'])
+    with open(archive, 'rb') as f:
+      sha256 = hashlib.sha256(f.read()).hexdigest()
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(',
+            '    name = "my_repo",',
+            '    sha256 = "%s",' % sha256,
+            '    url = "%s",' % pathlib.Path(archive).as_uri(),
+            ')',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.download(rctx.attr.url, "data.txt", rctx.attr.sha256)',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '    _repo_impl,',
+            '    attrs = {"sha256": attr.string(), "url": attr.string()},',
+            ')',
+        ],
+    )
+    repository_cache = tempfile.mkdtemp(dir=self._tests_root).replace(
+        '\\', '/'
+    )
+    query = ['query', '--repository_cache=' + repository_cache, '@my_repo//:haha']
+    disabled = query + ['--repository_disable_download']
+    strict = disabled + ['--experimental_repository_disable_download_cache_hits']
+
+    def discard_fetched():
+      self.RunBazel(['clean', '--expunge'])
+      for entry in self.myRepoEntries():
+        os.remove(entry)
+
+    self.RunBazel(query)
+    discard_fetched()
+
+    # The archive is in the download cache, but must not be extracted.
+    exit_code, _, stderr = self.RunBazel(strict, allow_failure=True)
+    self.AssertNotExitCode(exit_code, 0, stderr)
+    self.assertIn('download is disabled', '\n'.join(stderr))
+    self.assertEmpty(self.myRepoEntries())
+
+    # The failure isn't remembered by the server.
+    _, stdout, _ = self.RunBazel(disabled)
+    self.assertIn('@my_repo//:haha', stdout)
+    self.assertLen(self.myRepoEntries(), 1)
+
+    # A repo in the repo contents cache is used.
+    self.RunBazel(['clean', '--expunge'])
+    _, stdout, _ = self.RunBazel(strict)
+    self.assertIn('@my_repo//:haha', stdout)
 
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two
