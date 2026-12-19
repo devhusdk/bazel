@@ -41,6 +41,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 /**
@@ -61,10 +62,23 @@ import javax.annotation.Nullable;
 public class FileFunction implements SkyFunction {
   private final AtomicReference<PathPackageLocator> pkgLocator;
   private final ImmutableList<Root> immutablePaths;
+  private final Supplier<Path> repoContentsCacheEntriesPath;
 
   public FileFunction(
       AtomicReference<PathPackageLocator> pkgLocator, BlazeDirectories directories) {
+    this(pkgLocator, directories, () -> null);
+  }
+
+  /**
+   * @param repoContentsCacheEntriesPath supplies the directory that holds the repo contents cache
+   *     entries, or null if the cache is disabled
+   */
+  public FileFunction(
+      AtomicReference<PathPackageLocator> pkgLocator,
+      BlazeDirectories directories,
+      Supplier<Path> repoContentsCacheEntriesPath) {
     this.pkgLocator = pkgLocator;
+    this.repoContentsCacheEntriesPath = repoContentsCacheEntriesPath;
     this.immutablePaths =
         ImmutableList.of(
             Root.fromPath(directories.getOutputBase()),
@@ -164,6 +178,18 @@ public class FileFunction implements SkyFunction {
   }
 
   private RootedPath toRootedPath(Path path) {
+    // A repo contents cache entry is written once by Bazel and never modified, and its ancestors
+    // are never invalidated (see ExternalFilesHelper.FileType.REPO_CONTENTS_CACHE_DIRS). Rooting
+    // paths at the entry keeps its ancestors out of the graph and keeps the long cache prefix out
+    // of the path fragment of every file below it.
+    Path entriesPath = repoContentsCacheEntriesPath.get();
+    if (entriesPath != null && path.startsWith(entriesPath)) {
+      PathFragment underEntries = path.relativeTo(entriesPath);
+      if (underEntries.segmentCount() >= 2) {
+        return RootedPath.toRootedPath(
+            Root.fromPath(entriesPath.getRelative(underEntries.subFragment(0, 2))), path);
+      }
+    }
     // We check whether the path to be transformed is under the output base or the install base.
     // These directories are under the control of Bazel and it therefore does not make much sense
     // to check for changes in them or in their ancestors in the usual Skyframe way.

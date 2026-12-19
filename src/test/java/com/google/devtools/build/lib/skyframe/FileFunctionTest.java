@@ -123,6 +123,7 @@ public class FileFunctionTest {
   private boolean fastDigest;
   private ManualClock manualClock;
   private RecordingDifferencer differencer;
+  @Nullable private Path repoContentsCacheEntriesPath;
 
   @Before
   public final void createFsAndRoot() throws Exception {
@@ -157,7 +158,8 @@ public class FileFunctionTest {
             /* defaultSystemJavabase= */ null,
             TestConstants.PRODUCT_NAME);
     ExternalFilesHelper externalFilesHelper =
-        ExternalFilesHelper.createForTesting(pkgLocatorRef, externalFileAction, directories);
+        ExternalFilesHelper.createForTesting(
+            pkgLocatorRef, externalFileAction, directories, () -> repoContentsCacheEntriesPath);
     differencer = new SequencedRecordingDifferencer();
     MemoizingEvaluator evaluator =
         new InMemoryMemoizingEvaluator(
@@ -175,7 +177,10 @@ public class FileFunctionTest {
                 .put(
                     FileSymlinkInfiniteExpansionUniquenessFunction.NAME,
                     new FileSymlinkInfiniteExpansionUniquenessFunction())
-                .put(SkyFunctions.FILE, new FileFunction(pkgLocatorRef, directories))
+                .put(
+                    SkyFunctions.FILE,
+                    new FileFunction(
+                        pkgLocatorRef, directories, () -> repoContentsCacheEntriesPath))
                 .put(SkyFunctions.PACKAGE, PackageFunction.newBuilder().build())
                 .put(
                     SkyFunctions.PACKAGE_LOOKUP,
@@ -437,6 +442,29 @@ public class FileFunctionTest {
             rootedPath("/output_base/external"),
             rootedPath("/output_base/external/a"),
             rootedPath("/output_base/external/a/b"));
+  }
+
+  @Test
+  public void testSymlinkIntoRepoContentsCacheEntry() throws Exception {
+    repoContentsCacheEntriesPath = fs.getPath("/repo_contents_cache/v2");
+    Path entry = repoContentsCacheEntriesPath.getRelative("hash/uuid");
+    symlink("a", entry.getPathString());
+    file(entry.getChild("b").getPathString(), "old");
+    MemoizingEvaluator evaluator = makeEvaluator();
+    FileValue oldValue = valueForPathHelper(pkgRoot, path("a/b"), evaluator);
+
+    Root entryRoot = Root.fromPath(entry);
+    RootedPath entryFile = RootedPath.toRootedPath(entryRoot, PathFragment.create("b"));
+    assertThat(filesSeen(evaluator))
+        .containsExactly(
+            rootedPath(""),
+            rootedPath("a"),
+            RootedPath.toRootedPath(entryRoot, PathFragment.EMPTY_FRAGMENT),
+            entryFile);
+
+    FileSystemUtils.writeContentAsLatin1(entry.getChild("b"), "new contents");
+    differencer.invalidate(ImmutableList.of(FileStateValue.key(entryFile)));
+    assertThat(valueForPathHelper(pkgRoot, path("a/b"), evaluator)).isNotEqualTo(oldValue);
   }
 
   @Test
