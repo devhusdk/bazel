@@ -44,7 +44,10 @@ On top:
 - Garbage collection for the repository cache (#33000); lookups and stores no longer recreate or
   age entries. It skips only the entries in use, which reads and stores lock through
   `<hash>.lock`, instead of the whole pass while any server runs a command (#33322, #33323). A
-  dx14 or older server doesn't take the entry locks, so a lookup of it can race this GC.
+  dx14 or older server doesn't take the entry locks, so a lookup of it can race this GC. The end
+  of a command also collects, at most once every ten minutes and on a background thread that
+  shutdown waits for, since a server that is never idle or is shut down after a command never ran
+  the idle task and let the cache grow without limit. That part is not filed upstream yet.
 - Garbage collection of the repo contents cache deletes entries no live server uses, instead of
   taking a global lock that every server holds while it runs (#33172), and
   `--repo_contents_cache_gc_max_size` bounds the cache size, deleting the least recently used

@@ -67,8 +67,9 @@ public class RepositoryOptions extends OptionsBase {
           periodically garbage collected to stay under this size, deleting the least recently used
           ones first. If set in conjunction with `--experimental_repository_cache_gc_max_age`,
           both criteria are applied. Garbage collection occurs in the background once the server
-          has become idle, as determined by `--experimental_repository_cache_gc_idle_delay`. This
-          does not affect the repo contents cache, which has its own garbage collection.
+          has become idle, as determined by `--experimental_repository_cache_gc_idle_delay`, and
+          at the end of a command at most once every 10 minutes. This does not affect the repo
+          contents cache, which has its own garbage collection.
           """)
   public long repositoryCacheGcMaxSize;
 
@@ -85,8 +86,9 @@ public class RepositoryOptions extends OptionsBase {
           periodically garbage collected to remove those that have not been used for longer than
           this age. If set in conjunction with `--experimental_repository_cache_gc_max_size`, both
           criteria are applied. Garbage collection occurs in the background once the server has
-          become idle, as determined by `--experimental_repository_cache_gc_idle_delay`. This does
-          not affect the repo contents cache, which has its own garbage collection.
+          become idle, as determined by `--experimental_repository_cache_gc_idle_delay`, and at
+          the end of a command at most once every 10 minutes. This does not affect the repo
+          contents cache, which has its own garbage collection.
           """)
   public Duration repositoryCacheGcMaxAge;
 

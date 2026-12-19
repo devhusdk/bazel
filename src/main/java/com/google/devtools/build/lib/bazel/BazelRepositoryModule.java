@@ -134,6 +134,7 @@ import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.net.URISyntaxException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.HashSet;
@@ -168,7 +169,12 @@ public class BazelRepositoryModule extends BlazeModule {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private boolean warnedAboutRepositoryCacheLock = false;
+  private long repositoryCacheGcMaxSize = 0;
+  private Duration repositoryCacheGcMaxAge = Duration.ZERO;
   private long repoContentsCacheGcMaxSize = 0;
+
+  /** The thread collecting garbage in the download cache, if one was started. */
+  @Nullable private Thread downloadCacheCollector;
 
   /** The thread enforcing the size limit of the repo contents cache, if one was started. */
   @Nullable private Thread repoContentsCacheSizeLimiter;
@@ -451,10 +457,12 @@ public class BazelRepositoryModule extends BlazeModule {
           throw InterruptedFailureDetails.abruptExitException(
               "interrupted while waiting for the repository cache lock", e);
         }
+        repositoryCacheGcMaxSize = repoOptions.repositoryCacheGcMaxSize;
+        repositoryCacheGcMaxAge = repoOptions.repositoryCacheGcMaxAge;
         var gcIdleTask =
             downloadCache.createGcIdleTask(
-                repoOptions.repositoryCacheGcMaxSize,
-                repoOptions.repositoryCacheGcMaxAge,
+                repositoryCacheGcMaxSize,
+                repositoryCacheGcMaxAge,
                 repoOptions.repositoryCacheGcIdleDelay);
         if (gcIdleTask != null) {
           env.addIdleTask(gcIdleTask);
@@ -939,6 +947,7 @@ public class BazelRepositoryModule extends BlazeModule {
   public void afterCommand() throws AbruptExitException {
     AbruptExitException error = null;
     if (repositoryCache.getDownloadCache().holdsSharedLock()) {
+      collectDownloadCacheGarbage();
       try {
         repositoryCache.getDownloadCache().releaseSharedLock();
       } catch (IOException e) {
@@ -1136,6 +1145,44 @@ public class BazelRepositoryModule extends BlazeModule {
   }
 
   /**
+   * Collects garbage in the download cache at the end of a command, for the same reason and off the
+   * command thread like {@link #enforceRepoContentsCacheMaxSize}.
+   */
+  private void collectDownloadCacheGarbage() {
+    if (downloadCacheCollector != null && downloadCacheCollector.isAlive()) {
+      return;
+    }
+    DownloadCache.Gc gc;
+    try {
+      gc =
+          repositoryCache
+              .getDownloadCache()
+              .claimGcIfDue(repositoryCacheGcMaxSize, repositoryCacheGcMaxAge, clock.now());
+    } catch (IOException e) {
+      logger.atWarning().withCause(e).log("Could not garbage collect the repository cache");
+      return;
+    }
+    if (gc == null) {
+      return;
+    }
+    downloadCacheCollector =
+        Thread.ofPlatform()
+            .name("repository-cache-gc")
+            .daemon()
+            .start(
+                () -> {
+                  try {
+                    gc.run();
+                  } catch (IOException | RuntimeException e) {
+                    logger.atWarning().withCause(e).log(
+                        "Could not garbage collect the repository cache");
+                  } catch (InterruptedException e) {
+                    // The thread ends here.
+                  }
+                });
+  }
+
+  /**
    * Limits the size of the repo contents cache at the end of a command, since a server that runs
    * commands back to back, or is shut down right after one, never runs the garbage collection idle
    * task. Measuring the cache can take many seconds, so it runs on a thread of its own rather than
@@ -1177,8 +1224,11 @@ public class BazelRepositoryModule extends BlazeModule {
 
   @Override
   public void blazeShutdown() {
-    // Let a server that is shut down right after a command still limit the size, as the result of
+    // Let a server that is shut down right after a command still limit its caches, as the result of
     // that command has been returned already.
+    if (downloadCacheCollector != null) {
+      Uninterruptibles.joinUninterruptibly(downloadCacheCollector);
+    }
     if (repoContentsCacheSizeLimiter != null) {
       Uninterruptibles.joinUninterruptibly(repoContentsCacheSizeLimiter);
     }

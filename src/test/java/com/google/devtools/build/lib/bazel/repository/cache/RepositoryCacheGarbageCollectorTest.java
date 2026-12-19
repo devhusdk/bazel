@@ -72,7 +72,7 @@ public final class RepositoryCacheGarbageCollectorTest {
   }
 
   private void runGc(long maxSizeBytes, Duration maxAge) throws Exception {
-    new RepositoryCacheGarbageCollector(root, maxSizeBytes, maxAge).run();
+    new RepositoryCacheGarbageCollector(new DownloadCache(), root, maxSizeBytes, maxAge).run();
   }
 
   private Path nextEntryPath() {
