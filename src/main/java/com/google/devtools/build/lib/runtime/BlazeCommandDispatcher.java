@@ -854,9 +854,11 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
       needToCallAfterCommand = false;
       var newResult = runtime.afterCommand(/* forceKeepStateForTesting= */ false, env, result);
       if (newResult.getExitCode().equals(ExitCode.REMOTE_CACHE_EVICTED)) {
-        var executionOptions =
-            Preconditions.checkNotNull(options.getOptions(ExecutionOptions.class));
-        if (attemptedCommandIds.size() < executionOptions.remoteRetryOnTransientCacheError) {
+        // Commands such as query don't have these options. They may already have printed a part of
+        // their output and thus aren't retried.
+        var executionOptions = options.getOptions(ExecutionOptions.class);
+        if (executionOptions != null
+            && attemptedCommandIds.size() < executionOptions.remoteRetryOnTransientCacheError) {
           throw new RemoteCacheTransientErrorException(env.getBuildRequestId(), env.getCommandId());
         }
       }

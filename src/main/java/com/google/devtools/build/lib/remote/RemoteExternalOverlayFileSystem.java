@@ -28,6 +28,7 @@ import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -46,6 +47,7 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -282,6 +284,27 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   public boolean hasLostFiles(String repoName) {
     return reposWithLostFiles.contains(repoName);
+  }
+
+  /**
+   * Returns the failure to report for a failed command that couldn't read files of in-memory repos,
+   * or null if there are none. As these repos are evicted after the command, retrying it fetches
+   * them again.
+   */
+  @Nullable
+  public DetailedExitCode getLostFilesFailure() {
+    if (reposWithLostFiles.isEmpty()) {
+      return null;
+    }
+    return DetailedExitCode.of(
+        FailureDetails.FailureDetail.newBuilder()
+            .setMessage(
+                "files of these repos can't be read from the remote cache: "
+                    + String.join(", ", ImmutableSortedSet.copyOf(reposWithLostFiles)))
+            .setFilesystem(
+                FailureDetails.Filesystem.newBuilder()
+                    .setCode(FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED))
+            .build());
   }
 
   /**
