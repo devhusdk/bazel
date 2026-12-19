@@ -339,6 +339,11 @@ On top:
   evicted, and the action runs instead, the cached metadata of its other outputs is no longer used
   in place of the files it wrote. Before, later actions got outputs of two different executions if
   the action isn't deterministic. Not filed upstream yet.
+- Remote repo contents cache on Windows: a repo can contain a name shaped like an 8.3 short name,
+  such as the MSYS2 directory `grep-1~3.0-7`. It is only rejected if Windows could generate that
+  name for another entry of the same directory. Before, every lookup of such a repo failed with
+  "invalid remote repo tree node name" and the repo was fetched again. Not filed upstream; fixed
+  on master by #31107, which doesn't check for other entries.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

@@ -46,6 +46,7 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Dirent;
@@ -58,6 +59,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.devtools.build.lib.windows.WindowsPathOperations;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import java.io.ByteArrayInputStream;
@@ -635,11 +637,43 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
   }
 
+  /** Returns whether the given name is a single path segment other than "." and "..". */
   private static boolean isValidName(String name) {
-    return !name.isEmpty()
-        && !PathFragment.containsSeparator(name)
-        && !PathFragment.containsUplevelReferences(name)
-        && PathFragment.isNormalizedRelativePath(name);
+    try {
+      PathFragment.checkSeparators(name);
+    } catch (PathFragment.InvalidBaseNameException e) {
+      return false;
+    }
+    return !name.isEmpty() && PathFragment.isNormalized(name);
+  }
+
+  /**
+   * Fails if an entry of the given directory could be mistaken for another one on Windows.
+   *
+   * <p>A name such as {@code grep-1~3.0-7} looks like a generated 8.3 short name, but is also a
+   * regular name that a repo can contain. It only refers to a different file if that file is in the
+   * same directory and Windows has generated the name for it.
+   */
+  private static void checkNoShortNameCollision(Directory dir) throws IOException {
+    if (OS.getCurrent() != OS.WINDOWS) {
+      return;
+    }
+    var names = new ArrayList<String>();
+    dir.getFilesList().forEach(file -> names.add(unicodeToInternal(file.getName())));
+    dir.getSymlinksList().forEach(symlink -> names.add(unicodeToInternal(symlink.getName())));
+    dir.getDirectoriesList().forEach(subdir -> names.add(unicodeToInternal(subdir.getName())));
+    for (String name : names) {
+      if (!WindowsPathOperations.isShortPath(name)) {
+        continue;
+      }
+      for (String other : names) {
+        if (WindowsPathOperations.mayBeShortPathOf(name, other)) {
+          throw new IOException(
+              "invalid remote repo tree node name: %s may be the short name of %s"
+                  .formatted(name, other));
+        }
+      }
+    }
   }
 
   private static void injectRecursively(
@@ -652,6 +686,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       Consumer<PathFragment> symlinksToPrefetch,
       Instant expirationTime)
       throws IOException {
+    checkNoShortNameCollision(dir);
     // The parent directory always exists at this point: the repo's parent is created by
     // injectRemoteRepo and subdirectories are only visited after their parent has been created.
     var unused =
@@ -662,7 +697,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       if (!isValidName(name)) {
         throw new IOException("invalid remote repo tree node name: " + name);
       }
-      var filePath = path.getRelative(name);
+      // Unlike getRelative, getChild never expands a name that looks like a Windows short name to
+      // the name of a file left over on disk.
+      var filePath = path.getChild(name);
       if (!filePath.startsWith(repoDir)) {
         throw new IOException("Path traversal detected: " + filePath + " is outside " + repoDir);
       }
@@ -691,7 +728,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       if (!isValidName(name)) {
         throw new IOException("invalid remote repo tree node name: " + name);
       }
-      var linkPath = path.getRelative(name);
+      var linkPath = path.getChild(name);
       if (!linkPath.startsWith(repoDir)) {
         throw new IOException("Path traversal detected: " + linkPath + " is outside " + repoDir);
       }
@@ -717,7 +754,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       if (!isValidName(name)) {
         throw new IOException("invalid remote repo tree node name: " + name);
       }
-      var subdirPath = path.getRelative(name);
+      var subdirPath = path.getChild(name);
       if (!subdirPath.startsWith(repoDir)) {
         throw new IOException("Path traversal detected: " + subdirPath + " is outside " + repoDir);
       }
