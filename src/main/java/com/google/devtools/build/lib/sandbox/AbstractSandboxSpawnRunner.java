@@ -99,17 +99,19 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
     context.report(SpawnSchedulingEvent.create(getName()));
 
     try {
-      try (SilentCloseable c = Profiler.instance().profile("context.prefetchInputs")) {
-        context.prefetchInputsAndWait();
+      ResourcePriority priority =
+          context.speculating()
+              ? ResourcePriority.DYNAMIC_STANDALONE
+              : ResourcePriority.local(spawn);
+      if (!priority.prefetchesAfterAcquiring()) {
+        prefetchInputs(context);
       }
 
       try (ResourceHandle ignored =
-          resourceManager.acquireResources(
-              owner,
-              spawn.getLocalResources(),
-              context.speculating()
-                  ? ResourcePriority.DYNAMIC_STANDALONE
-                  : ResourcePriority.LOCAL)) {
+          resourceManager.acquireResources(owner, spawn.getLocalResources(), priority)) {
+        if (priority.prefetchesAfterAcquiring()) {
+          prefetchInputs(context);
+        }
         context.report(SpawnExecutingEvent.create(getName()));
         SandboxedSpawn sandbox = prepareSpawn(spawn, context);
         return runSpawn(spawn, sandbox, context);
@@ -119,6 +121,13 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
           SandboxHelpers.createFailureDetail(
               "I/O exception during sandboxed execution", Code.EXECUTION_IO_EXCEPTION);
       throw new UserExecException(e, failureDetail);
+    }
+  }
+
+  private static void prefetchInputs(SpawnExecutionContext context)
+      throws IOException, InterruptedException, ExecException {
+    try (SilentCloseable c = Profiler.instance().profile("context.prefetchInputs")) {
+      context.prefetchInputsAndWait();
     }
   }
 

@@ -20,6 +20,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
@@ -75,6 +76,10 @@ import javax.annotation.Nullable;
  * guarantees that at least one thread will always be able to acquire any amount of requested
  * resources (even if it is greater than amount of available resources). Therefore, assuming that
  * threads correctly release acquired resources, Blaze will never be fully blocked.
+ *
+ * <p>The oldest waiting local request reserves the resources it is short of: a later request that
+ * asks for any of them waits behind it, so a request for several CPUs is not overtaken forever by
+ * single CPU requests. Later requests still take resources it isn't short of.
  */
 @ThreadSafe
 public class ResourceManager implements ResourceEstimator {
@@ -164,8 +169,26 @@ public class ResourceManager implements ResourceEstimator {
    */
   public enum ResourcePriority {
     LOCAL(), // Local execution not under dynamic execution
+    LOCAL_LOW(), // Local execution of a spawn with the low-local-priority execution requirement
     DYNAMIC_WORKER(),
     DYNAMIC_STANDALONE();
+
+    /** Returns the priority of a spawn that runs locally outside of dynamic execution. */
+    public static ResourcePriority local(Spawn spawn) {
+      return spawn.getExecutionInfo().containsKey(ExecutionRequirements.LOW_LOCAL_PRIORITY)
+          ? LOCAL_LOW
+          : LOCAL;
+    }
+
+    /**
+     * Returns whether a spawn of this priority fetches its remote inputs only once it holds its
+     * local resources. A {@link #LOCAL_LOW} spawn can wait behind every other local spawn, so
+     * fetching its inputs while it waits only takes server CPU, memory and bandwidth from the
+     * spawns ahead of it.
+     */
+    public boolean prefetchesAfterAcquiring() {
+      return this == LOCAL_LOW;
+    }
   }
 
   public ResourceManager() {
@@ -197,6 +220,7 @@ public class ResourceManager implements ResourceEstimator {
   private static final ImmutableMap<String, Double> MIN_NECESSARY_RATIO =
       ImmutableMap.of(ResourceSet.CPU, 0.6);
   private static final int MAX_ACTIONS_PER_CPU = 3;
+  private static final String LOCAL_TEST_COUNT = "local_test_count";
 
   // Pair of requested resources and latch represented it for waiting.
   record WaitingRequest(ResourceRequest getResourceRequest, ResourceLatch getResourceLatch) {}
@@ -208,6 +232,9 @@ public class ResourceManager implements ResourceEstimator {
   // middle of iterating through the list.
   @SuppressWarnings("JdkObsolete")
   private final Deque<WaitingRequest> localRequests = new LinkedList<>();
+
+  @SuppressWarnings("JdkObsolete")
+  private final Deque<WaitingRequest> localLowRequests = new LinkedList<>();
 
   @SuppressWarnings("JdkObsolete")
   private final Deque<WaitingRequest> dynamicWorkerRequests = new LinkedList<>();
@@ -304,6 +331,9 @@ public class ResourceManager implements ResourceEstimator {
     for (WaitingRequest request : localRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
+    for (WaitingRequest request : localLowRequests) {
+      request.getResourceLatch().getLatch().countDown();
+    }
     for (WaitingRequest request : dynamicWorkerRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
@@ -311,6 +341,7 @@ public class ResourceManager implements ResourceEstimator {
       request.getResourceLatch().getLatch().countDown();
     }
     localRequests.clear();
+    localLowRequests.clear();
     dynamicWorkerRequests.clear();
     dynamicStandaloneRequests.clear();
 
@@ -450,6 +481,7 @@ public class ResourceManager implements ResourceEstimator {
     return !usedResources.isEmpty()
         || usedLocalTestCount != 0
         || !localRequests.isEmpty()
+        || !localLowRequests.isEmpty()
         || !dynamicWorkerRequests.isEmpty()
         || !dynamicStandaloneRequests.isEmpty();
   }
@@ -502,7 +534,8 @@ public class ResourceManager implements ResourceEstimator {
    */
   private synchronized ResourceLatch acquire(ResourceRequest request)
       throws IOException, InterruptedException, UserExecException {
-    if (areResourcesAvailable(request.getResourceSet())) {
+    if (!needsReserved(request.getResourceSet(), reservedFor(request.getPriority()))
+        && areResourcesAvailable(request.getResourceSet())) {
       Worker worker = incrementResources(request);
       return new ResourceLatch(/* latch= */ null, worker);
     }
@@ -510,6 +543,7 @@ public class ResourceManager implements ResourceEstimator {
         new WaitingRequest(request, new ResourceLatch(new CountDownLatch(1), /* worker= */ null));
     switch (request.getPriority()) {
       case LOCAL -> localRequests.addLast(waitingRequest);
+      case LOCAL_LOW -> localLowRequests.addLast(waitingRequest);
       case DYNAMIC_WORKER ->
           // Dynamic requests should be LIFO, because we are more likely to win the race on newer
           // actions.
@@ -558,32 +592,82 @@ public class ResourceManager implements ResourceEstimator {
 
   private synchronized void processAllWaitingRequests()
       throws IOException, InterruptedException, UserExecException {
-    processWaitingRequests(localRequests);
-    processWaitingRequests(dynamicWorkerRequests);
-    processWaitingRequests(dynamicStandaloneRequests);
+    ImmutableSet<String> reserved = ImmutableSet.of();
+    reserved = processWaitingRequests(localRequests, reserved, /* reserves= */ true);
+    reserved = processWaitingRequests(localLowRequests, reserved, /* reserves= */ true);
+    processWaitingRequests(dynamicWorkerRequests, reserved, /* reserves= */ false);
+    processWaitingRequests(dynamicStandaloneRequests, reserved, /* reserves= */ false);
   }
 
-  private synchronized void processWaitingRequests(Deque<WaitingRequest> requests)
+  /**
+   * Grants the waiting requests that fit and need none of the {@code reserved} resources. Returns
+   * the reserved resources for the requests after these: {@code reserved}, or, if it is empty and
+   * {@code reserves}, the resources the first request that still waits is short of.
+   */
+  private synchronized ImmutableSet<String> processWaitingRequests(
+      Deque<WaitingRequest> requests, ImmutableSet<String> reserved, boolean reserves)
       throws IOException, InterruptedException, UserExecException {
-    if (requests.isEmpty()) {
-      return;
-    }
-
     Iterator<WaitingRequest> iterator = requests.iterator();
     while (iterator.hasNext()) {
       WaitingRequest request = iterator.next();
       if (request.getResourceLatch().getLatch().getCount() != 0) {
-        if (areResourcesAvailable(request.getResourceRequest().getResourceSet())) {
+        ResourceSet resources = request.getResourceRequest().getResourceSet();
+        if (!needsReserved(resources, reserved) && areResourcesAvailable(resources)) {
           Worker worker = incrementResources(request.getResourceRequest());
           request.getResourceLatch().setWorker(worker);
           request.getResourceLatch().getLatch().countDown();
           iterator.remove();
+        } else if (reserves && reserved.isEmpty()) {
+          reserved = missingResources(resources);
         }
       } else {
         // Cancelled by other side.
         iterator.remove();
       }
     }
+    return reserved;
+  }
+
+  /**
+   * Returns the resources reserved for the waiting requests that a new request of {@code priority}
+   * queues behind: those the first of them that is short of a resource is short of.
+   */
+  private synchronized ImmutableSet<String> reservedFor(ResourcePriority priority)
+      throws UserExecException {
+    ImmutableSet<String> reserved = firstMissingResources(localRequests);
+    if (reserved.isEmpty() && priority != ResourcePriority.LOCAL) {
+      reserved = firstMissingResources(localLowRequests);
+    }
+    return reserved;
+  }
+
+  private synchronized ImmutableSet<String> firstMissingResources(Deque<WaitingRequest> requests)
+      throws UserExecException {
+    for (WaitingRequest request : requests) {
+      if (request.getResourceLatch().getLatch().getCount() != 0) {
+        ImmutableSet<String> missing =
+            missingResources(request.getResourceRequest().getResourceSet());
+        if (!missing.isEmpty()) {
+          return missing;
+        }
+      }
+    }
+    return ImmutableSet.of();
+  }
+
+  private static boolean needsReserved(ResourceSet resources, ImmutableSet<String> reserved) {
+    if (reserved.isEmpty()) {
+      return false;
+    }
+    if (resources.getLocalTestCount() > 0 && reserved.contains(LOCAL_TEST_COUNT)) {
+      return true;
+    }
+    for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
+      if (resource.getValue() > 0 && reserved.contains(resource.getKey())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Throws an exception if requested extra resource isn't being tracked */
@@ -643,30 +727,36 @@ public class ResourceManager implements ResourceEstimator {
   // Method will return true if all requested resources are considered to be available.
   @VisibleForTesting
   synchronized boolean areResourcesAvailable(ResourceSet resources) throws UserExecException {
-    Preconditions.checkNotNull(availableResources);
-    // Comparison below is robust, since any calculation errors will be fixed
-    // by the release() method.
-
     WorkerKey workerKey = resources.getWorkerKey();
     if (workerKey != null && !this.workerPool.hasAvailableQuota(workerKey)) {
       return false;
     }
+    return missingResources(resources).isEmpty();
+  }
+
+  /** Returns the requested resources that are not available now; the worker quota is not one. */
+  private synchronized ImmutableSet<String> missingResources(ResourceSet resources)
+      throws UserExecException {
+    Preconditions.checkNotNull(availableResources);
+    // Comparison below is robust, since any calculation errors will be fixed
+    // by the release() method.
 
     if (allowOneActionOnResourceUnavailable
         && usedResources.isEmpty()
         && usedLocalTestCount == 0
         && resources.getLocalTestCount() > 0) {
-      return true;
+      return ImmutableSet.of();
     }
 
+    ImmutableSet.Builder<String> missing = ImmutableSet.builder();
     int availableLocalTestCount = availableResources.getLocalTestCount();
     if (!isAvailable(
         availableLocalTestCount,
         usedLocalTestCount,
         usedLocalTestCount,
         resources.getLocalTestCount(),
-        "local_test_count")) {
-      return false;
+        LOCAL_TEST_COUNT)) {
+      missing.add(LOCAL_TEST_COUNT);
     }
 
     for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
@@ -674,7 +764,7 @@ public class ResourceManager implements ResourceEstimator {
 
       if (key.equals(ResourceSet.CPU)) {
         if (!isCpuAvailable(resource)) {
-          return false;
+          missing.add(key);
         }
         continue;
       }
@@ -688,10 +778,10 @@ public class ResourceManager implements ResourceEstimator {
       double used = usedResources.getOrDefault(key, 0.0);
       double available = availableResources.get(key);
       if (!isAvailable(available, used, used, requested, key)) {
-        return false;
+        missing.add(key);
       }
     }
-    return true;
+    return missing.build();
   }
 
   synchronized boolean isCpuAvailable(Map.Entry<String, Double> resource) throws UserExecException {
@@ -720,7 +810,10 @@ public class ResourceManager implements ResourceEstimator {
 
   @VisibleForTesting
   synchronized int getWaitCount() {
-    return localRequests.size() + dynamicStandaloneRequests.size() + dynamicWorkerRequests.size();
+    return localRequests.size()
+        + localLowRequests.size()
+        + dynamicStandaloneRequests.size()
+        + dynamicWorkerRequests.size();
   }
 
   // Latch which indicates the availability of resources. Also via this latch worker could be passed

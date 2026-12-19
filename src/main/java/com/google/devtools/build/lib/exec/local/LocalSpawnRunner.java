@@ -126,11 +126,14 @@ public class LocalSpawnRunner implements SpawnRunner {
       throws IOException, InterruptedException, ExecException {
     SpawnMetrics.Builder spawnMetrics = SpawnMetrics.Builder.forLocalExec();
     Stopwatch totalTimeStopwatch = Stopwatch.createStarted();
-    Stopwatch setupTimeStopwatch = Stopwatch.createStarted();
-    if (Spawns.shouldPrefetchInputsForLocalExecution(spawn)) {
-      context.prefetchInputsAndWait();
+    ResourcePriority priority =
+        context.speculating()
+            ? ResourcePriority.DYNAMIC_STANDALONE
+            : ResourcePriority.local(spawn);
+    boolean prefetch = Spawns.shouldPrefetchInputsForLocalExecution(spawn);
+    if (prefetch && !priority.prefetchesAfterAcquiring()) {
+      prefetchInputs(context, spawnMetrics);
     }
-    spawnMetrics.addSetupTimeInMs((int) setupTimeStopwatch.elapsed().toMillis());
 
     try (SilentCloseable c =
         Profiler.instance()
@@ -140,13 +143,11 @@ public class LocalSpawnRunner implements SpawnRunner {
 
       Stopwatch queueStopwatch = Stopwatch.createStarted();
       try (ResourceHandle handle =
-          resourceManager.acquireResources(
-              owner,
-              spawn.getLocalResources(),
-              context.speculating()
-                  ? ResourcePriority.DYNAMIC_STANDALONE
-                  : ResourcePriority.LOCAL)) {
+          resourceManager.acquireResources(owner, spawn.getLocalResources(), priority)) {
         spawnMetrics.setQueueTime(queueStopwatch.elapsed());
+        if (prefetch && priority.prefetchesAfterAcquiring()) {
+          prefetchInputs(context, spawnMetrics);
+        }
         context.report(SpawnExecutingEvent.create(getName()));
         if (!localExecutionOptions.localLockfreeOutput) {
           // Without local-lockfree, we grab the lock before running the action, so we can't
@@ -165,6 +166,14 @@ public class LocalSpawnRunner implements SpawnRunner {
         return result;
       }
     }
+  }
+
+  private static void prefetchInputs(
+      SpawnExecutionContext context, SpawnMetrics.Builder spawnMetrics)
+      throws IOException, InterruptedException, ExecException {
+    Stopwatch setupTimeStopwatch = Stopwatch.createStarted();
+    context.prefetchInputsAndWait();
+    spawnMetrics.addSetupTimeInMs((int) setupTimeStopwatch.elapsed().toMillis());
   }
 
   @Override

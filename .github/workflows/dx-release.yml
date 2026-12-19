@@ -122,6 +122,7 @@ jobs:
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
           //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
           //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
+          //src/test/java/com/google/devtools/build/lib/worker:WorkerExecRootJdkTest
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -137,10 +138,12 @@ jobs:
         include:
           - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
           - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
-          - {platform: darwin-arm64, os: macos-15, target: "//src:bazel", out: bazel}
+          # Cross-built on Intel: hosted macOS arm64 runners are often out of capacity, and the
+          # target platform selects the arm64 embedded JDK. smoke-darwin-arm64 runs it natively.
+          - {platform: darwin-arm64, os: macos-15-intel, target: "//src:bazel", out: bazel, flags: "--platforms=@apple_support//platforms:darwin_arm64", cross: true}
           - {platform: darwin-x86_64, os: macos-15-intel, target: "//src:bazel", out: bazel}
           - {platform: windows-x86_64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w", ext: .exe}
-          - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe}
+          - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe, cross: true}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     steps:
@@ -167,8 +170,32 @@ jobs:
             ${{ matrix.flags }} ${{ matrix.target }}
           mkdir -p out
           cp "bazel-bin/src/${{ matrix.out }}" "out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+      - name: Check the binary and its embedded JDK are arm64
+        if: matrix.platform == 'darwin-arm64'
+        shell: bash
+        run: |
+          bin="out/bazel-$TAG-${{ matrix.platform }}"
+          x="$RUNNER_TEMP/unpacked"
+          file "$bin"
+          test "$(lipo -archs "$bin")" = arm64
+          python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$bin" "$x"
+          python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$x/A-server.jar" "$x/A-server"
+          for f in embedded_tools/jdk/bin/java embedded_tools/jdk/lib/server/libjvm.dylib A-server/main/native/libunix_jni.dylib; do
+            file "$x/$f"
+            test "$(lipo -archs "$x/$f")" = arm64
+          done
+          find "$x" -type f -print0 | while IFS= read -r -d '' f; do
+            archs=$(lipo -archs "$f" 2>/dev/null) || continue
+            echo "${f#"$x/"}: $archs"
+            [[ " $archs " == *" arm64 "* ]] || echo "$f" >> "$RUNNER_TEMP/not-arm64.txt"
+          done
+          if [[ -s "$RUNNER_TEMP/not-arm64.txt" ]]; then
+            echo "Mach-O files without arm64:" >&2
+            cat "$RUNNER_TEMP/not-arm64.txt" >&2
+            exit 1
+          fi
       - name: Smoke test
-        if: matrix.platform != 'windows-arm64'
+        if: ${{ !matrix.cross }}
         shell: bash
         run: |
           bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
@@ -184,6 +211,29 @@ jobs:
           name: bazel-${{ matrix.platform }}
           path: out/*
           if-no-files-found: error
+
+  # Advisory: arm64 macOS runner capacity is scarce, so the release doesn't wait for this job.
+  smoke-darwin-arm64:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-darwin-arm64
+      - name: Smoke test
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-dx\.?([0-9]+)$ ]]
+          label="${BASH_REMATCH[1]}-dx${BASH_REMATCH[2]}"
+          bin="$PWD/bazel-$TAG-darwin-arm64"
+          chmod +x "$bin"
+          "$bin" --ignore_all_rc_files version | tee version.txt
+          grep -Fx "Build label: $label" version.txt
+          mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
+          echo 'module(name = "compat", bazel_compatibility = [">=9.4.0"])' > MODULE.bazel
+          "$bin" --ignore_all_rc_files mod graph
+          "$bin" --ignore_all_rc_files test --test_output=errors @bazel_tools//tools/jdk:proguard_allowlister_test
 
   release:
     # test-windows still runs and reports, but its failures (launcher_test needing a matching

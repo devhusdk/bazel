@@ -697,6 +697,45 @@ function test_max_idle_secs() {
   expect_not_log "WARNING: Running B\\(azel\\|laze\\) server needs to be killed"
 }
 
+function proto_varint() {
+  local value="$1"
+  while (( value > 127 )); do
+    printf "\\x$(printf %x $(( (value & 127) | 128 )))"
+    value=$(( value >> 7 ))
+  done
+  printf "\\x$(printf %x "${value}")"
+}
+
+function proto_string() {
+  printf "\\x$(printf %x "$1")"
+  proto_varint "${#2}"
+  printf "%s" "$2"
+}
+
+function test_server_shutting_down_is_awaited_not_killed() {
+  local output_base
+  output_base="$(bazel info output_base 2>"$TEST_log")" \
+    || fail "bazel info failed"
+  bazel shutdown
+
+  # A live process whose command port refuses connections stands in for a
+  # server that stopped listening on its own and is still shutting down.
+  set -m
+  sleep 5 &
+  local -r pid=$!
+  set +m
+  local -r server_dir="${output_base}/server"
+  echo -n "${pid}" > "${server_dir}/server.pid.txt"
+  rm -f "${server_dir}/server.starttime"
+  printf "$(printf '\\x08'; proto_varint "${pid}"; \
+    proto_string 18 127.0.0.1:1; proto_string 26 request; \
+    proto_string 34 response)" > "${server_dir}/server_info.rawproto"
+
+  bazel info release >"$TEST_log" 2>&1 || fail "bazel info failed"
+  expect_not_log "Killed non-responsive server process"
+  wait "${pid}" || fail "the shutting-down server was killed"
+}
+
 function test_dashdash_before_command() {
   bazel -- info &>$TEST_log && "Expected failure"
   exitcode=$?

@@ -123,7 +123,7 @@ final class WorkerExecRoot {
       if (inputs.getFiles().containsKey(fragment)) {
         Path fileDest = inputs.getFiles().get(fragment);
         if (fileDest != null) {
-          key.createSymbolicLink(fileDest);
+          SandboxHelpers.stageInputFile(key, fileDest);
         } else {
           FileSystemUtils.createEmptyFile(key);
         }

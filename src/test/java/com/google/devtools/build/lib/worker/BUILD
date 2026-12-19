@@ -76,7 +76,10 @@ java_library(
     name = "WorkerTests_lib",
     srcs = glob(
         ["*Test.java"],
-        exclude = ["WorkRequestHandlerTest.java"],
+        exclude = [
+            "WorkRequestHandlerTest.java",
+            "WorkerExecRootJdkTest.java",
+        ],
     ),
     deps = [
         ":testutil",
@@ -167,6 +170,24 @@ java_test(
         "//src/main/protobuf:worker_protocol_java_proto",
         "//third_party:junit4",
         "//third_party:mockito",
+        "//third_party:truth",
+    ],
+)
+
+java_test(
+    name = "WorkerExecRootJdkTest",
+    srcs = ["WorkerExecRootJdkTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/sandbox:sandbox_helpers",
+        "//src/main/java/com/google/devtools/build/lib/sandbox:tree_deleter",
+        "//src/main/java/com/google/devtools/build/lib/util",
+        "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//src/main/java/com/google/devtools/build/lib/worker:worker_exec_root",
+        "//src/test/java/com/google/devtools/build/lib/testutil:TestUtils",
+        "//src/test/java/com/google/devtools/build/lib/vfs/util",
+        "//third_party:guava",
+        "//third_party:junit4",
         "//third_party:truth",
     ],
 )

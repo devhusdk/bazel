@@ -420,7 +420,9 @@ final class WorkerSpawnRunner implements SpawnRunner {
           resourceManager.acquireResources(
               owner,
               resourceSet,
-              context.speculating() ? ResourcePriority.DYNAMIC_WORKER : ResourcePriority.LOCAL);
+              context.speculating()
+                  ? ResourcePriority.DYNAMIC_WORKER
+                  : ResourcePriority.local(spawn));
       workerOwner = new WorkerOwner(handle.getWorker());
       workerOwner.getWorker().setReporter(workerOptions.workerVerbose ? reporter : null);
       request =

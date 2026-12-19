@@ -16,7 +16,9 @@ package com.google.devtools.build.lib.sandbox;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assume.assumeTrue;
 
+import com.google.devtools.build.lib.actions.ExecutionRequirements;
 import com.google.devtools.build.lib.actions.LocalHostCapacity;
+import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.exec.TreeDeleter;
@@ -27,6 +29,7 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.Path;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -73,6 +76,54 @@ public final class ProcessWrapperSandboxedSpawnRunnerTest extends SandboxedSpawn
     assertThat(spawnResult.status()).isEqualTo(SpawnResult.Status.SUCCESS);
     assertThat(spawnResult.exitCode()).isEqualTo(0);
     assertThat(spawnResult.setupSuccess()).isTrue();
+  }
+
+  @Test
+  public void regularPriorityPrefetchesBeforeAcquiringResources() throws Exception {
+    // TODO(b/62588075) Currently no process-wrapper support in windows.
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+
+    assertThat(prefetchedWhileHoldingResources(new SpawnBuilder("echo", "cooee").build()))
+        .isFalse();
+  }
+
+  @Test
+  public void lowLocalPriorityPrefetchesAfterAcquiringResources() throws Exception {
+    // TODO(b/62588075) Currently no process-wrapper support in windows.
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+
+    Spawn spawn =
+        new SpawnBuilder("echo", "cooee")
+            .withExecutionInfo(ExecutionRequirements.LOW_LOCAL_PRIORITY, "")
+            .build();
+    assertThat(prefetchedWhileHoldingResources(spawn)).isTrue();
+  }
+
+  private boolean prefetchedWhileHoldingResources(Spawn spawn) throws Exception {
+    CommandEnvironment commandEnvironment = runtimeWrapper.newCommand();
+    ResourceManager resourceManager = commandEnvironment.getLocalResourceManager();
+    resourceManager.setAvailableResources(LocalHostCapacity.getLocalHostCapacity());
+
+    Path execRoot = commandEnvironment.getExecRoot();
+    execRoot.createDirectory();
+    SpawnRunnerTestUtil.copyProcessWrapperIntoPath(execRoot);
+    Path sandboxBase = execRoot.getRelative("sandbox");
+    sandboxBase.createDirectory();
+
+    ProcessWrapperSandboxedSpawnRunner runner =
+        new ProcessWrapperSandboxedSpawnRunner(commandEnvironment, sandboxBase, treeDeleter);
+    FileOutErr fileOutErr =
+        new FileOutErr(testRoot.getChild("stdout"), testRoot.getChild("stderr"));
+    SpawnExecutionContextForTesting policy =
+        new SpawnExecutionContextForTesting(spawn, fileOutErr, Duration.ofSeconds(60));
+    AtomicBoolean heldResources = new AtomicBoolean();
+    policy.onPrefetch = () -> heldResources.set(resourceManager.threadHasResources());
+
+    SpawnResult spawnResult = runner.exec(spawn, policy);
+
+    assertThat(spawnResult.status()).isEqualTo(SpawnResult.Status.SUCCESS);
+    assertThat(policy.prefetchCalled).isTrue();
+    return heldResources.get();
   }
 
   @Test

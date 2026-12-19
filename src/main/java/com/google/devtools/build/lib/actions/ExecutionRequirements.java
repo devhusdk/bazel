@@ -129,6 +129,12 @@ public class ExecutionRequirements {
   /** If an action would not successfully run other than on Darwin. */
   public static final String REQUIRES_DARWIN = "requires-darwin";
 
+  /**
+   * If set, a locally executed action waits for local resources behind every action without this
+   * requirement. Meant for leaf actions, such as linters, whose outputs no other action consumes.
+   */
+  public static final String LOW_LOCAL_PRIORITY = "low-local-priority";
+
   /** Whether we should disable prefetching of inputs before running a local action. */
   public static final String DISABLE_LOCAL_PREFETCH = "disable-local-prefetch";
 
