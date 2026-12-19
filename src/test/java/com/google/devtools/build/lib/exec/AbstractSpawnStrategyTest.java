@@ -28,6 +28,8 @@ import static org.mockito.Mockito.when;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.ActionInput;
+import com.google.devtools.build.lib.actions.EnvironmentalExecException;
+import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnExecutedEvent;
@@ -260,6 +262,34 @@ public class AbstractSpawnStrategyTest {
     assertThat(eventHandler.getPosts()).hasSize(1);
     verify(entry).recheck();
     verify(entry).store(eq(spawnResult));
+  }
+
+  @Test
+  public void testCacheRecheckFails_notStored() throws Exception {
+    SpawnCache cache = mock(SpawnCache.class);
+    CacheHandle entry = mock(CacheHandle.class);
+    when(cache.lookup(any(Spawn.class), any(SpawnExecutionContext.class))).thenReturn(entry);
+    when(entry.hasResult()).thenReturn(false);
+    when(entry.willStore()).thenReturn(true);
+    ExecException failure = new EnvironmentalExecException(FailureDetail.getDefaultInstance());
+    when(entry.recheck()).thenThrow(failure);
+
+    when(actionExecutionContext.getContext(eq(SpawnCache.class))).thenReturn(cache);
+    when(actionExecutionContext.getExecRoot()).thenReturn(execRoot);
+    when(spawnRunner.exec(any(Spawn.class), any(SpawnExecutionContext.class)))
+        .thenAnswer(
+            invocation -> invocation.getArgument(1, SpawnExecutionContext.class).recheckCache());
+
+    ExecException thrown =
+        assertThrows(
+            ExecException.class,
+            () ->
+                new TestedSpawnStrategy(spawnRunner).exec(SIMPLE_SPAWN, actionExecutionContext));
+
+    assertThat(thrown).isSameInstanceAs(failure);
+    assertThat(eventHandler.getPosts()).isEmpty();
+    verify(entry, never()).store(any());
+    verify(entry).close();
   }
 
   @Test

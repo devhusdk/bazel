@@ -3963,9 +3963,27 @@ function test_concurrent_modification_during_upload_same_length() {
 }
 
 function test_cache_recheck_after_waiting_for_resources() {
-  local -r sync="${TEST_TMPDIR}/recheck_sync"
-  local -r other_output_base="${TEST_TMPDIR}/recheck_output_base"
-  mkdir -p a "${sync}"
+  do_test_cache_recheck_after_waiting_for_resources local --remote_download_toplevel
+
+  assert_equals "late" "$(cat bazel-genfiles/a/late.txt)"
+}
+
+function test_cache_recheck_after_waiting_for_resources_sandboxed_minimal() {
+  do_test_cache_recheck_after_waiting_for_resources sandboxed,local --remote_download_minimal
+
+  [[ ! -e bazel-genfiles/a/late.txt ]] || fail "late.txt shouldn't have been downloaded"
+  bazel build --remote_cache=grpc://localhost:${worker_port} --spawn_strategy=sandboxed,local \
+    --remote_download_toplevel //a:late >& $TEST_log || fail "Failed to build //a:late"
+  assert_equals "late" "$(cat bazel-genfiles/a/late.txt)"
+}
+
+function do_test_cache_recheck_after_waiting_for_resources() {
+  local -r strategy="$1"
+  local -r download_flag="$2"
+  # Not shared between the test cases.
+  local -r sync="$(mktemp -d "${TEST_TMPDIR}/recheck.XXXXXX")"
+  local -r other_output_base="${sync}/output_base"
+  mkdir -p a
   # blocker holds the only slot until the test releases it. late depends on gate so that it can't
   # take the slot first.
   cat > a/BUILD <<EOF
@@ -3973,14 +3991,14 @@ genrule(
     name = "blocker",
     outs = ["blocker.txt"],
     cmd = "touch ${sync}/blocked; until [ -e ${sync}/release ]; do sleep 0.1; done; touch \$@",
-    tags = ["no-cache", "resources:slot:1"],
+    tags = ["no-cache", "no-sandbox", "resources:slot:1"],
 )
 
 genrule(
     name = "gate",
     outs = ["gate.txt"],
     cmd = "until [ -e ${sync}/blocked ]; do sleep 0.1; done; touch \$@",
-    tags = ["no-cache"],
+    tags = ["no-cache", "no-sandbox"],
 )
 
 genrule(
@@ -3994,13 +4012,14 @@ EOF
   local -r flags=(
     --remote_cache=grpc://localhost:${worker_port}
     --noremote_cache_async
-    --spawn_strategy=local
+    --spawn_strategy="${strategy}"
+    "${download_flag}"
     --jobs=4
     --local_resources=cpu=4
     --local_resources=slot=1
   )
 
-  local -r first_log="${TEST_TMPDIR}/recheck_first.log"
+  local -r first_log="${sync}/first.log"
   bazel build "${flags[@]}" --experimental_remote_cache_recheck_after=1ms \
     --curses=yes --color=no //a:blocker //a:late >& "${first_log}" &
   local -r first_pid=$!
@@ -4033,7 +4052,6 @@ EOF
   assert_equals 0 "${first_exit}"
   grep -q "1 remote cache hit" "${first_log}" \
     || fail "the waiting action didn't reuse the uploaded result"
-  assert_equals "late" "$(cat bazel-genfiles/a/late.txt)"
 }
 
 run_suite "Remote execution and remote cache tests"

@@ -45,7 +45,6 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.Utils;
 import com.google.devtools.build.lib.remote.util.Utils.InMemoryOutput;
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
@@ -60,6 +59,10 @@ final class RemoteSpawnCache implements SpawnCache {
   private final boolean verboseFailures;
   private final ConcurrentHashMap<RemoteCacheClient.ActionKey, LocalExecution> inFlightExecutions =
       new ConcurrentHashMap<>();
+
+  // A recheck holds local resources, so if the cache stalls, every waiting action would block them
+  // for as long as all retries take. An instance is only used for a single build.
+  private volatile boolean secondLookupFailed = false;
 
   RemoteSpawnCache(
       RemoteOptions options,
@@ -243,9 +246,12 @@ final class RemoteSpawnCache implements SpawnCache {
         @Nullable
         public SpawnResult recheck() throws ExecException, InterruptedException {
           if (recheckStopwatch == null
-              || recheckStopwatch.elapsed().compareTo(options.remoteCacheRecheckAfter) < 0) {
+              || recheckStopwatch.elapsed().compareTo(options.remoteCacheRecheckAfter) < 0
+              || secondLookupFailed) {
             return null;
           }
+          // The spawn has been waiting for local resources for most of the time since the miss.
+          spawnMetrics.setQueueTime(recheckStopwatch.elapsed());
           SpawnResult result = lookUpAgain(action, spawnMetrics, totalTime);
           if (result != null && thisExecutionFinal != null) {
             thisExecutionFinal.setFoundInCache();
@@ -348,7 +354,8 @@ final class RemoteSpawnCache implements SpawnCache {
   /**
    * Looks up an action that has missed the cache before and downloads its outputs if it hits now.
    *
-   * <p>Since the action can still run, a failure to access the cache is just another miss.
+   * <p>Since the action can still run, a failure to access the cache is just another miss. It also
+   * ends the rechecks of this build.
    */
   @Nullable
   private SpawnResult lookUpAgain(
@@ -359,17 +366,22 @@ final class RemoteSpawnCache implements SpawnCache {
       return isUsable(result, action)
           ? downloadResult(action, result, spawnMetrics, totalTime)
           : null;
-    } catch (InterruptedIOException e) {
-      throw new InterruptedException(e.getMessage());
     } catch (IOException e) {
+      if (!isNotFound(e)) {
+        secondLookupFailed = true;
+      }
       warnUnlessNotFound(e);
       return null;
     }
   }
 
+  private static boolean isNotFound(IOException e) {
+    return e instanceof CacheNotFoundException
+        || BulkTransferException.allCausedByCacheNotFoundException(e);
+  }
+
   private void warnUnlessNotFound(IOException e) {
-    if (e instanceof CacheNotFoundException
-        || BulkTransferException.allCausedByCacheNotFoundException(e)) {
+    if (isNotFound(e)) {
       return;
     }
     String errorMessage = Utils.grpcAwareErrorMessage(e, verboseFailures);

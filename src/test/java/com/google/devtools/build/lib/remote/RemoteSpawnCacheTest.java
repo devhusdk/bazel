@@ -56,6 +56,7 @@ import com.google.devtools.build.lib.actions.ArtifactPathResolver;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.CommandLines;
+import com.google.devtools.build.lib.actions.EnvironmentalExecException;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.ExecutionRequirements;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
@@ -108,14 +109,15 @@ import com.google.devtools.common.options.Options;
 import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
@@ -1613,6 +1615,12 @@ public class RemoteSpawnCacheTest {
     return cache;
   }
 
+  private SpawnExecutionContext anotherSimplePolicy() throws Exception {
+    FakeActionInputFileCache fakeFileCache = new FakeActionInputFileCache(execRoot);
+    fakeFileCache.createScratchInput(simpleSpawn.getInputFiles().getSingleton(), "xyz");
+    return createSpawnExecutionContext(simpleSpawn, execRoot, fakeFileCache, outErr);
+  }
+
   private void verifyActionCacheLookups(int count) throws Exception {
     verify(combinedCache, times(count)).downloadActionResult(any(), any(), anyBoolean(), any());
   }
@@ -1634,6 +1642,7 @@ public class RemoteSpawnCacheTest {
 
     try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
       assertThat(entry.hasResult()).isFalse();
+      Thread.sleep(2);
 
       SpawnResult result = entry.recheck();
 
@@ -1642,6 +1651,7 @@ public class RemoteSpawnCacheTest {
       assertThat(result.exitCode()).isEqualTo(0);
       assertThat(result.isCacheHit()).isTrue();
       assertThat(result.getRunnerName()).isEqualTo("remote cache hit");
+      assertThat(result.getMetrics().queueTimeInMs()).isAtLeast(2);
     }
     verify(cache.getRemoteExecutionService()).downloadOutputs(any(), any());
     verifyActionCacheLookups(2);
@@ -1726,6 +1736,70 @@ public class RemoteSpawnCacheTest {
   }
 
   @Test
+  public void recheck_cacheFailure_endsRechecksOfBuild() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(null)
+        .thenThrow(new IOException("cache is down"));
+
+    try (CacheHandle first = cache.lookup(simpleSpawn, simplePolicy);
+        CacheHandle second = cache.lookup(simpleSpawn, anotherSimplePolicy())) {
+      assertThat(first.recheck()).isNull();
+      assertThat(second.recheck()).isNull();
+    }
+    verifyActionCacheLookups(3);
+  }
+
+  @Test
+  public void recheck_evictedOutput_doesNotEndRechecksOfBuild() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulResult));
+    doThrow(new CacheNotFoundException(Digest.getDefaultInstance()))
+        .doReturn(null)
+        .when(cache.getRemoteExecutionService())
+        .downloadOutputs(any(), any());
+
+    try (CacheHandle first = cache.lookup(simpleSpawn, simplePolicy);
+        CacheHandle second = cache.lookup(simpleSpawn, anotherSimplePolicy())) {
+      assertThat(first.recheck()).isNull();
+      assertThat(second.recheck()).isNotNull();
+    }
+    assertThat(eventHandler.getEvents()).isEmpty();
+  }
+
+  @Test
+  public void recheck_timeoutOfCredentialHelper_isCacheMiss() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    // SocketTimeoutException is an InterruptedIOException, but doesn't mean an interrupted build.
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenThrow(new SocketTimeoutException("timed out"));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+    }
+  }
+
+  @Test
+  public void recheck_execException_throws() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulResult));
+    ExecException failure = new EnvironmentalExecException(FailureDetail.getDefaultInstance());
+    doThrow(failure).when(cache.getRemoteExecutionService()).downloadOutputs(any(), any());
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(assertThrows(ExecException.class, entry::recheck)).isSameInstanceAs(failure);
+    }
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+  }
+
+  @Test
   public void recheck_interrupted_throws() throws Exception {
     RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
     when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
@@ -1768,10 +1842,53 @@ public class RemoteSpawnCacheTest {
 
   @Test
   public void recheck_pathMappedHit_isReusedByWaitingDuplicate() throws Exception {
-    // arrange
     RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
-    RemoteExecutionService service = cache.getRemoteExecutionService();
 
+    try (CacheHandle entry =
+        lookUpDuplicateOfLateHit(
+            cache, () -> CachedActionResult.remote(successfulPathMappedResult()))) {
+      assertThat(entry.hasResult()).isTrue();
+      assertThat(entry.getResult().getRunnerName()).isEqualTo("remote cache hit");
+    }
+
+    verify(cache.getRemoteExecutionService(), times(2)).downloadOutputs(any(), any());
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+  }
+
+  @Test
+  public void recheck_pathMappedHit_waitingDuplicateRunsIfItsLookupFails() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+
+    try (CacheHandle entry =
+        lookUpDuplicateOfLateHit(
+            cache,
+            () -> {
+              throw new IOException("cache is down");
+            })) {
+      assertThat(entry.hasResult()).isFalse();
+      assertThat(entry.willStore()).isTrue();
+      entry.store(executedResult());
+    }
+
+    verify(cache.getRemoteExecutionService()).downloadOutputs(any(), any());
+    verify(cache.getRemoteExecutionService()).uploadOutputs(any(), any(), any(), any());
+    assertThat(eventHandler.getEvents()).hasSize(1);
+    assertThat(eventHandler.getEvents().get(0).getMessage()).contains("cache is down");
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+  }
+
+  private ActionResult successfulPathMappedResult() {
+    return createSuccessfulResult(simplePathMappedSpawn("k8-fastbuild"));
+  }
+
+  /**
+   * Looks up a spawn that waits for a path mapped duplicate, which then turns out to be cached when
+   * it is rechecked.
+   *
+   * @param lookupAfterHit the response of the cache to the waiting spawn after that hit
+   */
+  private CacheHandle lookUpDuplicateOfLateHit(
+      RemoteSpawnCache cache, Callable<CachedActionResult> lookupAfterHit) throws Exception {
     SimpleSpawn firstSpawn = simplePathMappedSpawn("k8-fastbuild");
     FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
     firstFakeFileCache.createScratchInput(firstSpawn.getInputFiles().getSingleton(), "xyz");
@@ -1784,39 +1901,31 @@ public class RemoteSpawnCacheTest {
     SpawnExecutionContext secondPolicy =
         createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
 
-    AtomicBoolean uploaded = new AtomicBoolean();
+    // The lookups are in this order: first spawn, second spawn, recheck of the first, second spawn.
     when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
-        .thenAnswer(
-            invocation ->
-                uploaded.get()
-                    ? CachedActionResult.remote(createSuccessfulResult(firstSpawn))
-                    : null);
+        .thenReturn(null)
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulPathMappedResult()))
+        .thenAnswer(invocation -> lookupAfterHit.call());
     CountDownLatch secondMissed = new CountDownLatch(1);
     doAnswer(
             invocation -> {
               secondMissed.countDown();
               return invocation.callRealMethod();
             })
-        .when(service)
+        .when(cache.getRemoteExecutionService())
         .waitForAndReuseOutputs(any(), any());
 
-    // act
     FutureTask<CacheHandle> secondLookup =
         new FutureTask<>(() -> cache.lookup(secondSpawn, secondPolicy));
     try (CacheHandle firstEntry = cache.lookup(firstSpawn, firstPolicy)) {
       assertThat(firstEntry.hasResult()).isFalse();
       Thread.ofVirtual().start(secondLookup);
       secondMissed.await();
-      uploaded.set(true);
       assertThat(firstEntry.recheck().isCacheHit()).isTrue();
     }
-
-    // assert
-    try (CacheHandle secondEntry = secondLookup.get()) {
-      assertThat(secondEntry.hasResult()).isTrue();
-      assertThat(secondEntry.getResult().getRunnerName()).isEqualTo("remote cache hit");
-    }
-    verify(service, times(2)).downloadOutputs(any(), any());
-    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+    CacheHandle secondEntry = secondLookup.get();
+    verifyActionCacheLookups(4);
+    return secondEntry;
   }
 }

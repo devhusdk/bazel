@@ -407,10 +407,12 @@ public final class RemoteOptions extends CommonRemoteOptions {
       help =
           "If set to a positive duration, an action that missed the remote or disk cache at least"
               + " this long ago is looked up once more when it has acquired the local resources to"
-              + " run, in case another build has uploaded its result in the meantime. If set to 0,"
-              + " an action is only looked up once, before it waits for local resources. Following"
-              + " units can be used: Days (d), hours (h), minutes (m), seconds (s), and"
-              + " milliseconds (ms). If the unit is omitted, the value is interpreted as seconds.")
+              + " run, in case another build has uploaded its result in the meantime. After the"
+              + " cache fails to respond to such a lookup, the rest of the build does without them."
+              + " If set to 0, an action is only looked up once, before it waits for local"
+              + " resources. Following units can be used: Days (d), hours (h), minutes (m), seconds"
+              + " (s), and milliseconds (ms). If the unit is omitted, the value is interpreted as"
+              + " seconds.")
   public Duration remoteCacheRecheckAfter;
 
   @Option(
