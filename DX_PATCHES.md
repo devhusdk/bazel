@@ -349,6 +349,13 @@ On top:
   fail on Windows with "The process cannot access the file because it is being used by another
   process". The same goes for checking whether an input has already been downloaded, which could
   overlap with the move of a cancelled download. Not filed upstream yet.
+- The worker strategy downloads the inputs of an action before it creates the runfiles trees of its
+  tools, as the local strategy does. Before, on Windows without `--windows_enable_symlinks`, a
+  runfile that was only in the remote or disk cache became a junction that can't be opened. Not
+  filed upstream yet.
+- With `--enable_runfiles` and `--nobuild_runfile_links`, the Windows launcher of `java_binary` and
+  `sh_binary` passes on the runfiles manifest if the runfiles tree wasn't built. Before, it set
+  `RUNFILES_DIR` to the missing directory. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
