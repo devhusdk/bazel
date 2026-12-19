@@ -52,10 +52,17 @@ class RepoContentsCacheTest(test_base.TestBase):
       return entries
     for l1 in os.listdir(layout):
       l1_path = os.path.join(layout, l1)
-      if l1 != '_trash' and os.path.isdir(l1_path):
-        for l2 in os.listdir(l1_path):
-          if l2.endswith('.recorded_inputs'):
-            entries.add(os.path.join(l1_path, l2))
+      if l1 == '_trash' or not os.path.isdir(l1_path):
+        continue
+      try:
+        l2s = os.listdir(l1_path)
+      except FileNotFoundError:
+        # A GC of a server that is still running removed the directory of the
+        # predeclared inputs hash after deleting its last entry.
+        continue
+      for l2 in l2s:
+        if l2.endswith('.recorded_inputs'):
+          entries.add(os.path.join(l1_path, l2))
     return entries
 
   def hasCacheEntry(self):

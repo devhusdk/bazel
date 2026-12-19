@@ -139,6 +139,12 @@ On top:
   down, e.g. after `--max_idle_secs`) waits the post-shutdown grace period for it to exit before
   killing it, instead of killing it at once as "non-responsive" (`server_unresponsive`). Not
   filed upstream yet.
+- An idle server no longer shuts down right after answering a client's ping, which made the
+  client's next command fail with "Server terminated abruptly" (exit 37): the ping wakes the idle
+  watcher, which saw the deadline passed. A command or ping that started during the wait now
+  restarts the idle period, and the watcher stops accepting commands atomically before it shuts
+  down, so a later ping or command is refused with `UNAVAILABLE` and the client starts a new
+  server. Not filed upstream yet.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Don't request discovered scheduling dependencies individually (#32456, #32470).
 - Don't reopen a `LazyFileOutputStream` after close (leaked handles of stale downloads) (#33103,

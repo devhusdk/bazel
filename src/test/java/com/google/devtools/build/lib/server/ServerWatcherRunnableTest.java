@@ -15,6 +15,8 @@
 package com.google.devtools.build.lib.server;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -23,6 +25,8 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.google.devtools.build.lib.clock.BlazeClock;
+import com.google.devtools.build.lib.server.CommandManager.RunningCommand;
+import com.google.devtools.build.lib.server.CommandManager.ShuttingDownException;
 import com.google.devtools.build.lib.server.ServerWatcherRunnable.ProcMeminfoLowMemoryChecker;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.TestUtils;
@@ -30,7 +34,10 @@ import com.google.devtools.build.lib.unix.ProcMeminfoParser;
 import com.google.devtools.build.lib.util.OS;
 import io.grpc.Server;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -57,6 +64,7 @@ public class ServerWatcherRunnableTest {
             mockServer, /*maxIdleSeconds=*/ 10, /*shutdownOnLowSysMem=*/ false, mockCommands);
     Thread thread = new Thread(underTest);
     when(mockCommands.isEmpty()).thenReturn(true);
+    when(mockCommands.stopAcceptingCommandsIfIdleSince(anyLong())).thenReturn(true);
     AtomicInteger checkIdleCounter = new AtomicInteger();
     doAnswer(
             invocation -> {
@@ -113,6 +121,82 @@ public class ServerWatcherRunnableTest {
         .isFalse();
   }
 
+  @Test
+  public void pingAfterIdleDeadline_restartsIdlePeriodAndCommandRuns() throws Exception {
+    // Each wait of the watcher runs the next step instead of waiting, on the watcher's thread, so
+    // that the interleaving with the client is deterministic.
+    var steps = new ArrayDeque<ThrowingRunnable>();
+    CommandManager commands =
+        new CommandManager(/* doIdleServerTasks= */ false, "slow interrupt message suffix") {
+          @Override
+          void waitForChange() throws InterruptedException {
+            runNextStep();
+          }
+
+          @Override
+          void waitForChange(long timeout) throws InterruptedException {
+            runNextStep();
+          }
+
+          private void runNextStep() {
+            assertThat(steps).isNotEmpty();
+            try {
+              steps.remove().run();
+            } catch (Exception e) {
+              throw new IllegalStateException(e);
+            }
+          }
+        };
+    var command = new AtomicReference<RunningCommand>();
+    // The server has been idle for longer than the timeout when a client pings it, which wakes
+    // the watcher before it noticed the deadline.
+    steps.add(
+        () -> {
+          clock.advanceMillis(Duration.ofSeconds(11).toMillis());
+          commands.createCommand().close();
+        });
+    // The client's command arrives after the ping.
+    steps.add(
+        () -> {
+          verify(mockServer, never()).shutdown();
+          command.set(commands.createCommand());
+        });
+    steps.add(
+        () -> {
+          clock.advanceMillis(Duration.ofHours(1).toMillis());
+          command.get().close();
+        });
+    // A full idle period after the command finished, the server shuts down.
+    steps.add(() -> clock.advanceMillis(Duration.ofSeconds(5).toMillis()));
+    steps.add(
+        () -> {
+          verify(mockServer, never()).shutdown();
+          clock.advanceMillis(Duration.ofSeconds(5).toMillis());
+        });
+    var watcher =
+        new FutureTask<Void>(
+            new ServerWatcherRunnable(
+                mockServer,
+                /* maxIdleSeconds= */ 10,
+                /* shutdownOnLowSysMem= */ false,
+                commands),
+            null);
+
+    new Thread(watcher).start();
+    watcher.get(TestUtils.WAIT_TIMEOUT_MILLISECONDS, MILLISECONDS);
+
+    assertThat(steps).isEmpty();
+    verify(mockServer).shutdown();
+    // A client that pings now finds the server shutting down rather than one that exits after
+    // answering.
+    assertThrows(ShuttingDownException.class, commands::createCommand);
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
   private boolean doesIdleLowMemoryCheckShutdown(long freeRamKb, long totalRamKb) throws Exception {
     return doesIdleLowMemoryCheckShutdown(freeRamKb, totalRamKb, /*shutdownOnLowSysMem=*/ true);
   }
@@ -131,6 +215,7 @@ public class ServerWatcherRunnableTest {
             new ProcMeminfoLowMemoryChecker(() -> mockParser));
     Thread thread = new Thread(underTest);
     when(mockCommandManager.isEmpty()).thenReturn(true);
+    when(mockCommandManager.stopAcceptingCommandsIfIdleSince(anyLong())).thenReturn(true);
     AtomicInteger serverWatcherLoopCounter = new AtomicInteger();
 
     when(mockParser.getFreeRamKb()).thenReturn(freeRamKb);

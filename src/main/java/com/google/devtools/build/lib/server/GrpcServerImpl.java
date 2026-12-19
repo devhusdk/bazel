@@ -33,6 +33,7 @@ import com.google.devtools.build.lib.runtime.CommandDispatcher.UiVerbosity;
 import com.google.devtools.build.lib.runtime.SafeRequestLogging;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
 import com.google.devtools.build.lib.server.CommandManager.RunningCommand;
+import com.google.devtools.build.lib.server.CommandManager.ShuttingDownException;
 import com.google.devtools.build.lib.server.CommandProtos.CancelRequest;
 import com.google.devtools.build.lib.server.CommandProtos.CancelResponse;
 import com.google.devtools.build.lib.server.CommandProtos.PingRequest;
@@ -65,6 +66,7 @@ import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import io.grpc.Context;
 import io.grpc.Server;
+import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
 import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -242,6 +244,11 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
     public synchronized void onCompleted() {
       commandInterruptible = false; // a late event may otherwise interrupt the pooled commandThread
       observer.onCompleted();
+    }
+
+    public synchronized void onError(Throwable t) {
+      commandInterruptible = false; // as in onCompleted
+      observer.onError(t);
     }
   }
 
@@ -706,6 +713,16 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
       // Record tasks to be run by IdleTaskManager. This is triggered in RunningCommand#close()
       // (as a Closeable), as we go out of scope immediately after this.
       command.setIdleTasks(result.getIdleTasks());
+    } catch (ShuttingDownException e) {
+      // The client pinged the server more than the idle timeout ago, so the server is shutting
+      // down. Rejecting the command like a refused connection is all that is left to do.
+      try {
+        observer.onError(shuttingDownStatus(e));
+      } catch (StatusRuntimeException statusException) {
+        logger.atInfo().withCause(statusException).log(
+            "The client cancelled the command while it was rejected");
+      }
+      return;
     } catch (InterruptedException e) {
       result =
           BlazeCommandResult.detailedExitCode(
@@ -744,6 +761,11 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
     }
   }
 
+  @VisibleForTesting
+  CommandManager getCommandManagerForTesting() {
+    return commandManager;
+  }
+
   @Override
   public void run(final RunRequest request, final StreamObserver<RunResponse> observer) {
     // Switch to our own threads so that onReadyStateHandler can be called (see class-level
@@ -765,7 +787,15 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
 
       streamObserver.onNext(response.build());
       streamObserver.onCompleted();
+    } catch (ShuttingDownException e) {
+      // The client takes this like a refused connection: it waits for the server to exit and
+      // starts a new one.
+      streamObserver.onError(shuttingDownStatus(e));
     }
+  }
+
+  private static StatusRuntimeException shuttingDownStatus(ShuttingDownException e) {
+    return Status.UNAVAILABLE.withDescription(e.getMessage()).asRuntimeException();
   }
 
   @Override
@@ -783,7 +813,11 @@ public class GrpcServerImpl extends CommandServerGrpc.CommandServerImplBase {
   }
 
   private void doCancel(CancelRequest request, StreamObserver<CancelResponse> streamObserver) {
-    commandManager.doCancel(request);
+    try {
+      commandManager.doCancel(request);
+    } catch (ShuttingDownException e) {
+      // No command is running anymore, so there is nothing to cancel.
+    }
     try {
       streamObserver.onNext(CancelResponse.newBuilder().setCookie(responseCookie).build());
       streamObserver.onCompleted();
