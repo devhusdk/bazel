@@ -387,15 +387,18 @@ public final class RepositoryFetchFunction implements SkyFunction {
                   e),
               Transience.TRANSIENT);
         }
+        boolean movesToLocalCache =
+            repoContentsCache.isEnabled() && replantSymlinksResult.safeForLocalCache();
         if (remoteRepoContentsCache != null && replantSymlinksResult.safeForRemoteCache()) {
           remoteRepoContentsCache.addToCache(
               repositoryName,
               repoRoot,
               digestWriter.markerPath,
               digestWriter.predeclaredInputHash,
+              movesToLocalCache,
               env.getListener());
         }
-        if (repoContentsCache.isEnabled() && replantSymlinksResult.safeForLocalCache()) {
+        if (movesToLocalCache) {
           CandidateRepo newCacheEntry;
           try {
             newCacheEntry =

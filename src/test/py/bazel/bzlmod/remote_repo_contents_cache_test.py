@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 from absl.testing import absltest
 from src.test.py.bazel import test_base
@@ -37,22 +38,23 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
   def setUp(self):
     test_base.TestBase.setUp(self)
     self._worker_port = self.StartRemoteWorker()
-    self.ScratchFile(
-        '.bazelrc',
-        [
-            'startup --experimental_remote_repo_contents_cache',
-            # Only use the remote repo contents cache.
-            'common --repo_contents_cache=',
-            'common --remote_cache=grpc://localhost:' + str(self._worker_port),
-            'common --auth_enabled=false',
-            'common --remote_timeout=3600s',
-            'common --verbose_failures',
-        ],
-    )
+    self.ScratchFile('.bazelrc', self.BazelrcLines())
 
   def tearDown(self):
     test_base.TestBase.tearDown(self)
     self.StopRemoteWorker()
+
+  def BazelrcLines(self):
+    """Returns the lines of the .bazelrc shared by all tests."""
+    return [
+        'startup --experimental_remote_repo_contents_cache',
+        # Only use the remote repo contents cache.
+        'common --repo_contents_cache=',
+        'common --remote_cache=grpc://localhost:' + str(self._worker_port),
+        'common --auth_enabled=false',
+        'common --remote_timeout=3600s',
+        'common --verbose_failures',
+    ]
 
   def RepoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
@@ -261,6 +263,41 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
             )
         )
     ]
+
+  def testUploadedRepoIsMovedIntoLocalRepoContentsCache(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo", python = %r)' % sys.executable,
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("data.txt", "data")',
+            '  script = "import os; print(os.stat(\'data.txt\').st_ino)"',
+            '  result = rctx.execute([rctx.attr.python, "-c", script])',
+            '  rctx.file("inode.txt", result.stdout)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl, attrs={"python": attr.string()})',
+        ],
+    )
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    self.RunBazel([
+        'build',
+        '@my_repo//:haha',
+        '--repo_contents_cache=' + repo_contents_cache,
+    ])
+
+    # The files are the ones the repo rule wrote rather than copies of them.
+    [entry] = self._MyRepoEntries(repo_contents_cache)
+    with open(os.path.join(entry, 'inode.txt')) as f:
+      inode = int(f.read())
+    self.assertEqual(os.stat(os.path.join(entry, 'data.txt')).st_ino, inode)
 
   def testRemoteHitSharedWithOtherOutputBases(self):
     self.ScratchFile(
@@ -859,6 +896,51 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # The recorded input with a space in its name is found in the cache.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testRecordedInputs_lostBatch(self):
+    # An intermediate cache entry stores its batches of recorded inputs as
+    # stdout. A cache that doesn't check stdout when serving an action result
+    # can return the entry after evicting that blob, which must not keep the
+    # entry from being rewritten.
+    self.StopRemoteWorker()
+    self._worker_port = self.StartRemoteWorker(
+        ['--noaction_cache_integrity_check']
+    )
+    self.ScratchFile('.bazelrc', self.BazelrcLines())
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel', ['exports_files(["input.txt"])'])
+    self.ScratchFile('input.txt', ['input'])
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    # The repo is refetched after its batch of recorded inputs is lost.
+    self.DeleteCasEntry(b'FILE:@@//input.txt\n')
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    # The refetch rewrote the entry, so it is found after expunging.
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
@@ -3999,6 +4081,61 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
     # via its contents proxy, so my_repo is neither invalidated nor refetched.
     _, _, stderr = self.RunBazel(['build', '//main:use_data'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testChangePruningAfterFreshFetchAndCachedRestore(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  version = rctx.read(Label("@//:version")).strip()',
+            '  rctx.file("BUILD", "")',
+            '  rctx.file("stable.bzl", "NAME = \'stable\'")',
+            '  rctx.file("changing.bzl", "NAME = " + repr(version))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    for package in ('stable', 'changing'):
+      self.ScratchFile(
+          f'{package}/BUILD.bazel',
+          [
+              f'load("@my_repo//:{package}.bzl", "NAME")',
+              'filegroup(name = NAME)',
+          ],
+      )
+
+    def build(version):
+      _, _, stderr = self.RunBazel(
+          ['build', '--nobuild', '//stable:stable', f'//changing:{version}']
+      )
+      return '\n'.join(stderr)
+
+    self.ScratchFile('version', ['one'])
+    self.assertIn('JUST FETCHED', build('one'))
+    # Let the MODULE.bazel.lock update settle before measuring package loads.
+    build('one')
+
+    # Only //changing should reload when the repository rule runs again.
+    self.ScratchFile('version', ['two'])
+    stderr = build('two')
+    self.assertIn('JUST FETCHED', stderr)
+    analyzed = 'Analyzed 2 targets (1 packages loaded, 1 target configured).'
+    self.assertIn(analyzed, stderr)
+
+    # Restoring the first version from the cache should also preserve //stable.
+    self.ScratchFile('version', ['one'])
+    stderr = build('one')
+    self.assertNotIn('JUST FETCHED', stderr)
+    self.assertIn(analyzed, stderr)
 
   def testMaterializedFileIsNotTreatedAsDirtied(self):
     # Regression test for https://github.com/bazelbuild/bazel/issues/31006.

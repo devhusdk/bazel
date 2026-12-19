@@ -319,9 +319,10 @@ public class UnixFileSystem extends DiskBackedFileSystem {
     return readSymbolicLinkRaw(path).equals(target.getPathString());
   }
 
-  private String readSymbolicLinkRaw(PathFragment path) throws IOException {
-    // Note that the default implementation of readSymbolicLinkUnchecked calls this method and thus
-    // is optimal since we only make one system call in here.
+  @Override
+  public String readSymbolicLinkRaw(PathFragment path) throws IOException {
+    // Note that the default implementation of readSymbolicLinkUnchecked calls readSymbolicLink and
+    // thus is optimal since we only make one system call in here.
     String name = path.toString();
     long startTime = Profiler.nanoTimeMaybe();
     var comp = Blocker.begin();

@@ -659,7 +659,9 @@ public final class RemoteModule extends BlazeModule {
             remoteOptions,
             RemoteRetrier.EXPERIMENTAL_GRPC_RESULT_CLASSIFIER,
             retryScheduler,
-            circuitBreaker);
+            circuitBreaker,
+            // Resolved lazily: rpcLogFile is created further below, after this retrier.
+            () -> rpcLogFile);
 
     ImmutableMap<String, ?> remoteGrpcServiceConfig;
     try {
@@ -873,7 +875,11 @@ public final class RemoteModule extends BlazeModule {
 
       RemoteRetrier execRetrier =
           new RemoteRetrier(
-              remoteOptions, RemoteRetrier.GRPC_RESULT_CLASSIFIER, retryScheduler, circuitBreaker);
+              remoteOptions,
+              RemoteRetrier.GRPC_RESULT_CLASSIFIER,
+              retryScheduler,
+              circuitBreaker,
+              () -> rpcLogFile);
       // Reading live output is best effort, so its failures must not trip the circuit breaker.
       RemoteRetrier outputStreamRetrier =
           new RemoteRetrier(
@@ -1250,6 +1256,7 @@ public final class RemoteModule extends BlazeModule {
       return;
     }
     actionContextProvider.registerSpawnCache(registryBuilder);
+    actionContextProvider.registerFileWriteStrategies(registryBuilder);
 
     // For skymeld, a non-toplevel target might become a toplevel after it has been executed. This
     // is the last chance to download the missing toplevel outputs in this case before sending out

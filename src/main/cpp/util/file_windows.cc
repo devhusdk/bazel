@@ -593,7 +593,14 @@ bool MakeDirectoriesW(const wstring& path, unsigned int mode) {
   }
   // Another client may have created the directory since the check above, as
   // the POSIX implementation also allows.
-  return GetLastError() == ERROR_ALREADY_EXISTS && IsDirectoryW(abs_path);
+  DWORD err = GetLastError();
+  if (err == ERROR_ALREADY_EXISTS && IsDirectoryW(abs_path)) {
+    return true;
+  }
+  // Keep the error of CreateDirectoryW for the caller, e.g. if a file is in
+  // the way.
+  SetLastError(err);
+  return false;
 }
 
 bool MakeDirectories(const string& path, unsigned int mode) {

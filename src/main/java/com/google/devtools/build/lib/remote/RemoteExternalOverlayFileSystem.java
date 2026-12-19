@@ -294,6 +294,25 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         && currentBuildRequestId.equals(unreachableBuildRequestId);
   }
 
+  /** Uses the uploaded digests while retaining the repository's files on disk. */
+  void injectUploadedRepo(RepositoryName repo, Tree contents, String markerFile)
+      throws IOException {
+    evictInMemoryRepo(repo.getName());
+    try {
+      // Match cache-hit metadata so unchanged files can prune invalidation after a fresh fetch.
+      injectRepoContents(
+          repo,
+          contents,
+          unused -> {},
+          unused -> {},
+          Instant.now().plus(remoteCacheTtl));
+      markerFileContents.put(repo.getName(), markerFile);
+    } catch (IOException e) {
+      evictInMemoryRepo(repo.getName());
+      throw e;
+    }
+  }
+
   /** Removes the contents of the given repo from the in-memory overlay file system. */
   private void evictInMemoryRepo(String repoName) {
     try {
@@ -377,22 +396,10 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     forgetReadContents(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
     deleteInMemoryMarker(repo.getName());
-    var childMap =
-        remoteContents.getChildrenList().stream()
-            .collect(
-                toImmutableMap(cache.digestUtil::compute, directory -> directory, (a, b) -> a));
     var filesToPrefetch = new LinkedHashSet<PathFragment>();
     var symlinksToPrefetch = new ArrayList<PathFragment>();
-    externalFs.createDirectoryAndParents(repoDir.getParentDirectory());
-    injectRecursively(
-        externalFs,
-        repoDir,
-        repoDir,
-        remoteContents.getRoot(),
-        childMap,
-        filesToPrefetch::add,
-        symlinksToPrefetch::add,
-        expiration);
+    injectRepoContents(
+        repo, remoteContents, filesToPrefetch::add, symlinksToPrefetch::add, expiration);
     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
     var digests = new LinkedHashMap<PathFragment, Digest>();
     for (var file : filesToPrefetch) {
@@ -410,7 +417,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         continue;
       }
       byte[] contents = storedContents.get(digest);
-      if (contents != null && cache.digestUtil.compute(contents).equals(digest)) {
+      if (contents != null && cache.digestUtil().compute(contents).equals(digest)) {
         writePrefetchedFile(file, contents);
       } else {
         filesToDownload.add(file);
@@ -449,6 +456,30 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     inMemoryRepoExpirations.put(repo.getName(), expiration);
     writeInMemoryMarker(repo.getName(), markerFile);
     return true;
+  }
+
+  private void injectRepoContents(
+      RepositoryName repo,
+      Tree remoteContents,
+      Consumer<PathFragment> filesToPrefetch,
+      Consumer<PathFragment> symlinksToPrefetch,
+      Instant expiration)
+      throws IOException {
+    var repoDir = externalDirectory.getChild(repo.getName());
+    var childMap =
+        remoteContents.getChildrenList().stream()
+            .collect(
+                toImmutableMap(cache.digestUtil()::compute, directory -> directory, (a, b) -> a));
+    externalFs.createDirectoryAndParents(repoDir.getParentDirectory());
+    injectRecursively(
+        externalFs,
+        repoDir,
+        repoDir,
+        remoteContents.getRoot(),
+        childMap,
+        filesToPrefetch,
+        symlinksToPrefetch,
+        expiration);
   }
 
   /**
@@ -553,7 +584,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     var repoUnverifiedContents = unverifiedContents.get(repoName);
     contents = repoUnverifiedContents == null ? null : repoUnverifiedContents.remove(digest);
     // A corrupted copy is downloaded again instead.
-    if (contents == null || !cache.digestUtil.compute(contents).equals(digest)) {
+    if (contents == null || !cache.digestUtil().compute(contents).equals(digest)) {
       return null;
     }
     repoReadContents.put(digest, contents);
@@ -687,8 +718,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       Instant expirationTime)
       throws IOException {
     checkNoShortNameCollision(dir);
-    // The parent directory always exists at this point: the repo's parent is created by
-    // injectRemoteRepo and subdirectories are only visited after their parent has been created.
+    // The repo's parent exists before recursion, and children are visited after their parent.
     var unused =
         fs.createDirectory(
             path, dir.getFilesCount() + dir.getSymlinksCount() + dir.getDirectoriesCount());
@@ -1270,6 +1300,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Override
   public boolean hasExactSymlinkTarget(PathFragment path, PathFragment target) throws IOException {
     return fsForPath(path).hasExactSymlinkTarget(path, target);
+  }
+
+  @Override
+  public String readSymbolicLinkRaw(PathFragment path) throws IOException {
+    return fsForPath(path).readSymbolicLinkRaw(path);
   }
 
   @Override

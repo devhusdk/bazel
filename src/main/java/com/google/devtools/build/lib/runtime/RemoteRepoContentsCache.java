@@ -25,12 +25,18 @@ import javax.annotation.Nullable;
 
 /** A remote cache for the contents of external repositories. */
 public interface RemoteRepoContentsCache {
-  /** Adds a repository that has been fetched locally to the remote cache. */
+  /**
+   * Adds a repository that has been fetched locally to the remote cache.
+   *
+   * @param movesToLocalCache whether the caller moves the repo into the local repo contents cache
+   *     next, which requires all accesses to it to keep going to the native file system
+   */
   void addToCache(
       RepositoryName repoName,
       Path fetchedRepoDir,
       Path fetchedRepoMarkerFile,
       String predeclaredInputHash,
+      boolean movesToLocalCache,
       ExtendedEventHandler reporter)
       throws InterruptedException;
 

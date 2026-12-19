@@ -92,6 +92,8 @@ import com.google.devtools.build.lib.buildtool.BuildRequestOptions;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.events.EventKind;
@@ -636,7 +638,7 @@ public final class SkyframeActionExecutor {
       ActionLookupData actionLookupData,
       @Nullable FileSystem actionFileSystem,
       ActionPostprocessing postprocessing,
-      boolean hasDiscoveredInputs)
+      @Nullable NestedSet<Artifact> discoveredInputs)
       throws ActionExecutionException, InterruptedException {
     if (actionFileSystem != null) {
       updateActionFileSystemContext(action, actionFileSystem, outputMetadataStore);
@@ -677,10 +679,14 @@ public final class SkyframeActionExecutor {
                         actionStartTime,
                         actionExecutionContext,
                         actionLookupData,
-                        postprocessing)));
+                        postprocessing,
+                        discoveredInputs == null
+                            ? NestedSetBuilder.emptySet(Order.STABLE_ORDER)
+                            : discoveredInputs)));
 
     SharedActionCallback callback =
-        getSharedActionCallback(env.getListener(), hasDiscoveredInputs, action, actionLookupData);
+        getSharedActionCallback(
+            env.getListener(), discoveredInputs != null, action, actionLookupData);
 
     ActionExecutionValue result = null;
     ActionExecutionException finalException = null;
@@ -975,6 +981,7 @@ public final class SkyframeActionExecutor {
   NestedSet<Artifact> discoverInputs(
       Action action,
       ActionLookupData actionLookupData,
+      NestedSet<Artifact> evaluatedInputs,
       InputMetadataProvider compositeInputMetadataProvider,
       Environment env,
       @Nullable FileSystem actionFileSystem)
@@ -1011,7 +1018,10 @@ public final class SkyframeActionExecutor {
     eventHandler.post(new ScanningActionEvent(action));
 
     ActionExecutionException finalException = null;
-    try {
+    try (SilentCloseable lock =
+        outputService
+            .getRewoundActionSynchronizer()
+            .enterInputDiscovery(action, evaluatedInputs, compositeInputMetadataProvider)) {
       NestedSet<Artifact> artifacts = action.discoverInputs(actionExecutionContext);
 
       // Input discovery may have been affected by lost inputs. If an action filesystem is used, it
@@ -1116,6 +1126,9 @@ public final class SkyframeActionExecutor {
     private final ActionLookupData actionLookupData;
     @Nullable private final ActionExecutionStatusReporter statusReporter;
     private final ActionPostprocessing postprocessing;
+    // The inputs returned by Action#discoverInputs, which the action may read during execution
+    // even if they aren't part of Action#getInputs yet.
+    private final NestedSet<Artifact> discoveredInputs;
 
     ActionRunner(
         Action action,
@@ -1124,7 +1137,8 @@ public final class SkyframeActionExecutor {
         long actionStartTimeNanos,
         ActionExecutionContext actionExecutionContext,
         ActionLookupData actionLookupData,
-        ActionPostprocessing postprocessing) {
+        ActionPostprocessing postprocessing,
+        NestedSet<Artifact> discoveredInputs) {
       this.action = action;
       this.inputMetadataProvider = inputMetadataProvider;
       this.outputMetadataStore = outputMetadataStore;
@@ -1133,6 +1147,7 @@ public final class SkyframeActionExecutor {
       this.actionLookupData = actionLookupData;
       this.statusReporter = statusReporterRef.get();
       this.postprocessing = postprocessing;
+      this.discoveredInputs = discoveredInputs;
     }
 
     @SuppressWarnings("LogAndThrow") // Thrown exception shown in user output, not info logs.
@@ -1216,7 +1231,10 @@ public final class SkyframeActionExecutor {
 
             try (SilentCloseable innerLock =
                 rewoundActionSynchronizer.enterActionExecution(
-                    action, wasRewound, actionExecutionContext.getInputMetadataProvider())) {
+                    action,
+                    wasRewound,
+                    discoveredInputs,
+                    actionExecutionContext.getInputMetadataProvider())) {
               return executeAction(env.getListener(), action);
             }
           }
