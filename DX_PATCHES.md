@@ -329,6 +329,11 @@ On top:
   have loaded such an output, for example when the tool behind a worker is rebuilt. Before, the
   action failed with `failed to delete output files before executing action ... (Permission
   denied)`. Upstream: none
+- `--experimental_remote_cache_recheck_after=<duration>` (default 0, off): an action that missed
+  the remote or disk cache at least this long ago is looked up once more after it has acquired
+  local resources, right before it runs. With many jobs on few cores the wait can take minutes, in
+  which another machine may have uploaded the result. A failed second lookup counts as a miss.
+  Covers the local, sandboxed and worker strategies, not dynamic execution. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
