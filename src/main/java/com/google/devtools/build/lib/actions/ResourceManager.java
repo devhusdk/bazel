@@ -78,8 +78,9 @@ import javax.annotation.Nullable;
  * threads correctly release acquired resources, Blaze will never be fully blocked.
  *
  * <p>The oldest waiting local request reserves the resources it is short of: a later request that
- * asks for any of them waits behind it, so a request for several CPUs is not overtaken forever by
- * single CPU requests. Later requests still take resources it isn't short of.
+ * asks for any of them waits behind it if it could delay it, so a request for several CPUs is not
+ * overtaken forever by single CPU requests. Later requests still take resources it isn't short of,
+ * and those that don't matter to it because it has to wait for a larger running request anyway.
  */
 @ThreadSafe
 public class ResourceManager implements ResourceEstimator {
@@ -256,6 +257,9 @@ public class ResourceManager implements ResourceEstimator {
   // Used local test count. Corresponds to the local test count definition in the ResourceSet class.
   private int usedLocalTestCount;
 
+  // The resources of each granted request that has not released them yet, by request id.
+  private final Map<Integer, ResourceSet> grantedResources = new HashMap<>();
+
   // The following flags are responsible for experimental action scheduling based on load of the
   // machine.
   //
@@ -328,6 +332,7 @@ public class ResourceManager implements ResourceEstimator {
   public synchronized void resetResourceUsage() {
     usedResources = new HashMap<>();
     usedLocalTestCount = 0;
+    grantedResources.clear();
     for (WaitingRequest request : localRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
@@ -465,6 +470,7 @@ public class ResourceManager implements ResourceEstimator {
               usedResources.put(key, value);
             });
 
+    grantedResources.put(request.getId(), resources);
     windowRequestIds.add(request.getId());
     windowEstimationCpu += resources.getResources().getOrDefault(ResourceSet.CPU, 0.0);
     usedLocalTestCount += resources.getLocalTestCount();
@@ -534,8 +540,8 @@ public class ResourceManager implements ResourceEstimator {
    */
   private synchronized ResourceLatch acquire(ResourceRequest request)
       throws IOException, InterruptedException, UserExecException {
-    if (!needsReserved(request.getResourceSet(), reservedFor(request.getPriority()))
-        && areResourcesAvailable(request.getResourceSet())) {
+    if (areResourcesAvailable(request.getResourceSet())
+        && !couldDelay(request.getResourceSet(), reservationFor(request.getPriority()))) {
       Worker worker = incrementResources(request);
       return new ResourceLatch(/* latch= */ null, worker);
     }
@@ -564,6 +570,7 @@ public class ResourceManager implements ResourceEstimator {
     }
 
     ResourceSet resources = request.getResourceSet();
+    grantedResources.remove(request.getId());
     usedLocalTestCount -= resources.getLocalTestCount();
     // TODO(bazel-team): (2010) rounding error can accumulate and value below can end up being
     // e.g. 1E-15. So if it is small enough, we set it to 0. But maybe there is a better solution.
@@ -592,82 +599,137 @@ public class ResourceManager implements ResourceEstimator {
 
   private synchronized void processAllWaitingRequests()
       throws IOException, InterruptedException, UserExecException {
-    ImmutableSet<String> reserved = ImmutableSet.of();
-    reserved = processWaitingRequests(localRequests, reserved, /* reserves= */ true);
-    reserved = processWaitingRequests(localLowRequests, reserved, /* reserves= */ true);
-    processWaitingRequests(dynamicWorkerRequests, reserved, /* reserves= */ false);
-    processWaitingRequests(dynamicStandaloneRequests, reserved, /* reserves= */ false);
+    Reservation reservation = null;
+    reservation = processWaitingRequests(localRequests, reservation, /* reserves= */ true);
+    reservation = processWaitingRequests(localLowRequests, reservation, /* reserves= */ true);
+    processWaitingRequests(dynamicWorkerRequests, reservation, /* reserves= */ false);
+    processWaitingRequests(dynamicStandaloneRequests, reservation, /* reserves= */ false);
   }
 
+  /** The resources a waiting request asks for, and those it is short of and so reserves. */
+  private record Reservation(ResourceSet resources, ImmutableSet<String> missing) {}
+
   /**
-   * Grants the waiting requests that fit and need none of the {@code reserved} resources. Returns
-   * the reserved resources for the requests after these: {@code reserved}, or, if it is empty and
-   * {@code reserves}, the resources the first request that still waits is short of.
+   * Grants the waiting requests that fit and can't delay the request that holds {@code
+   * reservation}. Returns the reservation for the requests after these: {@code reservation}, or, if
+   * it is null and {@code reserves}, that of the first request that still waits for resources.
    */
-  private synchronized ImmutableSet<String> processWaitingRequests(
-      Deque<WaitingRequest> requests, ImmutableSet<String> reserved, boolean reserves)
+  @Nullable
+  private synchronized Reservation processWaitingRequests(
+      Deque<WaitingRequest> requests, @Nullable Reservation reservation, boolean reserves)
       throws IOException, InterruptedException, UserExecException {
     Iterator<WaitingRequest> iterator = requests.iterator();
     while (iterator.hasNext()) {
       WaitingRequest request = iterator.next();
       if (request.getResourceLatch().getLatch().getCount() != 0) {
         ResourceSet resources = request.getResourceRequest().getResourceSet();
-        if (!needsReserved(resources, reserved) && areResourcesAvailable(resources)) {
+        if (areResourcesAvailable(resources) && !couldDelay(resources, reservation)) {
           Worker worker = incrementResources(request.getResourceRequest());
           request.getResourceLatch().setWorker(worker);
           request.getResourceLatch().getLatch().countDown();
           iterator.remove();
-        } else if (reserves && reserved.isEmpty()) {
-          reserved = missingResources(resources);
+        } else if (reserves && reservation == null) {
+          reservation = reservationOf(resources);
         }
       } else {
         // Cancelled by other side.
         iterator.remove();
       }
     }
-    return reserved;
+    return reservation;
   }
 
   /**
-   * Returns the resources reserved for the waiting requests that a new request of {@code priority}
-   * queues behind: those the first of them that is short of a resource is short of.
+   * Returns the reservation that a new request of {@code priority} queues behind: that of the first
+   * waiting request that is short of a resource.
    */
-  private synchronized ImmutableSet<String> reservedFor(ResourcePriority priority)
+  @Nullable
+  private synchronized Reservation reservationFor(ResourcePriority priority)
       throws UserExecException {
-    ImmutableSet<String> reserved = firstMissingResources(localRequests);
-    if (reserved.isEmpty() && priority != ResourcePriority.LOCAL) {
-      reserved = firstMissingResources(localLowRequests);
+    Reservation reservation = firstReservation(localRequests);
+    if (reservation == null && priority != ResourcePriority.LOCAL) {
+      reservation = firstReservation(localLowRequests);
     }
-    return reserved;
+    return reservation;
   }
 
-  private synchronized ImmutableSet<String> firstMissingResources(Deque<WaitingRequest> requests)
+  @Nullable
+  private synchronized Reservation firstReservation(Deque<WaitingRequest> requests)
       throws UserExecException {
     for (WaitingRequest request : requests) {
       if (request.getResourceLatch().getLatch().getCount() != 0) {
-        ImmutableSet<String> missing =
-            missingResources(request.getResourceRequest().getResourceSet());
-        if (!missing.isEmpty()) {
-          return missing;
+        Reservation reservation = reservationOf(request.getResourceRequest().getResourceSet());
+        if (reservation != null) {
+          return reservation;
         }
       }
     }
-    return ImmutableSet.of();
+    return null;
   }
 
-  private static boolean needsReserved(ResourceSet resources, ImmutableSet<String> reserved) {
-    if (reserved.isEmpty()) {
+  @Nullable
+  private synchronized Reservation reservationOf(ResourceSet resources) throws UserExecException {
+    ImmutableSet<String> missing = missingResources(resources);
+    return missing.isEmpty() ? null : new Reservation(resources, missing);
+  }
+
+  /** Returns whether granting {@code later} now could delay the holder of {@code reservation}. */
+  private synchronized boolean couldDelay(ResourceSet later, @Nullable Reservation reservation) {
+    if (reservation == null) {
       return false;
     }
-    if (resources.getLocalTestCount() > 0 && reserved.contains(LOCAL_TEST_COUNT)) {
-      return true;
-    }
-    for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
-      if (resource.getValue() > 0 && reserved.contains(resource.getKey())) {
+    for (String key : reservation.missing()) {
+      if (amount(later, key) > 0 && couldDelay(later, reservation.resources(), key)) {
         return true;
       }
     }
     return false;
+  }
+
+  /**
+   * Returns whether {@code waiting}, which is short of {@code key}, could have to wait longer for
+   * it if {@code later} is granted now.
+   *
+   * <p>It can't if {@code waiting} has to wait for one of the larger granted requests in any case,
+   * and the smallest of those releases enough for both. Every set of granted requests whose
+   * release lets {@code waiting} start then still does so, which also holds after any number of
+   * such grants. Finding the smallest such set exactly is a subset sum problem, so if the smaller
+   * requests could free enough together, this returns true.
+   */
+  private synchronized boolean couldDelay(ResourceSet later, ResourceSet waiting, String key) {
+    if (cpuLoadScheduling && key.equals(ResourceSet.CPU)) {
+      // The load decides when CPUs are available, not the amounts of the granted requests.
+      return true;
+    }
+    double available = amount(availableResources, key);
+    // A request for more than is available starts once nothing uses the resource.
+    double usedLimit =
+        Math.max(
+            0,
+            available
+                - amount(waiting, key)
+                    * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO));
+    double used =
+        key.equals(LOCAL_TEST_COUNT) ? usedLocalTestCount : usedResources.getOrDefault(key, 0.0);
+    double smallerRequests = 0;
+    double smallestSufficient = Double.POSITIVE_INFINITY;
+    for (ResourceSet granted : grantedResources.values()) {
+      double amount = amount(granted, key);
+      if (used - amount <= usedLimit) {
+        smallestSufficient = Math.min(smallestSufficient, amount);
+      } else {
+        smallerRequests += amount;
+      }
+    }
+    return smallestSufficient == Double.POSITIVE_INFINITY
+        || used - smallerRequests <= usedLimit
+        || used - smallestSufficient + amount(later, key) > usedLimit;
+  }
+
+  private static double amount(ResourceSet resources, String key) {
+    return key.equals(LOCAL_TEST_COUNT)
+        ? resources.getLocalTestCount()
+        : resources.getResources().getOrDefault(key, 0.0);
   }
 
   /** Throws an exception if requested extra resource isn't being tracked */

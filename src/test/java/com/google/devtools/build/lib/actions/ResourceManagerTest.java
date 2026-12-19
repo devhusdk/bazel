@@ -143,6 +143,20 @@ public final class ResourceManagerTest {
     manager.releaseResources(resourceHandle.getRequest(), /* worker= */ null);
   }
 
+  /** Acquires resources that this thread doesn't count as its own, so it can hold several sets. */
+  private ResourceHandle hold(double ram, double cpu)
+      throws InterruptedException, IOException, ExecException {
+    ResourceHandle handle = acquire(ram, cpu, 0);
+    manager.releaseResourceOwnership();
+    return handle;
+  }
+
+  private void releaseHeld(ResourceHandle handle)
+      throws IOException, InterruptedException, UserExecException {
+    manager.acquireResourceOwnership();
+    release(handle);
+  }
+
   private void validate(int count) {
     assertThat(counter.incrementAndGet()).isEqualTo(count);
   }
@@ -535,7 +549,7 @@ public final class ResourceManagerTest {
         ResourceSet.create(
             ImmutableMap.of(ResourceSet.MEMORY, 1000.0, ResourceSet.CPU, 4.0),
             /* localTestCount= */ 4));
-    ResourceHandle held = acquire(0, 3, 0);
+    ImmutableList<ResourceHandle> held = ImmutableList.of(hold(0, 1), hold(0, 1), hold(0, 1));
 
     CountDownLatch largeAcquired = new CountDownLatch(1);
     CountDownLatch largeRelease = new CountDownLatch(1);
@@ -552,19 +566,22 @@ public final class ResourceManagerTest {
       Thread.yield();
     }
 
-    // One CPU is free, which a single CPU request would fit, but the large request waits for it.
+    // One CPU is free, which a single CPU request would fit, but the large request needs only one
+    // more release if it stays free.
     TestThread small = new TestThread(() -> release(acquire(0, 1, 0)));
     small.start();
     AssertionError e = assertThrows(AssertionError.class, () -> small.joinAndAssertState(1000));
     assertThat(e).hasCauseThat().hasMessageThat().contains("is still alive");
 
-    release(held);
+    releaseHeld(held.get(0));
     assertThat(largeAcquired.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS))
         .isTrue();
-    small.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
 
     largeRelease.countDown();
     large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    small.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    releaseHeld(held.get(1));
+    releaseHeld(held.get(2));
     assertThat(manager.inUse()).isFalse();
   }
 
@@ -592,6 +609,103 @@ public final class ResourceManagerTest {
 
     release(gpus);
     gpuRequest.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingRequest_laterRequestThatCannotDelayItStarts() throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 3500.0, ResourceSet.CPU, 4.0),
+            /* localTestCount= */ 4));
+    ResourceHandle heldLarge = hold(2000, 1);
+    ResourceHandle heldSmall = hold(500, 1);
+
+    CountDownLatch largeAcquired = new CountDownLatch(1);
+    TestThread large =
+        new TestThread(
+            () -> {
+              ResourceHandle handle = acquire(2000, 1, 0);
+              largeAcquired.countDown();
+              release(handle);
+            });
+    large.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    // The large request has to wait for heldLarge, which releases 2000 MB. It needs 1000 MB of
+    // that, so later requests can have the other 1000 MB.
+    ResourceHandle later = hold(500, 1);
+    ResourceHandle later2 = hold(500, 1);
+    assertThat(largeAcquired.getCount()).isEqualTo(1);
+
+    releaseHeld(heldLarge);
+    large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    releaseHeld(heldSmall);
+    releaseHeld(later);
+    releaseHeld(later2);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingRequest_laterRequestThatTakesTooMuchWaits() throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 3500.0, ResourceSet.CPU, 4.0),
+            /* localTestCount= */ 4));
+    ResourceHandle held = hold(2000, 1);
+
+    CountDownLatch largeAcquired = new CountDownLatch(1);
+    CountDownLatch largeRelease = new CountDownLatch(1);
+    TestThread large =
+        new TestThread(
+            () -> {
+              ResourceHandle handle = acquire(2500, 1, 0);
+              largeAcquired.countDown();
+              largeRelease.await();
+              release(handle);
+            });
+    large.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    // 1500 MB are free, but after held releases its memory the large request leaves only 1000 MB.
+    TestThread tooLarge = new TestThread(() -> release(acquire(1100, 1, 0)));
+    tooLarge.start();
+    AssertionError e = assertThrows(AssertionError.class, () -> tooLarge.joinAndAssertState(1000));
+    assertThat(e).hasCauseThat().hasMessageThat().contains("is still alive");
+
+    releaseHeld(held);
+    assertThat(largeAcquired.await(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS))
+        .isTrue();
+    largeRelease.countDown();
+    large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    tooLarge.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void testWaitingRequest_moreThanAvailableIsNotDelayed() throws Exception {
+    manager.setAllowOneActionOnResourceUnavailable(true);
+    ResourceHandle held = hold(500, 0);
+
+    TestThread large = new TestThread(() -> release(acquire(2000, 0, 0)));
+    large.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+
+    // The large request starts once no memory is used.
+    TestThread small = new TestThread(() -> release(acquire(100, 0, 0)));
+    small.start();
+    AssertionError e = assertThrows(AssertionError.class, () -> small.joinAndAssertState(1000));
+    assertThat(e).hasCauseThat().hasMessageThat().contains("is still alive");
+
+    releaseHeld(held);
+    large.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    small.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
     assertThat(manager.inUse()).isFalse();
   }
 
