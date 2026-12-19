@@ -30,6 +30,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -113,6 +114,8 @@ import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
@@ -1592,5 +1595,228 @@ public class RemoteSpawnCacheTest {
     // assert
     assertThat(cacheHandle.hasResult()).isFalse();
     assertThat(cacheHandle.willStore()).isTrue();
+  }
+
+  private RemoteSpawnCache cacheRecheckingAfter(Duration threshold) throws Exception {
+    return cacheRecheckingAfter(threshold, /* uploadLocalResults= */ true);
+  }
+
+  private RemoteSpawnCache cacheRecheckingAfter(Duration threshold, boolean uploadLocalResults)
+      throws Exception {
+    RemoteOptions options = Options.getDefaults(RemoteOptions.class);
+    options.remoteCacheRecheckAfter = threshold;
+    options.remoteUploadLocalResults = uploadLocalResults;
+    RemoteSpawnCache cache = remoteSpawnCacheWithOptions(options);
+    RemoteExecutionService service = cache.getRemoteExecutionService();
+    doReturn(null).when(service).downloadOutputs(any(), any());
+    doNothing().when(service).uploadOutputs(any(), any(), any(), any());
+    return cache;
+  }
+
+  private void verifyActionCacheLookups(int count) throws Exception {
+    verify(combinedCache, times(count)).downloadActionResult(any(), any(), anyBoolean(), any());
+  }
+
+  private static SpawnResult executedResult() {
+    return new SpawnResult.Builder()
+        .setExitCode(0)
+        .setStatus(Status.SUCCESS)
+        .setRunnerName("test")
+        .build();
+  }
+
+  @Test
+  public void recheck_resultUploadedSinceLookup_isCacheHit() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulResult));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.hasResult()).isFalse();
+
+      SpawnResult result = entry.recheck();
+
+      assertThat(result).isNotNull();
+      assertThat(result.setupSuccess()).isTrue();
+      assertThat(result.exitCode()).isEqualTo(0);
+      assertThat(result.isCacheHit()).isTrue();
+      assertThat(result.getRunnerName()).isEqualTo("remote cache hit");
+    }
+    verify(cache.getRemoteExecutionService()).downloadOutputs(any(), any());
+    verifyActionCacheLookups(2);
+  }
+
+  @Test
+  public void recheck_belowThreshold_doesNotQueryCache() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofHours(1));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+    }
+    verifyActionCacheLookups(1);
+  }
+
+  @Test
+  public void recheck_disabled_doesNotQueryCache() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ZERO);
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+    }
+    verifyActionCacheLookups(1);
+  }
+
+  @Test
+  public void recheck_afterFailedLookup_doesNotQueryCache() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenThrow(new IOException("cache is down"));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+    }
+    verifyActionCacheLookups(1);
+  }
+
+  @Test
+  public void recheck_secondMiss_storesExecutedResult() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+
+    SpawnResult result = executedResult();
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+      assertThat(entry.willStore()).isTrue();
+      entry.store(result);
+    }
+    verifyActionCacheLookups(2);
+    verify(cache.getRemoteExecutionService()).uploadOutputs(any(), eq(result), any(), any());
+  }
+
+  @Test
+  public void recheck_lookupFails_isCacheMiss() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenThrow(new IOException("cache is down"));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+      assertThat(entry.willStore()).isTrue();
+    }
+    assertThat(eventHandler.getEvents()).hasSize(1);
+    assertThat(eventHandler.getEvents().get(0).getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(eventHandler.getEvents().get(0).getMessage()).contains("cache is down");
+  }
+
+  @Test
+  public void recheck_downloadFails_isCacheMiss() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulResult));
+    doThrow(new IOException("cache is down"))
+        .when(cache.getRemoteExecutionService())
+        .downloadOutputs(any(), any());
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.recheck()).isNull();
+      assertThat(entry.willStore()).isTrue();
+    }
+  }
+
+  @Test
+  public void recheck_interrupted_throws() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenThrow(new InterruptedException());
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThrows(InterruptedException.class, entry::recheck);
+    }
+  }
+
+  @Test
+  public void recheck_withoutUpload_isCacheHit() throws Exception {
+    RemoteSpawnCache cache =
+        cacheRecheckingAfter(Duration.ofNanos(1), /* uploadLocalResults= */ false);
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(null)
+        .thenReturn(CachedActionResult.remote(successfulResult));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.hasResult()).isFalse();
+      assertThat(entry.willStore()).isFalse();
+      assertThat(entry.recheck().isCacheHit()).isTrue();
+    }
+  }
+
+  @Test
+  public void recheck_rewoundAction_neverHits() throws Exception {
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    when(wasRewound.test(simpleSpawn.getResourceOwner())).thenReturn(true);
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenReturn(CachedActionResult.remote(successfulResult));
+
+    try (CacheHandle entry = cache.lookup(simpleSpawn, simplePolicy)) {
+      assertThat(entry.hasResult()).isFalse();
+      assertThat(entry.recheck()).isNull();
+    }
+    verifyActionCacheLookups(0);
+  }
+
+  @Test
+  public void recheck_pathMappedHit_isReusedByWaitingDuplicate() throws Exception {
+    // arrange
+    RemoteSpawnCache cache = cacheRecheckingAfter(Duration.ofNanos(1));
+    RemoteExecutionService service = cache.getRemoteExecutionService();
+
+    SimpleSpawn firstSpawn = simplePathMappedSpawn("k8-fastbuild");
+    FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
+    firstFakeFileCache.createScratchInput(firstSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext firstPolicy =
+        createSpawnExecutionContext(firstSpawn, execRoot, firstFakeFileCache, outErr);
+
+    SimpleSpawn secondSpawn = simplePathMappedSpawn("k8-opt");
+    FakeActionInputFileCache secondFakeFileCache = new FakeActionInputFileCache(execRoot);
+    secondFakeFileCache.createScratchInput(secondSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext secondPolicy =
+        createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
+
+    AtomicBoolean uploaded = new AtomicBoolean();
+    when(combinedCache.downloadActionResult(any(), any(), anyBoolean(), any()))
+        .thenAnswer(
+            invocation ->
+                uploaded.get()
+                    ? CachedActionResult.remote(createSuccessfulResult(firstSpawn))
+                    : null);
+    CountDownLatch secondMissed = new CountDownLatch(1);
+    doAnswer(
+            invocation -> {
+              secondMissed.countDown();
+              return invocation.callRealMethod();
+            })
+        .when(service)
+        .waitForAndReuseOutputs(any(), any());
+
+    // act
+    FutureTask<CacheHandle> secondLookup =
+        new FutureTask<>(() -> cache.lookup(secondSpawn, secondPolicy));
+    try (CacheHandle firstEntry = cache.lookup(firstSpawn, firstPolicy)) {
+      assertThat(firstEntry.hasResult()).isFalse();
+      Thread.ofVirtual().start(secondLookup);
+      secondMissed.await();
+      uploaded.set(true);
+      assertThat(firstEntry.recheck().isCacheHit()).isTrue();
+    }
+
+    // assert
+    try (CacheHandle secondEntry = secondLookup.get()) {
+      assertThat(secondEntry.hasResult()).isTrue();
+      assertThat(secondEntry.getResult().getRunnerName()).isEqualTo("remote cache hit");
+    }
+    verify(service, times(2)).downloadOutputs(any(), any());
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
   }
 }

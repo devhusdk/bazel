@@ -22,6 +22,7 @@ import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import java.io.IOException;
 import java.util.NoSuchElementException;
+import javax.annotation.Nullable;
 
 /**
  * A cache that can lookup a {@link SpawnResult} given a {@link Spawn}, and can also upload the
@@ -127,6 +128,20 @@ public interface SpawnCache extends ActionContext {
      * before store if it won't do anything.
      */
     boolean willStore();
+
+    /**
+     * Looks up the spawn once more after an unsuccessful lookup, if the cache deems it worthwhile,
+     * and writes the cached outputs like a successful {@link #lookup} does.
+     *
+     * <p>May only be called if {@link #hasResult} returns false and before the spawn is executed.
+     * If it returns a result, the spawn must not be executed and {@link #store} must not be called.
+     *
+     * @return the cached result or null if the spawn still has to be executed
+     */
+    @Nullable
+    default SpawnResult recheck() throws ExecException, InterruptedException {
+      return null;
+    }
 
     /**
      * Called after successful {@link Spawn} execution, which may or may not store the result in the

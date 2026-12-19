@@ -117,7 +117,7 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
     actionExecutionContext.maybeReportSubcommand(spawn, spawnRunner.getName());
 
     final Duration timeout = Spawns.getTimeout(spawn);
-    SpawnExecutionContext context =
+    SpawnExecutionContextImpl context =
         new SpawnExecutionContextImpl(spawn, actionExecutionContext, stopConcurrentSpawns, timeout);
 
     // Avoid caching for runners which handle caching internally e.g. RemoteSpawnRunner.
@@ -145,25 +145,28 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
         Instant startTime =
             Instant.ofEpochMilli(actionExecutionContext.getClock().currentTimeMillis());
         // Actual execution.
+        context.cacheHandle = cacheHandle;
         spawnResult = spawnRunner.exec(spawn, context);
 
-        String spawnIdentifier = null;
-        if (spawnResult.getDigest() != null) {
-          spawnIdentifier = spawnResult.getDigest().getHash();
-        }
-        actionExecutionContext
-            .getEventHandler()
-            .post(
-                new SpawnExecutedEvent(
-                    spawn,
-                    actionExecutionContext.getInputMetadataProvider(),
-                    actionExecutionContext.getActionFileSystem(),
-                    actionExecutionContext.getFileOutErr(),
-                    spawnResult,
-                    startTime,
-                    spawnIdentifier));
-        if (cacheHandle.willStore()) {
-          cacheHandle.store(spawnResult);
+        if (!context.recheckHitCache) {
+          String spawnIdentifier = null;
+          if (spawnResult.getDigest() != null) {
+            spawnIdentifier = spawnResult.getDigest().getHash();
+          }
+          actionExecutionContext
+              .getEventHandler()
+              .post(
+                  new SpawnExecutedEvent(
+                      spawn,
+                      actionExecutionContext.getInputMetadataProvider(),
+                      actionExecutionContext.getActionFileSystem(),
+                      actionExecutionContext.getFileOutErr(),
+                      spawnResult,
+                      startTime,
+                      spawnIdentifier));
+          if (cacheHandle.willStore()) {
+            cacheHandle.store(spawnResult);
+          }
         }
       }
     } catch (InterruptedIOException e) {
@@ -234,6 +237,10 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
     private PathFragment inputMappingBaseDirectory;
 
     @Nullable private Digest digest;
+
+    // Set before the spawn runner is called.
+    private CacheHandle cacheHandle;
+    private boolean recheckHitCache = false;
 
     SpawnExecutionContextImpl(
         Spawn spawn,
@@ -326,6 +333,14 @@ public abstract class AbstractSpawnStrategy implements SandboxedSpawnStrategy {
     @Override
     public boolean speculating() {
       return stopConcurrentSpawns != null;
+    }
+
+    @Override
+    @Nullable
+    public SpawnResult recheckCache() throws ExecException, InterruptedException {
+      SpawnResult result = cacheHandle.recheck();
+      recheckHitCache = result != null;
+      return result;
     }
 
     @Override

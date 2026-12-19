@@ -227,6 +227,21 @@ public interface SpawnRunner {
      */
     boolean speculating();
 
+    /**
+     * Looks up the spawn in the cache once more, since another build may have stored its result
+     * while this spawn waited for local resources.
+     *
+     * <p>Local strategies should call this right after acquiring resources and before any other
+     * work, in particular before {@link #lockOutputFiles}. If it returns a result, the outputs are
+     * already in place and the strategy must return that result without running the spawn.
+     *
+     * @return the cached result or null if the spawn has to run
+     */
+    @Nullable
+    default SpawnResult recheckCache() throws ExecException, InterruptedException {
+      return null;
+    }
+
     /** Returns the timeout that should be applied for the given {@link Spawn} instance. */
     Duration getTimeout();
 

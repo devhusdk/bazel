@@ -109,6 +109,10 @@ abstract class AbstractSandboxSpawnRunner implements SpawnRunner {
 
       try (ResourceHandle ignored =
           resourceManager.acquireResources(owner, spawn.getLocalResources(), priority)) {
+        SpawnResult cachedResult = context.recheckCache();
+        if (cachedResult != null) {
+          return cachedResult;
+        }
         if (priority.prefetchesAfterAcquiring()) {
           prefetchInputs(context);
         }

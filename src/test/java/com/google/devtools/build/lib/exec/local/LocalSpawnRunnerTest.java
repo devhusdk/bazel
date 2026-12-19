@@ -22,6 +22,7 @@ import static org.junit.Assume.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.matches;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -47,6 +48,7 @@ import com.google.devtools.build.lib.exec.SpawnExecutingEvent;
 import com.google.devtools.build.lib.exec.SpawnSchedulingEvent;
 import com.google.devtools.build.lib.exec.util.SpawnBuilder;
 import com.google.devtools.build.lib.runtime.ProcessWrapper;
+import com.google.devtools.build.lib.sandbox.SpawnRunnerTestUtil.CacheRecheck;
 import com.google.devtools.build.lib.sandbox.SpawnRunnerTestUtil.SpawnExecutionContextForTesting;
 import com.google.devtools.build.lib.shell.JavaSubprocessFactory;
 import com.google.devtools.build.lib.shell.Subprocess;
@@ -751,6 +753,77 @@ public class LocalSpawnRunnerTest {
     runner.exec(spawn, context);
     assertThat(context.prefetchCalled).isTrue();
     return heldResources.get();
+  }
+
+  @Test
+  public void cacheRecheckHit_doesNotRunSpawn() throws Exception {
+    SpawnResult cachedResult =
+        new SpawnResult.Builder()
+            .setStatus(Status.SUCCESS)
+            .setCacheHit(true)
+            .setRunnerName("remote cache hit")
+            .build();
+    AtomicBoolean heldResources = new AtomicBoolean();
+
+    SpawnResult result =
+        execWithoutSubprocess(
+            () -> {
+              heldResources.set(resourceManager.threadHasResources());
+              return cachedResult;
+            });
+
+    assertThat(result).isSameInstanceAs(cachedResult);
+    assertThat(heldResources.get()).isTrue();
+    assertThat(resourceManager.inUse()).isFalse();
+  }
+
+  @Test
+  public void cacheRecheckInterrupted_releasesResources() throws Exception {
+    assertThrows(
+        InterruptedException.class,
+        () ->
+            execWithoutSubprocess(
+                () -> {
+                  throw new InterruptedException();
+                }));
+
+    assertThat(resourceManager.inUse()).isFalse();
+  }
+
+  /** Runs a low priority spawn, whose inputs would be prefetched after acquiring resources. */
+  private SpawnResult execWithoutSubprocess(CacheRecheck recheck) throws Exception {
+    FileSystem fs = setupEnvironmentForFakeExecution();
+
+    SubprocessFactory factory = mock(SubprocessFactory.class);
+    SubprocessBuilder.setDefaultSubprocessFactory(factory);
+
+    LocalExecutionOptions options = Options.getDefaults(LocalExecutionOptions.class);
+    LocalSpawnRunner runner =
+        new TestedLocalSpawnRunner(
+            fs.getPath("/execroot"),
+            options,
+            resourceManager,
+            makeProcessWrapper(options),
+            LocalSpawnRunnerTest::keepLocalEnvUnchanged);
+
+    Spawn spawn =
+        new SpawnBuilder("/bin/echo", "Hi!")
+            .withExecutionInfo(ExecutionRequirements.LOW_LOCAL_PRIORITY, "")
+            .build();
+    FileOutErr fileOutErr = new FileOutErr(fs.getPath("/out/stdout"), fs.getPath("/out/stderr"));
+    SpawnExecutionContextForTesting context =
+        new SpawnExecutionContextForTesting(spawn, fileOutErr, Duration.ofSeconds(123));
+    context.onRecheckCache = recheck;
+    assertThat(fs.getPath("/execroot").createDirectory()).isTrue();
+
+    try {
+      return runner.exec(spawn, context);
+    } finally {
+      verify(factory, never()).create(any());
+      assertThat(context.prefetchCalled).isFalse();
+      assertThat(context.lockOutputFilesCalled).isFalse();
+      assertThat(context.reportedStatus).doesNotContain(SpawnExecutingEvent.create("local"));
+    }
   }
 
   @Test

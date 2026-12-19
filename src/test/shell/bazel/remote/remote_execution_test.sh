@@ -3962,4 +3962,78 @@ function test_concurrent_modification_during_upload_same_length() {
   do_test_concurrent_modification_during_upload "same length"
 }
 
+function test_cache_recheck_after_waiting_for_resources() {
+  local -r sync="${TEST_TMPDIR}/recheck_sync"
+  local -r other_output_base="${TEST_TMPDIR}/recheck_output_base"
+  mkdir -p a "${sync}"
+  # blocker holds the only slot until the test releases it. late depends on gate so that it can't
+  # take the slot first.
+  cat > a/BUILD <<EOF
+genrule(
+    name = "blocker",
+    outs = ["blocker.txt"],
+    cmd = "touch ${sync}/blocked; until [ -e ${sync}/release ]; do sleep 0.1; done; touch \$@",
+    tags = ["no-cache", "resources:slot:1"],
+)
+
+genrule(
+    name = "gate",
+    outs = ["gate.txt"],
+    cmd = "until [ -e ${sync}/blocked ]; do sleep 0.1; done; touch \$@",
+    tags = ["no-cache"],
+)
+
+genrule(
+    name = "late",
+    srcs = ["gate.txt"],
+    outs = ["late.txt"],
+    cmd = "echo late > \$@",
+    tags = ["resources:slot:1"],
+)
+EOF
+  local -r flags=(
+    --remote_cache=grpc://localhost:${worker_port}
+    --noremote_cache_async
+    --spawn_strategy=local
+    --jobs=4
+    --local_resources=cpu=4
+    --local_resources=slot=1
+  )
+
+  local -r first_log="${TEST_TMPDIR}/recheck_first.log"
+  bazel build "${flags[@]}" --experimental_remote_cache_recheck_after=1ms \
+    --curses=yes --color=no //a:blocker //a:late >& "${first_log}" &
+  local -r first_pid=$!
+
+  # late is only scheduled after it has missed the cache.
+  local scheduled=0
+  for _ in {1..600}; do
+    if grep -q '\[Sched\] .*//a:late' "${first_log}"; then
+      scheduled=1
+      break
+    fi
+    kill -0 "${first_pid}" 2>/dev/null || break
+    sleep 0.2
+  done
+
+  local uploaded=0
+  if (( scheduled )); then
+    bazel --output_base="${other_output_base}" build "${flags[@]}" \
+      --experimental_convenience_symlinks=ignore //a:late >& $TEST_log && uploaded=1
+    bazel --output_base="${other_output_base}" shutdown >& /dev/null
+  fi
+
+  touch "${sync}/release"
+  local first_exit=0
+  wait "${first_pid}" || first_exit=$?
+  cat "${first_log}" >> $TEST_log
+
+  assert_equals 1 "${scheduled}"
+  assert_equals 1 "${uploaded}"
+  assert_equals 0 "${first_exit}"
+  grep -q "1 remote cache hit" "${first_log}" \
+    || fail "the waiting action didn't reuse the uploaded result"
+  assert_equals "late" "$(cat bazel-genfiles/a/late.txt)"
+}
+
 run_suite "Remote execution and remote cache tests"

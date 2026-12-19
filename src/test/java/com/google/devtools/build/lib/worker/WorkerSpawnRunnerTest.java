@@ -44,6 +44,7 @@ import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.ResourceSet;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
+import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.actions.cache.VirtualActionInput;
 import com.google.devtools.build.lib.clock.JavaClock;
@@ -118,15 +119,17 @@ public class WorkerSpawnRunnerTest {
     when(worker.getResponse(0))
         .thenReturn(WorkResponse.newBuilder().setExitCode(0).setOutput("out").build());
     WorkResponse response =
-        runner.execInWorker(
-            spawn,
-            key,
-            context,
-            new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
-            SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
-            ImmutableList.of(),
-            inputFileCache,
-            spawnMetrics);
+        runner
+            .execInWorker(
+                spawn,
+                key,
+                context,
+                new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
+                SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
+                ImmutableList.of(),
+                inputFileCache,
+                spawnMetrics)
+            .response();
 
     assertThat(response).isNotNull();
     assertThat(response.getExitCode()).isEqualTo(0);
@@ -137,6 +140,65 @@ public class WorkerSpawnRunnerTest {
     verify(resourceHandle).close();
     verify(resourceHandle, times(0)).invalidateAndClose(any());
     verify(context).lockOutputFiles(eq(0), eq("out"), ArgumentMatchers.isNull());
+  }
+
+  @Test
+  public void testExecInWorker_cacheRecheckHit_returnsWorkerUnused() throws Exception {
+    WorkerSpawnRunner runner = createWorkerSpawnRunner(new WorkerOptions());
+    WorkerKey key = createWorkerKey(fs, "mnem", false);
+    SpawnResult cachedResult =
+        new SpawnResult.Builder()
+            .setStatus(SpawnResult.Status.SUCCESS)
+            .setCacheHit(true)
+            .setRunnerName("remote cache hit")
+            .build();
+    when(context.recheckCache()).thenReturn(cachedResult);
+
+    WorkerSpawnRunner.WorkerExecution execution =
+        runner.execInWorker(
+            spawn,
+            key,
+            context,
+            new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
+            SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
+            ImmutableList.of(),
+            inputFileCache,
+            spawnMetrics);
+
+    assertThat(execution.cachedResult()).isSameInstanceAs(cachedResult);
+    assertWorkerReturnedUnused();
+  }
+
+  @Test
+  public void testExecInWorker_cacheRecheckInterrupted_returnsWorkerUnused() throws Exception {
+    WorkerSpawnRunner runner = createWorkerSpawnRunner(new WorkerOptions());
+    WorkerKey key = createWorkerKey(fs, "mnem", false);
+    when(context.recheckCache()).thenThrow(new InterruptedException());
+
+    assertThrows(
+        InterruptedException.class,
+        () ->
+            runner.execInWorker(
+                spawn,
+                key,
+                context,
+                new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
+                SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
+                ImmutableList.of(),
+                inputFileCache,
+                spawnMetrics));
+
+    assertWorkerReturnedUnused();
+  }
+
+  private void assertWorkerReturnedUnused() throws Exception {
+    verify(resourceManager).acquireResources(any(), any(), any());
+    verify(worker, never()).prepareExecution(any(), any(), any(), any());
+    verify(worker, never()).putRequest(any());
+    verify(context, never()).report(SpawnExecutingEvent.create("worker"));
+    verify(context, never()).lockOutputFiles(anyInt(), any(), any());
+    verify(resourceHandle).close();
+    verify(resourceHandle, never()).invalidateAndClose(any());
   }
 
   @Test
@@ -174,15 +236,17 @@ public class WorkerSpawnRunnerTest {
                 NestedSetBuilder.create(Order.COMPILE_ORDER, (ActionInput) virtualActionInput));
 
     WorkResponse response =
-        runner.execInWorker(
-            spawn,
-            key,
-            context,
-            sandboxHelper.getSandboxInputs(),
-            sandboxHelper.getSandboxOutputs(),
-            ImmutableList.of(),
-            inputFileCache,
-            spawnMetrics);
+        runner
+            .execInWorker(
+                spawn,
+                key,
+                context,
+                sandboxHelper.getSandboxInputs(),
+                sandboxHelper.getSandboxOutputs(),
+                ImmutableList.of(),
+                inputFileCache,
+                spawnMetrics)
+            .response();
 
     assertThat(response).isNotNull();
     assertThat(response.getExitCode()).isEqualTo(0);
@@ -322,15 +386,17 @@ public class WorkerSpawnRunnerTest {
         .thenReturn(
             WorkResponse.newBuilder().setExitCode(0).setRequestId(0).setOutput("out").build());
     WorkResponse response =
-        runner.execInWorker(
-            spawn,
-            key,
-            context,
-            new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
-            SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
-            ImmutableList.of(),
-            inputFileCache,
-            spawnMetrics);
+        runner
+            .execInWorker(
+                spawn,
+                key,
+                context,
+                new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()),
+                SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
+                ImmutableList.of(),
+                inputFileCache,
+                spawnMetrics)
+            .response();
 
     assertThat(response).isNotNull();
     assertThat(response.getExitCode()).isEqualTo(0);

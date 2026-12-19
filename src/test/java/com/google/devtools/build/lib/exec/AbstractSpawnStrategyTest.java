@@ -203,6 +203,66 @@ public class AbstractSpawnStrategyTest {
   }
 
   @Test
+  public void testCacheRecheckHit_neitherStoredNorReportedAsExecuted() throws Exception {
+    SpawnCache cache = mock(SpawnCache.class);
+    CacheHandle entry = mock(CacheHandle.class);
+    when(cache.lookup(any(Spawn.class), any(SpawnExecutionContext.class))).thenReturn(entry);
+    when(entry.hasResult()).thenReturn(false);
+    when(entry.willStore()).thenReturn(true);
+    SpawnResult cachedResult =
+        new SpawnResult.Builder()
+            .setStatus(Status.SUCCESS)
+            .setCacheHit(true)
+            .setRunnerName("remote cache hit")
+            .build();
+    when(entry.recheck()).thenReturn(cachedResult);
+
+    when(actionExecutionContext.getContext(eq(SpawnCache.class))).thenReturn(cache);
+    when(actionExecutionContext.getExecRoot()).thenReturn(execRoot);
+    when(spawnRunner.exec(any(Spawn.class), any(SpawnExecutionContext.class)))
+        .thenAnswer(
+            invocation -> invocation.getArgument(1, SpawnExecutionContext.class).recheckCache());
+
+    List<SpawnResult> spawnResults =
+        new TestedSpawnStrategy(spawnRunner).exec(SIMPLE_SPAWN, actionExecutionContext);
+
+    assertThat(spawnResults).containsExactly(cachedResult);
+    assertThat(eventHandler.getPosts()).isEmpty();
+    verify(entry, never()).store(any());
+    verify(entry).close();
+  }
+
+  @Test
+  public void testCacheRecheckMiss_storedAndReportedAsExecuted() throws Exception {
+    SpawnCache cache = mock(SpawnCache.class);
+    CacheHandle entry = mock(CacheHandle.class);
+    when(cache.lookup(any(Spawn.class), any(SpawnExecutionContext.class))).thenReturn(entry);
+    when(entry.hasResult()).thenReturn(false);
+    when(entry.willStore()).thenReturn(true);
+    when(entry.recheck()).thenReturn(null);
+
+    when(actionExecutionContext.getContext(eq(SpawnCache.class))).thenReturn(cache);
+    when(actionExecutionContext.getExecRoot()).thenReturn(execRoot);
+    SpawnResult spawnResult =
+        new SpawnResult.Builder().setStatus(Status.SUCCESS).setRunnerName("test").build();
+    when(spawnRunner.exec(any(Spawn.class), any(SpawnExecutionContext.class)))
+        .thenAnswer(
+            invocation -> {
+              assertThat(invocation.getArgument(1, SpawnExecutionContext.class).recheckCache())
+                  .isNull();
+              return spawnResult;
+            });
+
+    List<SpawnResult> spawnResults =
+        new TestedSpawnStrategy(spawnRunner).exec(SIMPLE_SPAWN, actionExecutionContext);
+
+    assertThat(spawnResults).containsExactly(spawnResult);
+    assertThat(eventHandler.getPosts()).hasSize(1);
+    verify(entry).recheck();
+    verify(entry).store(eq(spawnResult));
+  }
+
+  @Test
   public void testExec_whenLocalCaches_usesNoCache() throws Exception {
     when(spawnRunner.handlesCaching()).thenReturn(true);
 
@@ -276,6 +336,31 @@ public class AbstractSpawnStrategyTest {
 
     // Must only be called exactly once.
     verify(spawnRunner).exec(any(Spawn.class), any(SpawnExecutionContext.class));
+    verify(cache).usefulInDynamicExecution();
+    verifyNoMoreInteractions(cache);
+  }
+
+  @Test
+  public void testExec_nonUsefulCacheInDynamicExecution_neverRechecked() throws Exception {
+    SpawnCache cache = mock(SpawnCache.class);
+    when(cache.usefulInDynamicExecution()).thenReturn(false);
+    when(actionExecutionContext.getContext(eq(SpawnCache.class))).thenReturn(cache);
+    when(actionExecutionContext.getExecRoot()).thenReturn(execRoot);
+    SpawnResult spawnResult =
+        new SpawnResult.Builder().setStatus(Status.SUCCESS).setRunnerName("test").build();
+    when(spawnRunner.exec(any(Spawn.class), any(SpawnExecutionContext.class)))
+        .thenAnswer(
+            invocation -> {
+              assertThat(invocation.getArgument(1, SpawnExecutionContext.class).recheckCache())
+                  .isNull();
+              return spawnResult;
+            });
+
+    List<SpawnResult> spawnResults =
+        new TestedSpawnStrategy(spawnRunner)
+            .exec(SIMPLE_SPAWN, actionExecutionContext, (exitCode, errorMessage, outErr) -> {});
+
+    assertThat(spawnResults).containsExactly(spawnResult);
     verify(cache).usefulInDynamicExecution();
     verifyNoMoreInteractions(cache);
   }

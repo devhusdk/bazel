@@ -145,6 +145,10 @@ public class LocalSpawnRunner implements SpawnRunner {
       try (ResourceHandle handle =
           resourceManager.acquireResources(owner, spawn.getLocalResources(), priority)) {
         spawnMetrics.setQueueTime(queueStopwatch.elapsed());
+        SpawnResult cachedResult = context.recheckCache();
+        if (cachedResult != null) {
+          return cachedResult;
+        }
         if (prefetch && priority.prefetchesAfterAcquiring()) {
           prefetchInputs(context, spawnMetrics);
         }

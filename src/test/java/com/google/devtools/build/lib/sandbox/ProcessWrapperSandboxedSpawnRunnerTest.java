@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.sandbox;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.devtools.build.lib.actions.ExecutionRequirements;
@@ -24,6 +25,7 @@ import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.exec.util.SpawnBuilder;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.lib.sandbox.SpawnRunnerTestUtil.CacheRecheck;
 import com.google.devtools.build.lib.sandbox.SpawnRunnerTestUtil.SpawnExecutionContextForTesting;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.io.FileOutErr;
@@ -124,6 +126,89 @@ public final class ProcessWrapperSandboxedSpawnRunnerTest extends SandboxedSpawn
     assertThat(spawnResult.status()).isEqualTo(SpawnResult.Status.SUCCESS);
     assertThat(policy.prefetchCalled).isTrue();
     return heldResources.get();
+  }
+
+  @Test
+  public void cacheRecheckHit_doesNotRunSpawn() throws Exception {
+    // TODO(b/62588075) Currently no process-wrapper support in windows.
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+
+    SpawnResult cachedResult =
+        new SpawnResult.Builder()
+            .setStatus(SpawnResult.Status.SUCCESS)
+            .setCacheHit(true)
+            .setRunnerName("remote cache hit")
+            .build();
+    CommandEnvironment commandEnvironment = runtimeWrapper.newCommand();
+    ResourceManager resourceManager = commandEnvironment.getLocalResourceManager();
+    AtomicBoolean heldResources = new AtomicBoolean();
+
+    SpawnResult result =
+        execWithoutSubprocess(
+            commandEnvironment,
+            () -> {
+              heldResources.set(resourceManager.threadHasResources());
+              return cachedResult;
+            });
+
+    assertThat(result).isSameInstanceAs(cachedResult);
+    assertThat(heldResources.get()).isTrue();
+    assertThat(resourceManager.inUse()).isFalse();
+  }
+
+  @Test
+  public void cacheRecheckInterrupted_releasesResources() throws Exception {
+    // TODO(b/62588075) Currently no process-wrapper support in windows.
+    assumeTrue(OS.getCurrent() != OS.WINDOWS);
+
+    CommandEnvironment commandEnvironment = runtimeWrapper.newCommand();
+
+    assertThrows(
+        InterruptedException.class,
+        () ->
+            execWithoutSubprocess(
+                commandEnvironment,
+                () -> {
+                  throw new InterruptedException();
+                }));
+
+    assertThat(commandEnvironment.getLocalResourceManager().inUse()).isFalse();
+  }
+
+  /** Runs a low priority spawn, whose inputs would be prefetched after acquiring resources. */
+  private SpawnResult execWithoutSubprocess(
+      CommandEnvironment commandEnvironment, CacheRecheck recheck) throws Exception {
+    commandEnvironment
+        .getLocalResourceManager()
+        .setAvailableResources(LocalHostCapacity.getLocalHostCapacity());
+
+    Path execRoot = commandEnvironment.getExecRoot();
+    execRoot.createDirectory();
+    SpawnRunnerTestUtil.copyProcessWrapperIntoPath(execRoot);
+    Path sandboxBase = execRoot.getRelative("sandbox");
+    sandboxBase.createDirectory();
+
+    ProcessWrapperSandboxedSpawnRunner runner =
+        new ProcessWrapperSandboxedSpawnRunner(commandEnvironment, sandboxBase, treeDeleter);
+    Path marker = testRoot.getChild("marker");
+    Spawn spawn =
+        new SpawnBuilder("touch", marker.getPathString())
+            .withExecutionInfo(ExecutionRequirements.LOW_LOCAL_PRIORITY, "")
+            .build();
+    FileOutErr fileOutErr =
+        new FileOutErr(testRoot.getChild("stdout"), testRoot.getChild("stderr"));
+    SpawnExecutionContextForTesting policy =
+        new SpawnExecutionContextForTesting(spawn, fileOutErr, Duration.ofSeconds(60));
+    policy.onRecheckCache = recheck;
+
+    try {
+      return runner.exec(spawn, policy);
+    } finally {
+      assertThat(marker.exists()).isFalse();
+      assertThat(sandboxBase.getDirectoryEntries()).isEmpty();
+      assertThat(policy.prefetchCalled).isFalse();
+      assertThat(policy.lockOutputFilesCalled).isFalse();
+    }
   }
 
   @Test
