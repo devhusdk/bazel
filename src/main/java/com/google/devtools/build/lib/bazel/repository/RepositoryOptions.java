@@ -322,7 +322,8 @@ public class RepositoryOptions extends OptionsBase {
           """
           If set along with `--repository_disable_download`, `ctx.download{,_and_extract}` also
           fails for files that the repository cache or a `--distdir` contains. A query then doesn't
-          extract repos that are missing. Repos in the repo contents cache are still used.
+          extract repos that are missing. Repos in the repo contents cache are still used. A refused
+          download also fails with `allow_fail = True`, so that no fallback for it is cached.
           """)
   public boolean disableDownloadCacheHits;
 

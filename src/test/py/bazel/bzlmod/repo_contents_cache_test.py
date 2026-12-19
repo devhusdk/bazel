@@ -644,6 +644,81 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, stdout, _ = self.RunBazel(strict)
     self.assertIn('@my_repo//:haha', stdout)
 
+  def testDisableDownloadCacheHits_refusedDownloadIgnoresAllowFail(self):
+    archive = self.ScratchFile('archive/data.txt', ['data'])
+    with open(archive, 'rb') as f:
+      sha256 = hashlib.sha256(f.read()).hexdigest()
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+        ]
+        + [
+            line
+            for name, sha, how in (
+                ('my_repo', sha256, 'blocking'),
+                ('async', sha256, 'async'),
+                ('unpinned', '', 'blocking'),
+                ('extract', sha256, 'extract'),
+            )
+            for line in (
+                'repo(',
+                '    name = "%s",' % name,
+                '    how = "%s",' % how,
+                '    sha256 = "%s",' % sha,
+                '    url = "%s",' % pathlib.Path(archive).as_uri(),
+                ')',
+            )
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  args = {',
+            '    "url": rctx.attr.url,',
+            '    "sha256": rctx.attr.sha256,',
+            '    "allow_fail": True,',
+            '  }',
+            '  if rctx.attr.how == "extract":',
+            '    result = rctx.download_and_extract(type = "zip", **args)',
+            '  else:',
+            '    result = rctx.download(',
+            '        output = "data.txt",',
+            '        block = rctx.attr.how == "blocking",',
+            '        **args',
+            '    )',
+            '    if rctx.attr.how == "async":',
+            '      result = result.wait()',
+            '  name = "found" if result.success else "fallback"',
+            '  rctx.file("BUILD", "filegroup(name=\'%s\')" % name)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '    _repo_impl,',
+            '    attrs = {',
+            '        "how": attr.string(),',
+            '        "sha256": attr.string(),',
+            '        "url": attr.string(),',
+            '    },',
+            ')',
+        ],
+    )
+    disabled = ['query', '--repository_disable_download']
+    strict = disabled + ['--experimental_repository_disable_download_cache_hits']
+
+    for repo in ('my_repo', 'async', 'unpinned', 'extract'):
+      exit_code, _, stderr = self.RunBazel(
+          strict + ['@%s//:all' % repo], allow_failure=True
+      )
+      self.AssertNotExitCode(exit_code, 0, stderr)
+      self.assertIn('download is disabled', '\n'.join(stderr))
+
+    # No fallback is left for a command that allows downloads.
+    for repo in ('my_repo', 'async', 'unpinned'):
+      _, stdout, _ = self.RunBazel(['query', '@%s//:all' % repo])
+      self.assertEqual(['@%s//:found' % repo], stdout)
+
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two
     #  builds but still reverse their dependency direction. Depending on how
