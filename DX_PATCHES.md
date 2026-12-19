@@ -378,6 +378,11 @@ On top:
   fail on Windows with "The process cannot access the file because it is being used by another
   process". The same goes for checking whether an input has already been downloaded, which could
   overlap with the move of a cancelled download. Not filed upstream yet.
+- On Windows, where Bazel can't measure the memory of worker processes, a worker that has run an
+  action is no longer taken for dead at the next measurement. Before, the profiler and
+  `--experimental_total_worker_memory_limit_mb` marked every such worker as killed within seconds,
+  so the next action destroyed it and started a new process, as often as every 5 seconds. Not filed
+  upstream yet.
 - The worker strategy downloads the inputs of an action before it creates the runfiles trees of its
   tools, as the local strategy does. Before, on Windows without `--windows_enable_symlinks`, a
   runfile that was only in the remote or disk cache became a junction that can't be opened. Not
