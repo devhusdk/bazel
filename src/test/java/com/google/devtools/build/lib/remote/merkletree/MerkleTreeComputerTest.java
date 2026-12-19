@@ -823,6 +823,53 @@ public class MerkleTreeComputerTest {
     assertMatchesRetained(computer, spawn, metadata, buildDiscarded(computer, spawn, metadata));
   }
 
+  @Test
+  public void externalSubtree_reusedForPathMappedSpawnsThatKeepExternalPaths() throws Exception {
+    var metadata = new FakeActionInputFileCache();
+    var first = createSourceFile(metadata, "external/repo/include/a.h", "first");
+    var second = createSourceFile(metadata, "external/repo/include/b.h", "second");
+    PathMapper stripConfig =
+        path ->
+            path.startsWith(PathFragment.create("bazel-out/k8-opt"))
+                ? PathFragment.create("bazel-out/cfg")
+                    .getRelative(path.relativeTo(PathFragment.create("bazel-out/k8-opt")))
+                : path;
+    var digestUtil = new CountingDigestUtil();
+    var computer =
+        new MerkleTreeComputer(
+            digestUtil, /* remoteExecutionCache= */ null, "request", "command", WORKSPACE_NAME);
+    var original =
+        buildDiscarded(computer, new SpawnBuilder().withInputs(first, second).build(), metadata);
+    digestUtil.directoryHashes.set(0);
+
+    var spawn = new SpawnBuilder().withInputs(first, second).setPathMapper(stripConfig).build();
+    var mapped = buildDiscarded(computer, spawn, metadata);
+
+    assertThat(mapped).isEqualTo(original);
+    // Only the execroot and external directory need hashing after the repository cache hit.
+    assertThat(digestUtil.directoryHashes.get()).isEqualTo(2);
+    assertMatchesRetained(computer, spawn, metadata, mapped);
+  }
+
+  @Test
+  public void externalSubtree_notCollapsedIfAnotherInputIsMappedIntoIt() throws Exception {
+    var metadata = new FakeActionInputFileCache();
+    var input = createSourceFile(metadata, "external/repo/include/a.h", "a");
+    var moved = createSourceFile(metadata, "local/b.h", "b");
+    PathMapper mapper =
+        path ->
+            path.equals(moved.getExecPath())
+                ? PathFragment.create("external/repo/include/b.h")
+                : path;
+    var spawn = new SpawnBuilder().withInputs(input, moved).setPathMapper(mapper).build();
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+
+    var tree = buildDiscarded(computer, spawn, metadata);
+
+    assertThat(tree.inputFiles()).isEqualTo(2);
+    assertMatchesRetained(computer, spawn, metadata, tree);
+  }
+
   private Artifact createSourceFile(FakeActionInputFileCache metadata, String path, String content)
       throws IOException {
     var artifact =

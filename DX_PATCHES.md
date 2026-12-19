@@ -116,6 +116,13 @@ On top:
   `run_shell`, `resolve_command` and extra actions, with its files and default runfiles as
   inputs, so the shell path in the key is an exec path and the shell is part of the key
   (#33402). Test actions and `bazel run` keep `--shell_executable`.
+- `--experimental_output_paths=strip` works on Windows. Path mapped spawns, which the local
+  strategy can't run in the main execroot, fall through to a new `hardlink-sandbox` strategy
+  (default strategies on Windows: `worker,local,hardlink-sandbox`) that runs them in an execroot
+  of hard links to their inputs, copying where hard links fail. It doesn't isolate spawns, so it
+  is never registered as `sandboxed`. `windows-sandbox` rejects path mapped spawns, since it runs
+  in the main execroot. External repo Merkle subtrees are also reused for path mapped spawns whose
+  mapper leaves the repo paths unchanged. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373.

@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.Spawn;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.exec.local.WindowsLocalEnvProvider;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -100,6 +101,12 @@ final class WindowsSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
 
   private static Path createActionTemp(Path execRoot) throws IOException {
     return execRoot.createTempDirectory("windows-sandbox.");
+  }
+
+  /** Spawns run in the main execroot, where the mapped paths of path mapped spawns don't exist. */
+  @Override
+  public boolean canExec(Spawn spawn) {
+    return super.canExec(spawn) && !Spawns.usesPathMapping(spawn);
   }
 
   @Override

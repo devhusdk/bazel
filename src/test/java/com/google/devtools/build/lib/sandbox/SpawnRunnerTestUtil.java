@@ -130,7 +130,9 @@ public final class SpawnRunnerTestUtil {
         PathFragment baseDirectory, boolean willAccessRepeatedly) {
       TreeMap<PathFragment, ActionInput> inputMapping = new TreeMap<>(HIERARCHICAL_COMPARATOR);
       for (ActionInput actionInput : spawn.getInputFiles().toList()) {
-        inputMapping.put(baseDirectory.getRelative(actionInput.getExecPath()), actionInput);
+        inputMapping.put(
+            baseDirectory.getRelative(spawn.getPathMapper().map(actionInput.getExecPath())),
+            actionInput);
       }
       return inputMapping;
     }

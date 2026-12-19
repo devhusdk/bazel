@@ -19,7 +19,10 @@ filegroup(
 
 java_library(
     name = "BazelRuleTests_lib",
-    srcs = glob(["*.java"]),
+    srcs = glob(
+        ["*.java"],
+        exclude = ["BazelStrategyModuleTest.java"],
+    ),
     deps = [
         "//src/main/java/com/google/devtools/build/lib/actions",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_cluster",
@@ -49,5 +52,16 @@ java_test(
     runtime_deps = [
         ":BazelRuleTests_lib",
         "//src/test/java/com/google/devtools/build/lib:test_runner",
+    ],
+)
+
+java_test(
+    name = "BazelStrategyModuleTest",
+    srcs = ["BazelStrategyModuleTest.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/bazel/rules",
+        "//src/main/java/com/google/devtools/build/lib/util:os",
+        "//third_party:junit4",
+        "//third_party:truth",
     ],
 )

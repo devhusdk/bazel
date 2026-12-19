@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.bazel.rules;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.analysis.actions.FileWriteActionContext;
 import com.google.devtools.build.lib.analysis.actions.TemplateExpansionContext;
@@ -32,7 +33,6 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.RegexFilter;
 import com.google.devtools.common.options.OptionsBase;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -64,19 +64,11 @@ public class BazelStrategyModule extends BlazeModule {
     ExecutionOptions options = env.getOptions().getOptions(ExecutionOptions.class);
     RemoteOptions remoteOptions = env.getOptions().getOptions(RemoteOptions.class);
 
-    List<String> spawnStrategies = new ArrayList<>(options.spawnStrategy);
-
-    if (spawnStrategies.isEmpty()) {
-      if (RemoteModule.shouldEnableRemoteExecution(remoteOptions)) {
-        spawnStrategies.add("remote");
-      }
-      spawnStrategies.add("worker");
-      // Sandboxing is not yet available on Windows.
-      if (OS.getCurrent() != OS.WINDOWS) {
-        spawnStrategies.add("sandboxed");
-      }
-      spawnStrategies.add("local");
-    }
+    List<String> spawnStrategies =
+        options.spawnStrategy.isEmpty()
+            ? defaultSpawnStrategies(
+                RemoteModule.shouldEnableRemoteExecution(remoteOptions), OS.getCurrent())
+            : options.spawnStrategy;
     registryBuilder.setDefaultStrategies(spawnStrategies);
 
     // By adding this filter before the ones derived from --strategy the latter can override the
@@ -94,5 +86,22 @@ public class BazelStrategyModule extends BlazeModule {
     for (Map.Entry<Label, List<String>> strategy : options.allowedStrategiesByExecPlatform) {
       registryBuilder.addExecPlatformFilter(strategy.getKey(), strategy.getValue());
     }
+  }
+
+  @VisibleForTesting
+  static ImmutableList<String> defaultSpawnStrategies(boolean remoteExecution, OS os) {
+    ImmutableList.Builder<String> strategies = ImmutableList.builder();
+    if (remoteExecution) {
+      strategies.add("remote");
+    }
+    strategies.add("worker");
+    if (os == OS.WINDOWS) {
+      // Sandboxing is not yet available on Windows. Path mapped spawns, which the local strategy
+      // can't run in the main execroot, fall through to an execroot of hard links instead.
+      strategies.add("local", "hardlink-sandbox");
+    } else {
+      strategies.add("sandboxed", "local");
+    }
+    return strategies.build();
   }
 }

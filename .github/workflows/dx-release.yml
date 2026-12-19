@@ -43,6 +43,8 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
               //src/test/java/com/google/devtools/build/lib/remote/disk:disk
               //src/test/java/com/google/devtools/build/lib/remote/merkletree:merkletree
+              //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
+              //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
               //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
               //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
@@ -118,6 +120,8 @@ jobs:
           //src/test/cpp/util:file_test
           //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+          //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
+          //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4

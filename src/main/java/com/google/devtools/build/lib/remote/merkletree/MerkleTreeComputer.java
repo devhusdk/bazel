@@ -439,11 +439,11 @@ public final class MerkleTreeComputer {
                   List<ActionInput> inputsToBuild = allInputs;
                   if (blobPolicy == BlobPolicy.DISCARD
                       && toolInputs.isEmpty()
-                      && scrubber == null
-                      && spawn.getPathMapper().isNoop()) {
+                      && scrubber == null) {
                     inputsToBuild =
                         collapseExternalSubtrees(
                             allInputs,
+                            spawn.getPathMapper(),
                             spawnExecutionContext.getInputMetadataProvider(),
                             spawnExecutionContext.getPathResolver());
                   }
@@ -512,9 +512,15 @@ public final class MerkleTreeComputer {
     }
   }
 
-  /** Reuses repository source trees shared by spawns that only need their input root digest. */
+  /**
+   * Reuses repository source trees shared by spawns that only need their input root digest.
+   *
+   * <p>Inputs are grouped by their mapped path, which is the order they are sorted in, and a group
+   * is only collapsed if the path mapper leaves every path in it unchanged.
+   */
   private List<ActionInput> collapseExternalSubtrees(
       List<ActionInput> sortedInputs,
+      PathMapper pathMapper,
       InputMetadataProvider metadataProvider,
       ArtifactPathResolver pathResolver)
       throws IOException, InterruptedException {
@@ -523,7 +529,7 @@ public final class MerkleTreeComputer {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
-      var path = sortedInputs.get(start).getExecPath();
+      var path = pathMapper.map(sortedInputs.get(start).getExecPath());
       if (path.segmentCount() < 3 || !path.getSegment(0).equals("external")) {
         if (collapsed != null) {
           collapsed.add(sortedInputs.get(start));
@@ -534,12 +540,14 @@ public final class MerkleTreeComputer {
       var directory = path.subFragment(0, 2);
       int end = start + 1;
       while (end < sortedInputs.size()
-          && sortedInputs.get(end).getExecPath().startsWith(directory)) {
+          && pathMapper.map(sortedInputs.get(end).getExecPath()).startsWith(directory)) {
         end++;
       }
       var inputs = sortedInputs.subList(start, end);
       var sourceArtifactMetadata = new SourceArtifactMetadata(inputs.size());
-      var key = externalSubtreeKey(directory, inputs, metadataProvider, sourceArtifactMetadata);
+      var key =
+          externalSubtreeKey(
+              directory, inputs, pathMapper, metadataProvider, sourceArtifactMetadata);
       if (key == null) {
         if (collapsed != null) {
           collapsed.addAll(inputs);
@@ -576,6 +584,7 @@ public final class MerkleTreeComputer {
   private static ExternalSubtreeKey externalSubtreeKey(
       PathFragment directory,
       List<ActionInput> inputs,
+      PathMapper pathMapper,
       InputMetadataProvider metadataProvider,
       SourceArtifactMetadata sourceArtifactMetadata)
       throws IOException, InterruptedException {
@@ -584,7 +593,9 @@ public final class MerkleTreeComputer {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
-      if (!(inputs.get(i) instanceof Artifact artifact) || !artifact.isSourceArtifact()) {
+      if (!(inputs.get(i) instanceof Artifact artifact)
+          || !artifact.isSourceArtifact()
+          || !pathMapper.map(artifact.getExecPath()).equals(artifact.getExecPath())) {
         return null;
       }
       FileArtifactValue metadata = metadataProvider.getInputMetadata(artifact);
