@@ -139,6 +139,8 @@ public final class RemoteModule extends BlazeModule {
   // RemoteExecutionService skips cache lookup for rewound actions instead.
   private final Set<Digest> knownMissingCasDigests = Sets.newConcurrentHashSet();
   private final ChunkLocationMap chunkLocationMap = new ChunkLocationMap();
+  private final RunningCommandInputPrefetcher runningCommandInputPrefetcher =
+      new RunningCommandInputPrefetcher();
   private boolean useRemoteRepoContentsCache;
 
   @Nullable private PathFragment outputBase;
@@ -688,7 +690,8 @@ public final class RemoteModule extends BlazeModule {
       outputService =
           new RemoteOutputService(
               env.getDirectories(),
-              buildRequestOptions != null && buildRequestOptions.getRewindLostInputs());
+              buildRequestOptions != null && buildRequestOptions.getRewindLostInputs(),
+              runningCommandInputPrefetcher);
     }
 
     // Verifying that the blobs referenced by a disk cache action result are present locally turns
@@ -1169,13 +1172,14 @@ public final class RemoteModule extends BlazeModule {
     remoteOutputChecker = null;
   }
 
-  private static void afterCommandTask(
+  private void afterCommandTask(
       @Nullable RemoteActionContextProvider actionContextProvider,
       @Nullable GrpcRemoteDownloader remoteDownloader,
       @Nullable TempPathGenerator tempPathGenerator,
       @Nullable AsynchronousMessageOutputStream<LogEntry> rpcLogFile)
       throws AbruptExitException {
     if (actionContextProvider != null) {
+      runningCommandInputPrefetcher.clear();
       actionContextProvider.afterCommand();
     }
 
@@ -1286,6 +1290,7 @@ public final class RemoteModule extends BlazeModule {
       env.getEventBus().register(actionInputFetcher);
       builder.setActionInputPrefetcher(actionInputFetcher);
       actionContextProvider.setActionInputFetcher(actionInputFetcher);
+      runningCommandInputPrefetcher.set(actionInputFetcher);
 
       BuildRequestOptions buildRequestOptions =
           env.getOptions().getOptions(BuildRequestOptions.class);
