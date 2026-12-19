@@ -344,6 +344,11 @@ On top:
   name for another entry of the same directory. Before, every lookup of such a repo failed with
   "invalid remote repo tree node name" and the repo was fetched again. Not filed upstream; fixed
   on master by #31107, which doesn't check for other entries.
+- Remote repo contents cache: Bazel waits to open a file of a cached repo while a download is being
+  moved to its path. Before, reading a `BUILD` file while its repo was being materialized could
+  fail on Windows with "The process cannot access the file because it is being used by another
+  process". The same goes for checking whether an input has already been downloaded, which could
+  overlap with the move of a cancelled download. Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,

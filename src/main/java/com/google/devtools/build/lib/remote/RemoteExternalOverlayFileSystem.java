@@ -1482,9 +1482,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
           instanceof RemoteActionFileSystem.RemoteInMemoryFileInfo info)) {
         throw Errno.EISDIR.exception(path);
       }
-      if (inputPrefetcher.isAvailable(nativeFs.getPath(path), info.getMetadata())) {
-        // The file has been downloaded before, e.g. as an input of an action.
-        return nativeFs.getInputStream(path);
+      // The file may have been downloaded before, e.g. as an input of an action.
+      var downloadedFile =
+          inputPrefetcher.openRepoFileIfAvailable(nativeFs.getPath(path), info.getMetadata());
+      if (downloadedFile != null) {
+        return downloadedFile;
       }
       var repoName = relativePath.getSegment(0);
       var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
