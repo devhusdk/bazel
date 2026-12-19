@@ -2,15 +2,24 @@
 name: bench platform key 9.5
 
 on:
-  push:
-    branches: [bench-platform-key-9.5]
   workflow_dispatch:
+    inputs:
+      os:
+        description: Runner to bench on (all = both)
+        default: all
+        type: choice
+        options: [all, ubuntu-24.04, ubuntu-24.04-arm]
+      builds_run:
+        description: Reuse the bazel-* artifacts of this run id instead of building
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
+    if: inputs.builds_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -36,24 +45,35 @@ jobs:
 
   bench:
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: ${{ inputs.os == 'all' && fromJSON('["ubuntu-24.04", "ubuntu-24.04-arm"]') || fromJSON(format('["{0}"]', inputs.os)) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: .github
+      # Exact names: a bazel-ubuntu-24.04-* pattern also matches the arm artifacts, and
+      # merging all four into one directory mixed arm and x86 binaries.
       - uses: actions/download-artifact@v4
         with:
-          pattern: bazel-${{ matrix.os }}-*
-          merge-multiple: true
+          name: bazel-${{ matrix.os }}-before
           path: bin
+          run-id: ${{ inputs.builds_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-${{ matrix.os }}-after
+          path: bin
+          run-id: ${{ inputs.builds_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Bench
         run: |
           chmod +x bin/*
+          file bin/*
           nproc; free -g
           python3 .github/benchpk/gen.py "$RUNNER_TEMP/ws" 1000 100
           python3 .github/benchpk/bench.py "$PWD/bin/bazel-before" "$PWD/bin/bazel-after" 10 "$RUNNER_TEMP/ws" "$RUNNER_TEMP/res"

@@ -20,7 +20,10 @@ tick = os.sysconf("SC_CLK_TCK")
 def bazel(name, *args):
     cmd = [binaries[name], "--nosystem_rc", "--nohome_rc", "--host_jvm_args=-Xmx8g",
            f"--output_user_root={out}/root-{name}", *args]
-    return subprocess.run(cmd, cwd=workspace, check=True, capture_output=True, text=True).stdout
+    r = subprocess.run(cmd, cwd=workspace, capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f"{cmd} exited {r.returncode}\n{r.stderr}")
+    return r.stdout
 
 
 def cpu_seconds(pid):
