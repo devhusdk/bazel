@@ -68,9 +68,17 @@ class RepoContentsCacheTest(test_base.TestBase):
       build_file = os.path.join(
           recorded_inputs[: -len('.recorded_inputs')], 'BUILD'
       )
-      if os.path.isfile(build_file) and 'haha' in open(build_file).read():
+      if 'haha' in self.readEntryFile(build_file):
         entries.add(recorded_inputs)
     return entries
+
+  def readEntryFile(self, path):
+    """The content of a file of a cache entry, or '' if GC deleted it."""
+    try:
+      with open(path) as f:
+        return f.read()
+    except FileNotFoundError:
+      return ''
 
   def sleepUntilMyRepoCollected(self):
     """Waits for the GC to delete the entries that servers released."""
@@ -940,6 +948,52 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('read-only cache entry %s not deleted' % contents_dir)
 
+  def testReposWithIdenticalContentsShareThem(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    self.enableReadOnly()
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    repo_bzl = [
+        'def _repo_impl(rctx):',
+        '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+        '  rctx.file("sub/data", "data")',
+        '  return rctx.repo_metadata(reproducible=True)',
+        'repo = repository_rule(_repo_impl)',
+    ]
+    self.ScratchFile('repo.bzl', repo_bzl)
+    self.RunBazel(['build', '@my_repo//:haha'])
+
+    # An edit to the .bzl file that doesn't change what the repo contains
+    # fetches it again into a new entry, which the idle collection makes
+    # share the contents.
+    self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
+    )
+
+    shared_dir = os.path.realpath(
+        os.path.join(self.repo_contents_cache, '_shared')
+    )
+    for _ in range(10):
+      entries = self.myRepoEntries()
+      contents = {
+          os.path.realpath(e[: -len('.recorded_inputs')]) for e in entries
+      }
+      if len(contents) == 1 and os.path.dirname(contents.pop()) == shared_dir:
+        self.assertLen(entries, 2)
+        with open(os.path.join(self.repoDir('my_repo'), 'sub/data')) as f:
+          self.assertEqual(f.read(), 'data')
+        return
+      time.sleep(0.5)
+    self.fail('entries of my_repo %s do not share their contents' % entries)
+
   def testVendorCachedRepo_readOnly(self):
     self.enableReadOnly()
     self.ScratchFile(
@@ -1221,7 +1275,8 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
 
 
-  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+  def scratchToolRepos(self):
+    """Creates `//:tools`, whose select() branches each use another repo."""
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -1258,16 +1313,26 @@ class RepoContentsCacheTest(test_base.TestBase):
         ],
     )
 
+  def toolEntries(self):
+    """The cache entries of the repos of `scratchToolRepos` by repo name."""
+    entries = {}
+    for recorded_inputs in self.cacheEntries():
+      name_file = os.path.join(
+          recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+      )
+      name = self.readEntryFile(name_file)
+      if name:
+        entries[name] = recorded_inputs
+    return entries
+
+  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+    self.scratchToolRepos()
+
     def entry_mtimes():
-      mtimes = {}
-      for recorded_inputs in self.cacheEntries():
-        name_file = os.path.join(
-            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
-        )
-        if os.path.isfile(name_file):
-          with open(name_file) as f:
-            mtimes[f.read()] = os.path.getmtime(recorded_inputs)
-      return mtimes
+      return {
+          name: os.path.getmtime(recorded_inputs)
+          for name, recorded_inputs in self.toolEntries().items()
+      }
 
     # The query fetches the repos of both select() branches.
     self.RunBazel(['query', 'deps(//:tools)'])
@@ -1287,6 +1352,31 @@ class RepoContentsCacheTest(test_base.TestBase):
     mtimes = entry_mtimes()
     self.assertGreater(mtimes['host_tool'], long_ago)
     self.assertEqual(mtimes['other_tool'], long_ago)
+
+  def testGc_collectsTheEntriesThatOnlyAQueryUsedAfterADay(self):
+    self.scratchToolRepos()
+    # The query fetches the repos of both select() branches, the build uses one.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.RunBazel(['build', '//:tools'])
+    self.RunBazel(['shutdown'])
+    self.assertCountEqual(self.toolEntries(), ['host_tool', 'other_tool'])
+    two_days_ago = time.time() - 2 * 24 * 60 * 60
+    for recorded_inputs in self.toolEntries().values():
+      os.utime(recorded_inputs, (two_days_ago, two_days_ago))
+
+    self.ScratchFile('gc/MODULE.bazel')
+    self.ScratchFile('gc/BUILD.bazel')
+    self.CopyFile(self.Path('.bazelrc'), 'gc/.bazelrc')
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '//:all'],
+        cwd=self.Path('gc'),
+    )
+
+    for _ in range(10):
+      if 'other_tool' not in self.toolEntries():
+        break
+      time.sleep(0.5)
+    self.assertCountEqual(self.toolEntries(), ['host_tool'])
 
 
   def testNextCommandFetchesTheEntriesCollectedBetweenCommands(self):

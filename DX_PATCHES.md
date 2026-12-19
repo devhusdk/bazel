@@ -55,7 +55,9 @@ On top:
   the entry as recently used for `--repo_contents_cache_gc_max_age` and
   `--repo_contents_cache_gc_max_size`, since queries load the repos of every `select()` branch.
   The entry is marked once a command of the same server analyzes a target that depends on the repo.
-  Not filed upstream yet.
+  An entry that a query created and no analysis ever used is collected after one day instead of
+  `--repo_contents_cache_gc_max_age`, unless that is 0: before, one query over `deps(//...)` kept
+  the toolchains of every host for two weeks. Not filed upstream yet.
 - A server holds the locks on the repo contents cache entries it links only while a command runs.
   Between commands it releases all of them, so that `--repo_contents_cache_gc_max_size` holds
   while many servers stay alive: before, a server kept every entry it ever linked until it
@@ -83,6 +85,25 @@ On top:
   flag isn't part of the entry hash, so an entry marked read-only is served read-only to every
   workspace sharing the cache, including those without the flag, and a Bazel without the GC fix
   above, such as dx11, aborts its GC at each such entry.
+- With `--experimental_repo_contents_cache_read_only`, the idle GC makes entries with identical
+  contents share one copy: it moves one entry's contents to `_shared/<digest>` next to `v2`, drops
+  the other copies, and makes each entry's contents directory a symlink to it. An edit to a .bzl
+  file that a repo rule loads changes the predeclared inputs hash of its repos without changing what
+  they contain, so each such edit used to add a full copy. Fetches don't hash anything: GC looks for
+  entries to share at most once per 10 minutes across servers, and hashes only entries whose file
+  count and size match another entry or a shared copy, with BLAKE3. It stores each digest in
+  `<id>.contents_digest`, keyed by the file count and newest ctime of the contents, and reads the
+  files again only once they change. The digest covers names, types, sizes, file contents, symlink
+  targets and the modes of files and directories. An entry keeps its own contents if it contains
+  anything else, such as a named pipe, a hard-linked file, or a path anyone can write, if a server
+  uses it, or if an I/O error stops the move or the link, which GC logs as a warning. GC checks for
+  an interrupt at every file, entry and deletion, and leaves the dropped copies in the trash, so the
+  next command waits only for the step in progress. If linking fails after the move, GC moves the
+  contents back only if no other entry links them yet; otherwise the entry is left without contents,
+  is a miss, and is fetched again. An entry whose contents a crash left moved but not linked is a
+  miss too, and GC deletes it. GC deletes shared contents with the last entry that links them, and
+  the size limit counts them once. A Bazel without this change reads shared entries, deletes their
+  links, and counts only the links toward the size limit. Not filed upstream yet.
 - Windows: skip the WSL `bash.exe` when `BAZEL_SH` is unset (#32508, #32509).
 - Windows `sh_binary` launcher: the bash it runs comes before any other `bash.exe` in `PATH`, so
   `#!/usr/bin/env bash` starts the same one. A bash of another MSYS2 or Git installation lost the
