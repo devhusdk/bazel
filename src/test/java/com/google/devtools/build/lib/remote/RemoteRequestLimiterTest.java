@@ -128,6 +128,121 @@ public final class RemoteRequestLimiterTest {
   }
 
   @Test
+  public void submit_lowPriority_takesAtMostHalfOfTheLimit() {
+    var limiter = new RemoteRequestLimiter(4, directExecutor());
+
+    var low = new Request(limiter, "low", Priority.LOW, 1);
+    new Request(limiter, "second low", Priority.LOW, 1);
+    new Request(limiter, "waiting low", Priority.LOW, 1);
+    var normal = new Request(limiter, "normal", Priority.NORMAL, 1);
+    new Request(limiter, "second normal", Priority.NORMAL, 1);
+    assertThat(sent).containsExactly("low", "second low", "normal", "second normal").inOrder();
+
+    normal.response.set("done");
+    assertThat(sent).hasSize(4);
+    low.response.set("done");
+    assertThat(sent).contains("waiting low");
+  }
+
+  @Test
+  public void submit_lowPriorityWithLimitOfOne_usesTheOnlyPlace() {
+    var limiter = new RemoteRequestLimiter(1, directExecutor());
+
+    var low = new Request(limiter, "low", Priority.LOW, 1);
+    new Request(limiter, "high", Priority.HIGH, 1);
+    assertThat(sent).containsExactly("low");
+
+    low.response.set("done");
+    assertThat(sent).containsExactly("low", "high").inOrder();
+  }
+
+  @Test
+  public void submit_waitingLowPriority_sentAfterOtherPriorities() {
+    var limiter = new RemoteRequestLimiter(2, directExecutor());
+
+    var first = new Request(limiter, "first", Priority.NORMAL, 1);
+    new Request(limiter, "second", Priority.NORMAL, 1);
+    new Request(limiter, "low", Priority.LOW, 1);
+    new Request(limiter, "normal", Priority.NORMAL, 1);
+    first.response.set("done");
+    assertThat(sent).containsExactly("first", "second", "normal").inOrder();
+  }
+
+  // A prefetch counts as the limit, which it couldn't take before slow uploads are done.
+  @Test
+  public void submit_manyRequestsWhileLowPriorityInFlight_doNotWaitForThem() {
+    var limiter = new RemoteRequestLimiter(4, directExecutor());
+
+    new Request(limiter, "low", Priority.LOW, 1);
+    new Request(limiter, "second low", Priority.LOW, 1);
+    new Request(limiter, "waiting low", Priority.LOW, 1);
+    var prefetch = new Request(limiter, "prefetch", Priority.HIGH, 4);
+    new Request(limiter, "lookup", Priority.NORMAL, 1);
+    assertThat(sent).containsExactly("low", "second low", "prefetch").inOrder();
+
+    prefetch.response.set("done");
+    assertThat(sent).containsExactly("low", "second low", "prefetch", "lookup").inOrder();
+  }
+
+  @Test
+  public void submit_manyRequestsWithoutLowPriorityInFlight_countAsTheLimit() {
+    var limiter = new RemoteRequestLimiter(4, directExecutor());
+
+    var prefetch = new Request(limiter, "prefetch", Priority.HIGH, 4);
+    new Request(limiter, "lookup", Priority.NORMAL, 1);
+    new Request(limiter, "low", Priority.LOW, 1);
+    assertThat(sent).containsExactly("prefetch");
+
+    prefetch.response.set("done");
+    assertThat(sent).containsExactly("prefetch", "lookup", "low").inOrder();
+  }
+
+  @Test
+  public void submit_sendThrowsError_failsAndFreesItsPlace() throws Exception {
+    var queued = new ArrayList<Runnable>();
+    var limiter = new RemoteRequestLimiter(1, queued::add);
+    var error = new AssertionError("failed to send");
+
+    var first = new Request(limiter, "first", Priority.NORMAL, 1);
+    var throwing =
+        limiter.<String>submit(
+            Priority.NORMAL,
+            1,
+            () -> {
+              throw error;
+            });
+    first.response.set("done");
+    var thrown = assertThrows(AssertionError.class, () -> queued.remove(0).run());
+    assertThat(thrown).isSameInstanceAs(error);
+
+    var e = assertThrows(ExecutionException.class, throwing::get);
+    assertThat(e).hasCauseThat().isSameInstanceAs(error);
+    new Request(limiter, "next", Priority.NORMAL, 1);
+    assertThat(sent).containsExactly("first", "next").inOrder();
+  }
+
+  @Test
+  public void submit_sendThrowsErrorRightAway_throwsAndFreesItsPlace() {
+    var limiter = new RemoteRequestLimiter(1, directExecutor());
+    var error = new AssertionError("failed to send");
+
+    var thrown =
+        assertThrows(
+            AssertionError.class,
+            () ->
+                limiter.<String>submit(
+                    Priority.NORMAL,
+                    1,
+                    () -> {
+                      throw error;
+                    }));
+    assertThat(thrown).isSameInstanceAs(error);
+
+    new Request(limiter, "next", Priority.NORMAL, 1);
+    assertThat(sent).containsExactly("next");
+  }
+
+  @Test
   public void submit_noRequests_sentRightAway() {
     var limiter = new RemoteRequestLimiter(1, directExecutor());
 
@@ -144,6 +259,17 @@ public final class RemoteRequestLimiterTest {
       new Request(limiter, "request" + i, Priority.NORMAL, 100);
     }
     assertThat(sent).hasSize(1000);
+  }
+
+  @Test
+  public void submit_zeroLimit_lowPriorityNeverWaits() {
+    var limiter = new RemoteRequestLimiter(0, directExecutor());
+
+    for (int i = 0; i < 1000; i++) {
+      new Request(limiter, "low" + i, Priority.LOW, 100);
+    }
+    new Request(limiter, "prefetch", Priority.HIGH, 1000);
+    assertThat(sent).hasSize(1001);
   }
 
   @Test
