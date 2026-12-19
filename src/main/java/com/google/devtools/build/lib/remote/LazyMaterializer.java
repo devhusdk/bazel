@@ -46,4 +46,10 @@ public interface LazyMaterializer {
    * <p>Does nothing if the subtree is already backed by the local file system.
    */
   void ensureSubtreeMaterialized(PathFragment path) throws IOException, InterruptedException;
+
+  /**
+   * Notes that a process other than Bazel may have changed the files below the given path, e.g. a
+   * command that a repo rule executed, so that state derived from them is recomputed.
+   */
+  void notifyModifiedByOtherProcess(PathFragment path);
 }

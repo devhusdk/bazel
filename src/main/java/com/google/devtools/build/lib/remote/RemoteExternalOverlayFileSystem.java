@@ -87,6 +87,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.Executors;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -145,6 +146,17 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private final ReadWriteLock allReposMaterializationLock = new ReentrantReadWriteLock();
   private final ConcurrentHashMap<String, ReadWriteLock> repoMaterializationLocks =
       new ConcurrentHashMap<>();
+  // The canonical paths of native directories below which reads may reach repos held in memory
+  // (see mayReachMemory), by the path they were reached at. An entry is only used while the repos
+  // that its resolution read have the generation they had before. Cleared after each command, as
+  // other processes may change native files in between.
+  private final ConcurrentHashMap<PathFragment, CanonicalDirectory> canonicalDirectories =
+      new ConcurrentHashMap<>();
+  // The generation of each repo, which is bumped after each change of its native files by this file
+  // system or, as far as it is notified of them, by other processes, and of whether the repo is held
+  // in memory. Counters are never removed, so that an entry of canonicalDirectories can't miss an
+  // invalidation.
+  private final ConcurrentHashMap<String, AtomicLong> repoGenerations = new ConcurrentHashMap<>();
 
   // Per-build information that is set in beforeCommand and cleared in afterCommand.
   @Nullable private CombinedCache cache;
@@ -211,6 +223,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   }
 
   public void afterCommand() {
+    canonicalDirectories.clear();
     if (cache == null) {
       // Not all commands cause beforeCommand to be called, but afterCommand is called
       // unconditionally.
@@ -335,6 +348,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     } catch (IOException e) {
       evictInMemoryRepo(repo.getName());
       throw e;
+    } finally {
+      invalidateResolutionsThrough(repo.getName());
     }
   }
 
@@ -350,6 +365,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     inMemoryRepoExpirations.remove(repoName);
     forgetReadContents(repoName);
     deleteInMemoryMarker(repoName);
+    invalidateResolutionsThrough(repoName);
   }
 
   private void forgetReadContents(String repoName) {
@@ -418,6 +434,32 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    *     right away
    */
   public boolean injectRemoteRepo(
+      RepositoryName repo,
+      Tree remoteContents,
+      String markerFile,
+      Instant expiration,
+      Map<Digest, byte[]> storedContents,
+      @Nullable Map<Digest, byte[]> prefetchedContents,
+      @Nullable StoredHitRecord storedHitRecord,
+      @Nullable PrefetchStarter prefetchStarter)
+      throws IOException, InterruptedException {
+    try {
+      return doInjectRemoteRepo(
+          repo,
+          remoteContents,
+          markerFile,
+          expiration,
+          storedContents,
+          prefetchedContents,
+          storedHitRecord,
+          prefetchStarter);
+    } finally {
+      // Both the native directory of the repo and whether it is held in memory change.
+      invalidateResolutionsThrough(repo.getName());
+    }
+  }
+
+  private boolean doInjectRemoteRepo(
       RepositoryName repo,
       Tree remoteContents,
       String markerFile,
@@ -913,6 +955,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       reporter.post(new MaterializationProgress(repo, requester, /* finished= */ true));
     }
     materializedRepos.add(repo.getName());
+    // Reads now follow symlinks into the repo on the native file system.
+    invalidateResolutionsThrough(repo.getName());
 
     // After the repo has been copied, atomically materialize the marker file. This ensures that the
     // repo doesn't have to be refetched after the next server restart.
@@ -993,7 +1037,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   /**
    * Materializes the subtree rooted at the given path to the native file system if it lies in a
-   * repo whose contents are currently only available in memory.
+   * repo whose contents are currently only available in memory, possibly through a symlink in a
+   * native repo, and otherwise the targets of the symlinks below it that lie in such a repo.
    *
    * <p>This is used to make the files below a source directory action input available to local
    * actions, which access them through the native file system.
@@ -1001,10 +1046,62 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Override
   public void ensureSubtreeMaterialized(PathFragment path)
       throws IOException, InterruptedException {
-    if (fsForPath(path) != externalFs) {
+    if (fsForPath(path) == externalFs) {
+      materializeSubtree(path);
       return;
     }
-    materializeSubtree(path);
+    if (!mayReachMemory(path)) {
+      return;
+    }
+    PathFragment dir = canonicalDirectory(path);
+    if (dir == null) {
+      return;
+    }
+    if (isHeldInMemory(dir)) {
+      materializeSubtree(dir);
+      return;
+    }
+    // A local action reads the native directory natively, which follows a symlink below it into a
+    // repo held in memory to the native directory of that repo, which lacks most files.
+    materializeSymlinkTargetsBelow(dir, new HashSet<>());
+  }
+
+  /**
+   * Materializes the targets of the symlinks below the given canonical native directory that lie in
+   * repos held in memory, also below the native directories that symlinks below it point to.
+   */
+  private void materializeSymlinkTargetsBelow(PathFragment dir, Set<PathFragment> visited)
+      throws IOException, InterruptedException {
+    if (!visited.add(dir)) {
+      return;
+    }
+    for (var dirent : nativeFs.readdir(dir, /* followSymlinks= */ false)) {
+      PathFragment child = dir.getChild(dirent.getName());
+      if (dirent.getType() == Dirent.Type.DIRECTORY) {
+        materializeSymlinkTargetsBelow(child, visited);
+        continue;
+      }
+      if (dirent.getType() != Dirent.Type.SYMLINK) {
+        continue;
+      }
+      var resolution = new Resolution();
+      PathFragment target = followSymlink(dir, child, resolution);
+      if (target == null) {
+        // Dangling symlinks and symlink loops are left as they are.
+        continue;
+      }
+      if (isHeldInMemory(target)) {
+        if (visited.add(target)) {
+          materializeSubtree(target);
+        }
+      } else if (target.startsWith(externalDirectory)
+          && resolution.nativeStatus != null
+          && resolution.nativeStatus.isDirectory()) {
+        // Symlinks out of the external directory aren't followed, as they may point to large system
+        // directories and only lead back into a repo through another symlink.
+        materializeSymlinkTargetsBelow(target, visited);
+      }
+    }
   }
 
   private void materializeSubtree(PathFragment path) throws IOException, InterruptedException {
@@ -1021,7 +1118,13 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         root = root.resolveSymbolicLinks();
       }
     }
-    collectAndCreateDirectories(root, files, symlinks, new HashSet<>());
+    if (root.isFile(Symlinks.NOFOLLOW)) {
+      // The target of a symlink in a native repo.
+      nativeFs.createDirectoryAndParents(root.getParentDirectory().asFragment());
+      files.add(root.asFragment());
+    } else {
+      collectAndCreateDirectories(root, files, symlinks, new HashSet<>());
+    }
     try {
       prefetch(files);
       // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
@@ -1183,22 +1286,30 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public void deleteTree(PathFragment path) throws IOException {
-    deleteExcludingMaterializations(
-        path,
-        () -> {
-          nativeFs.deleteTree(path);
-          externalFs.deleteTree(path);
-        });
+    try {
+      deleteExcludingMaterializations(
+          path,
+          () -> {
+            nativeFs.deleteTree(path);
+            externalFs.deleteTree(path);
+          });
+    } finally {
+      invalidateResolutionsThrough(path);
+    }
   }
 
   @Override
   public void deleteTreesBelow(PathFragment dir) throws IOException {
-    deleteExcludingMaterializations(
-        dir,
-        () -> {
-          nativeFs.deleteTreesBelow(dir);
-          externalFs.deleteTreesBelow(dir);
-        });
+    try {
+      deleteExcludingMaterializations(
+          dir,
+          () -> {
+            nativeFs.deleteTreesBelow(dir);
+            externalFs.deleteTreesBelow(dir);
+          });
+    } finally {
+      invalidateResolutionsThrough(dir);
+    }
   }
 
   private interface Deletion {
@@ -1256,6 +1367,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         inMemoryRepoExpirations.remove(repoName);
         forgetReadContents(repoName);
         deleteInMemoryMarker(repoName);
+        invalidateResolutionsThrough(repoName);
       }
       // Fall back to the native file system if the repo has been materialized, deleted, or never
       // injected.
@@ -1263,20 +1375,352 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     return nativeFs;
   }
 
+  /** Whether the given path lies in a repo whose contents are served from memory. */
+  private boolean isHeldInMemory(PathFragment path) {
+    return path.segmentCount() > externalDirectorySegmentCount
+        && path.startsWith(externalDirectory)
+        && fsForPath(path) == externalFs;
+  }
+
+  /**
+   * Whether a read of the given path may have to be served from a repo held in memory although
+   * the path lies in a native repo.
+   *
+   * <p>A native repo can reach a repo held in memory through a symlink, e.g. one that a repo rule
+   * created into another repo while the latter was materialized. The native file system would
+   * resolve such a symlink to the native directory of the repo held in memory, which only has the
+   * files that have been prefetched, so the read is served from the path in that repo instead. The
+   * path only has to be resolved up to the first such repo, as the file system holding it resolves
+   * any further symlinks itself. Writes aren't redirected, as the repos held in memory are
+   * read-only.
+   */
+  private boolean mayReachMemory(PathFragment path) {
+    return !markerFileContents.isEmpty()
+        && path.segmentCount() > externalDirectorySegmentCount
+        && path.startsWith(externalDirectory)
+        && fsForPath(path) != externalFs;
+  }
+
+  /**
+   * Returns the path that a read of the given path that doesn't follow a symlink at the path itself
+   * has to be served from. This costs no syscalls once the parent directory has been resolved.
+   */
+  private PathFragment forReadNoFollow(PathFragment path) {
+    if (!mayReachMemory(path)) {
+      return path;
+    }
+    PathFragment dir = canonicalDirectory(path.getParentDirectory());
+    if (dir == null) {
+      return path;
+    }
+    PathFragment child = dir.getChild(path.getBaseName());
+    return isHeldInMemory(child) ? child : path;
+  }
+
+  /**
+   * Returns the path that a read of the given directory has to be served from. This costs no
+   * syscalls once the directory has been resolved.
+   */
+  private PathFragment forDirectoryRead(PathFragment path) {
+    if (!mayReachMemory(path)) {
+      return path;
+    }
+    PathFragment dir = canonicalDirectory(path);
+    return dir != null && isHeldInMemory(dir) ? dir : path;
+  }
+
+  /**
+   * Returns the path that a read of the contents of the given path, which follows symlinks, has to
+   * be served from. This costs a single lstat once the parent directory has been resolved, and more
+   * only if the path is a symlink. Reads of metadata use {@link #statFollowingSymlinks} instead,
+   * which costs no more than the native stat.
+   */
+  private PathFragment forContentRead(PathFragment path) {
+    if (!mayReachMemory(path)) {
+      return path;
+    }
+    PathFragment dir = canonicalDirectory(path.getParentDirectory());
+    if (dir == null) {
+      return path;
+    }
+    PathFragment child = dir.getChild(path.getBaseName());
+    if (isHeldInMemory(child)) {
+      return child;
+    }
+    FileStatus stat = nativeFs.statNullable(child, /* followSymlinks= */ false);
+    if (stat == null || !stat.isSymbolicLink()) {
+      return path;
+    }
+    PathFragment target = followSymlink(dir, child, new Resolution());
+    return target != null && isHeldInMemory(target) ? target : path;
+  }
+
+  /**
+   * Stats the given path in a native repo following symlinks, which are followed into repos held in
+   * memory there. Unless the path is a symlink, this costs no more than the native stat, as the
+   * native lstat that tells whether the path is a symlink is its result.
+   *
+   * @param throwUnlessNotFound whether errors other than a missing path are thrown, as by {@link
+   *     #statIfFound}, rather than result in null, as for {@link #statNullable}
+   */
+  @Nullable
+  private FileStatus statFollowingSymlinks(PathFragment path, boolean throwUnlessNotFound)
+      throws IOException {
+    PathFragment dir = canonicalDirectory(path.getParentDirectory());
+    if (dir == null) {
+      // The native file system fails the stat as well, in the way the caller expects.
+      return statWith(nativeFs, path, /* followSymlinks= */ true, throwUnlessNotFound);
+    }
+    PathFragment child = dir.getChild(path.getBaseName());
+    if (isHeldInMemory(child)) {
+      return statWith(externalFs, child, /* followSymlinks= */ true, throwUnlessNotFound);
+    }
+    FileStatus stat = statWith(nativeFs, child, /* followSymlinks= */ false, throwUnlessNotFound);
+    if (stat == null || !stat.isSymbolicLink()) {
+      return stat;
+    }
+    var resolution = new Resolution();
+    PathFragment target = followSymlink(dir, child, resolution);
+    if (target == null) {
+      return statWith(nativeFs, path, /* followSymlinks= */ true, throwUnlessNotFound);
+    }
+    if (isHeldInMemory(target)) {
+      return statWith(externalFs, target, /* followSymlinks= */ true, throwUnlessNotFound);
+    }
+    // The resolution ends with the lstat of the target unless that is a root directory.
+    return resolution.nativeStatus != null
+        ? resolution.nativeStatus
+        : statWith(nativeFs, path, /* followSymlinks= */ true, throwUnlessNotFound);
+  }
+
+  @Nullable
+  private static FileStatus statWith(
+      FileSystem fs, PathFragment path, boolean followSymlinks, boolean throwUnlessNotFound)
+      throws IOException {
+    return throwUnlessNotFound
+        ? fs.statIfFound(path, followSymlinks)
+        : fs.statNullable(path, followSymlinks);
+  }
+
+  /**
+   * Returns the canonical path of the given directory, up to the first repo held in memory and
+   * taking {@link #externalDirectory} as canonical, or null if it can't be resolved.
+   */
+  @Nullable
+  private PathFragment canonicalDirectory(PathFragment dir) {
+    if (dir.equals(externalDirectory)) {
+      return dir;
+    }
+    CanonicalDirectory cached = canonicalDirectories.get(dir);
+    if (cached != null && cached.isCurrent()) {
+      return cached.path();
+    }
+    return canonicalDirectory(dir, new Resolution());
+  }
+
+  @Nullable
+  private PathFragment canonicalDirectory(PathFragment dir, Resolution resolution) {
+    PathFragment parent = dir.getParentDirectory();
+    if (parent == null || dir.equals(externalDirectory)) {
+      return dir;
+    }
+    CanonicalDirectory cached = canonicalDirectories.get(dir);
+    if (cached != null && cached.isCurrent()) {
+      resolution.dependOnAll(cached.dependencies());
+      return cached.path();
+    }
+    // The entry only depends on the repos that resolving this directory reads, not on those that
+    // the resolution it is part of reads.
+    var ownResolution = resolution.nested();
+    PathFragment canonicalParent = canonicalDirectory(parent, ownResolution);
+    if (canonicalParent == null) {
+      return null;
+    }
+    PathFragment canonical =
+        appendCanonicalSegment(canonicalParent, dir.getBaseName(), ownResolution);
+    if (canonical == null) {
+      return null;
+    }
+    var dependencies = ImmutableList.copyOf(ownResolution.dependencies);
+    canonicalDirectories.put(dir, new CanonicalDirectory(canonical, dependencies));
+    resolution.dependOnAll(dependencies);
+    return canonical;
+  }
+
+  /**
+   * Returns the canonical path of the given child of a canonical directory, resolved like {@link
+   * FileSystem#appendSegment}, or null if it can't be resolved, e.g. because it doesn't exist.
+   */
+  @Nullable
+  private PathFragment appendCanonicalSegment(
+      PathFragment dir, String name, Resolution resolution) {
+    PathFragment child = dir.getChild(name);
+    resolution.nativeStatus = null;
+    // Taken before the state of the repo is read, so that a concurrent change invalidates the
+    // result.
+    resolution.dependOn(child);
+    if (isHeldInMemory(child)) {
+      return child;
+    }
+    FileStatus stat = nativeFs.statNullable(child, /* followSymlinks= */ false);
+    if (stat == null) {
+      // The native file system fails the read in the same way.
+      return null;
+    }
+    if (!stat.isSymbolicLink()) {
+      resolution.nativeStatus = stat;
+      return child;
+    }
+    return followSymlink(dir, child, resolution);
+  }
+
+  /**
+   * Returns the canonical path that the given native symlink in the given canonical directory
+   * resolves to, or null if it can't be resolved.
+   */
+  @Nullable
+  private PathFragment followSymlink(PathFragment dir, PathFragment link, Resolution resolution) {
+    resolution.nativeStatus = null;
+    if (resolution.linksLeft[0]-- == 0) {
+      return null;
+    }
+    PathFragment target;
+    try {
+      target = nativeFs.readSymbolicLink(link);
+    } catch (IOException e) {
+      // The symlink has been removed since it was found, which bumps the generation of its repo.
+      return null;
+    }
+    // The directory is canonical, so the leading ".." segments of a relative target, which are the
+    // only ones in a normalized path, can be applied to it lexically.
+    PathFragment targetPath = dir.getRelative(target);
+    PathFragment targetParent = targetPath.getParentDirectory();
+    if (targetParent == null) {
+      return targetPath;
+    }
+    PathFragment targetDir = canonicalDirectory(targetParent, resolution);
+    return targetDir == null
+        ? null
+        : appendCanonicalSegment(targetDir, targetPath.getBaseName(), resolution);
+  }
+
+  /** The generation of a repo that a resolution read. */
+  private record RepoGeneration(AtomicLong counter, long generation) {}
+
+  /** A canonical directory and the generations of the repos that its resolution read. */
+  private record CanonicalDirectory(PathFragment path, ImmutableList<RepoGeneration> dependencies) {
+    boolean isCurrent() {
+      for (var dependency : dependencies) {
+        if (dependency.counter().get() != dependency.generation()) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  /** The state of the resolution of a path through native symlinks. */
+  private final class Resolution {
+    // The number of symlinks that may still be followed, shared by all steps of a resolution so
+    // that symlink loops end it.
+    private final int[] linksLeft;
+    private final ArrayList<RepoGeneration> dependencies = new ArrayList<>(2);
+    // The native status of the path that the last step resolved to if it isn't a symlink.
+    @Nullable private FileStatus nativeStatus;
+
+    Resolution() {
+      this(new int[] {MAX_SYMLINKS});
+    }
+
+    private Resolution(int[] linksLeft) {
+      this.linksLeft = linksLeft;
+    }
+
+    Resolution nested() {
+      return new Resolution(linksLeft);
+    }
+
+    /** Records the current generation of the repo of the given path, if any. */
+    void dependOn(PathFragment path) {
+      if (path.segmentCount() <= externalDirectorySegmentCount
+          || !path.startsWith(externalDirectory)) {
+        // Paths outside of the external directory only change between commands.
+        return;
+      }
+      var counter =
+          repoGenerations.computeIfAbsent(
+              path.getSegment(externalDirectorySegmentCount), unused -> new AtomicLong());
+      dependOn(new RepoGeneration(counter, counter.get()));
+    }
+
+    void dependOnAll(List<RepoGeneration> repoGenerations) {
+      repoGenerations.forEach(this::dependOn);
+    }
+
+    private void dependOn(RepoGeneration repoGeneration) {
+      for (int i = 0; i < dependencies.size(); i++) {
+        var dependency = dependencies.get(i);
+        if (dependency.counter() == repoGeneration.counter()) {
+          // Keep the older generation, so that a result that read either is invalidated.
+          if (repoGeneration.generation() < dependency.generation()) {
+            dependencies.set(i, repoGeneration);
+          }
+          return;
+        }
+      }
+      dependencies.add(repoGeneration);
+    }
+  }
+
+  /**
+   * Invalidates the canonical directories that were resolved through the repo of the given path,
+   * or through any repo if the path contains the external directory.
+   *
+   * <p>This has to be called after the change, as a resolution that reads the old state while the
+   * change is ongoing would otherwise be cached as current.
+   */
+  private void invalidateResolutionsThrough(PathFragment path) {
+    if (externalDirectory.startsWith(path)) {
+      repoGenerations.values().forEach(AtomicLong::incrementAndGet);
+    } else if (path.startsWith(externalDirectory)) {
+      invalidateResolutionsThrough(path.getSegment(externalDirectorySegmentCount));
+    }
+  }
+
+  private void invalidateResolutionsThrough(String repoName) {
+    // A resolution creates the counter before it reads the repo, so a missing counter means that
+    // no current resolution has read it.
+    var counter = repoGenerations.get(repoName);
+    if (counter != null) {
+      counter.incrementAndGet();
+    }
+  }
+
+  @Override
+  public void notifyModifiedByOtherProcess(PathFragment path) {
+    invalidateResolutionsThrough(path);
+  }
+
   @Override
   public boolean delete(PathFragment path) throws IOException {
-    return fsForPath(path).delete(path);
+    try {
+      return fsForPath(path).delete(path);
+    } finally {
+      invalidateResolutionsThrough(path);
+    }
   }
 
   @Override
   public byte[] getDigest(PathFragment path) throws IOException {
-    return fsForPath(path).getDigest(path);
+    var p = forContentRead(path);
+    return fsForPath(p).getDigest(p);
   }
 
   @Nullable
   @Override
   public byte[] getFastDigest(PathFragment path) throws IOException {
-    return fsForPath(path).getFastDigest(path);
+    var p = forContentRead(path);
+    return fsForPath(p).getFastDigest(p);
   }
 
   @Override
@@ -1311,12 +1755,20 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public long getFileSize(PathFragment path, boolean followSymlinks) throws IOException {
-    return fsForPath(path).getFileSize(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      return stat(path, /* followSymlinks= */ true).getSize();
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).getFileSize(p, followSymlinks);
   }
 
   @Override
   public long getLastModifiedTime(PathFragment path, boolean followSymlinks) throws IOException {
-    return fsForPath(path).getLastModifiedTime(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      return stat(path, /* followSymlinks= */ true).getLastModifiedTime();
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).getLastModifiedTime(p, followSymlinks);
   }
 
   @Override
@@ -1326,49 +1778,70 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public FileStatus stat(PathFragment path, boolean followSymlinks) throws IOException {
-    return fsForPath(path).stat(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      FileStatus stat = statFollowingSymlinks(path, /* throwUnlessNotFound= */ true);
+      if (stat == null) {
+        throw new FileNotFoundException(path + " (No such file or directory)");
+      }
+      return stat;
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).stat(p, followSymlinks);
   }
 
   @Override
   public void createSymbolicLink(
       PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType hint)
       throws IOException {
-    fsForPath(linkPath).createSymbolicLink(linkPath, targetFragment, hint);
+    try {
+      fsForPath(linkPath).createSymbolicLink(linkPath, targetFragment, hint);
+    } finally {
+      invalidateResolutionsThrough(linkPath);
+    }
   }
 
   @Override
   public PathFragment readSymbolicLink(PathFragment path) throws IOException {
-    return fsForPath(path).readSymbolicLink(path);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).readSymbolicLink(p);
   }
 
   @Override
   public boolean hasExactSymlinkTarget(PathFragment path, PathFragment target) throws IOException {
-    return fsForPath(path).hasExactSymlinkTarget(path, target);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).hasExactSymlinkTarget(p, target);
   }
 
   @Override
   public String readSymbolicLinkRaw(PathFragment path) throws IOException {
-    return fsForPath(path).readSymbolicLinkRaw(path);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).readSymbolicLinkRaw(p);
   }
 
   @Override
   public boolean exists(PathFragment path, boolean followSymlinks) {
-    return fsForPath(path).exists(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      return statNullable(path, /* followSymlinks= */ true) != null;
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).exists(p, followSymlinks);
   }
 
   @Override
   public boolean exists(PathFragment path) {
-    return fsForPath(path).exists(path);
+    return exists(path, /* followSymlinks= */ true);
   }
 
   @Override
   public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
-    return fsForPath(path).getDirectoryEntries(path);
+    var p = forDirectoryRead(path);
+    return fsForPath(p).getDirectoryEntries(p);
   }
 
   @Override
   public boolean isReadable(PathFragment path) throws IOException {
-    return fsForPath(path).isReadable(path);
+    var p = forContentRead(path);
+    return fsForPath(p).isReadable(p);
   }
 
   @Override
@@ -1378,7 +1851,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public boolean isWritable(PathFragment path) throws IOException {
-    return fsForPath(path).isWritable(path);
+    var p = forContentRead(path);
+    return fsForPath(p).isWritable(p);
   }
 
   @Override
@@ -1388,7 +1862,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public boolean isExecutable(PathFragment path) throws IOException {
-    return fsForPath(path).isExecutable(path);
+    var p = forContentRead(path);
+    return fsForPath(p).isExecutable(p);
   }
 
   @Override
@@ -1398,7 +1873,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public InputStream getInputStream(PathFragment path) throws IOException {
-    return fsForPath(path).getInputStream(path);
+    var p = forContentRead(path);
+    return fsForPath(p).getInputStream(p);
   }
 
   @Override
@@ -1414,7 +1890,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
-    fsForPath(sourcePath).renameTo(sourcePath, targetPath);
+    try {
+      fsForPath(sourcePath).renameTo(sourcePath, targetPath);
+    } finally {
+      invalidateResolutionsThrough(sourcePath);
+      invalidateResolutionsThrough(targetPath);
+    }
   }
 
   @Override
@@ -1441,61 +1922,117 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Override
   public byte[] getxattr(PathFragment path, String name, boolean followSymlinks)
       throws IOException {
-    return fsForPath(path).getxattr(path, name, followSymlinks);
+    var p = followSymlinks ? forContentRead(path) : forReadNoFollow(path);
+    return fsForPath(p).getxattr(p, name, followSymlinks);
   }
 
   @Nullable
   @Override
   public PathFragment resolveOneLink(PathFragment path) throws IOException {
-    return fsForPath(path).resolveOneLink(path);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).resolveOneLink(p);
   }
 
   @Override
   public Path resolveSymbolicLinks(PathFragment path) throws IOException {
+    var p = forContentRead(path);
     // Ensure that the return value doesn't leave the overlay file system.
-    return getPath(fsForPath(path).resolveSymbolicLinks(path).asFragment());
+    return getPath(fsForPath(p).resolveSymbolicLinks(p).asFragment());
   }
 
   @Nullable
   @Override
   public FileStatus statNullable(PathFragment path, boolean followSymlinks) {
-    return fsForPath(path).statNullable(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      try {
+        return statFollowingSymlinks(path, /* throwUnlessNotFound= */ false);
+      } catch (IOException e) {
+        throw new IllegalStateException("statNullable is not expected to throw", e);
+      }
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).statNullable(p, followSymlinks);
   }
 
   @Nullable
   @Override
   public FileStatus statIfFound(PathFragment path, boolean followSymlinks) throws IOException {
-    return fsForPath(path).statIfFound(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      return statFollowingSymlinks(path, /* throwUnlessNotFound= */ true);
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).statIfFound(p, followSymlinks);
   }
 
   @Override
   public boolean isFile(PathFragment path, boolean followSymlinks) {
-    return fsForPath(path).isFile(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      FileStatus stat = statNullable(path, /* followSymlinks= */ true);
+      return stat != null && stat.isFile();
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).isFile(p, followSymlinks);
   }
 
   @Override
   public boolean isSpecialFile(PathFragment path, boolean followSymlinks) {
-    return fsForPath(path).isSpecialFile(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      FileStatus stat = statNullable(path, /* followSymlinks= */ true);
+      return stat != null && stat.isSpecialFile();
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).isSpecialFile(p, followSymlinks);
   }
 
   @Override
   public boolean isSymbolicLink(PathFragment path) {
-    return fsForPath(path).isSymbolicLink(path);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).isSymbolicLink(p);
   }
 
   @Override
   public boolean isDirectory(PathFragment path, boolean followSymlinks) {
-    return fsForPath(path).isDirectory(path, followSymlinks);
+    if (followSymlinks && mayReachMemory(path)) {
+      FileStatus stat = statNullable(path, /* followSymlinks= */ true);
+      return stat != null && stat.isDirectory();
+    }
+    var p = followSymlinks ? path : forReadNoFollow(path);
+    return fsForPath(p).isDirectory(p, followSymlinks);
   }
 
   @Override
   public PathFragment readSymbolicLinkUnchecked(PathFragment path) throws IOException {
-    return fsForPath(path).readSymbolicLinkUnchecked(path);
+    var p = forReadNoFollow(path);
+    return fsForPath(p).readSymbolicLinkUnchecked(p);
   }
 
   @Override
   public Collection<Dirent> readdir(PathFragment path, boolean followSymlinks) throws IOException {
-    return fsForPath(path).readdir(path, followSymlinks);
+    var p = forDirectoryRead(path);
+    var fs = fsForPath(p);
+    if (!followSymlinks || fs == externalFs || !mayReachMemory(p)) {
+      return fs.readdir(p, followSymlinks);
+    }
+    // The native file system would follow a symlink into a repo held in memory to its native
+    // directory, so symlinks are followed by this file system instead. Other entries cost no more
+    // than with the native file system.
+    var dirents = fs.readdir(p, /* followSymlinks= */ false);
+    var result = ImmutableList.<Dirent>builderWithExpectedSize(dirents.size());
+    for (var dirent : dirents) {
+      if (dirent.getType() != Dirent.Type.SYMLINK) {
+        result.add(dirent);
+        continue;
+      }
+      FileStatus stat;
+      try {
+        stat =
+            statFollowingSymlinks(p.getChild(dirent.getName()), /* throwUnlessNotFound= */ true);
+      } catch (FileSymlinkLoopException e) {
+        stat = null;
+      }
+      result.add(new Dirent(dirent.getName(), direntFromStat(stat)));
+    }
+    return result.build();
   }
 
   @Override

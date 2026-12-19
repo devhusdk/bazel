@@ -460,6 +460,21 @@ On top:
   request for every missing file at once. Waiting lookups go first and uploads take at most half
   of the connections, so lookups never wait for uploads while they use less than the other half.
   Upstream: not filed yet.
+- A glob in a repo that is up to date on disk sees the files of a repo held in memory through a
+  symlink into it, e.g. one made by `repository_ctx.symlink` from a path in that repo. Reads below
+  external repos resolve symlinks into repos held in memory and are served from memory, and a
+  source directory reached through such a symlink, or holding one at any depth, has the targets
+  materialized for local actions. Before, the glob followed the symlink on disk into a directory
+  that only holds the prefetched files of that repo, e.g. after a garbage collection of the local
+  repo contents cache or a reboot, and failed with "glob pattern ... didn't match anything".
+  Resolution only runs while a repo is held in memory. A stat or readdir in a native repo costs no
+  more syscalls than before once its directory is resolved, as the lstat that finds a symlink is
+  the result for anything else; reads of file contents cost one extra lstat. Resolved directories
+  are cached per command and record the generation of each repo they read. A change through the
+  file system, a repo injection, materialization or eviction, a `repository_ctx.execute` and the
+  end of a fetch bump the generation of the affected repo after the change, so concurrent reads
+  can't cache a stale result. Upstream: not filed yet; related to the TODO about symlinks across
+  the backing file systems (#30160).
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
