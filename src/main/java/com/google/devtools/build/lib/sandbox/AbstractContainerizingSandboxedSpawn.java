@@ -177,7 +177,8 @@ public abstract class AbstractContainerizingSandboxedSpawn implements SandboxedS
     }
   }
 
-  protected abstract void copyFile(Path source, Path target) throws IOException;
+  protected abstract void copyFile(Path source, Path target)
+      throws IOException, InterruptedException;
 
   @Override
   public void copyOutputs(Path execRoot) throws IOException, InterruptedException {

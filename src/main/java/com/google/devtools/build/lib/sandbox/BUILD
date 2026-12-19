@@ -176,6 +176,7 @@ java_library(
         "HardlinkSandboxStash.java",
         "HardlinkSandboxedSpawnRunner.java",
         "HardlinkSandboxedStrategy.java",
+        "HardlinkSources.java",
         "StashingHardlinkedSandboxedSpawn.java",
     ],
     deps = [

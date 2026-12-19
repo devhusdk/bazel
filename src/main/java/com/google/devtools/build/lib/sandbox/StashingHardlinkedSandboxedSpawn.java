@@ -43,6 +43,7 @@ import javax.annotation.Nullable;
 final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
 
   @Nullable private final HardlinkSandboxStash stash;
+  private final HardlinkSources linkSources;
 
   /**
    * The directory that is stashed: the parent of the execroot, since external repositories can be
@@ -52,6 +53,7 @@ final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
 
   private final PathFragment workspace;
 
+  /** The inputs, with their digests if known. */
   private final Map<PathFragment, byte[]> wantedFiles = new HashMap<>();
   private final Set<PathFragment> wantedDirectories = new HashSet<>();
   private final Set<PathFragment> linkedFiles = new HashSet<>();
@@ -71,7 +73,8 @@ final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
       TreeDeleter treeDeleter,
       boolean sandboxDebug,
       String mnemonic,
-      @Nullable HardlinkSandboxStash stash) {
+      @Nullable HardlinkSandboxStash stash,
+      HardlinkSources linkSources) {
     super(
         sandboxPath,
         sandboxExecRoot,
@@ -87,6 +90,7 @@ final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
         /* interactiveDebugArguments= */ null,
         mnemonic);
     this.stash = stash;
+    this.linkSources = linkSources;
     this.root = sandboxExecRoot.getParentDirectory();
     this.workspace = sandboxExecRoot.relativeTo(root);
   }
@@ -104,8 +108,7 @@ final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
       return;
     }
     for (PathFragment input : inputsToCreate) {
-      byte[] digest = inputs.getFiles().get(input) != null ? inputs.getInputDigest(input) : null;
-      wantedFiles.put(workspace.getRelative(input), digest);
+      wantedFiles.put(workspace.getRelative(input), digest(input));
     }
     addWithParents(workspace);
     for (PathFragment directory : dirsToCreate) {
@@ -132,10 +135,38 @@ final class StashingHardlinkedSandboxedSpawn extends HardlinkedSandboxedSpawn {
   }
 
   @Override
-  protected void copyFile(Path source, Path target) throws IOException {
+  protected void copyFile(Path source, Path target) throws IOException, InterruptedException {
     if (hardLinkRecursive(source, target)) {
       linkedFiles.add(target.relativeTo(root));
     }
+  }
+
+  @Override
+  protected boolean linkFailed(Path source, Path target)
+      throws IOException, InterruptedException {
+    PathFragment file = target.relativeTo(root);
+    byte[] digest;
+    if (stash != null) {
+      digest = wantedFiles.get(file);
+    } else {
+      // Without a stash the digests aren't needed for anything else, so they are only looked up
+      // for the few inputs that can't be linked.
+      digest =
+          digest(
+              file.startsWith(workspace)
+                  ? file.relativeTo(workspace)
+                  : PathFragment.create("..").getRelative(file));
+    }
+    return linkSources.linkOrCopy(source, digest, target);
+  }
+
+  /**
+   * Returns the digest of the input at {@code input} below the execroot, or null if it isn't known,
+   * such as for a file inside an input directory.
+   */
+  @Nullable
+  private byte[] digest(PathFragment input) throws IOException {
+    return inputs.getFiles().get(input) != null ? inputs.getInputDigest(input) : null;
   }
 
   @Override

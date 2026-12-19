@@ -72,20 +72,21 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
   }
 
   @Override
-  protected void copyFile(Path source, Path target) throws IOException {
+  protected void copyFile(Path source, Path target) throws IOException, InterruptedException {
     hardLinkRecursive(source, target);
   }
 
   /**
    * Recursively creates hardlinks for all files in {@code source} path, in {@code target} path.
-   * Symlinks are resolved. If files is located on another disk, hardlink will fail and a copy will
-   * be made instead. Throws IllegalArgumentException if source path is a subdirectory of target
+   * Symlinks are resolved. If a file can't be linked, such as on another disk, {@link #linkFailed}
+   * creates it instead. Throws IllegalArgumentException if source path is a subdirectory of target
    * path.
    *
    * @return whether {@code target} is a hard link to a regular file, rather than a copy or a
-   *     directory
+   *     directory; see {@link #linkFailed}
    */
-  final boolean hardLinkRecursive(Path source, Path target) throws IOException {
+  final boolean hardLinkRecursive(Path source, Path target)
+      throws IOException, InterruptedException {
     FileStatus stat = source.stat(Symlinks.NOFOLLOW);
 
     if (stat.isSymbolicLink()) {
@@ -99,10 +100,10 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
         return true;
       } catch (IOException e) {
         if (sandboxDebug) {
-          logger.atInfo().log(
+          logger.atInfo().withCause(e).log(
               "File %s could not be hardlinked, file will be copied instead.", source);
         }
-        FileSystemUtils.copyFile(source, target);
+        return linkFailed(source, target);
       }
     } else if (stat.isDirectory()) {
       if (source.startsWith(target)) {
@@ -115,6 +116,17 @@ public class HardlinkedSandboxedSpawn extends AbstractContainerizingSandboxedSpa
         hardLinkRecursive(entry, toPath);
       }
     }
+    return false;
+  }
+
+  /**
+   * Creates {@code target} for the regular file {@code source}, after a hard link to it failed.
+   *
+   * @return whether {@code target} is a hard link to a file with the contents of {@code source}
+   */
+  protected boolean linkFailed(Path source, Path target)
+      throws IOException, InterruptedException {
+    FileSystemUtils.copyFile(source, target);
     return false;
   }
 
