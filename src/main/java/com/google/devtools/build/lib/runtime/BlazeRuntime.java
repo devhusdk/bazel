@@ -808,6 +808,13 @@ public final class BlazeRuntime implements BugReport.BlazeRuntimeInterface {
     env.getReporter().setOutputFilter(OutputFilter.OUTPUT_EVERYTHING);
 
     DetailedExitCode moduleExitCode = null;
+    if (!commandResult.getDetailedExitCode().isSuccess()
+        && !commandResult.getExitCode().equals(ExitCode.INTERRUPTED)) {
+      for (BlazeModule module : blazeModules) {
+        moduleExitCode =
+            chooseMoreImportantWithFirstIfTie(moduleExitCode, module.getTransientFailure());
+      }
+    }
 
     try {
       workspace.getSkyframeExecutor().notifyCommandComplete(env.getReporter());

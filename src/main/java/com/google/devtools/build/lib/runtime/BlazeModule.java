@@ -328,6 +328,18 @@ public abstract class BlazeModule implements OptionsSupplier {
       throws AbruptExitException, InterruptedException {}
 
   /**
+   * Returns the transient infrastructure failure that a command ran into, if any. Only called for
+   * commands that failed, right before {@link #afterCommand()}.
+   *
+   * <p>Errors during loading and analysis are rewrapped many times on their way up, so their exit
+   * code may no longer tell that retrying the command helps.
+   */
+  @Nullable
+  public DetailedExitCode getTransientFailure() {
+    return null;
+  }
+
+  /**
    * Called after each command.
    *
    * @throws AbruptExitException modules can throw this exception to modify the command exit code
