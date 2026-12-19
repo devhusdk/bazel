@@ -205,6 +205,18 @@ On top:
   with equal metadata no longer share a computation (#33408). Source directory files are
   digested in parallel, and Merkle tree threads run at high priority (honored on Windows), so
   local actions can't starve them.
+- Cache checks don't queue behind source directories. Building a remote action no longer takes one
+  of a CPU-count of semaphore permits for its whole duration, which included waiting for the file
+  system. Memory stays bounded: a Merkle tree pool thread (one per CPU) holds a spawn's sorted
+  inputs and builds its uncached tree artifacts and runfiles trees inline. While a subtree waits
+  for a source directory, the spawn drops its sorted inputs and sorts them again once its subtrees
+  are known; it only keeps them while a subtree is built by another thread or uploaded. Source
+  directories are listed and digested on the digest pool, at most one per pool thread at once, so
+  a Merkle tree thread never waits for the file system and a spawn whose tree is cached doesn't
+  wait for spawns that read large external source directories. When a file of a directory fails to
+  digest, its other batches stop, and the directory gives up its turn once all have.
+  `--experimental_throttle_remote_action_building` now only limits concurrent input uploads. Not
+  filed upstream yet.
 - `--shell_executable_target=<label>`: the label's executable is the shell of genrules,
   `run_shell`, `resolve_command` and extra actions, with its files and default runfiles as
   inputs, so the shell path in the key is an exec path and the shell is part of the key

@@ -129,6 +129,7 @@ import com.google.devtools.build.lib.remote.merkletree.MerkleTreeComputer;
 import com.google.devtools.build.lib.remote.options.RemoteOptions;
 import com.google.devtools.build.lib.remote.options.RemoteOptions.ConcurrentChangesCheckLevel;
 import com.google.devtools.build.lib.remote.salt.CacheSalt;
+import com.google.devtools.build.lib.remote.util.BlockingDigestUtil;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.FakeSpawnExecutionContext;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
@@ -176,6 +177,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -300,6 +302,44 @@ public class RemoteExecutionServiceTest {
     RemoteExecutionService service = newRemoteExecutionService();
 
     assertThat(service.forceExclusiveIfLocalTestsInParallel()).isFalse();
+  }
+
+  @Test
+  public void buildRemoteAction_isNotQueuedBehindSourceDirectoriesBeingDigested() throws Exception {
+    var digestUtil = new BlockingDigestUtil();
+    var service = newRemoteExecutionService(remoteOptions, digestUtil);
+    var directorySpawns = new ArrayList<Spawn>();
+    for (int i = 0; i < Runtime.getRuntime().availableProcessors(); i++) {
+      var directory =
+          ActionsTestUtil.createArtifactWithExecPath(
+              sourceRoot, PathFragment.create("held_dir" + i));
+      directory.getPath().createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(directory.getPath().getChild("file"), "content " + i);
+      fakeFileCache.put(directory, FileArtifactValue.createForTesting(directory));
+      directorySpawns.add(new SpawnBuilder("dummy").withInputs(directory).build());
+    }
+    var spawn = new SpawnBuilder("dummy").build();
+    var executor = Executors.newFixedThreadPool(directorySpawns.size());
+    var directoryActions = new ArrayList<Future<RemoteAction>>();
+    try {
+      for (var directorySpawn : directorySpawns) {
+        directoryActions.add(
+            executor.submit(
+                () ->
+                    service.buildRemoteAction(
+                        directorySpawn, newSpawnExecutionContext(directorySpawn))));
+      }
+      digestUtil.awaitHeld(Math.min(4, directorySpawns.size()));
+
+      assertThat(service.buildRemoteAction(spawn, newSpawnExecutionContext(spawn)).getInputFiles())
+          .isEqualTo(0);
+    } finally {
+      digestUtil.release();
+      executor.shutdown();
+    }
+    for (var directoryAction : directoryActions) {
+      assertThat(directoryAction.get().getInputFiles()).isEqualTo(1);
+    }
   }
 
   @Test
@@ -3749,6 +3789,11 @@ public class RemoteExecutionServiceTest {
   }
 
   private RemoteExecutionService newRemoteExecutionService(RemoteOptions remoteOptions) {
+    return newRemoteExecutionService(remoteOptions, digestUtil);
+  }
+
+  private RemoteExecutionService newRemoteExecutionService(
+      RemoteOptions remoteOptions, DigestUtil digestUtil) {
     return new RemoteExecutionService(
         reporter,
         /* verboseFailures= */ true,

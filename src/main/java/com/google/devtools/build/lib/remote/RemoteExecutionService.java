@@ -425,26 +425,15 @@ public class RemoteExecutionService {
   }
 
   /**
-   * Semaphore for limiting the concurrent number of Merkle tree input roots we compute and keep in
-   * memory.
-   *
-   * <p>When --jobs is set to a high value to let the remote execution service runs many actions in
-   * parallel, there is no point in letting the local system compute Merkle trees of input roots
-   * with the same amount of parallelism. Not only does this make Bazel feel sluggish and slow to
-   * respond to being interrupted, it causes it to exhaust memory.
-   *
-   * <p>As there is no point in letting Merkle tree input root computation use a higher concurrency
-   * than the number of CPUs in the system, use a semaphore to limit the concurrency of
-   * buildRemoteAction().
-   */
-  private final Semaphore remoteActionBuildingSemaphore =
-      new Semaphore(Runtime.getRuntime().availableProcessors(), true);
-
-  /**
    * Semaphore for limiting the number of actions that upload their inputs concurrently.
    *
-   * <p>Uploads mostly wait on the network. They don't share a semaphore with buildRemoteAction() so
-   * that actions that only check the remote cache don't have to wait for them.
+   * <p>Uploads mostly wait on the network. buildRemoteAction() needs no semaphore: the {@link
+   * MerkleTreeComputer} only holds a sorted copy of a spawn's inputs while a thread of its pool,
+   * which has one thread per CPU, builds the tree from it. A spawn whose tree is cached thus
+   * doesn't wait for spawns whose source directories are still being digested.
+   *
+   * <p>Holders wait for the {@link MerkleTreeComputer} to build and upload the subtrees of the
+   * spawn's inputs, so nothing that it does may wait for a permit.
    */
   private final Semaphore inputUploadSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);
@@ -551,83 +540,78 @@ public class RemoteExecutionService {
   public RemoteAction buildRemoteAction(
       Spawn spawn, SpawnExecutionContext context, MerkleTreeComputer.BlobPolicy blobPolicy)
       throws IOException, ExecException, InterruptedException {
-    maybeAcquire(remoteActionBuildingSemaphore, ProfilerTask.REMOTE_SETUP);
+    // Create a remote path resolver that is aware of the spawn's path mapper, which rewrites
+    // the paths of the inputs and outputs as well as paths appearing in the command line for
+    // execution. This is necessary to ensure that artifacts are correctly emitted into and staged
+    // from the unmapped location locally.
+    RemotePathResolver remotePathResolver =
+        RemotePathResolver.createMapped(baseRemotePathResolver, execRoot, spawn.getPathMapper());
+    ToolSignature toolSignature = getToolSignature(spawn, context);
+    MerkleTree merkleTree;
     try {
-      // Create a remote path resolver that is aware of the spawn's path mapper, which rewrites
-      // the paths of the inputs and outputs as well as paths appearing in the command line for
-      // execution. This is necessary to ensure that artifacts are correctly emitted into and staged
-      // from the unmapped location locally.
-      RemotePathResolver remotePathResolver =
-          RemotePathResolver.createMapped(baseRemotePathResolver, execRoot, spawn.getPathMapper());
-      ToolSignature toolSignature = getToolSignature(spawn, context);
-      MerkleTree merkleTree;
-      try {
-        merkleTree =
-            merkleTreeComputer.buildForSpawn(
-                spawn,
-                toolSignature != null ? toolSignature.toolInputs : ImmutableSet.of(),
-                scrubber,
-                context,
-                remotePathResolver,
-                blobPolicy);
-      } catch (CredentialHelperException e) {
-        throw createExecExceptionForCredentialHelperException(e);
-      } catch (RemoteExecutionCapabilitiesException e) {
-        throw createExecExceptionFromRemoteExecutionCapabilitiesException(e);
-      }
-
-      // Get the remote platform properties.
-      Platform platform;
-      if (toolSignature != null) {
-        platform =
-            PlatformUtils.getPlatformProto(
-                spawn, remoteOptions, ImmutableMap.of("persistentWorkerKey", toolSignature.key));
-      } else {
-        platform = PlatformUtils.getPlatformProto(spawn, remoteOptions);
-      }
-
-      SpawnScrubber spawnScrubber = scrubber != null ? scrubber.forSpawn(spawn) : null;
-      Command command =
-          buildCommand(
-              useOutputPaths(),
-              outputsExcludingStdout(spawn),
-              spawn.getArguments(),
-              spawn.getEnvironment(),
-              platform,
+      merkleTree =
+          merkleTreeComputer.buildForSpawn(
+              spawn,
+              toolSignature != null ? toolSignature.toolInputs : ImmutableSet.of(),
+              scrubber,
+              context,
               remotePathResolver,
-              spawnScrubber,
-              spawn.getExecutionPlatform());
-      Digest commandHash = digestUtil.compute(command);
-      Action action =
-          Utils.buildAction(
-              commandHash,
-              merkleTree.digest(),
-              platform,
-              context.getTimeout(),
-              Spawns.mayBeCachedRemotely(spawn),
-              buildSalt(spawn, spawnScrubber));
-
-      ActionKey actionKey = digestUtil.computeActionKey(action);
-
-      RequestMetadata metadata =
-          TracingMetadataUtils.buildMetadata(
-              buildRequestId, commandId, actionKey.digest().getHash(), spawn.getResourceOwner());
-      RemoteActionExecutionContext remoteActionExecutionContext =
-          RemoteActionExecutionContext.create(
-              spawn, context, metadata, getWriteCachePolicy(spawn), getReadCachePolicy(spawn));
-      return new RemoteAction(
-          spawn,
-          context,
-          remoteActionExecutionContext,
-          remotePathResolver,
-          merkleTree,
-          commandHash,
-          command,
-          action,
-          actionKey);
-    } finally {
-      maybeRelease(remoteActionBuildingSemaphore);
+              blobPolicy);
+    } catch (CredentialHelperException e) {
+      throw createExecExceptionForCredentialHelperException(e);
+    } catch (RemoteExecutionCapabilitiesException e) {
+      throw createExecExceptionFromRemoteExecutionCapabilitiesException(e);
     }
+
+    // Get the remote platform properties.
+    Platform platform;
+    if (toolSignature != null) {
+      platform =
+          PlatformUtils.getPlatformProto(
+              spawn, remoteOptions, ImmutableMap.of("persistentWorkerKey", toolSignature.key));
+    } else {
+      platform = PlatformUtils.getPlatformProto(spawn, remoteOptions);
+    }
+
+    SpawnScrubber spawnScrubber = scrubber != null ? scrubber.forSpawn(spawn) : null;
+    Command command =
+        buildCommand(
+            useOutputPaths(),
+            outputsExcludingStdout(spawn),
+            spawn.getArguments(),
+            spawn.getEnvironment(),
+            platform,
+            remotePathResolver,
+            spawnScrubber,
+            spawn.getExecutionPlatform());
+    Digest commandHash = digestUtil.compute(command);
+    Action action =
+        Utils.buildAction(
+            commandHash,
+            merkleTree.digest(),
+            platform,
+            context.getTimeout(),
+            Spawns.mayBeCachedRemotely(spawn),
+            buildSalt(spawn, spawnScrubber));
+
+    ActionKey actionKey = digestUtil.computeActionKey(action);
+
+    RequestMetadata metadata =
+        TracingMetadataUtils.buildMetadata(
+            buildRequestId, commandId, actionKey.digest().getHash(), spawn.getResourceOwner());
+    RemoteActionExecutionContext remoteActionExecutionContext =
+        RemoteActionExecutionContext.create(
+            spawn, context, metadata, getWriteCachePolicy(spawn), getReadCachePolicy(spawn));
+    return new RemoteAction(
+        spawn,
+        context,
+        remoteActionExecutionContext,
+        remotePathResolver,
+        merkleTree,
+        commandHash,
+        command,
+        action,
+        actionKey);
   }
 
   private ToolSignature computePersistentWorkerSignature(Spawn spawn, SpawnExecutionContext context)

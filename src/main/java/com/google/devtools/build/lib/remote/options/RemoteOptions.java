@@ -821,7 +821,9 @@ public final class RemoteOptions extends CommonRemoteOptions {
       metadataTags = OptionMetadataTag.EXPERIMENTAL,
       effectTags = {OptionEffectTag.EXECUTION},
       help =
-          "Whether to throttle the building of remote action to avoid OOM. Defaults to true.\n\n"
+          "Whether to limit the number of actions that upload their inputs at once to the"
+              + " number of CPUs to avoid OOM. Building remote actions isn't limited by this flag."
+              + " Defaults to true.\n\n"
               + "This is a temporary flag to allow users switch off the behaviour. Once Bazel is"
               + " smart enough about the RAM/CPU usages, this flag will be removed.")
   public boolean throttleRemoteActionBuilding;
