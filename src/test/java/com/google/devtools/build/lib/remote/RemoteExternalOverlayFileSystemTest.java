@@ -67,7 +67,7 @@ public final class RemoteExternalOverlayFileSystemTest {
     var externalRoot = PathFragment.create("/output/external");
     var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
     var prefetcher = mock(AbstractActionInputPrefetcher.class);
-    when(prefetcher.isAvailable(any(), any())).thenCallRealMethod();
+    when(prefetcher.openRepoFileIfAvailable(any(), any())).thenCallRealMethod();
     overlay.beforeCommand(
         new InMemoryCombinedCache(digestUtil),
         prefetcher,
@@ -142,7 +142,7 @@ public final class RemoteExternalOverlayFileSystemTest {
     var prefetcher = mock(AbstractActionInputPrefetcher.class);
     when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
         .thenReturn(immediateVoidFuture());
-    when(prefetcher.isAvailable(any(), any())).thenCallRealMethod();
+    when(prefetcher.openRepoFileIfAvailable(any(), any())).thenCallRealMethod();
     overlay.beforeCommand(
         new InMemoryCombinedCache(digestUtil),
         prefetcher,
@@ -201,7 +201,7 @@ public final class RemoteExternalOverlayFileSystemTest {
     var prefetcher = mock(AbstractActionInputPrefetcher.class);
     when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
         .thenReturn(immediateVoidFuture());
-    when(prefetcher.isAvailable(any(), any())).thenCallRealMethod();
+    when(prefetcher.openRepoFileIfAvailable(any(), any())).thenCallRealMethod();
     overlay.beforeCommand(
         new InMemoryCombinedCache(cacheClient, digestUtil),
         prefetcher,
