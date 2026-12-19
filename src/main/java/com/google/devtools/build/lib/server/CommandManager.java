@@ -43,6 +43,14 @@ class CommandManager {
   @GuardedBy("runningCommandsMap")
   private final Map<String, RunningCommand> runningCommandsMap = new HashMap<>();
 
+  /** The number of commands registered so far, including pings and cancellations. */
+  @GuardedBy("runningCommandsMap")
+  private long commandsStarted;
+
+  /** False once the server has decided to shut down, after which no command may start. */
+  @GuardedBy("runningCommandsMap")
+  private boolean acceptingCommands = true;
+
   /** Whether idle tasks are enabled. */
   private final boolean doIdleServerTasks;
 
@@ -96,7 +104,7 @@ class CommandManager {
     }
   }
 
-  void doCancel(CancelRequest request) {
+  void doCancel(CancelRequest request) throws ShuttingDownException {
     try (RunningCommand cancelCommand = createCommand()) {
       synchronized (runningCommandsMap) {
         RunningCommand pendingCommand = runningCommandsMap.get(request.getCommandId());
@@ -132,6 +140,34 @@ class CommandManager {
     }
   }
 
+  /** Returns the number of commands that have been registered so far. */
+  long commandsStarted() {
+    synchronized (runningCommandsMap) {
+      return commandsStarted;
+    }
+  }
+
+  /**
+   * Stops accepting commands if none is running and none has been registered since {@link
+   * #commandsStarted} returned the given count, and returns whether it did.
+   *
+   * <p>The check and the refusal of later commands are atomic. A command that registers first,
+   * e.g. the ping with which a client connects before it sends its command, makes this return
+   * false, so the idle period restarts. One that registers later fails with {@link
+   * ShuttingDownException}, which the client sees as a refused connection. So an idle shutdown
+   * never takes the server away between a client's ping and its command unless the client waits
+   * longer than the idle timeout in between.
+   */
+  boolean stopAcceptingCommandsIfIdleSince(long commandsStarted) {
+    synchronized (runningCommandsMap) {
+      if (!runningCommandsMap.isEmpty() || this.commandsStarted != commandsStarted) {
+        return false;
+      }
+      acceptingCommands = false;
+      return true;
+    }
+  }
+
   void waitForChange() throws InterruptedException {
     synchronized (runningCommandsMap) {
       runningCommandsMap.wait();
@@ -144,20 +180,24 @@ class CommandManager {
     }
   }
 
-  RunningCommand createPreemptibleCommand() {
+  RunningCommand createPreemptibleCommand() throws ShuttingDownException {
     RunningCommand command = new RunningCommand(true);
     registerCommand(command);
     return command;
   }
 
-  RunningCommand createCommand() {
+  RunningCommand createCommand() throws ShuttingDownException {
     RunningCommand command = new RunningCommand(false);
     registerCommand(command);
     return command;
   }
 
-  private void registerCommand(RunningCommand command) {
+  private void registerCommand(RunningCommand command) throws ShuttingDownException {
     synchronized (runningCommandsMap) {
+      if (!acceptingCommands) {
+        throw new ShuttingDownException();
+      }
+      commandsStarted++;
       if (runningCommandsMap.isEmpty()) {
         busy();
       }
@@ -237,6 +277,13 @@ class CommandManager {
     var result = idleTaskResults;
     idleTaskResults = null;
     return result;
+  }
+
+  /** Thrown when a command is to start after the server stopped accepting commands. */
+  static final class ShuttingDownException extends Exception {
+    ShuttingDownException() {
+      super("Server is shutting down");
+    }
   }
 
   final class RunningCommand implements AutoCloseable {

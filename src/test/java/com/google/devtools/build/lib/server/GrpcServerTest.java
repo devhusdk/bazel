@@ -30,6 +30,7 @@ import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.In
 import com.google.devtools.build.lib.server.CommandProtos.CancelRequest;
 import com.google.devtools.build.lib.server.CommandProtos.CancelResponse;
 import com.google.devtools.build.lib.server.CommandProtos.EnvironmentVariable;
+import com.google.devtools.build.lib.server.CommandProtos.PingRequest;
 import com.google.devtools.build.lib.server.CommandProtos.RunRequest;
 import com.google.devtools.build.lib.server.CommandProtos.RunResponse;
 import com.google.devtools.build.lib.server.CommandProtos.ServerInfo;
@@ -60,6 +61,8 @@ import com.google.protobuf.Int32Value;
 import com.google.protobuf.StringValue;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
 import io.grpc.inprocess.InProcessServerBuilder;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -90,6 +93,7 @@ public final class GrpcServerTest {
   private static final String REQUEST_COOKIE = "request-cookie";
 
   private final FileSystem fileSystem = new InMemoryFileSystem(DigestHashFunction.SHA256);
+  private GrpcServerImpl serverImpl;
   private Server server;
   private ManagedChannel channel;
 
@@ -97,7 +101,7 @@ public final class GrpcServerTest {
     Path serverDirectory = fileSystem.getPath("/bazel_server_directory");
     serverDirectory.createDirectoryAndParents();
 
-    GrpcServerImpl serverImpl =
+    serverImpl =
         new GrpcServerImpl(
             dispatcher,
             ShutdownHooks.createUnregistered(),
@@ -529,6 +533,40 @@ public final class GrpcServerTest {
     assertThat(responses.get(0).getExitCode()).isEqualTo(36);
     assertThat(responses.get(0).hasFailureDetail()).isTrue();
     assertThat(responses.get(0).getFailureDetail()).isEqualTo(failureDetail);
+  }
+
+  @Test
+  public void serverThatStoppedAcceptingCommands_refusesPingAndRun() throws Exception {
+    createServer(throwingDispatcher());
+    CommandManager commandManager = serverImpl.getCommandManagerForTesting();
+    var blockingStub = CommandServerGrpc.newBlockingStub(channel);
+    PingRequest ping = PingRequest.newBuilder().setCookie(REQUEST_COOKIE).build();
+    assertThat(blockingStub.ping(ping).getCookie()).isEqualTo("response-cookie");
+
+    // What the idle watcher does right before it shuts the server down.
+    assertThat(commandManager.stopAcceptingCommandsIfIdleSince(commandManager.commandsStarted()))
+        .isTrue();
+
+    // The client takes UNAVAILABLE like a refused connection, so it waits for this server to exit
+    // and starts a new one.
+    StatusRuntimeException pingError =
+        assertThrows(StatusRuntimeException.class, () -> blockingStub.ping(ping));
+    assertThat(pingError.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    StatusRuntimeException runError =
+        assertThrows(
+            StatusRuntimeException.class,
+            () ->
+                blockingStub
+                    .run(
+                        RunRequest.newBuilder()
+                            .setCookie(REQUEST_COOKIE)
+                            .setClientDescription("client-description")
+                            .addArg(ByteString.copyFromUtf8("Foo"))
+                            .build())
+                    .forEachRemaining(response -> {}));
+    assertThat(runError.getStatus().getCode()).isEqualTo(Status.Code.UNAVAILABLE);
+    server.shutdown();
+    server.awaitTermination();
   }
 
   @Test

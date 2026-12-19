@@ -15,9 +15,11 @@
 package com.google.devtools.build.lib.server;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.server.CommandManager.RunningCommand;
+import com.google.devtools.build.lib.server.CommandManager.ShuttingDownException;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import java.lang.Thread.State;
@@ -36,7 +38,7 @@ import org.junit.runners.JUnit4;
 public class CommandManagerTest {
 
   @Test
-  public void testBasicOperationsOnSingleThread() {
+  public void testBasicOperationsOnSingleThread() throws Exception {
     CommandManager underTest =
         new CommandManager(/*doIdleServerTasks=*/ false, "slow interrupt message suffix");
     assertThat(underTest.isEmpty()).isTrue();
@@ -50,6 +52,27 @@ public class CommandManagerTest {
       }
       assertThat(underTest.isEmpty()).isFalse();
     }
+    assertThat(underTest.isEmpty()).isTrue();
+  }
+
+  @Test
+  public void stopAcceptingCommandsIfIdleSince_onlyWithoutCommandsSince() throws Exception {
+    CommandManager underTest =
+        new CommandManager(/* doIdleServerTasks= */ false, "slow interrupt message suffix");
+    long commandsStarted = underTest.commandsStarted();
+
+    // A ping that has already finished keeps the server from shutting down.
+    underTest.createCommand().close();
+    assertThat(underTest.stopAcceptingCommandsIfIdleSince(commandsStarted)).isFalse();
+    commandsStarted = underTest.commandsStarted();
+    try (RunningCommand command = underTest.createCommand()) {
+      assertThat(underTest.stopAcceptingCommandsIfIdleSince(underTest.commandsStarted()))
+          .isFalse();
+    }
+
+    assertThat(underTest.stopAcceptingCommandsIfIdleSince(underTest.commandsStarted())).isTrue();
+    assertThrows(ShuttingDownException.class, underTest::createCommand);
+    assertThrows(ShuttingDownException.class, underTest::createPreemptibleCommand);
     assertThat(underTest.isEmpty()).isTrue();
   }
 

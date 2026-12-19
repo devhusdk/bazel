@@ -166,6 +166,7 @@ class ServerWatcherRunnable implements Runnable {
 
   @Override
   public void run() {
+    long commandsStarted = commandManager.commandsStarted();
     boolean idle = commandManager.isEmpty();
     boolean wasIdle = false;
     long shutdownTimeMillis = -1;
@@ -180,7 +181,9 @@ class ServerWatcherRunnable implements Runnable {
       try {
         if (idle) {
           Verify.verify(shutdownTimeMillis > 0);
-          if (shutdownOnLowSysMem && lowMemoryChecker.shouldShutdown()) {
+          if (shutdownOnLowSysMem
+              && lowMemoryChecker.shouldShutdown()
+              && commandManager.stopAcceptingCommandsIfIdleSince(commandsStarted)) {
             logger.atSevere().log("Available RAM is low. Shutting down idle server...");
             break;
           }
@@ -193,9 +196,18 @@ class ServerWatcherRunnable implements Runnable {
         // Dealt with by checking the current time below.
       }
 
-      wasIdle = idle;
+      // A command that started and finished during the wait, e.g. the ping with which a client
+      // connects before it sends its command, ends the idle period just like one that is still
+      // running. Otherwise the ping would wake this thread only to shut the server down after the
+      // deadline, right before the client's command arrives.
+      long started = commandManager.commandsStarted();
+      wasIdle = idle && started == commandsStarted;
+      commandsStarted = started;
       idle = commandManager.isEmpty();
-      if (wasIdle && idle && BlazeClock.instance().currentTimeMillis() >= shutdownTimeMillis) {
+      if (wasIdle
+          && idle
+          && BlazeClock.instance().currentTimeMillis() >= shutdownTimeMillis
+          && commandManager.stopAcceptingCommandsIfIdleSince(commandsStarted)) {
         logger.atInfo().log("About to shutdown due to idleness");
         break;
       }
