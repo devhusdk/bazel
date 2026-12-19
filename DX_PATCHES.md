@@ -371,6 +371,12 @@ On top:
 - A file with paths written by `ctx.actions.write` is written again when path mapping is turned on or
   off for the action. Before, the action key didn't change, so an incremental build kept the paths
   of the previous build. Not filed upstream yet.
+- `repository_ctx.watch` with several labels fetches their repos in parallel, without materializing
+  them. The fetched repo records that they were requested together, so the marker file and the remote
+  repo contents cache also check them in parallel. Before, both fetched the repos that a repo
+  depends on one after the other, even on a cache hit. In a marker file, a `+` precedes each input
+  requested together with the one before it. A Bazel without this patch fetches such a repo again.
+  Not filed upstream yet.
 - Open upstream PRs: #32986, #32954, #33073, #32292, #31644, #33081, #31987, #33078, #33061,
   #31744, #33045, #33074, #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789,
   #33253, #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470,
