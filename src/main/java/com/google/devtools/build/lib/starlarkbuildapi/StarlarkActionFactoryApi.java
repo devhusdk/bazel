@@ -297,6 +297,7 @@ This function must be top-level, i.e. lambdas and nested functions are not allow
                     + " specified, it must be one of 'file' or 'directory', indicating the target"
                     + " path's expected type.<p>On Windows, this determines which kind of"
                     + " filesystem object to create (junction for a directory, symlink for a file)."
+                    + " Without <code>--windows_enable_symlinks</code>, files use junctions too."
                     + " It has no effect on other operating systems."),
         @Param(
             name = "is_executable",
