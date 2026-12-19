@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.bazel.repository.decompressor.DecompressorD
 import com.google.devtools.build.lib.bazel.repository.decompressor.DecompressorValue;
 import com.google.devtools.build.lib.bazel.repository.downloader.Checksum;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
+import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager.DownloadRefusedException;
 import com.google.devtools.build.lib.bazel.repository.downloader.HttpUtils;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.LabelConstants;
@@ -676,7 +677,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
         pendingDownload.outputPath.getPath().setExecutable(true);
       }
     } catch (IOException e) {
-      if (pendingDownload.allowFail) {
+      if (pendingDownload.allowFail && !(e instanceof DownloadRefusedException)) {
         return StarlarkInfo.create(
             StructProvider.STRUCT, ImmutableMap.of("success", false), Location.BUILTIN);
       } else {
@@ -1170,7 +1171,7 @@ Strip the given number of leading components from file paths on extraction. Only
       downloadedPath = downloadManager.finalizeDownload(pendingDownload);
     } catch (IOException e) {
       env.getListener().post(w);
-      if (allowFail) {
+      if (allowFail && !(e instanceof DownloadRefusedException)) {
         // Ensure deterministic contents of the repo directory in case it recovers.
         if (downloadDirectory != null) {
           deleteDownloadDirectory(downloadDirectory);

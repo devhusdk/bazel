@@ -128,8 +128,22 @@ public class DownloadManager {
     this.credentialFactory = credentialFactory;
   }
 
-  private static IOException downloadIsDisabled(String context) {
-    return new IOException(String.format("Failed to download %s: download is disabled.", context));
+  /**
+   * A download refused because neither the network nor cached files may be used. It says nothing
+   * about the file, so it fails the fetch even with {@code allow_fail}: a fallback that a repo rule
+   * writes instead would be cached and then used by commands that allow downloads.
+   */
+  public static final class DownloadRefusedException extends IOException {
+    private DownloadRefusedException(String message) {
+      super(message);
+    }
+  }
+
+  private IOException downloadIsDisabled(String context) {
+    String message = String.format("Failed to download %s: download is disabled.", context);
+    return disableDownloadCacheHits
+        ? new DownloadRefusedException(message)
+        : new IOException(message);
   }
 
   public Future<Path> startDownload(
