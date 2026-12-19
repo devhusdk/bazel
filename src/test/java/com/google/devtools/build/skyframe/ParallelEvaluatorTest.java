@@ -189,7 +189,8 @@ public class ParallelEvaluatorTest {
         ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
         revalidationReceiver,
         GraphInconsistencyReceiver.THROWING,
-        AbstractQueueVisitor.create("test-pool", parallelism, ParallelEvaluatorErrorClassifier.instance()),
+        AbstractQueueVisitor.create(
+            "test-pool", parallelism, ParallelEvaluatorErrorClassifier.instance()),
         new SimpleCycleDetector(/* storeExactCycles= */ true),
         UnnecessaryTemporaryStateDropperReceiver.NULL,
         keepGoingPredicate);
@@ -338,10 +339,11 @@ public class ParallelEvaluatorTest {
             });
   }
 
-  @Test
+  @Test(timeout = 30_000)
   public void releaseThreadUntilDone_singleThread_allWorkersWaitAtOnce() throws Exception {
     graph = new InMemoryGraphImpl();
-    var keys = IntStream.range(0, 10).mapToObj(i -> skyKey("worker" + i)).collect(toImmutableList());
+    var keys =
+        IntStream.range(0, 10).mapToObj(i -> skyKey("worker" + i)).collect(toImmutableList());
     var futures = new ConcurrentLinkedQueue<SettableFuture<SkyValue>>();
     for (var key : keys) {
       setWorker(
@@ -372,7 +374,7 @@ public class ParallelEvaluatorTest {
     }
   }
 
-  @Test
+  @Test(timeout = 30_000)
   public void releaseThreadUntilDone_depInError_workerContinues(
       @TestParameter boolean keepGoing) throws Exception {
     graph = new InMemoryGraphImpl();
@@ -398,7 +400,7 @@ public class ParallelEvaluatorTest {
         .isEqualTo(dep.toString());
   }
 
-  @Test
+  @Test(timeout = 30_000)
   public void releaseThreadUntilDone_errorBubbling_workerReplacesTheError() throws Exception {
     graph = new InMemoryGraphImpl();
     SkyKey workerKey = skyKey("worker");
@@ -423,7 +425,7 @@ public class ParallelEvaluatorTest {
         .isEqualTo("from worker");
   }
 
-  @Test
+  @Test(timeout = 30_000)
   public void releaseThreadUntilDone_interrupted_cancelsTheFuture() throws Exception {
     graph = new InMemoryGraphImpl();
     SkyKey workerKey = skyKey("worker");
