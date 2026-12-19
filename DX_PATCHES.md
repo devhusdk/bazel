@@ -212,6 +212,11 @@ On top:
   leaves the repo paths unchanged. A path mapped spawn deduplicated against one in another
   configuration replaces its tree artifact directory instead of failing to rename onto it.
   Upstream: #33405, #33406, #33411, #33412.
+- `hardlink-sandbox` keeps the execroots of finished spawns during a command and only links what
+  differs for the next spawn with the same mnemonic, unless `--noreuse_sandbox_directories` is
+  set. On Windows, linking a few thousand inputs took longer than many of the Rustc actions that
+  used them. An input is kept if its digest is the same. A directory that the previous spawn
+  changed, which its change time tells, is emptied first. Not filed upstream yet.
 - On Windows, worker sandboxes stage existing regular input files as hard links, or as copies
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
   through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
