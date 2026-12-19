@@ -42,6 +42,7 @@ import com.google.common.collect.Multimaps;
 import com.google.common.collect.Sets;
 import com.google.common.collect.SortedSetMultimap;
 import com.google.common.collect.TreeMultimap;
+import com.google.common.util.concurrent.AsyncCallable;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
@@ -621,6 +622,19 @@ public class UploadManifest {
     return result.build();
   }
 
+  /** Sends a request to the remote cache, for example once it fits within a limit. */
+  public interface RemoteRequestSender {
+    <T> ListenableFuture<T> send(AsyncCallable<T> request);
+  }
+
+  private static final RemoteRequestSender SEND_RIGHT_AWAY =
+      new RemoteRequestSender() {
+        @Override
+        public <T> ListenableFuture<T> send(AsyncCallable<T> request) {
+          return Futures.submitAsync(request, directExecutor());
+        }
+      };
+
   /**
    * Uploads outputs and action result (if exit code is 0) to the remote and/or disk cache.
    *
@@ -632,6 +646,21 @@ public class UploadManifest {
       CombinedCache combinedCache,
       ExtendedEventHandler reporter,
       boolean force)
+      throws IOException, InterruptedException, ExecException {
+    return upload(context, combinedCache, reporter, force, SEND_RIGHT_AWAY);
+  }
+
+  /**
+   * Like {@link #upload(RemoteActionExecutionContext, CombinedCache, ExtendedEventHandler,
+   * boolean)}, but sends each request that may contact the remote cache through {@code
+   * remoteRequests}.
+   */
+  public ActionResult upload(
+      RemoteActionExecutionContext context,
+      CombinedCache combinedCache,
+      ExtendedEventHandler reporter,
+      boolean force,
+      RemoteRequestSender remoteRequests)
       throws IOException, InterruptedException, ExecException {
     ActionExecutionMetadata action = context.getSpawnOwner();
     var allDigests = Sets.union(digestToBlobs.keySet(), digestToFile.keySet()).immutableCopy();
@@ -655,7 +684,9 @@ public class UploadManifest {
     if (combinedCache.hasRemoteCache() && context.getWriteCachePolicy().allowRemoteCache()) {
       ImmutableSet<Digest> missingDigests;
       try (var s = profiler.profile(ProfilerTask.INFO, "findMissingDigests")) {
-        missingDigests = getFromFuture(combinedCache.findMissingDigests(context, allDigests));
+        missingDigests =
+            getFromFuture(
+                remoteRequests.send(() -> combinedCache.findMissingDigests(context, allDigests)));
       }
 
       RemoteActionExecutionContext remoteContext =
@@ -667,7 +698,8 @@ public class UploadManifest {
         for (var digest : missingDigests) {
           uploadFutures.add(
               decorateUploadFuture(
-                  uploadSingleDigest(remoteContext, combinedCache, digest, force),
+                  remoteRequests.send(
+                      () -> uploadSingleDigest(remoteContext, combinedCache, digest, force)),
                   reporter,
                   action,
                   Store.CAS,
@@ -687,7 +719,8 @@ public class UploadManifest {
       try (var s = profiler.profile(ProfilerTask.UPLOAD_TIME, "upload action result")) {
         getFromFuture(
             decorateUploadFuture(
-                combinedCache.uploadActionResult(context, actionKey, actionResult),
+                remoteRequests.send(
+                    () -> combinedCache.uploadActionResult(context, actionKey, actionResult)),
                 reporter,
                 action,
                 Store.AC,

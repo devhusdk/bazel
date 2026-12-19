@@ -432,6 +432,11 @@ On top:
   don't time out and mark the remote cache unreachable. Requests that finish a lookup that found
   its repo go first, so few lookups hold the contents of a repo at once. Upstream: none for the
   thread release, which master has as #33260; the request limit is not filed yet.
+- The upload of a repo to the remote repo contents cache shares the `--remote_max_connections`
+  limit with lookups, so all their requests together stay within it. Before, an upload sent a
+  request for every missing file at once. Waiting lookups go first and uploads take at most half
+  of the connections, so lookups never wait for uploads while they use less than the other half.
+  Upstream: not filed yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.

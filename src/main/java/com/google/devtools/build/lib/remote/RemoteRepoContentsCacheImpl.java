@@ -222,7 +222,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     this.timeoutScheduler = timeoutScheduler;
     // Lookups give up their Skyframe thread while they wait, so the limit is all that keeps them
     // from queueing inside the cache client, where --remote_timeout would already run, and from
-    // holding the contents of many repos at once.
+    // holding the contents of many repos at once. Uploads share the limit, so that all requests
+    // together stay within --remote_max_connections. An upload waits on its Skyframe thread, which
+    // can't deadlock: a request in flight never waits for a Skyframe thread to complete.
     var sendThreads = Thread.ofVirtual().name("remote-repo-contents-cache-", 0).factory();
     this.requests =
         new RemoteRequestLimiter(maxConnections, command -> sendThreads.newThread(command).start());
@@ -292,7 +294,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               /* startTime= */ Instant.now(),
               /* wallTimeInMs= */ 0,
               /* preserveExecutableBit= */ true);
-      var result = manifest.upload(context, cache, reporter, /* force= */ false);
+      var result =
+          manifest.upload(context, cache, reporter, /* force= */ false, this::sendUploadRequest);
       // Relative repository-root symlinks have no directory Tree to install. A repo served from
       // memory can't be renamed into the local repo contents cache, only copied file by file.
       if (movesToLocalCache || result.getOutputDirectoriesCount() != 1) {
@@ -793,7 +796,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     waitForBulkTransfer(
         ImmutableSet.of(
             withRemoteTimeout(
-                Priority.NORMAL,
+                Priority.LOW,
                 () ->
                     cache.uploadBlob(
                         context,
@@ -835,7 +838,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     var currentInputsFuture =
         Futures.transformAsync(
             withRemoteTimeout(
-                Priority.NORMAL,
+                Priority.LOW,
                 () ->
                     cache.downloadActionResultAsync(
                         context, actionKey, /* inlineOutErr= */ true, ImmutableSet.of())),
@@ -882,7 +885,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               ActionResult.newBuilder().setExitCode(0).setStdoutDigest(stdoutDigest).build();
           return whenAllSucceed(
                   withRemoteTimeout(
-                      Priority.NORMAL,
+                      Priority.LOW,
                       () ->
                           cache.uploadBlob(
                               context,
@@ -890,7 +893,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                               (Blob) action.toByteString()::newInput,
                               /* force= */ false)),
                   withRemoteTimeout(
-                      Priority.NORMAL,
+                      Priority.LOW,
                       () ->
                           cache.uploadBlob(
                               context,
@@ -900,7 +903,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               .callAsync(
                   () ->
                       withRemoteTimeout(
-                          Priority.NORMAL,
+                          Priority.LOW,
                           () -> cache.uploadActionResult(context, actionKey, actionResult)),
                   directExecutor());
         },
@@ -1112,11 +1115,25 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
    * --remote_timeout}, even if it is stuck before or outside a gRPC call.
    *
    * <p>Calls that finish a lookup that has found its entry use {@link Priority#HIGH}, so that
-   * lookups that hold the contents of a repo finish before others start to download theirs.
+   * lookups that hold the contents of a repo finish before others start to download theirs. Calls
+   * that upload a repo use {@link Priority#LOW}, as for {@link #sendUploadRequest}.
    */
   private <T> ListenableFuture<T> withRemoteTimeout(
       Priority priority, AsyncCallable<T> remoteCall) {
     return requests.submit(priority, 1, () -> failAfterRemoteTimeout(remoteCall.call()));
+  }
+
+  /**
+   * Sends a request that uploads repo contents once it fits within {@code
+   * --remote_max_connections}, with {@link Priority#LOW} so that uploads take at most half of the
+   * connections and lookups never wait for them while they use less than the other half.
+   *
+   * <p>Unlike {@link #withRemoteTimeout}, it doesn't fail the request after {@code
+   * --remote_timeout}, as uploading a large file may take longer than that across retries. Each
+   * gRPC call still has a deadline of {@code --remote_timeout}.
+   */
+  private <T> ListenableFuture<T> sendUploadRequest(AsyncCallable<T> request) {
+    return requests.submit(Priority.LOW, 1, request);
   }
 
   private <T> ListenableFuture<T> failAfterRemoteTimeout(ListenableFuture<T> future) {

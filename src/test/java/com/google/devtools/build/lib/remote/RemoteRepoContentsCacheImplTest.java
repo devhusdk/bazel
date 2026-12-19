@@ -84,10 +84,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -123,6 +125,12 @@ public final class RemoteRepoContentsCacheImplTest {
     private final AtomicInteger maxHeldAtOnce = new AtomicInteger();
     private final AtomicLong longestHeldNanos = new AtomicLong();
     @Nullable private volatile FakeTimeoutScheduler clock;
+
+    /** If set, keeps the responses to blob uploads back until they are answered. */
+    @Nullable private volatile BlockingQueue<HeldUpload> heldUploads;
+
+    private final AtomicInteger uploadsNow = new AtomicInteger();
+    private final AtomicInteger maxUploadsAtOnce = new AtomicInteger();
 
     /** Keeps the response back until {@link #answerHeldResponses} if responses are held. */
     private <T> ListenableFuture<T> maybeHold(Supplier<ListenableFuture<T>> response) {
@@ -218,7 +226,23 @@ public final class RemoteRepoContentsCacheImplTest {
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
-      return failing() ? fail() : super.uploadBlobImpl(context, digest, blob);
+      if (failing()) {
+        return fail();
+      }
+      var held = heldUploads;
+      if (held == null) {
+        return super.uploadBlobImpl(context, digest, blob);
+      }
+      maxUploadsAtOnce.accumulateAndGet(uploadsNow.incrementAndGet(), Math::max);
+      var future = SettableFuture.<Void>create();
+      held.add(
+          new HeldUpload(
+              context.getRequestMetadata().getActionId(),
+              () -> {
+                uploadsNow.decrementAndGet();
+                future.setFuture(super.uploadBlobImpl(context, digest, blob));
+              }));
+      return future;
     }
 
     private boolean failing() {
@@ -238,6 +262,9 @@ public final class RemoteRepoContentsCacheImplTest {
           new IOException(Status.fromCode(failure).asRuntimeException()));
     }
   }
+
+  /** A blob upload for the given repo whose response is held until {@code answer} is run. */
+  private record HeldUpload(String repo, Runnable answer) {}
 
   /** Runs the timeouts of remote calls on the test thread once its fake time is past them. */
   private static final class FakeTimeoutScheduler {
@@ -594,6 +621,97 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(cacheClient.maxHeldAtOnce.get()).isEqualTo(maxConnections);
     assertThat(cacheClient.longestHeldNanos.get()).isLessThan(remoteTimeout.toNanos());
     assertThat(clock.nowNanos()).isGreaterThan(remoteTimeout.toNanos());
+  }
+
+  // Each upload is held until a lookup is done, which it can only be if the uploads leave it a
+  // place within the limit.
+  @Test(timeout = 30_000)
+  public void addToCache_manyFiles_uploadsWithinLimitAndLeavesAPlaceToLookups() throws Exception {
+    var others = IntStream.range(0, 20).mapToObj(i -> "other" + i).collect(toImmutableList());
+    for (var other : others) {
+      upload(other);
+    }
+    maxConnections = 2;
+    startServer(Duration.ofMinutes(1), "cache");
+    for (int i = 0; i < 8; i++) {
+      writeFile("big", "file" + i, "contents of file " + i);
+    }
+    var held = new LinkedBlockingQueue<HeldUpload>();
+    cacheClient.heldUploads = held;
+    var uploadThread = Executors.newSingleThreadExecutor();
+    Future<?> upload =
+        uploadThread.submit(
+            () -> {
+              upload("big");
+              return null;
+            });
+
+    int lookups = 0;
+    while (!upload.isDone()) {
+      var response = held.poll(10, TimeUnit.MILLISECONDS);
+      if (response == null) {
+        continue;
+      }
+      assertThat(lookups).isLessThan(others.size());
+      assertThat(lookup(others.get(lookups++))).isTrue();
+      response.answer().run();
+    }
+    upload.get();
+    uploadThread.shutdown();
+
+    assertThat(events.getEvents()).isEmpty();
+    assertThat(lookups).isAtLeast(8);
+    // Only one of the two places, as uploads leave the other half to lookups.
+    assertThat(cacheClient.maxUploadsAtOnce.get()).isEqualTo(1);
+    cacheClient.heldUploads = null;
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("big")).isTrue();
+    assertThat(readFile("big", "file7")).isEqualTo("contents of file 7");
+  }
+
+  // Every upload that is sent takes the only place for uploads until it is answered, and those of
+  // the interrupted repo never are. So the next repo is only uploaded if the interrupted one's
+  // queued uploads were dropped and its cancelled ones freed their place.
+  @Test(timeout = 30_000)
+  public void addToCache_interrupted_cancelsQueuedUploads() throws Exception {
+    // Uploads the command, which all repos share, so that only the uploads of repo files are held.
+    upload("warmup");
+    maxConnections = 2;
+    restartCommand(Duration.ofMinutes(1), "cache");
+    for (int i = 0; i < 8; i++) {
+      writeFile("big", "file" + i, "contents of file " + i);
+    }
+    writeFile("next", "file", "contents of next");
+    var held = new LinkedBlockingQueue<HeldUpload>();
+    cacheClient.heldUploads = held;
+    var bigUpload = uploadOnNewThread("big");
+    assertThat(held.take().repo()).isEqualTo("big");
+
+    bigUpload.thread().interrupt();
+    var e = assertThrows(ExecutionException.class, bigUpload.task()::get);
+    assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
+
+    var nextUpload = uploadOnNewThread("next");
+    while (!nextUpload.task().isDone()) {
+      var response = held.poll(10, TimeUnit.MILLISECONDS);
+      if (response != null && response.repo().equals("next")) {
+        response.answer().run();
+      }
+    }
+    nextUpload.task().get();
+    assertThat(events.getEvents()).isEmpty();
+  }
+
+  private record UploadThread(Thread thread, FutureTask<Void> task) {}
+
+  private UploadThread uploadOnNewThread(String name) {
+    var task =
+        new FutureTask<Void>(
+            () -> {
+              upload(name);
+              return null;
+            });
+    return new UploadThread(Thread.startVirtualThread(task), task);
   }
 
   /** Looks up a repo on a worker thread, as {@code RepositoryFetchFunction} does. */
