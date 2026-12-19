@@ -940,6 +940,52 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('read-only cache entry %s not deleted' % contents_dir)
 
+  def testReposWithIdenticalContentsShareThem(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    self.enableReadOnly()
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    repo_bzl = [
+        'def _repo_impl(rctx):',
+        '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+        '  rctx.file("sub/data", "data")',
+        '  return rctx.repo_metadata(reproducible=True)',
+        'repo = repository_rule(_repo_impl)',
+    ]
+    self.ScratchFile('repo.bzl', repo_bzl)
+    self.RunBazel(['build', '@my_repo//:haha'])
+
+    # An edit to the .bzl file that doesn't change what the repo contains
+    # fetches it again into a new entry, which the idle collection makes
+    # share the contents.
+    self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
+    )
+
+    shared_dir = os.path.realpath(
+        os.path.join(self.repo_contents_cache, '_shared')
+    )
+    for _ in range(10):
+      entries = self.myRepoEntries()
+      contents = {
+          os.path.realpath(e[: -len('.recorded_inputs')]) for e in entries
+      }
+      if len(contents) == 1 and os.path.dirname(contents.pop()) == shared_dir:
+        self.assertLen(entries, 2)
+        with open(os.path.join(self.repoDir('my_repo'), 'sub/data')) as f:
+          self.assertEqual(f.read(), 'data')
+        return
+      time.sleep(0.5)
+    self.fail('entries of my_repo %s do not share their contents' % entries)
+
   def testVendorCachedRepo_readOnly(self):
     self.enableReadOnly()
     self.ScratchFile(
