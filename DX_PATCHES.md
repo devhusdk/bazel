@@ -238,10 +238,11 @@ On top:
   with an error other than a missing package or target, such as a refused repository fetch. The
   target takes the dep's error instead. Not filed upstream yet.
 - The oldest waiting local spawn reserves the local resources it is short of: a later spawn that
-  needs any of them waits behind it, while spawns that don't still start. Before, single CPU
-  spawns kept taking each CPU freed while a `resources:cpu:2` test waited for two free at once, so
-  it only started once nothing else was queued. Not filed upstream: the open draft #33360 covers
-  the same starvation (#33358).
+  needs any of them waits behind it if it could delay it, while other spawns still start. A spawn
+  can't delay it if the oldest one has to wait for a larger running spawn anyway, and that one
+  releases enough for both. Before, single CPU spawns kept taking each CPU freed while a
+  `resources:cpu:2` test waited for two free at once, so it only started once nothing else was
+  queued. Not filed upstream: the open draft #33360 covers the same starvation (#33358).
 - `query --keep_going` no longer crashes with "Unexpected Exception type from PackageValue" when
   a package loads from, or depends on, the repo of a module extension that failed. Under
   `--keep_going` the package takes the extension's error, which is not a missing package error;
