@@ -19,6 +19,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -68,11 +69,15 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 import org.junit.After;
@@ -95,6 +100,25 @@ public final class RemoteRepoContentsCacheImplTest {
     private volatile boolean refuseConnections;
     private volatile boolean closedByInterrupt;
     @Nullable private volatile SettableFuture<ImmutableSet<Digest>> unansweredFindMissingBlobs;
+    @Nullable private volatile Queue<Runnable> heldResponses;
+
+    /** Keeps the response back until {@link #answerHeldResponses} if responses are held. */
+    private <T> ListenableFuture<T> maybeHold(Supplier<ListenableFuture<T>> response) {
+      var held = heldResponses;
+      if (held == null) {
+        return response.get();
+      }
+      var future = SettableFuture.<T>create();
+      held.add(() -> future.setFuture(response.get()));
+      return future;
+    }
+
+    private void answerHeldResponses() {
+      var held = heldResponses;
+      heldResponses = null;
+      held.forEach(Runnable::run);
+      heldResponses = new ConcurrentLinkedQueue<>();
+    }
 
     @Override
     public ListenableFuture<ImmutableSet<Digest>> findMissingDigests(
@@ -104,7 +128,9 @@ public final class RemoteRepoContentsCacheImplTest {
         return fail();
       }
       var unanswered = unansweredFindMissingBlobs;
-      return unanswered == null ? super.findMissingDigests(context, digests) : unanswered;
+      return unanswered == null
+          ? maybeHold(() -> super.findMissingDigests(context, digests))
+          : unanswered;
     }
 
     @Override
@@ -116,14 +142,16 @@ public final class RemoteRepoContentsCacheImplTest {
       requests.incrementAndGet();
       return failing()
           ? fail()
-          : super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles);
+          : maybeHold(
+              () ->
+                  super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles));
     }
 
     @Override
     public ListenableFuture<Void> downloadBlob(
         RemoteActionExecutionContext context, Digest digest, OutputStream out) {
       requests.incrementAndGet();
-      return failing() ? fail() : super.downloadBlob(context, digest, out);
+      return failing() ? fail() : maybeHold(() -> super.downloadBlob(context, digest, out));
     }
 
     @Override
@@ -213,34 +241,43 @@ public final class RemoteRepoContentsCacheImplTest {
         .thenAnswer(
             invocation -> {
               Iterable<? extends ActionInput> inputs = invocation.getArgument(1);
-              AbstractActionInputPrefetcher.MetadataSupplier metadataSupplier =
-                  invocation.getArgument(2);
-              for (ActionInput input : inputs) {
-                var metadata = metadataSupplier.getMetadata(input);
-                var contents = new ByteArrayOutputStream();
-                try {
-                  // CombinedCache doesn't download empty blobs, which are never uploaded.
-                  if (metadata.getSize() > 0) {
-                    cacheClient
-                        .downloadBlob(
-                            /* context= */ null,
-                            DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
-                            contents)
-                        .get();
-                  }
-                } catch (ExecutionException e) {
-                  return Futures.immediateFailedFuture(
-                      new BulkTransferException((IOException) e.getCause()));
-                }
-                var path = nativeFs.getPath(input.getExecPath());
-                path.getParentDirectory().createDirectoryAndParents();
-                FileSystemUtils.writeContent(path, contents.toByteArray());
+              if (Iterables.isEmpty(inputs)) {
+                return immediateVoidFuture();
               }
-              return immediateVoidFuture();
+              return cacheClient.maybeHold(
+                  () -> downloadPrefetchedFiles(inputs, invocation.getArgument(2)));
             });
     env = mock(SkyFunction.Environment.class);
     when(env.getListener()).thenReturn(events);
     startServer(Duration.ofMinutes(1), "cache");
+  }
+
+  private ListenableFuture<Void> downloadPrefetchedFiles(
+      Iterable<? extends ActionInput> inputs,
+      AbstractActionInputPrefetcher.MetadataSupplier metadataSupplier) {
+    try {
+      for (ActionInput input : inputs) {
+        var metadata = metadataSupplier.getMetadata(input);
+        var contents = new ByteArrayOutputStream();
+        // CombinedCache doesn't download empty blobs, which are never uploaded.
+        if (metadata.getSize() > 0) {
+          cacheClient
+              .downloadBlob(
+                  /* context= */ null,
+                  DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()),
+                  contents)
+              .get();
+        }
+        var path = nativeFs.getPath(input.getExecPath());
+        path.getParentDirectory().createDirectoryAndParents();
+        FileSystemUtils.writeContent(path, contents.toByteArray());
+      }
+      return immediateVoidFuture();
+    } catch (ExecutionException e) {
+      return Futures.immediateFailedFuture(new BulkTransferException((IOException) e.getCause()));
+    } catch (IOException | InterruptedException e) {
+      return Futures.immediateFailedFuture(e);
+    }
   }
 
   /** Starts a command in a new server, which has nothing in memory, as does a new output base. */
@@ -355,6 +392,37 @@ public final class RemoteRepoContentsCacheImplTest {
 
     assertThat(lookup("first")).isFalse();
     assertThat(cacheClient.requests.get()).isEqualTo(requests);
+  }
+
+  // A lookup that doesn't release its thread before it waits never gets the response.
+  @Test(timeout = 30_000)
+  public void lookupCache_releasesSkyframeThreadForEveryResponse() throws Exception {
+    writeBzlFile("repo", "def f(): pass\n");
+    upload("repo");
+    startServer(Duration.ofMinutes(1), "cache");
+    var releases = new AtomicInteger();
+    doAnswer(
+            invocation -> {
+              ListenableFuture<?> future = invocation.getArgument(0);
+              if (!future.isDone()) {
+                releases.incrementAndGet();
+                cacheClient.answerHeldResponses();
+              }
+              return future.get(remoteTimeout.toSeconds(), TimeUnit.SECONDS);
+            })
+        .when(env)
+        .releaseThreadUntilDone(any());
+    cacheClient.heldResponses = new ConcurrentLinkedQueue<>();
+
+    assertThat(lookup("repo")).isTrue();
+    // The action result, the contents of the repo, its missing files and the prefetched files.
+    assertThat(releases.get()).isEqualTo(4);
+
+    releases.set(0);
+    startServer(Duration.ofMinutes(1), "cache");
+    assertThat(lookup("repo")).isTrue();
+    // The check that the remote cache answers.
+    assertThat(releases.get()).isEqualTo(1);
   }
 
   @Test

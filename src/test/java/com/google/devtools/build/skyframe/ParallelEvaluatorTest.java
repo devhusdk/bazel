@@ -35,6 +35,7 @@ import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Predicates;
 import com.google.common.base.Splitter;
+import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -45,6 +46,7 @@ import com.google.common.collect.Sets;
 import com.google.common.eventbus.EventBus;
 import com.google.common.testing.GcFinalization;
 import com.google.common.util.concurrent.AtomicLongMap;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -82,6 +84,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -92,6 +95,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Assume;
@@ -158,6 +162,22 @@ public class ParallelEvaluatorTest {
       EventFilter storedEventFilter,
       Version evaluationVersion,
       Predicate<SkyKey> keepGoingPredicate) {
+    return makeEvaluator(
+        graph,
+        builders,
+        storedEventFilter,
+        evaluationVersion,
+        keepGoingPredicate,
+        /* parallelism= */ 200);
+  }
+
+  private ParallelEvaluator makeEvaluator(
+      ProcessableGraph graph,
+      ImmutableMap<SkyFunctionName, SkyFunction> builders,
+      EventFilter storedEventFilter,
+      Version evaluationVersion,
+      Predicate<SkyKey> keepGoingPredicate,
+      int parallelism) {
     return new ParallelEvaluator(
         graph,
         evaluationVersion,
@@ -169,7 +189,7 @@ public class ParallelEvaluatorTest {
         ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
         revalidationReceiver,
         GraphInconsistencyReceiver.THROWING,
-        AbstractQueueVisitor.create("test-pool", 200, ParallelEvaluatorErrorClassifier.instance()),
+        AbstractQueueVisitor.create("test-pool", parallelism, ParallelEvaluatorErrorClassifier.instance()),
         new SimpleCycleDetector(/* storeExactCycles= */ true),
         UnnecessaryTemporaryStateDropperReceiver.NULL,
         keepGoingPredicate);
@@ -297,6 +317,129 @@ public class ParallelEvaluatorTest {
       assertThrows(InterruptedException.class, () -> eval(/* keepGoing= */ false, workerKey));
       assertThat(workerInterrupted.get()).isTrue();
     }
+  }
+
+  /** Computes the value of the given key on a worker thread. */
+  private void setWorker(
+      SkyKey key, WorkerSkyKeyComputeState.WorkerCallable<SkyValue> workerCallable) {
+    tester
+        .getOrCreate(key)
+        .setBuilder(
+            (unused, env) -> {
+              try {
+                return env.getState(WorkerSkyKeyComputeState<SkyValue>::new)
+                    .startOrContinueWork(env, "worker", workerCallable);
+              } catch (ExecutionException e) {
+                Throwables.throwIfInstanceOf(e.getCause(), InterruptedException.class);
+                Throwables.throwIfUnchecked(e.getCause());
+                throw new GenericFunctionException(
+                    (SomeErrorException) e.getCause(), Transience.PERSISTENT);
+              }
+            });
+  }
+
+  @Test
+  public void releaseThreadUntilDone_singleThread_allWorkersWaitAtOnce() throws Exception {
+    graph = new InMemoryGraphImpl();
+    var keys = IntStream.range(0, 10).mapToObj(i -> skyKey("worker" + i)).collect(toImmutableList());
+    var futures = new ConcurrentLinkedQueue<SettableFuture<SkyValue>>();
+    for (var key : keys) {
+      setWorker(
+          key,
+          workerEnv -> {
+            var future = SettableFuture.<SkyValue>create();
+            futures.add(future);
+            if (futures.size() == keys.size()) {
+              futures.forEach(f -> f.set(new StringValue("done")));
+            }
+            workerEnv.releaseThreadUntilDone(future);
+            return Futures.getDone(future);
+          });
+    }
+
+    EvaluationResult<StringValue> result =
+        makeEvaluator(
+                graph,
+                tester.getSkyFunctionMap(),
+                EventFilter.FULL_STORAGE,
+                graphVersion,
+                /* keepGoingPredicate= */ unused -> false,
+                /* parallelism= */ 1)
+            .eval(keys);
+
+    for (var key : keys) {
+      assertThat(result.get(key)).isEqualTo(new StringValue("done"));
+    }
+  }
+
+  @Test
+  public void releaseThreadUntilDone_depInError_workerContinues(
+      @TestParameter boolean keepGoing) throws Exception {
+    graph = new InMemoryGraphImpl();
+    SkyKey workerKey = skyKey("worker");
+    SkyKey dep = skyKey("dep");
+    tester.getOrCreate(dep).setHasError(true);
+    var workerContinued = new AtomicBoolean();
+    setWorker(
+        workerKey,
+        workerEnv -> {
+          var unused = workerEnv.getValue(dep);
+          assertThat(workerEnv.valuesMissing()).isTrue();
+          workerEnv.releaseThreadUntilDone(SettableFuture.create());
+          workerContinued.set(true);
+          return null;
+        });
+
+    EvaluationResult<StringValue> result = eval(keepGoing, ImmutableList.of(workerKey));
+
+    assertThat(workerContinued.get()).isTrue();
+    assertThat(result.getError(workerKey).getException())
+        .hasMessageThat()
+        .isEqualTo(dep.toString());
+  }
+
+  @Test
+  public void releaseThreadUntilDone_errorBubbling_workerReplacesTheError() throws Exception {
+    graph = new InMemoryGraphImpl();
+    SkyKey workerKey = skyKey("worker");
+    SkyKey dep = skyKey("dep");
+    tester.getOrCreate(dep).setHasError(true);
+    setWorker(
+        workerKey,
+        workerEnv -> {
+          try {
+            return workerEnv.getValueOrThrow(dep, SomeErrorException.class);
+          } catch (SomeErrorException e) {
+            workerEnv.releaseThreadUntilDone(SettableFuture.create());
+            throw new SomeErrorException("from worker");
+          }
+        });
+
+    EvaluationResult<StringValue> result =
+        eval(/* keepGoing= */ false, ImmutableList.of(workerKey));
+
+    assertThat(result.getError(workerKey).getException())
+        .hasMessageThat()
+        .isEqualTo("from worker");
+  }
+
+  @Test
+  public void releaseThreadUntilDone_interrupted_cancelsTheFuture() throws Exception {
+    graph = new InMemoryGraphImpl();
+    SkyKey workerKey = skyKey("worker");
+    Thread evaluationThread = Thread.currentThread();
+    var future = SettableFuture.<SkyValue>create();
+    setWorker(
+        workerKey,
+        workerEnv -> {
+          evaluationThread.interrupt();
+          workerEnv.releaseThreadUntilDone(future);
+          return future.get();
+        });
+
+    assertThrows(InterruptedException.class, () -> eval(/* keepGoing= */ false, workerKey));
+
+    assertThat(future.isCancelled()).isTrue();
   }
 
   @Test

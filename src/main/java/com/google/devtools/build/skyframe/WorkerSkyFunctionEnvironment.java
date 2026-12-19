@@ -160,6 +160,29 @@ class WorkerSkyFunctionEnvironment
   }
 
   @Override
+  public void releaseThreadUntilDone(ListenableFuture<?> future) throws InterruptedException {
+    // Skyframe doesn't restart a SkyFunction during error bubbling. If values are missing already
+    // because of a dep in error, a restart without a new dep would fail the SkyFunction before the
+    // worker could handle that error.
+    if (delegate.inErrorBubbling() || delegate.valuesMissing()) {
+      return;
+    }
+    delegate.dependOnFuture(future);
+    if (!delegate.valuesMissing()) {
+      return;
+    }
+    // We null out `delegate` before blocking for the fresh env so that the old one becomes
+    // eligible for GC.
+    delegate = null;
+    try {
+      delegate = newDelegateSupplier.get();
+    } catch (InterruptedException e) {
+      future.cancel(/* mayInterruptIfRunning= */ true);
+      throw e;
+    }
+  }
+
+  @Override
   public SkyframeLookupResult getLookupHandleForPreviouslyRequestedDeps() {
     return delegate.getLookupHandleForPreviouslyRequestedDeps();
   }

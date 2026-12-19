@@ -433,6 +433,16 @@ public interface SkyFunction {
     void dependOnFuture(ListenableFuture<?> future);
 
     /**
+     * Gives up the current Skyframe thread until the given future is done, if this environment is
+     * used on a worker thread that can continue after a restart of its {@link SkyFunction}, see
+     * {@link WorkerSkyKeyComputeState}.
+     *
+     * <p>Returns right away otherwise, so callers still have to wait for the future themselves. If
+     * the thread is interrupted, the future is cancelled.
+     */
+    default void releaseThreadUntilDone(ListenableFuture<?> future) throws InterruptedException {}
+
+    /**
      * Returns a {@link QuiescingExecutor} object so that {@link SkyFunction#compute} can dispatch
      * some work to other parallel threads.
      *

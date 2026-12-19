@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.actions.ActionInputHelper;
@@ -63,6 +64,7 @@ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.windows.WindowsPathOperations;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -391,7 +393,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         Instant.now().plus(remoteCacheTtl),
         ImmutableMap.of(),
         /* prefetchedContents= */ null,
-        /* storedHitRecord= */ null);
+        /* storedHitRecord= */ null,
+        /* env= */ null);
   }
 
   /**
@@ -403,6 +406,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    *     downloaded if a file to prefetch or read has that digest and they match it
    * @param prefetchedContents if not null, receives the contents of the prefetched files by digest
    * @param storedHitRecord if not null, the stored hit that keeps the repo beyond this server
+   * @param env if not null, gives up its Skyframe thread while files are prefetched
    */
   public boolean injectRemoteRepo(
       RepositoryName repo,
@@ -411,7 +415,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       Instant expiration,
       Map<Digest, byte[]> storedContents,
       @Nullable Map<Digest, byte[]> prefetchedContents,
-      @Nullable StoredHitRecord storedHitRecord)
+      @Nullable StoredHitRecord storedHitRecord,
+      @Nullable SkyFunction.Environment env)
       throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
     deleteExcludingMaterializations(repoDir, () -> externalFs.deleteTree(repoDir));
@@ -449,7 +454,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
       // would be more efficient.
-      prefetch(filesToDownload);
+      var downloads = startPrefetch(filesToDownload);
+      if (env != null) {
+        env.releaseThreadUntilDone(downloads);
+      }
+      var unusedResult = getFromFuture(downloads);
     } catch (BulkTransferException e) {
       if (e.allCausedByCacheNotFoundException()) {
         // The cache has lost the prefetched files, which should be treated just like a cache miss.
@@ -929,19 +938,21 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   }
 
   private void prefetch(Iterable<PathFragment> paths) throws IOException, InterruptedException {
+    var unused = getFromFuture(startPrefetch(paths));
+  }
+
+  private ListenableFuture<Void> startPrefetch(Iterable<PathFragment> paths) {
     // These paths may have been prefetched and then deleted again earlier in this invocation, e.g.
     // by an injection whose fetch was subsequently restarted due to memory pressure. The
     // prefetcher's download cache would otherwise consider them downloaded already and not even
     // verify they exist on the local file system.
     inputPrefetcher.invalidateDownloads(paths);
-    var unused =
-        getFromFuture(
-            inputPrefetcher.prefetchFilesInterruptibly(
-                /* action= */ null,
-                Iterables.transform(paths, ActionInputHelper::fromPath),
-                actionInput -> externalFs.getMetadata(actionInput.getExecPath()),
-                ActionInputPrefetcher.Priority.CRITICAL,
-                ActionInputPrefetcher.Reason.INPUTS));
+    return inputPrefetcher.prefetchFilesInterruptibly(
+        /* action= */ null,
+        Iterables.transform(paths, ActionInputHelper::fromPath),
+        actionInput -> externalFs.getMetadata(actionInput.getExecPath()),
+        ActionInputPrefetcher.Priority.CRITICAL,
+        ActionInputPrefetcher.Reason.INPUTS);
   }
 
   /**

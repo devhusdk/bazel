@@ -402,7 +402,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         if (outdatedReason.isPresent()) {
           continue;
         }
-        checkReachable(context);
+        checkReachable(env, context);
         var record = storedHitRecord(localHits, predeclaredInputHash, keyAndStored.getKey());
         if (remoteFs.injectRemoteRepo(
             repoName,
@@ -411,7 +411,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
             expiration,
             stored.contents(),
             /* prefetchedContents= */ null,
-            record)) {
+            record,
+            env)) {
           return true;
         }
         // The remote cache has lost blobs of the repo, which the lookup below finds as well.
@@ -449,6 +450,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                     repoDirectory.getTreeDigest())),
             (treeBytes) -> immediateFuture(Tree.parseFrom(treeBytes)),
             directExecutor());
+    releaseThreadUntilDone(env, markerFileContentFuture, repoDirectoryContentFuture);
     waitForBulkTransfer(ImmutableList.of(markerFileContentFuture, repoDirectoryContentFuture));
 
     String markerFileContent = new String(markerFileContentFuture.resultNow(), ISO_8859_1);
@@ -468,16 +470,17 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
 
     Tree repoContents = repoDirectoryContentFuture.resultNow();
-    if (canFindMissingBlobs
-        && !getFromFuture(
-                withRemoteTimeout(
-                    cache.findMissingDigests(context, getFileDigests(repoContents))))
-            .isEmpty()) {
-      // The remote cache has lost files of the repo. Materializing the repo, e.g. when another
-      // repo rule uses one of its files by path, can't recover from that
-      // (https://github.com/bazelbuild/bazel/issues/30218), so treat this as a cache miss.
-      // Fetching the repo uploads the lost files again.
-      return false;
+    if (canFindMissingBlobs) {
+      var missingDigestsFuture =
+          withRemoteTimeout(cache.findMissingDigests(context, getFileDigests(repoContents)));
+      releaseThreadUntilDone(env, missingDigestsFuture);
+      if (!getFromFuture(missingDigestsFuture).isEmpty()) {
+        // The remote cache has lost files of the repo. Materializing the repo, e.g. when another
+        // repo rule uses one of its files by path, can't recover from that
+        // (https://github.com/bazelbuild/bazel/issues/30218), so treat this as a cache miss.
+        // Fetching the repo uploads the lost files again.
+        return false;
+      }
     }
 
     var prefetchedContents = localHits == null ? null : new LinkedHashMap<Digest, byte[]>();
@@ -489,7 +492,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         expiration,
         ImmutableMap.of(),
         prefetchedContents,
-        localHits == null ? null : storedHitRecord(localHits, predeclaredInputHash, key))) {
+        localHits == null ? null : storedHitRecord(localHits, predeclaredInputHash, key),
+        env)) {
       return false;
     }
     if (localHits != null) {
@@ -539,7 +543,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
    * Throws if the remote cache doesn't answer within {@code --remote_timeout}, which a lookup that
    * uses a stored hit wouldn't notice otherwise. Only whether it answers matters, not the answer.
    */
-  private void checkReachable(RemoteActionExecutionContext context)
+  private void checkReachable(SkyFunction.Environment env, RemoteActionExecutionContext context)
       throws IOException, InterruptedException {
     var probe = reachabilityProbe.get();
     if (probe == null) {
@@ -551,6 +555,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       probe = reachabilityProbe.get();
     }
     // Lookups of other repos wait for the same probe, which an interrupt of this one keeps.
+    releaseThreadUntilDone(env, Futures.nonCancellationPropagating(probe));
     var unused = getFromFuture(probe, /* cancelOnInterrupt= */ false);
   }
 
@@ -945,14 +950,15 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     // The marker file is read right after and thus requested to be inlined. If the action result
     // is an intermediate node, the full result will be contained in the stdout, which should thus
     // also be inlined.
-    var cachedActionResult =
-        getFromFuture(
-            withRemoteTimeout(
-                cache.downloadActionResultAsync(
-                    context,
-                    actionKey,
-                    /* inlineOutErr= */ true,
-                    ImmutableSet.of(MARKER_FILE_PATH))));
+    var cachedActionResultFuture =
+        withRemoteTimeout(
+            cache.downloadActionResultAsync(
+                context,
+                actionKey,
+                /* inlineOutErr= */ true,
+                ImmutableSet.of(MARKER_FILE_PATH)));
+    releaseThreadUntilDone(env, cachedActionResultFuture);
+    var cachedActionResult = getFromFuture(cachedActionResultFuture);
     if (cachedActionResult == null) {
       return new CacheEntry.Intermediate(ImmutableList.of());
     }
@@ -978,6 +984,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               .formatted(context.getRequestMetadata().getActionId(), actionResult));
     }
     var stdoutFuture = fetchStdout(context, actionResult);
+    releaseThreadUntilDone(env, stdoutFuture);
     waitForBulkTransfer(ImmutableList.of(stdoutFuture));
 
     // The action result's stdout contains multiple lines, each representing a batch of
@@ -1040,6 +1047,17 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         withRemoteTimeout(cache.downloadBlob(context, actionResult.getStdoutDigest())),
         stdout -> StringUnsafe.newInstance(stdout, StringUnsafe.LATIN1),
         directExecutor());
+  }
+
+  /**
+   * Lets Skyframe use the current thread for other work until the given futures are done, so that
+   * the number of concurrent lookups isn't limited by the number of Skyframe threads. The futures
+   * are cancelled if the lookup is interrupted before they are done.
+   */
+  private static void releaseThreadUntilDone(
+      SkyFunction.Environment env, ListenableFuture<?>... futures) throws InterruptedException {
+    env.releaseThreadUntilDone(
+        Futures.whenAllComplete(futures).call(() -> null, directExecutor()));
   }
 
   /**

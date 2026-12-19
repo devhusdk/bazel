@@ -419,6 +419,10 @@ On top:
   compile never had the command line of the target compile of the same source, so a library used
   by a tool and by a target was built twice. Pass `--host_copt=-g0` to build tools without debug
   information as before. Upstream: not filed yet; the TODO it removes pointed at #24545.
+- A lookup in the remote repo contents cache gives up its Skyframe thread while it waits for the
+  remote cache, so lookups of independent repos overlap no matter how many CPUs there are. Before,
+  at most `--loading_phase_threads` lookups, by default one per CPU, ran at once, each blocked for
+  several round trips. Not filed upstream yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
