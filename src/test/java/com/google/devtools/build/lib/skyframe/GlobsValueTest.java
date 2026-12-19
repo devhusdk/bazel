@@ -54,6 +54,20 @@ public class GlobsValueTest {
   }
 
   @Test
+  public void testEquality_dependsOnMatchesButNotOnTheirOrder() {
+    PathFragment a = PathFragment.create("a");
+    PathFragment b = PathFragment.create("b");
+    PathFragment ab = PathFragment.create("ab");
+    new EqualsTester()
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of()))
+        .addEqualityGroup(
+            new GlobsValue(ImmutableSet.of(a, b)), new GlobsValue(ImmutableSet.of(b, a)))
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of(a)))
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of(ab)))
+        .testEquals();
+  }
+
+  @Test
   public void testPrintingDeterministic() throws Exception {
     PackageIdentifier packageId = PackageIdentifier.create("foo", PathFragment.create("//bar"));
     Root packageRoot = Root.fromPath(FsUtils.TEST_FILESYSTEM.getPath("/packageRoot"));
