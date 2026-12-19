@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.windows;
 
 import com.google.devtools.build.lib.jni.JniLoader;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,6 +49,56 @@ public final class WindowsPathOperations {
         && m.matches()
         && m.groupCount() >= 2
         && (m.group(1).length() + m.group(2).length()) < 8; // the "~" makes it at most 8
+  }
+
+  private static final String NOT_8DOT3_CHARS = " +,;=\\[\\]";
+  private static final Pattern VALID_8DOT3_NAME =
+      Pattern.compile(
+          "[\\p{ASCII}&&[^.%1$s]]{1,8}(\\.[\\p{ASCII}&&[^.%1$s]]{1,3})?"
+              .formatted(NOT_8DOT3_CHARS));
+
+  /**
+   * Returns whether Windows could generate the given name as the short name of the given other file
+   * in the same directory, in which case the two can't be told apart reliably.
+   *
+   * <p>A file whose own name is a valid 8dot3 name doesn't get another short name. The short name
+   * of any other file starts with the first characters of its name, or with the first two followed
+   * by a hash in hex if too many files share them, and ends with the first three characters of its
+   * extension. This errs on the side of returning true where the exact name depends on the
+   * system, such as for characters outside of ASCII.
+   */
+  public static boolean mayBeShortPathOf(String name, String other) {
+    Matcher m = PATTERN.matcher(name);
+    if (name.equals(other)
+        || !isShortPath(name)
+        || !m.matches()
+        || VALID_8DOT3_NAME.matcher(other).matches()) {
+      return false;
+    }
+    if (other.endsWith(".") || !other.chars().allMatch(c -> c < 0x80)) {
+      return true;
+    }
+    String cleaned =
+        other
+            .toLowerCase(Locale.ROOT)
+            .replace(" ", "")
+            .replaceFirst("^\\.+", "")
+            .replaceAll("[" + NOT_8DOT3_CHARS + "]", "_");
+    int lastDot = cleaned.lastIndexOf('.');
+    String base = (lastDot == -1 ? cleaned : cleaned.substring(0, lastDot)).replace(".", "");
+    String extension = lastDot == -1 ? "" : cleaned.substring(lastDot + 1);
+    extension = extension.substring(0, Math.min(3, extension.length()));
+
+    String shortPrefix = m.group(1).toLowerCase(Locale.ROOT);
+    String shortExtension =
+        m.group(3) == null ? "" : m.group(3).substring(1).toLowerCase(Locale.ROOT);
+    if (!shortExtension.equals(extension)) {
+      return false;
+    }
+    String hashedPrefix = base.substring(0, Math.min(2, base.length()));
+    return base.startsWith(shortPrefix)
+        || (shortPrefix.startsWith(hashedPrefix)
+            && shortPrefix.substring(hashedPrefix.length()).matches("[0-9a-f]+"));
   }
 
   /**
