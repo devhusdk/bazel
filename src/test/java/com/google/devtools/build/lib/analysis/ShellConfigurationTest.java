@@ -144,6 +144,45 @@ public class ShellConfigurationTest extends BuildViewTestCase {
   }
 
   @Test
+  public void shellExecutableTargetKeepsExecutionPlatformsWithRequiredSettingsValid()
+      throws Exception {
+    writeShellAndUsers();
+    scratch.file(
+        "flag/defs.bzl",
+        """
+        def _impl(ctx):
+            return []
+
+        string_flag = rule(implementation = _impl, build_setting = config.string(flag = True))
+        """);
+    scratch.file(
+        "flag/BUILD",
+        """
+        load(":defs.bzl", "string_flag")
+
+        string_flag(
+            name = "stage",
+            build_setting_default = "complete",
+        )
+
+        config_setting(
+            name = "complete",
+            flag_values = {":stage": "complete"},
+        )
+
+        platform(
+            name = "exec",
+            required_settings = [":complete"],
+        )
+        """);
+    useConfiguration(
+        "--shell_executable_target=//shell:bash", "--extra_execution_platforms=//flag:exec");
+
+    Action action = actionFor("//pkg:gen");
+    assertThat(((SpawnAction) action).getArguments().get(0)).isEqualTo("shell/bash.exe");
+  }
+
+  @Test
   public void shellExecutableTargetMustBeExecutable() throws Exception {
     writeShellAndUsers();
     useConfiguration("--shell_executable_target=//shell:two_files");

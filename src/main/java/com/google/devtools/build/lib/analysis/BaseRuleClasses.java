@@ -126,7 +126,9 @@ public class BaseRuleClasses {
   /**
    * Implementation for the :shell_executable_target attribute: the {@code
    * --shell_executable_target} label, except for the rules of its own package, which can't depend
-   * on it without a cycle.
+   * on it without a cycle, and rules without toolchain resolution, such as build settings. Those
+   * run no exec platform actions, and execution platforms may depend on them (through {@code
+   * required_settings} and {@code flags}) only if their closure needs no toolchain resolution.
    */
   @SerializationConstant @VisibleForSerialization
   static final LabelLateBoundDefault<ShellConfiguration> SHELL_EXECUTABLE_TARGET =
@@ -136,6 +138,7 @@ public class BaseRuleClasses {
           (rule, attributes, configuration) -> {
             Label shell = configuration.getShellExecutableTarget();
             if (shell == null
+                || !rule.useToolchainResolution()
                 || shell.getPackageIdentifier().equals(rule.getLabel().getPackageIdentifier())) {
               return null;
             }

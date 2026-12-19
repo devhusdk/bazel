@@ -115,7 +115,9 @@ On top:
 - `--shell_executable_target=<label>`: the label's executable is the shell of genrules,
   `run_shell`, `resolve_command` and extra actions, with its files and default runfiles as
   inputs, so the shell path in the key is an exec path and the shell is part of the key
-  (#33402). Test actions and `bazel run` keep `--shell_executable`.
+  (#33402). Test actions and `bazel run` keep `--shell_executable`. Rules without toolchain
+  resolution, such as build settings, don't depend on it, so an execution platform with
+  `required_settings` on a Starlark flag stays valid.
 - `--experimental_output_paths=strip` works on Windows. Path mapped spawns, which the local
   strategy can't run in the main execroot, fall through to a new `hardlink-sandbox` strategy
   (default strategies on Windows: `worker,local,hardlink-sandbox`) that runs them in an execroot
