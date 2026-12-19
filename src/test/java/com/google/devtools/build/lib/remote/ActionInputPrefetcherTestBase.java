@@ -67,6 +67,8 @@ import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.skyframe.TreeArtifactValue;
 import com.google.devtools.build.lib.testing.vfs.SpiedFileSystem;
+import com.google.devtools.build.lib.testutil.TestThread;
+import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.vfs.DelegateFileSystem;
@@ -79,6 +81,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
@@ -91,6 +94,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.AbstractOwnableSynchronizer;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.junit.Before;
@@ -697,6 +702,169 @@ public abstract class ActionInputPrefetcherTestBase {
     // The file that was made available concurrently is neither deleted nor written to.
     verify(fs, never()).delete(path.asFragment());
     verify(fs, times(1)).getOutputStream(eq(path.asFragment()), anyBoolean(), anyBoolean());
+  }
+
+  @Test
+  public void prefetchFiles_externalRepoFile_cancellationWaitsForOngoingMoveIntoRepo()
+      throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Path path = fs.getPath("/external/repo/file");
+    ActionInput input = ActionInputHelper.fromPath(path.asFragment());
+    byte[] contents = "hello world".getBytes(UTF_8);
+    HashCode hashCode = HASH_FUNCTION.getHashFunction().hashBytes(contents);
+    metadata.put(
+        input,
+        FileArtifactValue.createForRemoteFileWithMaterializationData(
+            hashCode.asBytes(),
+            contents.length,
+            /* locationIndex= */ 1,
+            /* expirationTime= */ null,
+            /* inMemoryOutput= */ false));
+    cas.put(hashCode, contents);
+    AbstractActionInputPrefetcher prefetcher = spy(createPrefetcher(cas));
+    SettableFuture<Void> download = SettableFuture.create();
+    mockDownload(prefetcher, cas, () -> download);
+    CountDownLatch moveStarted = new CountDownLatch(1);
+    CountDownLatch moveMayFinish = new CountDownLatch(1);
+    LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+    doAnswer(
+            invocation -> {
+              moveStarted.countDown();
+              moveMayFinish.await();
+              invocation.callRealMethod();
+              events.add("moved into repo");
+              return null;
+            })
+        .when(fs)
+        .renameTo(any(), eq(path.asFragment()));
+
+    ListenableFuture<Void> prefetch =
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS);
+    // The download completes and is moved into the repo on the thread that completes it.
+    Thread completingThread = new Thread(() -> download.set(null));
+    completingThread.start();
+    moveStarted.await();
+    // The only caller cancels the prefetch, e.g. because it has been interrupted.
+    Thread cancellingThread =
+        new Thread(
+            () -> {
+              prefetch.cancel(/* mayInterruptIfRunning= */ true);
+              events.add("cancelled");
+            });
+    cancellingThread.start();
+    while (cancellingThread.getState() != Thread.State.WAITING
+        && cancellingThread.getState() != Thread.State.TERMINATED) {
+      Thread.onSpinWait();
+    }
+    moveMayFinish.countDown();
+    completingThread.join();
+    cancellingThread.join();
+
+    // Once the cancellation has returned, the download no longer writes to the repo, which may thus
+    // be deleted safely.
+    assertThat(events).containsExactly("moved into repo", "cancelled").inOrder();
+    assertThat(tempPathGenerator.getTempDir().getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
+  public void prefetchFiles_externalRepoFile_waitsForMoveOfCancelledDownload() throws Exception {
+    Path path = fs.getPath("/external/repo/file");
+    byte[] contents = "hello world".getBytes(UTF_8);
+    HashCode hashCode = HASH_FUNCTION.getHashFunction().hashBytes(contents);
+
+    assertPrefetchWaitsForMoveOfCancelledDownload(
+        ActionInputHelper.fromPath(path.asFragment()),
+        path,
+        FileArtifactValue.createForRemoteFileWithMaterializationData(
+            hashCode.asBytes(),
+            contents.length,
+            /* locationIndex= */ 1,
+            /* expirationTime= */ null,
+            /* inMemoryOutput= */ false),
+        Map.of(hashCode, contents));
+  }
+
+  @Test
+  public void prefetchFiles_output_waitsForMoveOfCancelledDownload() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact artifact = createRemoteArtifact("file", "hello world", metadata, cas);
+
+    assertPrefetchWaitsForMoveOfCancelledDownload(
+        artifact, artifact.getPath(), metadata.get(artifact), cas);
+  }
+
+  private void assertPrefetchWaitsForMoveOfCancelledDownload(
+      ActionInput input, Path path, FileArtifactValue metadata, Map<HashCode, byte[]> cas)
+      throws Exception {
+    AbstractActionInputPrefetcher prefetcher = spy(createPrefetcher(cas));
+    SettableFuture<Void> download = SettableFuture.create();
+    mockDownload(prefetcher, cas, () -> download);
+    Callable<ListenableFuture<Void>> prefetch =
+        () ->
+            prefetcher.prefetchFilesInterruptibly(
+                action,
+                ImmutableList.of(input),
+                unused -> metadata,
+                Priority.MEDIUM,
+                Reason.INPUTS);
+    ListenableFuture<Void> cancelledPrefetch = prefetch.call();
+    TestThread cancellingThread =
+        new TestThread(() -> cancelledPrefetch.cancel(/* mayInterruptIfRunning= */ true));
+    TestThread secondPrefetchThread =
+        new TestThread(() -> ActionInputPrefetcherTestBase.wait(prefetch.call()));
+    // Windows renames a file through a handle with delete access. The file is visible at its new
+    // path before that handle is closed, but can't be opened by java.io in between.
+    AtomicBoolean renameHandleOpen = new AtomicBoolean();
+    doAnswer(
+            invocation -> {
+              renameHandleOpen.set(true);
+              try {
+                var result = invocation.callRealMethod();
+                // The download is no longer in progress for others once its cancellation waits for
+                // this move.
+                cancellingThread.start();
+                awaitFinishedOrWaitingForLock(cancellingThread);
+                secondPrefetchThread.start();
+                awaitFinishedOrWaitingForLock(secondPrefetchThread);
+                return result;
+              } finally {
+                renameHandleOpen.set(false);
+              }
+            })
+        .when(fs)
+        .renameTo(any(), eq(path.asFragment()));
+    doAnswer(
+            invocation -> {
+              if (renameHandleOpen.get()) {
+                throw new FileNotFoundException(
+                    path
+                        + " (The process cannot access the file because it is being used by"
+                        + " another process)");
+              }
+              return invocation.callRealMethod();
+            })
+        .when(fs)
+        .getDigest(path.asFragment());
+
+    download.set(null);
+
+    cancellingThread.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    secondPrefetchThread.joinAndAssertState(TestUtils.WAIT_TIMEOUT_MILLISECONDS);
+    assertThat(cancelledPrefetch.isCancelled()).isTrue();
+    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("hello world");
+    // The second prefetch reuses the file that the cancelled download has moved into place.
+    verify(fs, times(1)).renameTo(any(), eq(path.asFragment()));
+  }
+
+  /** Waits until the thread has either finished or waits for a lock held by another thread. */
+  protected static void awaitFinishedOrWaitingForLock(Thread thread) {
+    while (thread.isAlive()
+        && !(LockSupport.getBlocker(thread) instanceof AbstractOwnableSynchronizer)) {
+      Thread.onSpinWait();
+    }
   }
 
   @Test
