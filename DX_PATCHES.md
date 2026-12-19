@@ -374,6 +374,12 @@ On top:
   depends on one after the other, even on a cache hit. In a marker file, a `+` precedes each input
   requested together with the one before it. A Bazel without this patch fetches such a repo again.
   Not filed upstream yet.
+- A command that fails since the remote cache lost files of a cached repo, or became unreachable
+  while they were read, is always retried and fetches the repo again. Before, the retry depended on
+  the exit code of the error, which got lost if the files were read by `path` in a module extension
+  or repo rule ("Failed to materialize remote repo ... is no longer available in the remote cache"),
+  or while loading the target of an `alias`. `query` and `mod` aren't retried, but exit with code 39
+  and the next command fetches the repo. Not filed upstream yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
