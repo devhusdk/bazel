@@ -90,7 +90,8 @@ import javax.annotation.Nullable;
  * that only load packages, such as queries, load those of every {@code select()} branch, so their
  * hits are updated only once a later command of the same server analyzes a target that depends on
  * the repo (see {@link #refreshEntriesUsedBy}). Cached repos whose recorded inputs
- * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the
+ * file is older than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are
+ * those that no analysis ever used once they are older than {@link #QUERY_ONLY_MAX_AGE}, and the
  * least recently used ones while the cache is larger than {@code
  * --repo_contents_cache_gc_max_size}, except those used in the last {@code
  * --repo_contents_cache_gc_keep_recent}, and while the disk has less free space than {@code
@@ -158,6 +159,20 @@ public final class LocalRepoContentsCache {
   private static final String CONTENTS_DIGEST_SUFFIX = ".contents_digest";
 
   private static final String UNSHARED_CONTENTS_SUFFIX = ".unshared";
+
+  /**
+   * The suffix of the empty file, in place of {@link #RECORDED_INPUTS_SUFFIX}, that marks an entry
+   * created by a command that only loads packages and not used by an analysis since.
+   */
+  private static final String QUERY_ONLY_SUFFIX = ".query_only";
+
+  /**
+   * How long garbage collection keeps an entry that no analysis ever used. A query over all
+   * dependencies fetches the repos of every host and every {@code select()} branch, which no build
+   * on this machine may need, and they would otherwise stay for {@code
+   * --repo_contents_cache_gc_max_age}. Long enough for a series of such queries to share them.
+   */
+  static final Duration QUERY_ONLY_MAX_AGE = Duration.ofDays(1);
 
   /**
    * The prefix of the trash entries that garbage collection created. They hold deleted repos and
@@ -388,10 +403,12 @@ public final class LocalRepoContentsCache {
           recordedInputsFile, recordedInputsFile.replaceName(contentsDirBaseName));
     }
 
-    /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
+    /** Records that an analysis uses this entry, to delay GC for it. */
     private void touch() {
       try {
         recordedInputsFile.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
+        // Deleted last: garbage collection that still sees it also sees the new mtime.
+        queryOnlyPath(recordedInputsFile).delete();
       } catch (IOException e) {
         // swallow the exception. it's not a huge deal.
       }
@@ -815,6 +832,10 @@ public final class LocalRepoContentsCache {
       // Before the marker file makes the entry visible to other servers.
       makeReadOnly(cacheRepoDir, repoName, eventHandler);
     }
+    if (!commandAnalyzes()) {
+      // Before another server can use the entry in an analysis, which deletes this file.
+      FileSystemUtils.createEmptyFile(queryOnlyPath(cacheRecordedInputsFile));
+    }
     temporaryMarker.renameTo(cacheRecordedInputsFile);
     // Set up a symlink at the original fetched repo dir path.
     fetchedRepoDir.deleteTree();
@@ -889,6 +910,23 @@ public final class LocalRepoContentsCache {
     if (!commandAnalyzes) {
       notRefreshedEntryOfRepo.put(repoName, entry);
     }
+  }
+
+  private static Path queryOnlyPath(Path recordedInputsFile) {
+    String baseName = recordedInputsFile.getBaseName();
+    return recordedInputsFile.replaceName(
+        baseName.substring(0, baseName.length() - RECORDED_INPUTS_SUFFIX.length())
+            + QUERY_ONLY_SUFFIX);
+  }
+
+  /** Whether no analysis ever used the entry, which a query created before {@code cutoff}. */
+  private static boolean isQueryOnlyAndOlder(Path recordedInputsFile, Instant cutoff) {
+    return queryOnlyPath(recordedInputsFile).exists()
+        && Instant.ofEpochMilli(getLastModifiedTimeOrZero(recordedInputsFile)).isBefore(cutoff);
+  }
+
+  private synchronized boolean commandAnalyzes() {
+    return commandAnalyzes;
   }
 
   /**
@@ -1249,6 +1287,7 @@ public final class LocalRepoContentsCache {
     root.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
     Instant now = Instant.ofEpochMilli(root.getLastModifiedTime());
     Instant cutoff = maxAge.isZero() ? Instant.MIN : now.minus(maxAge);
+    Instant queryOnlyCutoff = maxAge.isZero() ? Instant.MIN : now.minus(QUERY_ONLY_MAX_AGE);
     Path trashDir = ensureTrashDir();
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
 
@@ -1287,6 +1326,14 @@ public final class LocalRepoContentsCache {
             if (!contentsDir.exists()) {
               deleteEntry(
                   recordedInputsFile, trashDir, file -> !contentsDir.exists(), new ArrayList<>());
+            } else if (isQueryOnlyAndOlder(recordedInputsFile, queryOnlyCutoff)) {
+              // Before the check for identical entries, which would delete one that analysis used
+              // in favor of this one.
+              deleteEntry(
+                  recordedInputsFile,
+                  trashDir,
+                  file -> isQueryOnlyAndOlder(file, queryOnlyCutoff),
+                  new ArrayList<>());
             } else if (Instant.ofEpochMilli(recordedInputsFile.getLastModifiedTime())
                     .isBefore(cutoff)
                 || !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)))) {
@@ -1783,6 +1830,7 @@ public final class LocalRepoContentsCache {
         existed = false;
       }
       contentsDigestPath(recordedInputsFile).delete();
+      queryOnlyPath(recordedInputsFile).delete();
       // Deleted while the lock is held: a server that opened the old file and gets the lock later
       // finds the recorded inputs file gone.
       lockPath.delete();
@@ -1917,8 +1965,8 @@ public final class LocalRepoContentsCache {
   /**
    * Deletes the lock files of entries that no longer exist, left by servers that found their entry
    * deleted, and their {@link #CONTENTS_DIGEST_SUFFIX} files, left by collections that hashed them
-   * while another one deleted them. A lock file is also there before its entry is, so only old ones
-   * are deleted.
+   * while another one deleted them, or {@link #QUERY_ONLY_SUFFIX} files. A lock or query-only file
+   * is also there before its entry is, so only old ones are deleted.
    */
   private synchronized void deleteOrphanFiles(Path entryDir, Instant cutoff) throws IOException {
     for (Path file : entryDir.getDirectoryEntries()) {
@@ -1929,6 +1977,16 @@ public final class LocalRepoContentsCache {
                   name.substring(0, name.length() - CONTENTS_DIGEST_SUFFIX.length())
                       + RECORDED_INPUTS_SUFFIX)
               .exists()) {
+        file.delete();
+        continue;
+      }
+      if (name.endsWith(QUERY_ONLY_SUFFIX)
+          && !entryDir
+              .getChild(
+                  name.substring(0, name.length() - QUERY_ONLY_SUFFIX.length())
+                      + RECORDED_INPUTS_SUFFIX)
+              .exists()
+          && Instant.ofEpochMilli(getLastModifiedTimeOrZero(file)).isBefore(cutoff)) {
         file.delete();
         continue;
       }

@@ -640,6 +640,71 @@ public final class LocalRepoContentsCacheTest {
     assertThat(recordedInputsMtime(otherTool)).isEqualTo(1);
   }
 
+  /** Moves a repo to the cache as a command would that analyzes or doesn't, and ages its entry. */
+  private static Path addEntryUsedLast(Path outputBase, boolean commandAnalyzes, Duration age)
+      throws Exception {
+    addFetchedRepo(outputBase);
+    var cache = newCache(outputBase, /* readOnly= */ false);
+    cache.setCommandAnalyzes(commandAnalyzes);
+    var entry = moveToCache(cache, outputBase, new StoredEventHandler());
+    cache.releaseEntries();
+    entry.recordedInputsFile().setLastModifiedTime(Instant.now().minus(age).toEpochMilli());
+    return entry.contentsDir();
+  }
+
+  private static void collect(Path outputBase) throws Exception {
+    newCache(outputBase, /* readOnly= */ false)
+        .createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO)
+        .run();
+  }
+
+  @Test
+  public void gc_deletesOldEntriesThatOnlyQueriesUsed() throws Exception {
+    var outputBase = newCachePath();
+    var entry = addEntryUsedLast(outputBase, /* commandAnalyzes= */ false, Duration.ofDays(2));
+
+    collect(outputBase);
+
+    assertThat(entry.getParentDirectory().exists()).isFalse();
+  }
+
+  @Test
+  public void gc_keepsRecentEntriesThatOnlyQueriesUsed() throws Exception {
+    var outputBase = newCachePath();
+    var entry = addEntryUsedLast(outputBase, /* commandAnalyzes= */ false, Duration.ofHours(12));
+
+    collect(outputBase);
+
+    assertThat(entry.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesThatAnalysisCreated() throws Exception {
+    var outputBase = newCachePath();
+    var entry = addEntryUsedLast(outputBase, /* commandAnalyzes= */ true, Duration.ofDays(2));
+
+    collect(outputBase);
+
+    assertThat(entry.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryThatAnalysisUsedLater() throws Exception {
+    var outputBase = newCachePath();
+    var entry = addEntryUsedLast(outputBase, /* commandAnalyzes= */ false, Duration.ofDays(2));
+    var other = newCache(outputBase, /* readOnly= */ false);
+    other.setCommandAnalyzes(true);
+    hit(other, "repo", "hash", entry);
+    other.releaseEntries();
+    entry
+        .replaceName(entry.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+        .setLastModifiedTime(Instant.now().minus(Duration.ofDays(2)).toEpochMilli());
+
+    collect(outputBase);
+
+    assertThat(entry.exists()).isTrue();
+  }
+
   @Test
   public void refreshEntriesUsedBy_skipsAnEntryTheRepoNoLongerLinks() throws Exception {
     var cachePath = newCachePath();

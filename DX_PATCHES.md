@@ -57,7 +57,9 @@ On top:
   the entry as recently used for `--repo_contents_cache_gc_max_age` and
   `--repo_contents_cache_gc_max_size`, since queries load the repos of every `select()` branch.
   The entry is marked once a command of the same server analyzes a target that depends on the repo.
-  Not filed upstream yet.
+  An entry that a query created and no analysis ever used is collected after one day instead of
+  `--repo_contents_cache_gc_max_age`, unless that is 0: before, one query over `deps(//...)` kept
+  the toolchains of every host for two weeks. Not filed upstream yet.
 - A server holds the locks on the repo contents cache entries it links only while a command runs.
   Between commands it releases all of them, so that `--repo_contents_cache_gc_max_size` holds
   while many servers stay alive: before, a server kept every entry it ever linked until it
