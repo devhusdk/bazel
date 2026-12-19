@@ -30,6 +30,11 @@ function set_up() {
 
 function tear_down() {
   shutdown_server
+  # Garbage collection keeps running in the server after a command returns, as
+  # an idle task and on a thread of its own, and may recreate files in the
+  # cache. `bazel shutdown` waits for the server to exit, so nothing writes to
+  # the cache while it is deleted.
+  bazel shutdown
   rm -rf "$repo_cache_dir"
 }
 
@@ -636,7 +641,8 @@ time.sleep(3600)
 ' "$repo_cache_dir/content_addressable/gc_lock" "$used.lock" \
     > "$TEST_TMPDIR/lock_holder.out" &
   local -r lock_holder=$!
-  wait_for grep -q '!' "$TEST_TMPDIR/lock_holder.out" \
+  # The output file is created by the background shell, so it may not exist yet.
+  wait_for grep -qs '!' "$TEST_TMPDIR/lock_holder.out" \
     || fail "Expected the lock holder to acquire the locks"
 
   bazel build --repository_cache="$repo_cache_dir" \
@@ -645,10 +651,15 @@ time.sleep(3600)
     //:foo >& $TEST_log || fail "Expected build to succeed"
   local collected=0
   wait_for test ! -e "$unused" && collected=1
+  # Stop every garbage collection while the lock is still held, so that one
+  # that is still running can't remove the entry once the lock is released.
+  bazel shutdown
+  local kept=0
+  [[ -e "$used/file" ]] && kept=1
   kill "$lock_holder"
   wait "$lock_holder" || true
   [[ $collected -eq 1 ]] || fail "Expected $unused to be garbage collected"
-  assert_exists "$used/file"
+  [[ $kept -eq 1 ]] || fail "Expected $used to be kept while in use"
 
   bazel build --repository_cache="$repo_cache_dir" \
     --experimental_repository_cache_gc_max_age=7d \
