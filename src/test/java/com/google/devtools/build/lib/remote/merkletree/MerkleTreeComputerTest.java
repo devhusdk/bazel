@@ -16,9 +16,12 @@ package com.google.devtools.build.lib.remote.merkletree;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assume.assumeTrue;
 
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.RequestMetadata;
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableClassToInstanceMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -45,6 +48,7 @@ import com.google.devtools.build.lib.remote.ChunkLocationMap;
 import com.google.devtools.build.lib.remote.RemoteExecutionCache;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.common.RemotePathResolver;
+import com.google.devtools.build.lib.remote.util.BlockingDigestUtil;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.FakeSpawnExecutionContext;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
@@ -53,6 +57,7 @@ import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.util.DeterministicWriter;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -60,9 +65,15 @@ import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -75,12 +86,42 @@ import org.junit.runners.JUnit4;
 public class MerkleTreeComputerTest {
   private static final String WORKSPACE_NAME = "_main";
 
+  private ListingFileSystem fs;
   private Path execRoot;
   private ArtifactRoot artifactRoot;
 
+  /** An {@link InMemoryFileSystem} that counts directory listings and can hold one. */
+  private static final class ListingFileSystem extends InMemoryFileSystem {
+    final ConcurrentHashMultiset<PathFragment> listings = ConcurrentHashMultiset.create();
+    @Nullable volatile PathFragment heldDirectory;
+    final CountDownLatch listingHeld = new CountDownLatch(1);
+    final CountDownLatch listingReleased = new CountDownLatch(1);
+    final CountDownLatch listingInterrupted = new CountDownLatch(1);
+
+    ListingFileSystem() {
+      super(new JavaClock(), DigestHashFunction.SHA256);
+    }
+
+    // Not synchronized like the overridden method, so that a held listing doesn't block the others.
+    @Override
+    public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+      listings.add(path);
+      if (path.equals(heldDirectory)) {
+        listingHeld.countDown();
+        try {
+          listingReleased.await();
+        } catch (InterruptedException e) {
+          listingInterrupted.countDown();
+          throw new InterruptedIOException();
+        }
+      }
+      return super.getDirectoryEntries(path);
+    }
+  }
+
   @Before
   public void setUp() throws IOException {
-    var fs = new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256);
+    fs = new ListingFileSystem();
     execRoot = fs.getPath("/execroot/_main");
     execRoot.createDirectoryAndParents();
     artifactRoot = ArtifactRoot.asDerivedRoot(execRoot, ArtifactRoot.RootType.OUTPUT, "outputs");
@@ -571,6 +612,376 @@ public class MerkleTreeComputerTest {
     var directoryTree = buildDiscarded(computer, directorySpawn, metadata);
     assertThat(directoryTree).isEqualTo(buildDiscarded(computer, filesSpawn, metadata));
     assertThat(directoryTree.inputFiles()).isEqualTo(300);
+  }
+
+  @Test
+  public void sourceFile_isNotQueuedBehindSourceDirectoriesBeingDigested() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var metadata = new FakeActionInputFileCache();
+    var directorySpawns = new ArrayList<Spawn>();
+    for (int i = 0; i < 8; i++) {
+      var directory =
+          ActionsTestUtil.createArtifactWithExecPath(
+              sourceRoot, PathFragment.create("held_dir" + i));
+      var unused = createSourceFile(metadata, "held_dir" + i + "/file", "content " + i);
+      metadata.put(directory, FileArtifactValue.createForTesting(directory));
+      directorySpawns.add(new SpawnBuilder().withInputs(directory).build());
+    }
+    var fileSpawn =
+        new SpawnBuilder().withInputs(createSourceFile(metadata, "free_file", "content")).build();
+    var digestUtil = new BlockingDigestUtil();
+    var computer =
+        new MerkleTreeComputer(
+            digestUtil,
+            /* remoteExecutionCache= */ null,
+            "buildRequestId",
+            "commandId",
+            WORKSPACE_NAME);
+    var executor = Executors.newFixedThreadPool(directorySpawns.size());
+    var directoryTrees = new ArrayList<Future<MerkleTree>>();
+    try {
+      for (var spawn : directorySpawns) {
+        directoryTrees.add(executor.submit(() -> buildDiscarded(computer, spawn, metadata)));
+      }
+      digestUtil.awaitHeld(Math.min(4, Runtime.getRuntime().availableProcessors()));
+
+      assertThat(buildDiscarded(computer, fileSpawn, metadata).inputFiles()).isEqualTo(1);
+    } finally {
+      digestUtil.release();
+      executor.shutdown();
+    }
+    for (var directoryTree : directoryTrees) {
+      assertThat(directoryTree.get().inputFiles()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void spawnsWaitingForASourceDirectory_doNotHoldTheirSortedInputs() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var metadata = new FakeActionInputFileCache();
+    var directory =
+        ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create("held_dir"));
+    var unused = createSourceFile(metadata, "held_dir/file", "held content");
+    metadata.put(directory, FileArtifactValue.createForTesting(directory));
+    var sharedFiles = new ArrayList<ActionInput>();
+    for (int i = 0; i < 100; i++) {
+      sharedFiles.add(createSourceFile(metadata, "shared/file" + i, "content " + i));
+    }
+    int spawnCount = 16;
+    var spawns = new ArrayList<Spawn>();
+    for (int i = 0; i < spawnCount; i++) {
+      var inputs = new ArrayList<ActionInput>(sharedFiles);
+      inputs.add(directory);
+      inputs.add(createSourceFile(metadata, "own/file" + i, "own content " + i));
+      spawns.add(new SpawnBuilder().withInputs(inputs).build());
+    }
+    // Every spawn looks up the metadata of the directory once it has sorted its inputs.
+    var directoryLookups = new CountDownLatch(spawnCount);
+    var countingMetadata =
+        new DelegatingPairInputMetadataProvider(
+            new NullInputMetadataProvider() {
+              @Nullable
+              @Override
+              public FileArtifactValue getInputMetadataChecked(ActionInput input) {
+                if (input == directory) {
+                  directoryLookups.countDown();
+                }
+                return null;
+              }
+            },
+            metadata);
+    var digestUtil = new BlockingDigestUtil();
+    var computer =
+        new MerkleTreeComputer(
+            digestUtil,
+            /* remoteExecutionCache= */ null,
+            "buildRequestId",
+            "commandId",
+            WORKSPACE_NAME);
+    // Only weakly reference the sorted inputs of the spawns, which have the size of their inputs.
+    var sortedInputs = new ConcurrentLinkedQueue<WeakReference<Collection<?>>>();
+    computer.setSortedInputsObserverForTesting(
+        inputs -> {
+          if (inputs.size() == 102) {
+            sortedInputs.add(new WeakReference<>(inputs));
+          }
+        });
+    var executor = Executors.newFixedThreadPool(spawnCount);
+    var trees = new ArrayList<Future<MerkleTree>>();
+    try {
+      for (var spawn : spawns) {
+        trees.add(executor.submit(() -> buildDiscarded(computer, spawn, countingMetadata)));
+      }
+      digestUtil.awaitHeld(1);
+      directoryLookups.await();
+
+      // All spawns have sorted their inputs and wait for the directory, which is held. A build pool
+      // thread may still be returning from a spawn, so collect garbage until it has, but give up
+      // after a fixed number of attempts.
+      assertThat(sortedInputs).hasSize(spawnCount);
+      for (int attempt = 0;
+          attempt < 1000 && sortedInputs.stream().anyMatch(ref -> ref.get() != null);
+          attempt++) {
+        System.gc();
+        Thread.sleep(10);
+      }
+      assertThat(sortedInputs.stream().filter(ref -> ref.get() != null).count()).isEqualTo(0);
+    } finally {
+      digestUtil.release();
+      executor.shutdown();
+    }
+    for (var tree : trees) {
+      assertThat(tree.get().inputFiles()).isEqualTo(102);
+    }
+    // The spawns sorted their inputs again rather than the directory being listed again.
+    assertThat(fs.listings.count(directory.getPath().asFragment())).isEqualTo(1);
+  }
+
+  @Test
+  public void uncachedTreeArtifact_isBuiltWithoutSortingTheSpawnInputsAgain() throws Exception {
+    var metadata = new FakeActionInputFileCache();
+    var treeArtifact =
+        ActionsTestUtil.createTreeArtifactWithGeneratingAction(artifactRoot, "dir/tree_artifact");
+    treeArtifact.getPath().createDirectoryAndParents();
+    var treeArtifactBuilder = TreeArtifactValue.newBuilder(treeArtifact);
+    var treeFile = Artifact.TreeFileArtifact.createTreeOutput(treeArtifact, "file");
+    FileSystemUtils.writeContentAsLatin1(treeFile.getPath(), "tree file content");
+    treeArtifactBuilder.putChild(treeFile, FileArtifactValue.createForTesting(treeFile));
+    metadata.putTreeArtifact(treeArtifact, treeArtifactBuilder.build());
+    var sourceFile = createSourceFile(metadata, "source_file", "content");
+    var spawn = new SpawnBuilder().withInputs(treeArtifact, sourceFile).build();
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+    var sorts = new AtomicInteger();
+    computer.setSortedInputsObserverForTesting(inputs -> sorts.incrementAndGet());
+
+    assertThat(buildDiscarded(computer, spawn, metadata).inputFiles()).isEqualTo(2);
+
+    // Once for the spawn and once for the tree artifact.
+    assertThat(sorts.get()).isEqualTo(2);
+  }
+
+  @Test
+  public void sourceDirectoryWithUnreadableFile_stopsDigestingItsOtherFiles() throws Exception {
+    // The batches have to be digested at once.
+    assumeTrue(Runtime.getRuntime().availableProcessors() >= 2);
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var metadata = new FakeActionInputFileCache();
+    var directory =
+        ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create("failing_dir"));
+    // Two batches of 64 files, which are digested in sorted order.
+    for (int i = 0; i < 128; i++) {
+      var unused = createSourceFile(metadata, String.format("failing_dir/f%03d", i), "content");
+    }
+    metadata.put(directory, FileArtifactValue.createForTesting(directory));
+    var spawn = new SpawnBuilder().withInputs(directory).build();
+    var secondBatchStarted = new CountDownLatch(1);
+    var firstBatchThread = new AtomicReference<Thread>();
+    var secondBatchDigests = new AtomicInteger();
+    var secondBatchSawFailure = new AtomicReference<Boolean>();
+    var computer =
+        new MerkleTreeComputer(
+            new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256) {
+              @Override
+              public Digest compute(Path path, FileStatus status) throws IOException {
+                var name = path.getBaseName();
+                if (name.equals("f000")) {
+                  try {
+                    secondBatchStarted.await();
+                  } catch (InterruptedException e) {
+                    throw new InterruptedIOException();
+                  }
+                  firstBatchThread.set(Thread.currentThread());
+                  throw new IOException("cannot read " + path);
+                }
+                if (name.compareTo("f064") >= 0) {
+                  secondBatchDigests.incrementAndGet();
+                }
+                if (name.equals("f064")) {
+                  secondBatchStarted.countDown();
+                  // Wait until the first batch has failed and its thread has gone back to the
+                  // pool, which is idle otherwise.
+                  boolean failed = false;
+                  for (int attempt = 0; attempt < 10000 && !failed; attempt++) {
+                    var thread = firstBatchThread.get();
+                    failed =
+                        thread != null
+                            && (thread.getState() == Thread.State.WAITING
+                                || thread.getState() == Thread.State.TIMED_WAITING);
+                    try {
+                      Thread.sleep(1);
+                    } catch (InterruptedException e) {
+                      throw new InterruptedIOException();
+                    }
+                  }
+                  secondBatchSawFailure.set(failed);
+                }
+                return super.compute(path, status);
+              }
+            },
+            /* remoteExecutionCache= */ null,
+            "buildRequestId",
+            "commandId",
+            WORKSPACE_NAME);
+
+    var e = assertThrows(IOException.class, () -> buildDiscarded(computer, spawn, metadata));
+
+    assertThat(e).hasMessageThat().isEqualTo("cannot read /execroot/_main/failing_dir/f000");
+    assertThat(secondBatchSawFailure.get()).isTrue();
+    // The error is only reported once the second batch is done, which it is after its first file.
+    assertThat(secondBatchDigests.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void sourceDirectoryWithUnreadableFile_failsWithItsError() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var metadata = new FakeActionInputFileCache();
+    var computer =
+        new MerkleTreeComputer(
+            new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256) {
+              @Override
+              public Digest compute(Path path, FileStatus status) throws IOException {
+                if (path.getBaseName().equals("unreadable")) {
+                  throw new IOException("cannot read " + path);
+                }
+                return super.compute(path, status);
+              }
+            },
+            /* remoteExecutionCache= */ null,
+            "buildRequestId",
+            "commandId",
+            WORKSPACE_NAME);
+
+    // More directories fail than are listed at once, so a failure that kept its turn would hang.
+    for (int i = 0; i < 8; i++) {
+      var directory =
+          ActionsTestUtil.createArtifactWithExecPath(
+              sourceRoot, PathFragment.create("failing_dir" + i));
+      var unused = createSourceFile(metadata, "failing_dir" + i + "/file", "content");
+      unused = createSourceFile(metadata, "failing_dir" + i + "/unreadable", "content");
+      metadata.put(directory, FileArtifactValue.createForTesting(directory));
+      var spawn = new SpawnBuilder().withInputs(directory).build();
+
+      var e = assertThrows(IOException.class, () -> buildDiscarded(computer, spawn, metadata));
+      assertThat(e)
+          .hasMessageThat()
+          .isEqualTo("cannot read /execroot/_main/failing_dir" + i + "/unreadable");
+    }
+
+    var spawn = createSourceDirectorySpawn(metadata);
+    assertThat(buildDiscarded(computer, spawn, metadata).inputFiles()).isEqualTo(1);
+  }
+
+  @Test
+  public void sourceDirectoryWithDanglingSymlink_failsAsUnsupported() throws Exception {
+    var sourceRoot = ArtifactRoot.asSourceRoot(Root.fromPath(execRoot));
+    var metadata = new FakeActionInputFileCache();
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+
+    for (int i = 0; i < 8; i++) {
+      var directory =
+          ActionsTestUtil.createArtifactWithExecPath(
+              sourceRoot, PathFragment.create("dangling_dir" + i));
+      directory.getPath().createDirectoryAndParents();
+      directory.getPath().getChild("link").createSymbolicLink(PathFragment.create("missing"));
+      metadata.put(directory, FileArtifactValue.createForTesting(directory));
+      var spawn = new SpawnBuilder().withInputs(directory).build();
+
+      var e = assertThrows(IOException.class, () -> buildDiscarded(computer, spawn, metadata));
+      assertThat(e)
+          .hasMessageThat()
+          .isEqualTo(
+              "The file type of '/execroot/_main/dangling_dir" + i + "/link' is not supported.");
+    }
+
+    var spawn = createSourceDirectorySpawn(metadata);
+    assertThat(buildDiscarded(computer, spawn, metadata).inputFiles()).isEqualTo(1);
+  }
+
+  @Test
+  public void interruptWhileListingSourceDirectory_interruptsTheListing() throws Exception {
+    var metadata = new FakeActionInputFileCache();
+    var spawn = createSourceDirectorySpawn(metadata);
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+    fs.heldDirectory = execRoot.getRelative("good_dir").asFragment();
+
+    var thrown = new AtomicReference<Throwable>();
+    var buildThread =
+        new Thread(
+            () -> {
+              try {
+                var unused = buildDiscarded(computer, spawn, metadata);
+              } catch (Throwable t) {
+                thrown.set(t);
+              }
+            });
+    buildThread.start();
+    fs.listingHeld.await();
+    buildThread.interrupt();
+    buildThread.join();
+
+    assertThat(thrown.get()).isInstanceOf(InterruptedException.class);
+    fs.listingInterrupted.await();
+    fs.heldDirectory = null;
+    assertThat(buildDiscarded(computer, spawn, metadata).inputFiles()).isEqualTo(1);
+  }
+
+  private Spawn createSourceDirectorySpawn(FakeActionInputFileCache metadata) throws IOException {
+    var directory =
+        ActionsTestUtil.createArtifactWithExecPath(
+            ArtifactRoot.asSourceRoot(Root.fromPath(execRoot)), PathFragment.create("good_dir"));
+    var unused = createSourceFile(metadata, "good_dir/file", "good content");
+    metadata.put(directory, FileArtifactValue.createForTesting(directory));
+    return new SpawnBuilder().withInputs(directory).build();
+  }
+
+  /** An {@link InputMetadataProvider} that knows nothing, to be extended. */
+  private static class NullInputMetadataProvider implements InputMetadataProvider {
+    @Nullable
+    @Override
+    public FileArtifactValue getInputMetadataChecked(ActionInput input) {
+      return null;
+    }
+
+    @Nullable
+    @Override
+    public TreeArtifactValue getTreeMetadata(ActionInput input) {
+      return null;
+    }
+
+    @Nullable
+    @Override
+    public TreeArtifactValue getEnclosingTreeMetadata(PathFragment execPath) {
+      return null;
+    }
+
+    @Nullable
+    @Override
+    public FilesetOutputTree getFileset(ActionInput input) {
+      return null;
+    }
+
+    @Override
+    public ImmutableMap<Artifact, FilesetOutputTree> getFilesets() {
+      return ImmutableMap.of();
+    }
+
+    @Nullable
+    @Override
+    public RunfilesArtifactValue getRunfilesMetadata(ActionInput input) {
+      return null;
+    }
+
+    @Nullable
+    @Override
+    public ImmutableList<RunfilesTree> getRunfilesTrees() {
+      return null;
+    }
+
+    @Nullable
+    @Override
+    public ActionInput getInput(PathFragment execPath) {
+      return null;
+    }
   }
 
   /** A {@link MerkleTreeUploader} that only counts calls to {@link #ensureInputsPresent}. */

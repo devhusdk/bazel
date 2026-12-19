@@ -103,7 +103,7 @@ final class FakeActionInputFileCache implements InputMetadataProvider {
     return inputs.get(execPath);
   }
 
-  private void setMetadata(ActionInput input, FileArtifactValue metadata) {
+  public void put(ActionInput input, FileArtifactValue metadata) {
     cas.put(input.getExecPath(), metadata);
     inputs.put(input.getExecPath(), input);
   }
@@ -135,7 +135,7 @@ final class FakeActionInputFileCache implements InputMetadataProvider {
     inputFile.getParentDirectory().createDirectoryAndParents();
     FileSystemUtils.writeContentAsLatin1(inputFile, content);
     Digest digest = digestUtil.compute(inputFile, inputFile.stat());
-    setMetadata(
+    put(
         input,
         FileArtifactValue.createForNormalFile(
             DigestUtil.toBinaryDigest(digest),
@@ -148,7 +148,7 @@ final class FakeActionInputFileCache implements InputMetadataProvider {
     Path inputFile = execRoot.getRelative(input.getExecPath());
     inputFile.createDirectoryAndParents();
     Digest digest = digestUtil.compute(content);
-    setMetadata(
+    put(
         input, FileArtifactValue.createForDirectoryWithHash(DigestUtil.toBinaryDigest(digest)));
     return digest;
   }
@@ -158,6 +158,6 @@ final class FakeActionInputFileCache implements InputMetadataProvider {
     Path inputFile = input.getPath();
     inputFile.getParentDirectory().createDirectoryAndParents();
     inputFile.createSymbolicLink(PathFragment.create(target));
-    setMetadata(input, FileArtifactValue.createForUnresolvedSymlink(input));
+    put(input, FileArtifactValue.createForUnresolvedSymlink(input));
   }
 }
