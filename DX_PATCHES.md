@@ -399,6 +399,21 @@ On top:
   or repo rule ("Failed to materialize remote repo ... is no longer available in the remote cache"),
   or while loading the target of an `alias`. `query` and `mod` aren't retried, but exit with code 39
   and the next command fetches the repo. Not filed upstream yet.
+- Target and aspect completion events that later commands replay download their outputs with the
+  running command's prefetcher. Before, the server kept the remote input fetcher and Merkle tree
+  cache of every command that completed a target, and uploading a replayed output to the build
+  event service or `--disk_cache` failed with "Received interrupt while fetching file".
+  Upstream: not filed yet.
+- A path inside a local repo contents cache entry is rooted at the entry directory, as paths under
+  the output and install bases are, since an entry never changes. Before, every file of a cached
+  repo had a real path and file state nodes up through the cache directories to `/`; a fully cached
+  rules_dx build retains 5% less heap. Upstream: none; master keeps cached repo files under
+  `external/<repo>` instead (#32446).
+- The exec transition no longer appends `-g0` to `copt` and `cxxopt`; it takes them from
+  `--host_copt` and `--host_cxxopt` only, as it does `conlyopt` and `linkopt`. Before, an exec
+  compile never had the command line of the target compile of the same source, so a library used
+  by a tool and by a target was built twice. Pass `--host_copt=-g0` to build tools without debug
+  information as before. Upstream: not filed yet; the TODO it removes pointed at #24545.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
