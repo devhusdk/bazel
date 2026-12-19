@@ -207,6 +207,30 @@ public class CompileBuildVariablesTest extends BuildViewTestCase {
   }
 
   @Test
+  public void testExecCompileWithTheTargetOptionsHasTheTargetUserCompileFlags() throws Exception {
+    scratch.file(
+        "x/BUILD",
+        "load('@rules_cc//cc:cc_binary.bzl', 'cc_binary')",
+        "cc_binary(name = 'bin', srcs = ['bin.cc'])");
+    scratch.file("x/bin.cc");
+    useConfiguration("--copt=-foo", "--host_copt=-foo", "--cxxopt=-bar", "--host_cxxopt=-bar");
+
+    ImmutableList<String> target = userCompileFlags(getConfiguredTarget("//x:bin"));
+    ImmutableList<String> exec =
+        userCompileFlags(getConfiguredTarget("//x:bin", getExecConfiguration()));
+
+    assertThat(target).containsAtLeast("-foo", "-bar");
+    assertThat(exec).isEqualTo(target);
+  }
+
+  private ImmutableList<String> userCompileFlags(ConfiguredTarget target) throws Exception {
+    CcToolchainVariables variables =
+        getCppCompileAction(target, "bin").getCompileCommandLine().getVariables();
+    return CcToolchainVariables.toStringList(
+        variables, CompileBuildVariables.USER_COMPILE_FLAGS.getVariableName(), PathMapper.NOOP);
+  }
+
+  @Test
   public void testPresenceOfSysrootBuildVariable() throws Exception {
     AnalysisMock.get()
         .ccSupport()
