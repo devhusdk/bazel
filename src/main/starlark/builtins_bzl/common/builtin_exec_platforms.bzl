@@ -16,8 +16,6 @@
 See https://github.com/bazelbuild/bazel/discussions/19213.
 """
 
-# TODO: Remove when get_current_os_name is no longer needed
-
 # The fragments that make up Bazel's exec transition. The fragment() calls in
 # this file fill out this map.
 bazel_fragments = {}
