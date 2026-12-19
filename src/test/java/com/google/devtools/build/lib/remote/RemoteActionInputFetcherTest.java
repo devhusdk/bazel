@@ -21,6 +21,7 @@ import static org.mockito.Mockito.doAnswer;
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.FileNode;
+import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
@@ -291,6 +292,77 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
       assertThat(overlayFs.getPath(externalDir.getRelative("repo/plain.txt")).isExecutable())
           .isFalse();
       assertThat(overlayFs.getPath(externalDir.getRelative("repo/run.sh")).isExecutable()).isTrue();
+    } finally {
+      overlayFs.afterCommand();
+    }
+  }
+
+  @Test
+  public void prefetchFiles_nativeRepoSymlinkIntoInMemoryRepo_materializesTarget()
+      throws Exception {
+    byte[] contents = "contents".getBytes(StandardCharsets.UTF_8);
+    var digest = digestUtil.compute(contents);
+    var cache =
+        newCombinedCache(
+            digestUtil, Map.of(HashCode.fromBytes(DigestUtil.toBinaryDigest(digest)), contents));
+    var externalDir = PathFragment.create("/output_base/external");
+    var overlayFs = new RemoteExternalOverlayFileSystem(externalDir, fs);
+    var reporter = new Reporter(eventBus);
+    var prefetcher =
+        new RemoteActionInputFetcher(
+            reporter,
+            "none",
+            "none",
+            cache,
+            overlayFs.getPath(execRoot.asFragment()),
+            tempPathGenerator,
+            DUMMY_REMOTE_OUTPUT_CHECKER,
+            ActionOutputDirectoryHelper.createForTesting(),
+            OutputPermissions.READONLY);
+    overlayFs.beforeCommand(
+        cache,
+        prefetcher,
+        reporter,
+        "none",
+        "none",
+        () -> null,
+        Duration.ofHours(1),
+        "cache");
+    try {
+      var root =
+          Directory.newBuilder()
+              .addFiles(FileNode.newBuilder().setName("file.txt").setDigest(digest))
+              .addSymlinks(SymlinkNode.newBuilder().setName("link.txt").setTarget("file.txt"));
+      assertThat(
+              overlayFs.injectRemoteRepo(
+                  RepositoryName.create("a"), Tree.newBuilder().setRoot(root).build(), "marker"))
+          .isTrue();
+      // A native repo whose files are symlinks into the repo held in memory, e.g. because it was
+      // fetched while that repo was materialized, once directly and once through a symlink there.
+      var nativeRepo = fs.getPath(externalDir.getRelative("b"));
+      nativeRepo.createDirectoryAndParents();
+      nativeRepo.getChild("direct.txt").createSymbolicLink(PathFragment.create("../a/file.txt"));
+      nativeRepo.getChild("chain.txt").createSymbolicLink(PathFragment.create("../a/link.txt"));
+
+      for (String name : ImmutableList.of("direct.txt", "chain.txt")) {
+        var path = externalDir.getRelative("b").getRelative(name);
+        var metadata = ((FileStatusWithMetadata) overlayFs.getPath(path).stat()).getMetadata();
+        assertThat(metadata.isRemote()).isTrue();
+
+        wait(
+            prefetcher.prefetchFilesInterruptibly(
+                action,
+                ImmutableList.of(ActionInputHelper.fromPath(path)),
+                unused -> metadata,
+                Priority.MEDIUM,
+                Reason.INPUTS));
+
+        // A local action reads the input on the native file system.
+        assertThat(fs.getPath(path).isSymbolicLink()).isTrue();
+        assertThat(FileSystemUtils.readContent(fs.getPath(path))).isEqualTo(contents);
+      }
+      assertThat(fs.getPath(externalDir.getRelative("a/link.txt")).readSymbolicLink())
+          .isEqualTo(PathFragment.create("file.txt"));
     } finally {
       overlayFs.afterCommand();
     }
