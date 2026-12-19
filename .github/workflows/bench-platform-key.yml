@@ -1,0 +1,67 @@
+# A/B for the 9.5 platform key cherry-picks (c81d8ebcae, 05ff55aa08, 5d8de659ad). Not for upstream.
+name: bench platform key 9.5
+
+on:
+  push:
+    branches: [bench-platform-key-9.5]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        # before: release-9.5.0 as of the picks; after: the three picks on top of it.
+        side: [before, after]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'before' && 'ae695b6c4615882b8eb53c87ee9f324028f11776' || github.sha }}
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        run: |
+          git log -1 --format='%H %s'
+          bazel build -c opt //src:bazel
+          mkdir -p out && cp bazel-bin/src/bazel out/bazel-${{ matrix.side }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.os }}-${{ matrix.side }}
+          path: out/*
+
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-${{ matrix.os }}-*
+          merge-multiple: true
+          path: bin
+      - name: Bench
+        run: |
+          chmod +x bin/*
+          nproc; free -g
+          python3 .github/benchpk/gen.py "$RUNNER_TEMP/ws" 1000 100
+          python3 .github/benchpk/bench.py "$PWD/bin/bazel-before" "$PWD/bin/bazel-after" 10 "$RUNNER_TEMP/ws" "$RUNNER_TEMP/res"
+          cat "$RUNNER_TEMP/res/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/res/*.md
+            ${{ runner.temp }}/res/*.json
