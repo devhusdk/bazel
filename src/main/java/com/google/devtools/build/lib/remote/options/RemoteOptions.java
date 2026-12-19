@@ -399,6 +399,21 @@ public final class RemoteOptions extends CommonRemoteOptions {
   public Duration remoteRetryMaxDelay;
 
   @Option(
+      name = "experimental_remote_cache_recheck_after",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.REMOTE,
+      effectTags = {OptionEffectTag.EXECUTION},
+      converter = RemoteDurationConverter.class,
+      help =
+          "If set to a positive duration, an action that missed the remote or disk cache at least"
+              + " this long ago is looked up once more when it has acquired the local resources to"
+              + " run, in case another build has uploaded its result in the meantime. If set to 0,"
+              + " an action is only looked up once, before it waits for local resources. Following"
+              + " units can be used: Days (d), hours (h), minutes (m), seconds (s), and"
+              + " milliseconds (ms). If the unit is omitted, the value is interpreted as seconds.")
+  public Duration remoteCacheRecheckAfter;
+
+  @Option(
       name = "disk_cache",
       defaultValue = "null",
       documentationCategory = OptionDocumentationCategory.UNCATEGORIZED,

@@ -23,8 +23,10 @@ import com.google.common.io.Files;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionContext;
 import com.google.devtools.build.lib.actions.ActionInput;
+import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.Spawn;
+import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.exec.Protos.Digest;
 import com.google.devtools.build.lib.exec.SpawnRunner.ProgressStatus;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
@@ -53,6 +55,13 @@ import javax.annotation.Nullable;
 public final class SpawnRunnerTestUtil {
   private SpawnRunnerTestUtil() {}
 
+  /** Stands in for {@link SpawnExecutionContext#recheckCache}. */
+  @FunctionalInterface
+  public interface CacheRecheck {
+    @Nullable
+    SpawnResult run() throws ExecException, InterruptedException;
+  }
+
   /** A rigged spawn execution policy that can be used for testing purposes. */
   public static final class SpawnExecutionContextForTesting implements SpawnExecutionContext {
     public final List<ProgressStatus> reportedStatus = new ArrayList<>();
@@ -62,6 +71,9 @@ public final class SpawnRunnerTestUtil {
     public Runnable onPrefetch = () -> {};
 
     public boolean lockOutputFilesCalled;
+
+    /** Looks up the spawn in the cache once more. */
+    public CacheRecheck onRecheckCache = () -> null;
 
     private final Spawn spawn;
     private final Duration timeout;
@@ -108,6 +120,12 @@ public final class SpawnRunnerTestUtil {
     public void lockOutputFiles(int exitCode, String errorMessage, FileOutErr outErr)
         throws InterruptedException {
       lockOutputFilesCalled = true;
+    }
+
+    @Override
+    @Nullable
+    public SpawnResult recheckCache() throws ExecException, InterruptedException {
+      return onRecheckCache.run();
     }
 
     @Override

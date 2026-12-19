@@ -1540,6 +1540,7 @@ public class RemoteExecutionService {
     private final SettableFuture<SpawnResult> spawnResultFuture;
     private final Runnable onClose;
     private final AtomicBoolean closeManually = new AtomicBoolean(false);
+    private volatile boolean foundInCache = false;
     private final Phaser spawnResultConsumers =
         new Phaser(1) {
           @Override
@@ -1601,6 +1602,21 @@ public class RemoteExecutionService {
      */
     public void awaitAllOutputReuse() {
       spawnResultConsumers.arriveAndAwaitAdvance();
+    }
+
+    /**
+     * Records that the result was found in the cache after all, so that the action doesn't execute.
+     *
+     * <p>The outputs may not exist locally, so consumers can't reuse them. After {@link #close()},
+     * they should look up the action in the cache themselves.
+     */
+    public void setFoundInCache() {
+      foundInCache = true;
+    }
+
+    /** Returns whether {@link #setFoundInCache()} was called. */
+    public boolean wasFoundInCache() {
+      return foundInCache;
     }
 
     /**

@@ -45,8 +45,10 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.Utils;
 import com.google.devtools.build.lib.remote.util.Utils.InMemoryOutput;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.NoSuchElementException;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.annotation.Nullable;
 
 /** A remote {@link SpawnCache} implementation. */
 @ThreadSafe // If the RemoteActionCache implementation is thread-safe.
@@ -105,6 +107,8 @@ final class RemoteSpawnCache implements SpawnCache {
 
     Profiler prof = Profiler.instance();
     LocalExecution thisExecution = null;
+    // Only set if the cache has no result, as opposed to a failed lookup or an unusable result.
+    Stopwatch sinceMiss = null;
     if (shouldAcceptCachedResult) {
       // With path mapping enabled, different Spawns in a single build can have the same ActionKey.
       // When their result isn't in the cache and two of them are scheduled concurrently, neither
@@ -140,44 +144,15 @@ final class RemoteSpawnCache implements SpawnCache {
           }
         }
         try {
-          RemoteActionResult result;
-          try (SilentCloseable c =
-              prof.profile(ProfilerTask.REMOTE_CACHE_CHECK, "check cache hit")) {
-            result = remoteExecutionService.lookupCache(action);
-          }
-          // In case the remote cache returned a failed action (exit code != 0) or failed to create
-          // a mandatory output, we treat it as a cache miss.
-          if (result != null
-              && result.getExitCode() == 0
-              && result.maybeGetMissingMandatoryOutput(action).isEmpty()) {
+          RemoteActionResult result = checkCache(action);
+          if (isUsable(result, action)) {
             if (thisExecution != null) {
               thisExecution.close();
             }
-            Stopwatch fetchTime = Stopwatch.createStarted();
-            InMemoryOutput inMemoryOutput;
-            try (SilentCloseable c = prof.profile(REMOTE_DOWNLOAD, "download outputs")) {
-              inMemoryOutput = remoteExecutionService.downloadOutputs(action, result);
-            }
-            fetchTime.stop();
-            totalTime.stop();
-            spawnMetrics
-                .setFetchTime(fetchTime.elapsed())
-                .setTotalTime(totalTime.elapsed())
-                .setNetworkTime(action.getNetworkTime().getDuration());
-            SpawnResult spawnResult =
-                createSpawnResult(
-                    digestUtil,
-                    action.getActionKey(),
-                    result.getExitCode(),
-                    /* cacheHit= */ true,
-                    result.cacheName(),
-                    inMemoryOutput,
-                    result.getExecutionMetadata().getExecutionStartTimestamp(),
-                    result.getExecutionMetadata().getExecutionCompletedTimestamp(),
-                    spawnMetrics.build(),
-                    spawn.getMnemonic());
-            remoteExecutionService.maybeWriteParamFilesLocally(spawn);
-            return SpawnCache.success(spawnResult);
+            return SpawnCache.success(downloadResult(action, result, spawnMetrics, totalTime));
+          }
+          if (result == null) {
+            sinceMiss = Stopwatch.createStarted();
           }
         } catch (CacheNotFoundException e) {
           // Intentionally left blank
@@ -196,16 +171,7 @@ final class RemoteSpawnCache implements SpawnCache {
             throw createExecExceptionFromRemoteExecutionCapabilitiesException(e);
           }
         } catch (IOException e) {
-          if (BulkTransferException.allCausedByCacheNotFoundException(e)) {
-            // Intentionally left blank
-          } else {
-            String errorMessage = Utils.grpcAwareErrorMessage(e, verboseFailures);
-            if (isNullOrEmpty(errorMessage)) {
-              errorMessage = e.getClass().getSimpleName();
-            }
-            errorMessage = "Remote Cache: " + errorMessage;
-            remoteExecutionService.report(Event.warn(errorMessage));
-          }
+          warnUnlessNotFound(e);
         }
         if (previousExecution != null) {
           Stopwatch fetchTime = Stopwatch.createStarted();
@@ -234,6 +200,12 @@ final class RemoteSpawnCache implements SpawnCache {
                   }
                 });
           }
+          if (previousExecution.wasFoundInCache()) {
+            SpawnResult cachedResult = lookUpAgain(action, spawnMetrics, totalTime);
+            if (cachedResult != null) {
+              return SpawnCache.success(cachedResult);
+            }
+          }
           // If we reach here, the previous execution was not successful (it encountered an
           // exception or the spawn had an exit code != 0). Since it isn't possible to accurately
           // recreate the failure without rerunning the action, we fall back to running the action
@@ -247,8 +219,10 @@ final class RemoteSpawnCache implements SpawnCache {
       }
     }
 
-    if (shouldUploadLocalResults) {
-      final LocalExecution thisExecutionFinal = thisExecution;
+    Stopwatch recheckStopwatch = options.remoteCacheRecheckAfter.isZero() ? null : sinceMiss;
+    if (shouldUploadLocalResults || recheckStopwatch != null) {
+      // An execution is only registered as in-flight, and thus has to be closed, with an upload.
+      final LocalExecution thisExecutionFinal = shouldUploadLocalResults ? thisExecution : null;
       return new CacheHandle() {
         @Override
         public boolean hasResult() {
@@ -262,7 +236,21 @@ final class RemoteSpawnCache implements SpawnCache {
 
         @Override
         public boolean willStore() {
-          return true;
+          return shouldUploadLocalResults;
+        }
+
+        @Override
+        @Nullable
+        public SpawnResult recheck() throws ExecException, InterruptedException {
+          if (recheckStopwatch == null
+              || recheckStopwatch.elapsed().compareTo(options.remoteCacheRecheckAfter) < 0) {
+            return null;
+          }
+          SpawnResult result = lookUpAgain(action, spawnMetrics, totalTime);
+          if (result != null && thisExecutionFinal != null) {
+            thisExecutionFinal.setFoundInCache();
+          }
+          return result;
         }
 
         @Override
@@ -304,6 +292,91 @@ final class RemoteSpawnCache implements SpawnCache {
     } else {
       return SpawnCache.NO_RESULT_NO_STORE;
     }
+  }
+
+  @Nullable
+  private RemoteActionResult checkCache(RemoteAction action)
+      throws IOException, InterruptedException {
+    try (SilentCloseable c =
+        Profiler.instance().profile(ProfilerTask.REMOTE_CACHE_CHECK, "check cache hit")) {
+      return remoteExecutionService.lookupCache(action);
+    }
+  }
+
+  /**
+   * In case the remote cache returned a failed action (exit code != 0) or failed to create a
+   * mandatory output, we treat it as a cache miss.
+   */
+  private static boolean isUsable(@Nullable RemoteActionResult result, RemoteAction action) {
+    return result != null
+        && result.getExitCode() == 0
+        && result.maybeGetMissingMandatoryOutput(action).isEmpty();
+  }
+
+  private SpawnResult downloadResult(
+      RemoteAction action,
+      RemoteActionResult result,
+      SpawnMetrics.Builder spawnMetrics,
+      Stopwatch totalTime)
+      throws IOException, ExecException, InterruptedException {
+    Stopwatch fetchTime = Stopwatch.createStarted();
+    InMemoryOutput inMemoryOutput;
+    try (SilentCloseable c = Profiler.instance().profile(REMOTE_DOWNLOAD, "download outputs")) {
+      inMemoryOutput = remoteExecutionService.downloadOutputs(action, result);
+    }
+    fetchTime.stop();
+    spawnMetrics
+        .setFetchTime(fetchTime.elapsed())
+        .setTotalTime(totalTime.elapsed())
+        .setNetworkTime(action.getNetworkTime().getDuration());
+    SpawnResult spawnResult =
+        createSpawnResult(
+            digestUtil,
+            action.getActionKey(),
+            result.getExitCode(),
+            /* cacheHit= */ true,
+            result.cacheName(),
+            inMemoryOutput,
+            result.getExecutionMetadata().getExecutionStartTimestamp(),
+            result.getExecutionMetadata().getExecutionCompletedTimestamp(),
+            spawnMetrics.build(),
+            action.getSpawn().getMnemonic());
+    remoteExecutionService.maybeWriteParamFilesLocally(action.getSpawn());
+    return spawnResult;
+  }
+
+  /**
+   * Looks up an action that has missed the cache before and downloads its outputs if it hits now.
+   *
+   * <p>Since the action can still run, a failure to access the cache is just another miss.
+   */
+  @Nullable
+  private SpawnResult lookUpAgain(
+      RemoteAction action, SpawnMetrics.Builder spawnMetrics, Stopwatch totalTime)
+      throws ExecException, InterruptedException {
+    try {
+      RemoteActionResult result = checkCache(action);
+      return isUsable(result, action)
+          ? downloadResult(action, result, spawnMetrics, totalTime)
+          : null;
+    } catch (InterruptedIOException e) {
+      throw new InterruptedException(e.getMessage());
+    } catch (IOException e) {
+      warnUnlessNotFound(e);
+      return null;
+    }
+  }
+
+  private void warnUnlessNotFound(IOException e) {
+    if (e instanceof CacheNotFoundException
+        || BulkTransferException.allCausedByCacheNotFoundException(e)) {
+      return;
+    }
+    String errorMessage = Utils.grpcAwareErrorMessage(e, verboseFailures);
+    if (isNullOrEmpty(errorMessage)) {
+      errorMessage = e.getClass().getSimpleName();
+    }
+    remoteExecutionService.report(Event.warn("Remote Cache: " + errorMessage));
   }
 
   @Override

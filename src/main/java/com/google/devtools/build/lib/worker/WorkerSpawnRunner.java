@@ -72,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 
 /**
  * A spawn runner that launches Spawns the first time they are used in a persistent mode and then
@@ -219,9 +220,13 @@ final class WorkerSpawnRunner implements SpawnRunner {
       spawnMetrics =
           SpawnMetrics.Builder.forWorkerExec()
               .setInputFiles(inputFiles.getFiles().size() + inputFiles.getSymlinks().size());
-      response =
+      WorkerExecution execution =
           execInWorker(
               spawn, key, context, inputFiles, outputs, flagFiles, inputFileCache, spawnMetrics);
+      if (execution.cachedResult() != null) {
+        return execution.cachedResult();
+      }
+      response = execution.response();
 
       FileOutErr outErr = context.getFileOutErr();
       response.getOutputBytes().writeTo(outErr.getErrorStream());
@@ -377,9 +382,15 @@ final class WorkerSpawnRunner implements SpawnRunner {
     return createUserExecException(message, Code.PARSE_RESPONSE_FAILURE);
   }
 
+  /**
+   * The outcome of {@link #execInWorker}: the response of the worker, or the cached result if the
+   * spawn turned out to be cached once a worker was available. Exactly one of them is set.
+   */
+  record WorkerExecution(@Nullable WorkResponse response, @Nullable SpawnResult cachedResult) {}
+
   @SuppressWarnings(
       "Finally") // We want to return response only if worker successfully returned to the pool
-  WorkResponse execInWorker(
+  WorkerExecution execInWorker(
       Spawn spawn,
       WorkerKey key,
       SpawnExecutionContext context,
@@ -423,6 +434,11 @@ final class WorkerSpawnRunner implements SpawnRunner {
               context.speculating()
                   ? ResourcePriority.DYNAMIC_WORKER
                   : ResourcePriority.local(spawn));
+      // While workerOwner is unset, the worker goes back to the pool even if this is interrupted.
+      SpawnResult cachedResult = context.recheckCache();
+      if (cachedResult != null) {
+        return new WorkerExecution(/* response= */ null, cachedResult);
+      }
       workerOwner = new WorkerOwner(handle.getWorker());
       workerOwner.getWorker().setReporter(workerOptions.workerVerbose ? reporter : null);
       request =
@@ -518,7 +534,7 @@ final class WorkerSpawnRunner implements SpawnRunner {
         }
       }
     }
-    return response;
+    return new WorkerExecution(response, /* cachedResult= */ null);
   }
 
   /**
