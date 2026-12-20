@@ -135,8 +135,13 @@ public final class LocalRepoContentsCache {
    * A Bazel version without leases would delete entries leased by running commands, so it must not
    * see these entries. It only looks at the directories next to this one, which none of its entries
    * are.
+   *
+   * <p>Builds that mark the entries in use differently must never share this directory, since each
+   * one's garbage collection deletes the entries the other uses. So it is named anew whenever that
+   * protocol changes. {@code v2} is taken by builds of an earlier revision of this layout, which
+   * hold a shared lock on {@code <UUID>.lock} next to each entry they use instead of leasing it.
    */
-  public static final String LAYOUT_DIR = "v2";
+  public static final String LAYOUT_DIR = "v3";
 
   private static final String LEASE_LOCK_SUFFIX = ".lock";
   private static final String LEASE_ENTRIES_SUFFIX = ".entries";

@@ -193,11 +193,11 @@ public final class LocalRepoContentsCacheTest {
     // Directories of a different cache layout sharing this root, which have no recorded inputs
     // file next to them: entry, trash and lease directories in a versioned subdirectory.
     Path otherLayoutEntry =
-        addContents(cachePath.getRelative("v3/" + hash('b') + "/" + uuid()), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v2/" + hash('b') + "/" + uuid()), /* readOnly= */ false);
     Path otherLayoutTrash =
-        addContents(cachePath.getRelative("v3/_trash/" + uuid()), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v2/_trash/" + uuid()), /* readOnly= */ false);
     Path otherLayoutLeases =
-        addContents(cachePath.getRelative("v3/_leases"), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v2/_leases"), /* readOnly= */ false);
     // A directory not named like a contents directory, in an entry directory.
     Path notContents =
         addContents(cachePath.getRelative(hash('c') + "/not-a-uuid"), /* readOnly= */ false);
@@ -1041,6 +1041,81 @@ public final class LocalRepoContentsCacheTest {
     runGc(newCache(cachePath));
 
     assertThat(cachePath.getChild(LocalRepoContentsCache.LOCK_PATH).exists()).isFalse();
+  }
+
+  /**
+   * The layout directory of the entry lock protocol, which released Bazel builds use next to this
+   * layout: a server holds a shared lock on {@code <UUID>.lock} next to each entry it uses, and
+   * garbage collection deletes the entries whose lock it can take exclusively.
+   */
+  private static final String ENTRY_LOCK_LAYOUT_DIR = "v2";
+
+  private static Path entryLock(Path contentsDir) {
+    return contentsDir.replaceName(contentsDir.getBaseName() + ".lock");
+  }
+
+  private static Path recordedInputs(Path contentsDir) {
+    return contentsDir.replaceName(
+        contentsDir.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+  }
+
+  /** Adds an old entry of the entry lock protocol. */
+  private static Path addEntryLockLayoutEntry(Path cachePath, String name) throws IOException {
+    var repo =
+        cachePath.getRelative(ENTRY_LOCK_LAYOUT_DIR + "/" + hashOf("other") + "/" + uuidOf(name));
+    repo.createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(recordedInputs(repo), "inputs " + name);
+    recordedInputs(repo).setLastModifiedTimeNanos(1);
+    FileSystemUtils.writeContentAsLatin1(entryLock(repo), "");
+    return repo;
+  }
+
+  /** Collects garbage as the entry lock protocol does, for entries older than its max age. */
+  private static void collectAsTheEntryLockProtocol(Path cachePath) throws IOException {
+    Path layout = cachePath.getChild(ENTRY_LOCK_LAYOUT_DIR);
+    for (Path entryDir : layout.getDirectoryEntries()) {
+      if (!entryDir.isDirectory() || entryDir.getBaseName().startsWith("_")) {
+        continue;
+      }
+      for (Path file : entryDir.getDirectoryEntries()) {
+        String name = file.getBaseName();
+        if (!name.endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+          continue;
+        }
+        Path contentsDir =
+            file.replaceName(
+                name.substring(
+                    0, name.length() - LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX.length()));
+        try (var lock = FileSystemLock.tryGet(entryLock(contentsDir), LockMode.EXCLUSIVE)) {
+          file.delete();
+          contentsDir.deleteTree();
+        } catch (FileSystemLock.LockAlreadyHeldException e) {
+          // A server uses the entry.
+        }
+      }
+    }
+  }
+
+  @Test
+  public void gc_sharesTheCachePathWithTheEntryLockProtocol() throws Exception {
+    var cachePath = newCachePath();
+    var theirs = addEntryLockLayoutEntry(cachePath, "theirs");
+    var ours = addRepo(cachePath, "first", "ours");
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    assertThat(cache.useEntry(candidate(cache, "first", ours))).isTrue();
+
+    // While a command of each protocol uses its entry, each protocol collects garbage.
+    try (var theirCommand = ExternalFileSystemLock.getShared(entryLock(theirs))) {
+      runGc(cache);
+      collectAsTheEntryLockProtocol(cachePath);
+    }
+
+    assertThat(theirs.exists()).isTrue();
+    assertThat(recordedInputs(theirs).exists()).isTrue();
+    assertThat(ours.exists()).isTrue();
+    assertThat(recordedInputs(ours).exists()).isTrue();
+    cache.endCommand();
   }
 
   @Test
