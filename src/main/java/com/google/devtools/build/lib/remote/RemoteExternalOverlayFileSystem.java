@@ -41,6 +41,7 @@ import com.google.devtools.build.lib.concurrent.TaskDeduplicator;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
@@ -668,10 +669,52 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       }
     }
     collectAndCreateDirectories(root, files, symlinks, new HashSet<>());
-    prefetch(files);
-    // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
-    // target.
-    prefetch(symlinks);
+    try {
+      prefetch(files);
+      // Create symlinks last as some platforms don't allow creating a symlink to a non-existent
+      // target.
+      prefetch(symlinks);
+    } catch (BulkTransferException e) {
+      if (e.allCausedByCacheNotFoundException()) {
+        // The command fails with the exit code for lost remote files, so that the retry fetches
+        // the repos owning them again after they are evicted in afterCommand.
+        String rootRepo = repoOf(root.asFragment());
+        reposWithLostFiles.addAll(
+            reposOwningLostFiles(
+                rootRepo != null ? rootRepo : path.getSegment(externalDirectorySegmentCount), e));
+        throw new DetailedIOException(
+            "a file below %s is no longer available in the remote cache".formatted(path),
+            e,
+            FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED,
+            SkyFunctionException.Transience.TRANSIENT);
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * Returns the repos that own the files the remote cache has lost, which may differ from the repo
+   * being materialized when it contains symlinks into other repos.
+   */
+  private ImmutableSet<String> reposOwningLostFiles(String fallbackRepo, BulkTransferException e) {
+    var repos = ImmutableSet.<String>builder();
+    for (Throwable suppressed : e.getSuppressed()) {
+      var execPath = ((CacheNotFoundException) suppressed).getExecPath();
+      String repo = execPath == null ? null : repoOf(execPath);
+      if (repo != null) {
+        repos.add(repo);
+      }
+    }
+    var lostRepos = repos.build();
+    return lostRepos.isEmpty() ? ImmutableSet.of(fallbackRepo) : lostRepos;
+  }
+
+  @Nullable
+  private String repoOf(PathFragment path) {
+    return path.startsWith(externalDirectory)
+            && path.segmentCount() > externalDirectorySegmentCount
+        ? path.getSegment(externalDirectorySegmentCount)
+        : null;
   }
 
   private void collectAndCreateDirectories(
