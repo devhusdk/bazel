@@ -38,7 +38,8 @@ public final class DelegatingPairInputMetadataProvider implements InputMetadataP
   @Override
   public FileArtifactValue getInputMetadataChecked(ActionInput input)
       throws InterruptedException, IOException, MissingDepExecException {
-    FileArtifactValue metadata = primary.getInputMetadata(input);
+    // Interrupts and missing deps of either provider propagate to the caller, which declares both.
+    FileArtifactValue metadata = primary.getInputMetadataChecked(input);
     return (metadata != null) && (metadata != FileArtifactValue.MISSING_FILE_MARKER)
         ? metadata
         : secondary.getInputMetadataChecked(input);

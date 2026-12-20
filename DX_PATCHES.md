@@ -486,6 +486,11 @@ On top:
   directory and its files. Before, that made another action's output read-only while a prefetch
   was writing into it, and every remaining download into it failed with "<path> (Permission
   denied)". Not filed upstream yet.
+- When a spawn is cancelled while its Merkle tree thread builds a tree artifact or runfiles subtree
+  that other spawns joined, the interrupt now reaches the subtree computation as an interrupt, and
+  the computation finishes on the pool for the spawns that joined it. Before, reading input
+  metadata turned the interrupt into `IllegalStateException: java.lang.InterruptedException`,
+  which failed the joined spawns. Not filed upstream yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.

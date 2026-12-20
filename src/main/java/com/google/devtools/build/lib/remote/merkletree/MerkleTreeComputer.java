@@ -60,6 +60,7 @@ import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
+import com.google.devtools.build.lib.actions.MissingDepExecException;
 import com.google.devtools.build.lib.actions.PathMapper;
 import com.google.devtools.build.lib.actions.RunfilesArtifactValue;
 import com.google.devtools.build.lib.actions.Spawn;
@@ -649,7 +650,7 @@ public final class MerkleTreeComputer {
           || !pathMapper.map(artifact.getExecPath()).equals(artifact.getExecPath())) {
         return null;
       }
-      FileArtifactValue metadata = metadataProvider.getInputMetadata(artifact);
+      FileArtifactValue metadata = getInputMetadata(metadataProvider, artifact);
       if (metadata == null
           || metadata.getType() != FileStateType.REGULAR_FILE
           || metadata.getDigest() == null) {
@@ -1152,7 +1153,7 @@ public final class MerkleTreeComputer {
         case Artifact.SpecialArtifact symlink when symlink.isSymlink() -> {
           var metadata =
               checkNotNull(
-                  metadataProvider.getInputMetadata(symlink), "missing metadata: %s", symlink);
+                  getInputMetadata(metadataProvider, symlink), "missing metadata: %s", symlink);
           var builder =
               currentDirectory
                   .addSymlinksBuilder()
@@ -1168,7 +1169,7 @@ public final class MerkleTreeComputer {
           if (metadata == null) {
             metadata =
                 checkNotNull(
-                    metadataProvider.getInputMetadata(fileOrSourceDirectory),
+                    getInputMetadata(metadataProvider, fileOrSourceDirectory),
                     "missing metadata: %s",
                     fileOrSourceDirectory);
           }
@@ -1332,7 +1333,7 @@ public final class MerkleTreeComputer {
       case Artifact artifact when artifact.isSourceArtifact() -> {
         var metadata =
             checkNotNull(
-                metadataProvider.getInputMetadata(artifact), "missing metadata: %s", artifact);
+                getInputMetadata(metadataProvider, artifact), "missing metadata: %s", artifact);
         // Whether a source artifact is a directory is only known from its metadata. Keep the
         // metadata so that the tree doesn't have to be built with a second lookup per source file.
         sourceArtifactMetadata.put(index, metadata);
@@ -1715,6 +1716,25 @@ public final class MerkleTreeComputer {
     persistentCache.asMap().compute(cacheKey, merge);
     if (contentKey != null) {
       persistentContentSubTreeCache.asMap().compute(contentKey, merge);
+    }
+  }
+
+  /**
+   * Like {@link InputMetadataProvider#getInputMetadata}, but propagates interrupts instead of
+   * turning them into an {@link IllegalStateException}.
+   *
+   * <p>A shared subtree computation runs on the thread of the spawn that started it. When that
+   * spawn is cancelled, the interrupt has to reach {@link #computeIfAbsent} as such so that the
+   * computation is finished on the pool for the spawns that joined it, rather than failing them.
+   */
+  @Nullable
+  private static FileArtifactValue getInputMetadata(
+      InputMetadataProvider metadataProvider, ActionInput input)
+      throws IOException, InterruptedException {
+    try {
+      return metadataProvider.getInputMetadataChecked(input);
+    } catch (MissingDepExecException e) {
+      throw new IllegalStateException(e);
     }
   }
 
