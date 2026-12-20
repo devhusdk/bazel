@@ -21,7 +21,7 @@ for (v, mode, i), ms in sorted(wall.items()):
     p = parse_ms(os.path.join(out, f"{v}-{mode}-{i}.json.gz"))
     rows.setdefault((v, mode), []).append((ms, p))
 for mode in ("cold", "warm"):
-    for v in ("A", "B"):
+    for v in ("A", "B", "C"):
         r = rows.get((v, mode), [])
         if not r:
             continue

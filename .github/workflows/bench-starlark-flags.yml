@@ -1,10 +1,11 @@
-# A/B benchmark for batched Starlark flag loading: upstream master (A) vs master plus the change (B).
+# Benchmark for batched Starlark flag loading: upstream master (A), master plus the prefetch (B),
+# master plus bazelbuild/bazel#33354 (C).
 # Not for upstream.
 name: bench starlark flags
 
 on:
   push:
-    branches: [bench-starlark-flags]
+    branches: [bench-starlark-flags-abc]
   workflow_dispatch:
 
 permissions:
@@ -14,6 +15,7 @@ env:
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
   BASE: 1d29529090d6bd00f701a6b752df43e5868f3a63
+  PR33354: 7f5cad7282d35aa11a81d39a8c416ae2c44b6a5e
 
 jobs:
   build:
@@ -21,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-2022, ubuntu-22.04]
-        variant: [A, B]
+        variant: [A, B, C]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     steps:
@@ -35,6 +37,9 @@ jobs:
       - if: matrix.variant == 'A'
         shell: bash
         run: git checkout "$BASE" -- src
+      - if: matrix.variant == 'C'
+        shell: bash
+        run: git fetch --depth=1 origin "$PR33354" && git checkout "$PR33354" -- src
       - if: runner.os == 'Windows'
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
@@ -79,10 +84,11 @@ jobs:
       - name: Bench
         shell: bash
         run: |
-          a=$(ls "$PWD"/bin/A-bazel*); b=$(ls "$PWD"/bin/B-bazel*); chmod +x "$a" "$b"
+          a=$(ls "$PWD"/bin/A-bazel*); b=$(ls "$PWD"/bin/B-bazel*); c=$(ls "$PWD"/bin/C-bazel*)
+          chmod +x "$a" "$b" "$c"
           root=$RUNNER_TEMP/res
           [[ "$RUNNER_OS" == Windows ]] && root=C:/r
-          .github/bench-starlark-flags/bench.sh "$a" "$b" 7 "$PWD/.github/bench-starlark-flags/ws" "$root"
+          .github/bench-starlark-flags/bench.sh "$a" "$b" "$c" 7 "$PWD/.github/bench-starlark-flags/ws" "$root"
           mkdir -p "$RUNNER_TEMP/res" && cp "$root"/summary.txt "$root"/wall.txt "$RUNNER_TEMP/res/"
       - if: always()
         uses: actions/upload-artifact@v4
