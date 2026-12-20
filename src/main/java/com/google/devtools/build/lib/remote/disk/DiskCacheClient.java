@@ -271,9 +271,22 @@ public class DiskCacheClient {
           try {
             if (!writableEntry) {
               if (entryPermissions == permissions && ownEntry && tryLink(entry, path)) {
-                return null;
+                // The entry may have been replaced since the stat above, e.g. by a garbage
+                // collection and an upload, with one that is writable or of another user. The
+                // link must only share the read-only entry of this user that was checked.
+                FileStatus linked = path.stat(Symlinks.NOFOLLOW);
+                if (linked.getNodeId() == status.getNodeId()
+                    && (linked.getPermissions() & 07777) == permissions) {
+                  return null;
+                }
+                path.delete();
+                if (!copyVerified(entry, path, digest)) {
+                  path.delete();
+                  throw new CacheNotFoundException(digest);
+                }
+              } else {
+                FileSystemUtils.copyFile(entry, path);
               }
-              FileSystemUtils.copyFile(entry, path);
             } else if (!copyVerified(entry, path, digest)) {
               path.delete();
               FileStatus current = entry.statIfFound(Symlinks.NOFOLLOW);

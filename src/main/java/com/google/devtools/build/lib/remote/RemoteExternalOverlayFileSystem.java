@@ -621,7 +621,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         int currentPermissions = child.stat(Symlinks.NOFOLLOW).getPermissions() & 07777;
         // A read-only file may be a link to a disk cache entry that other files link too, see
         // DiskCacheClient#linkBlob, so its permissions must not change. It is fetched again.
-        if (currentPermissions == permissions || (currentPermissions & 0222) != 0) {
+        // Windows has no such links, and reports every read-only file as 0555, so a non-executable
+        // file never has the expected permissions there.
+        if (currentPermissions == permissions
+            || (currentPermissions & 0222) != 0
+            || OS.getCurrent() == OS.WINDOWS) {
           if (currentPermissions != permissions) {
             child.chmod(permissions);
           }

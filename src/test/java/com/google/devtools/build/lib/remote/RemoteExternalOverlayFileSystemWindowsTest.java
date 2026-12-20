@@ -32,7 +32,9 @@ import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
@@ -51,9 +53,9 @@ public final class RemoteExternalOverlayFileSystemWindowsTest {
 
   private final DigestUtil digestUtil =
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+  private final InMemoryFileSystem nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
   private final RemoteExternalOverlayFileSystem overlay =
-      new RemoteExternalOverlayFileSystem(
-          EXTERNAL_ROOT, new InMemoryFileSystem(DigestHashFunction.SHA256));
+      new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
 
   @Before
   public void setUp() throws Exception {
@@ -167,6 +169,25 @@ public final class RemoteExternalOverlayFileSystemWindowsTest {
               name, IOException.class, () -> inject(Tree.newBuilder().setRoot(root).build()));
       assertThat(e).hasMessageThat().contains("invalid remote repo tree node name: " + name);
     }
+  }
+
+  @Test
+  public void injectRemoteRepo_readOnlyPrefetchedFileOnDisk_kept() throws Exception {
+    // A prefetched file left on disk by an earlier server. Windows reports a read-only file as
+    // 0555, never as the 0444 of a non-executable file.
+    var repoBazel = nativeFs.getPath(EXTERNAL_ROOT.getChild("repo").getChild("REPO.bazel"));
+    repoBazel.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(repoBazel, UTF_8, "contents");
+    repoBazel.chmod(0555);
+    long nodeId = repoBazel.stat().getNodeId();
+
+    var root = Directory.newBuilder().addFiles(file("REPO.bazel"));
+
+    assertThat(inject(Tree.newBuilder().setRoot(root).build())).isTrue();
+
+    // The mocked prefetcher doesn't download anything, so a deleted file would be missing.
+    assertThat(repoBazel.stat(Symlinks.NOFOLLOW).getNodeId()).isEqualTo(nodeId);
+    assertThat(FileSystemUtils.readContent(repoBazel, UTF_8)).isEqualTo("contents");
   }
 
   private boolean inject(Tree tree) throws IOException, InterruptedException {

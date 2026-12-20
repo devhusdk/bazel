@@ -716,6 +716,34 @@ public class DiskCacheClientTest {
   }
 
   @Test
+  public void linkBlob_withEntryReplacedByWritableEntryBeforeLink_copiesEntry() throws Exception {
+    var replacingFs = new ReplaceOnMtimeUpdateFileSystem();
+    var replacingClient =
+        new DiskCacheClient(
+            replacingFs.getPath("/disk_cache"),
+            DIGEST_UTIL,
+            /* checkActionResultIntegrity= */ true);
+    try {
+      Digest digest = getDigest("contents");
+      Path cas = populateCas(replacingClient, digest, "contents".getBytes(UTF_8));
+      cas.chmod(0444);
+      // A garbage collection deletes the entry after the stat and an upload stores it again.
+      replacingFs.replaceOnNextMtimeUpdate(cas);
+      Path out = replacingFs.getPath("/repo/file");
+      out.getParentDirectory().createDirectoryAndParents();
+
+      getFromFuture(replacingClient.linkBlob(digest, out, 0444));
+
+      assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+      assertThat(out.stat().getPermissions()).isEqualTo(0444);
+      assertThat(out.stat().getNodeId()).isNotEqualTo(cas.stat().getNodeId());
+      assertThat(cas.stat().getPermissions()).isEqualTo(0644);
+    } finally {
+      replacingClient.close();
+    }
+  }
+
+  @Test
   public void linkBlob_withReadOnlyEntryOfOtherUser_copiesEntry() throws Exception {
     var sharedFs = new OtherUserFileSystem();
     var sharedClient =
@@ -909,6 +937,32 @@ public class DiskCacheClientTest {
         throw new FileAccessException(path + " (Permission denied)");
       }
       super.setLastModifiedTime(path, newTime);
+    }
+  }
+
+  private static final class ReplaceOnMtimeUpdateFileSystem extends InMemoryFileSystem {
+    private PathFragment pathToReplace;
+
+    ReplaceOnMtimeUpdateFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    void replaceOnNextMtimeUpdate(Path path) {
+      pathToReplace = path.asFragment();
+    }
+
+    @Override
+    public synchronized void setLastModifiedTime(PathFragment path, long newTime)
+        throws IOException {
+      super.setLastModifiedTime(path, newTime);
+      if (path.equals(pathToReplace)) {
+        pathToReplace = null;
+        Path entry = getPath(path);
+        byte[] contents = FileSystemUtils.readContent(entry);
+        entry.delete();
+        FileSystemUtils.writeContent(entry, contents);
+        entry.chmod(0644);
+      }
     }
   }
 
