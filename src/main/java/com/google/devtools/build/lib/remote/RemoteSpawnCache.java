@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperException;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.events.Event;
@@ -87,7 +88,11 @@ final class RemoteSpawnCache implements SpawnCache {
         !context.bustCaches() && remoteExecutionService.getReadCachePolicy(spawn).allowAnyCache();
     boolean shouldUploadLocalResults =
         remoteExecutionService.getWriteCachePolicy(spawn).allowAnyCache();
-    if (!shouldAcceptCachedResult && !shouldUploadLocalResults) {
+    // Path mapped spawns are deduplicated by their action key, which needs no cache, so they are
+    // still registered without --disk_cache and --remote_cache.
+    if (!shouldAcceptCachedResult
+        && !shouldUploadLocalResults
+        && !(Spawns.usesPathMapping(spawn) && Spawns.mayBeCached(spawn))) {
       return SpawnCache.NO_RESULT_NO_STORE;
     }
 
@@ -112,41 +117,41 @@ final class RemoteSpawnCache implements SpawnCache {
     context.setDigest(digestUtil.asSpawnLogProto(action.getActionKey()));
 
     Profiler prof = Profiler.instance();
-    LocalExecution thisExecution = null;
-    if (shouldAcceptCachedResult) {
-      // With path mapping enabled, different Spawns in a single build can have the same ActionKey.
-      // When their result isn't in the cache and two of them are scheduled concurrently, neither
-      // will result in a cache hit before the other finishes and uploads its result, which results
-      // in unnecessary work. To avoid this, we keep track of in-flight executions as long as their
-      // results haven't been uploaded to the cache yet and deduplicate all of them against the
-      // first one.
-      LocalExecution previousExecution = null;
-      try {
-        thisExecution =
-            LocalExecution.createIfDeduplicatable(
-                action, () -> inFlightExecutions.remove(action.getActionKey()));
-        if (shouldUploadLocalResults && thisExecution != null) {
-          LocalExecution previousOrThisExecution =
-              inFlightExecutions.merge(
-                  action.getActionKey(),
-                  thisExecution,
-                  (existingExecution, thisExecutionArg) -> {
-                    if (existingExecution.registerForOutputReuse()) {
-                      return existingExecution;
-                    } else {
-                      // The existing execution has completed and its results may have already
-                      // been modified by its action, so we can't deduplicate against it. Instead,
-                      // start a new in-flight execution.
-                      return thisExecutionArg;
-                    }
-                  });
-          if (previousOrThisExecution != thisExecution) {
-            // The current execution is not the first one to be registered for this action key, so
-            // we need to wait for the previous one to finish before we can reuse its result.
-            previousExecution = previousOrThisExecution;
-            thisExecution = null;
-          }
+    // With path mapping enabled, different Spawns in a single build can have the same ActionKey.
+    // When their result isn't in the cache and two of them are scheduled concurrently, neither
+    // will result in a cache hit before the other finishes and uploads its result, which results
+    // in unnecessary work. To avoid this, we keep track of in-flight executions and deduplicate all
+    // of them against the first one. An execution stays registered until its result is in the
+    // cache, or for the rest of the build if later spawns can't read it from there because it is
+    // not uploaded or cached results are not accepted.
+    LocalExecution thisExecution =
+        LocalExecution.createIfDeduplicatable(
+            action, () -> inFlightExecutions.remove(action.getActionKey()));
+    LocalExecution previousExecution = null;
+    try {
+      if (thisExecution != null) {
+        LocalExecution previousOrThisExecution =
+            inFlightExecutions.merge(
+                action.getActionKey(),
+                thisExecution,
+                (existingExecution, thisExecutionArg) -> {
+                  if (existingExecution.registerForOutputReuse()) {
+                    return existingExecution;
+                  } else {
+                    // The existing execution has completed and its results may have already
+                    // been modified by its action, so we can't deduplicate against it. Instead,
+                    // start a new in-flight execution.
+                    return thisExecutionArg;
+                  }
+                });
+        if (previousOrThisExecution != thisExecution) {
+          // The current execution is not the first one to be registered for this action key, so
+          // we need to wait for the previous one to finish before we can reuse its result.
+          previousExecution = previousOrThisExecution;
+          thisExecution = null;
         }
+      }
+      if (shouldAcceptCachedResult) {
         try {
           RemoteActionResult result;
           try (SilentCloseable c =
@@ -214,48 +219,51 @@ final class RemoteSpawnCache implements SpawnCache {
             remoteExecutionService.report(Event.warn(errorMessage));
           }
         }
-        if (previousExecution != null) {
-          Stopwatch fetchTime = Stopwatch.createStarted();
-          SpawnResult previousResult;
-          try (SilentCloseable c = prof.profile(REMOTE_DOWNLOAD, "reuse outputs")) {
-            previousResult =
-                remoteExecutionService.waitForAndReuseOutputs(action, previousExecution);
-          }
-          if (previousResult != null) {
-            spawnMetrics
-                .setFetchTime(fetchTime.elapsed())
-                .setTotalTime(totalTime.elapsed())
-                .setNetworkTime(action.getNetworkTime().getDuration());
-            SpawnMetrics buildMetrics = spawnMetrics.build();
-            remoteExecutionService.maybeWriteParamFilesLocally(spawn);
-            return SpawnCache.success(
-                new SpawnResult.DelegateSpawnResult(previousResult) {
-                  @Override
-                  public String getRunnerName() {
-                    return "deduplicated";
-                  }
+      }
+      if (previousExecution != null) {
+        Stopwatch fetchTime = Stopwatch.createStarted();
+        SpawnResult previousResult;
+        try (SilentCloseable c = prof.profile(REMOTE_DOWNLOAD, "reuse outputs")) {
+          previousResult =
+              remoteExecutionService.waitForAndReuseOutputs(action, previousExecution);
+        }
+        if (previousResult != null) {
+          spawnMetrics
+              .setFetchTime(fetchTime.elapsed())
+              .setTotalTime(totalTime.elapsed())
+              .setNetworkTime(action.getNetworkTime().getDuration());
+          SpawnMetrics buildMetrics = spawnMetrics.build();
+          remoteExecutionService.maybeWriteParamFilesLocally(spawn);
+          return SpawnCache.success(
+              new SpawnResult.DelegateSpawnResult(previousResult) {
+                @Override
+                public String getRunnerName() {
+                  return "deduplicated";
+                }
 
-                  @Override
-                  public SpawnMetrics getMetrics() {
-                    return buildMetrics;
-                  }
-                });
-          }
-          // If we reach here, the previous execution was not successful (it encountered an
-          // exception or the spawn had an exit code != 0). Since it isn't possible to accurately
-          // recreate the failure without rerunning the action, we fall back to running the action
-          // locally. This means that we have introduced an unnecessary wait, but that can only
-          // happen in the case of a failing build with --keep_going.
+                @Override
+                public SpawnMetrics getMetrics() {
+                  return buildMetrics;
+                }
+              });
         }
-      } finally {
-        if (previousExecution != null) {
-          previousExecution.unregister();
-        }
+        // If we reach here, the previous execution was not successful (it encountered an
+        // exception or the spawn had an exit code != 0). Since it isn't possible to accurately
+        // recreate the failure without rerunning the action, we fall back to running the action
+        // locally. This means that we have introduced an unnecessary wait, but that can only
+        // happen in the case of a failing build with --keep_going.
+      }
+    } finally {
+      if (previousExecution != null) {
+        previousExecution.unregister();
       }
     }
 
-    if (shouldUploadLocalResults) {
+    if (shouldUploadLocalResults || thisExecution != null) {
       final LocalExecution thisExecutionFinal = thisExecution;
+      // A later spawn with the same key gets the result from the cache only if it is uploaded
+      // there and the spawn accepts cached results.
+      final boolean laterSpawnsReadCache = shouldUploadLocalResults && shouldAcceptCachedResult;
       return new CacheHandle() {
         @Override
         public boolean hasResult() {
@@ -269,13 +277,37 @@ final class RemoteSpawnCache implements SpawnCache {
 
         @Override
         public boolean willStore() {
-          return true;
+          return shouldUploadLocalResults || thisExecutionFinal != null;
         }
 
         @Override
         public void store(SpawnResult result) throws ExecException, InterruptedException {
           if (!remoteExecutionService.commitResultAndDecideWhetherToUpload(
               result, thisExecutionFinal)) {
+            return;
+          }
+          if (thisExecutionFinal != null
+              && !laterSpawnsReadCache
+              && thisExecutionFinal.outputsReusableAfterCompletion(action.getSpawn())) {
+            // Later spawns can't get the result from the cache, so keep this execution registered
+            // until the end of the build and let them reuse its outputs.
+            var unused = thisExecutionFinal.delayClose();
+            if (shouldUploadLocalResults) {
+              remoteExecutionService.uploadOutputs(
+                  action, result, () -> {}, options.getGuardAgainstConcurrentChanges());
+            }
+            return;
+          }
+          if (!shouldUploadLocalResults) {
+            if (thisExecutionFinal != null
+                && action.getSpawn().getResourceOwner().mayModifySpawnOutputsAfterExecution()) {
+              // No new executions will be deduplicated against this one once it is closed, so
+              // await the existing ones before the action modifies its outputs.
+              thisExecutionFinal.delayClose().run();
+              try (SilentCloseable c = prof.profile(REMOTE_DOWNLOAD, "await output reuse")) {
+                thisExecutionFinal.awaitAllOutputReuse();
+              }
+            }
             return;
           }
 
