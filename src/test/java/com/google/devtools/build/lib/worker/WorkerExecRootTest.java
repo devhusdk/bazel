@@ -18,6 +18,7 @@ import static org.junit.Assert.assertThrows;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.sandbox.HardlinkSources;
@@ -36,6 +37,7 @@ import java.nio.charset.Charset;
 import java.nio.file.FileSystemException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Predicate;
 import org.junit.Before;
 import org.junit.Test;
@@ -651,6 +653,54 @@ public class WorkerExecRootTest {
       assertThat(FileSystemUtils.readContent(dir.getRelative("tool.dll"), ISO_8859_1))
           .isEqualTo("tool");
     }
+  }
+
+  @Test
+  public void workerOfEarlierCommand_keepsItsInputsWhenTheirCopiesAreDeleted() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("tool.dll", "tool.dll", "tool");
+    PathFragment tool = execRoot.getRelative("tool.dll").asFragment();
+    fileSystem.linkable = path -> !path.equals(tool);
+    Path linkSourcesBase = execRoot.getRelative("_link_sources");
+    UUID firstCommand = UUID.randomUUID();
+    UUID secondCommand = UUID.randomUUID();
+    Path secondWorkDir = execRoot.getRelative("sandbox2/execroot/__main__");
+
+    stageWorker(
+        workDir, sandboxHelper, WorkerModule.linkSourcesForCommand(linkSourcesBase, firstCommand));
+    assertThat(linkSourcesBase.getChild(firstCommand.toString()).getDirectoryEntries()).hasSize(1);
+    StoredEventHandler events = new StoredEventHandler();
+    WorkerModule.removeEarlierLinkSources(linkSourcesBase, events);
+    stageWorker(
+        secondWorkDir,
+        sandboxHelper,
+        WorkerModule.linkSourcesForCommand(linkSourcesBase, secondCommand));
+
+    assertThat(events.getEvents()).isEmpty();
+    // The first worker's link keeps the contents of the copy that the second command deleted.
+    assertThat(FileSystemUtils.readContent(workDir.getRelative("tool.dll"), ISO_8859_1))
+        .isEqualTo("tool");
+    assertThat(FileSystemUtils.readContent(secondWorkDir.getRelative("tool.dll"), ISO_8859_1))
+        .isEqualTo("tool");
+    assertThat(linkSourcesBase.getDirectoryEntries())
+        .containsExactly(linkSourcesBase.getChild(secondCommand.toString()));
+    assertThat(linkSourcesBase.getChild(secondCommand.toString()).getDirectoryEntries())
+        .hasSize(1);
+  }
+
+  private void stageWorker(Path dir, SandboxHelper sandboxHelper, HardlinkSources linkSources)
+      throws Exception {
+    new WorkerExecRoot(dir, ImmutableList.of(), false)
+        .createFileSystem(
+            sandboxHelper.getWorkerFiles(),
+            sandboxHelper
+                .getSandboxInputs()
+                .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
+            sandboxHelper.getSandboxOutputs(),
+            new SynchronousTreeDeleter(),
+            linkSources);
   }
 
   @Test

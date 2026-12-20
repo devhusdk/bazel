@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
 import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
 import com.google.devtools.build.lib.exec.RunfilesTreeUpdater;
 import com.google.devtools.build.lib.exec.SpawnStrategyRegistry;
@@ -42,9 +43,12 @@ import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroup;
 import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroupFactory;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.worker.SandboxedWorker.WorkerSandboxOptions;
 import com.google.devtools.common.options.OptionsBase;
 import java.io.IOException;
+import java.util.Collection;
+import java.util.UUID;
 import javax.annotation.Nullable;
 
 /** A module that adds the WorkerActionContextProvider to the available action context providers. */
@@ -131,7 +135,7 @@ public class WorkerModule extends BlazeModule {
       }
     }
     linkSourcesBase = workerDir.getRelative(LINK_SOURCES);
-    removeEarlierLinkSources(linkSourcesBase);
+    removeEarlierLinkSources(linkSourcesBase, env.getReporter());
     VirtualCgroupFactory cgroupFactory =
         OS.getCurrent() != OS.LINUX
                 || sandboxOptions == null
@@ -245,25 +249,38 @@ public class WorkerModule extends BlazeModule {
    * copy that such a worker has open, such as a DLL it loaded, can't be deleted yet, so each copy
    * is deleted on its own and those that fail are tried again by the next command.
    */
-  private void removeEarlierLinkSources(Path linkSourcesBase) {
+  @VisibleForTesting
+  static void removeEarlierLinkSources(Path linkSourcesBase, EventHandler reporter) {
     if (!linkSourcesBase.exists()) {
       return;
     }
+    Collection<Path> earlierCommands;
     try {
-      for (Path earlier : linkSourcesBase.getDirectoryEntries()) {
-        for (Path copy : earlier.getDirectoryEntries()) {
-          deleteIfUnused(copy);
+      earlierCommands = linkSourcesBase.getDirectoryEntries();
+    } catch (IOException e) {
+      warnCantDelete(reporter, linkSourcesBase, e);
+      return;
+    }
+    // One command's directory that can't be read doesn't keep the others' copies.
+    for (Path earlier : earlierCommands) {
+      try {
+        if (earlier.isDirectory(Symlinks.NOFOLLOW)) {
+          for (Path copy : earlier.getDirectoryEntries()) {
+            deleteIfUnused(copy);
+          }
         }
         deleteIfUnused(earlier);
+      } catch (IOException e) {
+        warnCantDelete(reporter, earlier, e);
       }
-    } catch (IOException e) {
-      env.getReporter()
-          .handle(
-              Event.warn(
-                  String.format(
-                      "Could not delete earlier worker input copies in '%s': %s",
-                      linkSourcesBase, e.getMessage())));
     }
+  }
+
+  private static void warnCantDelete(EventHandler reporter, Path path, IOException e) {
+    reporter.handle(
+        Event.warn(
+            String.format(
+                "Could not delete earlier worker input copies in '%s': %s", path, e.getMessage())));
   }
 
   /** Deletes {@code path} unless a worker has it open, or it is a directory that isn't empty. */
@@ -273,6 +290,12 @@ public class WorkerModule extends BlazeModule {
     } catch (IOException e) {
       // Tried again by the next command; see removeEarlierLinkSources.
     }
+  }
+
+  /** Returns where the workers of the command {@code commandId} link to copies of inputs. */
+  @VisibleForTesting
+  static HardlinkSources linkSourcesForCommand(Path linkSourcesBase, UUID commandId) {
+    return new HardlinkSources(linkSourcesBase.getRelative(commandId.toString()));
   }
 
   @Override
@@ -292,8 +315,7 @@ public class WorkerModule extends BlazeModule {
             env.getOptions().getOptions(WorkerOptions.class),
             WorkerProcessMetricsCollector.instance(),
             env.getClock(),
-            new HardlinkSources(
-                checkNotNull(linkSourcesBase).getRelative(env.getCommandId().toString())));
+            linkSourcesForCommand(checkNotNull(linkSourcesBase), env.getCommandId()));
     ExecutionOptions executionOptions =
         checkNotNull(env.getOptions().getOptions(ExecutionOptions.class));
     registryBuilder.registerStrategy(

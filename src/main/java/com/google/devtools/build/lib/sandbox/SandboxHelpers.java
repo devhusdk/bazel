@@ -619,8 +619,8 @@ public final class SandboxHelpers {
   }
 
   /**
-   * Stages the input file {@code target}, whose digest is {@code digest} if known, at {@code link}
-   * in a worker sandbox.
+   * Stages the input file {@code target} of {@code input} in {@code inputs} at {@code link} in a
+   * worker sandbox.
    *
    * <p>Where inputs are staged as copies ({@link #stagesInputFilesAsCopies}), such as on Windows
    * even if symlinks are enabled, an existing regular file is staged as a hard link: tools don't
@@ -631,7 +631,7 @@ public final class SandboxHelpers {
    * is staged as a symlink.
    */
   public static void stageInputFile(
-      Path link, Path target, @Nullable byte[] digest, HardlinkSources linkSources)
+      Path link, Path target, PathFragment input, SandboxInputs inputs, HardlinkSources linkSources)
       throws IOException, InterruptedException {
     FileStatus stat = stagesInputFilesAsCopies(link) ? target.statIfFound(Symlinks.FOLLOW) : null;
     if (stat == null || !stat.isFile()) {
@@ -642,7 +642,9 @@ public final class SandboxHelpers {
     try {
       source.createHardLink(link);
     } catch (IOException e) {
-      linkSources.linkOrCopy(source, digest, link);
+      // The digest can take a metadata lookup, so it's only looked up for the few inputs that
+      // need it.
+      linkSources.linkOrCopy(source, inputs.getInputDigest(input), link);
     }
   }
 

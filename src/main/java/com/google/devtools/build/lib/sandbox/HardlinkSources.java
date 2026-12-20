@@ -14,11 +14,14 @@
 
 package com.google.devtools.build.lib.sandbox;
 
+import com.google.common.flogger.GoogleLogger;
 import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
@@ -41,6 +44,7 @@ import javax.annotation.Nullable;
  * trees, which the owner deletes after the command.
  */
 public final class HardlinkSources {
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private record Key(Path source, HashCode digest) {}
 
@@ -75,14 +79,22 @@ public final class HardlinkSources {
           directory.createDirectoryAndParents();
           Path fresh = directory.getChild(Integer.toString(nextCopy.getAndIncrement()));
           copy(source, fresh);
-          if (tryLink(fresh, target)) {
+          boolean linked;
+          try {
+            linked = tryLink(fresh, target);
+          } catch (IOException e) {
+            // Only the target was the problem, so the copy is still good for the next spawns.
+            current = fresh;
+            throw e;
+          }
+          if (linked) {
             current = fresh;
             return true;
           }
           // A new file has a single link, so the file system can't link the copies into the
           // trees at all. The spawn keeps this copy as its own, and later ones copy without
           // waiting for each other.
-          linksUnsupported = true;
+          stopSharing();
           try {
             fresh.renameTo(target);
           } catch (IOException e) {
@@ -103,6 +115,7 @@ public final class HardlinkSources {
   private final AtomicInteger nextCopy = new AtomicInteger();
   private final ConcurrentHashMap<Key, Source> sources = new ConcurrentHashMap<>();
   private volatile boolean linksUnsupported;
+  private final AtomicBoolean loggedStopSharing = new AtomicBoolean();
 
   /**
    * @param directory where copies are made, which must be on the file system of the sandbox trees.
@@ -133,11 +146,32 @@ public final class HardlinkSources {
         .link(target);
   }
 
-  private static boolean tryLink(Path original, Path target) {
+  /** Makes later inputs that can't be linked be copied for each spawn, without waiting. */
+  private void stopSharing() {
+    linksUnsupported = true;
+    if (loggedStopSharing.compareAndSet(false, true)) {
+      logger.atWarning().log(
+          "Can't hard link copies in %s; inputs that can't be linked are copied for each spawn",
+          directory);
+    }
+  }
+
+  /**
+   * Links {@code target} to {@code original}.
+   *
+   * @return false if that fails because of {@code original}, such as when it has reached the file
+   *     system's limit of links or the file system doesn't support them
+   * @throws IOException if it fails because of {@code target}: it exists or its parent directory
+   *     doesn't. Linking to another copy wouldn't help, and isn't a sign that links don't work.
+   */
+  private static boolean tryLink(Path original, Path target) throws IOException {
     try {
       original.createHardLink(target);
       return true;
     } catch (IOException e) {
+      if (target.exists(Symlinks.NOFOLLOW) || !target.getParentDirectory().isDirectory()) {
+        throw e;
+      }
       return false;
     }
   }

@@ -42,6 +42,7 @@ import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
@@ -307,6 +308,25 @@ public class WorkerModuleTest {
     module.actionOutputsInUse(new ActionOutputsInUseEvent(mock(Action.class)));
 
     assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+  }
+
+  @Test
+  public void removeEarlierLinkSources_deletesTheOthersWhenOneFails() throws Exception {
+    Path linkSourcesBase = fs.getPath("/outputRoot/outputBase/bazel-workers/_link_sources");
+    for (String command : ImmutableList.of("a", "b", "c")) {
+      linkSourcesBase.getChild(command).createDirectoryAndParents();
+      FileSystemUtils.createEmptyFile(linkSourcesBase.getRelative(command + "/0"));
+    }
+    // Listed first, so it would keep the others if a failure stopped the cleanup.
+    Path unreadable = linkSourcesBase.getChild("a");
+    unreadable.setReadable(false);
+    StoredEventHandler events = new StoredEventHandler();
+
+    WorkerModule.removeEarlierLinkSources(linkSourcesBase, events);
+
+    assertThat(linkSourcesBase.getDirectoryEntries()).containsExactly(unreadable);
+    assertThat(events.getEvents()).hasSize(1);
+    assertThat(events.getEvents().get(0).getMessage()).contains(unreadable.getPathString());
   }
 
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {

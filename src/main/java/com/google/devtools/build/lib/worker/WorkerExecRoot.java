@@ -134,8 +134,7 @@ final class WorkerExecRoot {
       if (inputs.getFiles().containsKey(fragment)) {
         Path fileDest = inputs.getFiles().get(fragment);
         if (fileDest != null) {
-          SandboxHelpers.stageInputFile(
-              key, fileDest, inputs.getInputDigest(fragment), linkSources);
+          SandboxHelpers.stageInputFile(key, fileDest, fragment, inputs, linkSources);
         } else {
           FileSystemUtils.createEmptyFile(key);
         }

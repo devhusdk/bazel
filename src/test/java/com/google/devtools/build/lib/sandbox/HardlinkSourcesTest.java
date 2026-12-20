@@ -57,6 +57,7 @@ import org.junit.runners.JUnit4;
 public final class HardlinkSourcesTest {
 
   private static final String TOOL = "tool.exe";
+  private static final byte[] DIGEST = "a".getBytes(UTF_8);
 
   /** The links made to each file. Links are only made to originals and copies, never to links. */
   private final Map<PathFragment, Integer> links = new HashMap<>();
@@ -89,9 +90,9 @@ public final class HardlinkSourcesTest {
               throw new FileSystemException(
                   linkPath.getPathString(), originalPath.getPathString(), "Too many links");
             }
+            super.createFSDependentHardLink(linkPath, originalPath);
             links.merge(originalPath, 1, Integer::sum);
           }
-          super.createFSDependentHardLink(linkPath, originalPath);
         }
 
         @Override
@@ -320,6 +321,28 @@ public final class HardlinkSourcesTest {
     }
     assertThat(read(sandboxBase.getRelative("0/execroot/main").getRelative(TOOL)))
         .isEqualTo("first");
+  }
+
+  @Test
+  public void linkFailureOnTheTargetSide_keepsSharingCopies() throws Exception {
+    links.put(original().asFragment(), maxLinks);
+    Path existing = sandboxBase.getRelative("existing");
+    FileSystemUtils.writeContent(existing, UTF_8, "other");
+    Path inMissingDirectory = sandboxBase.getRelative("missing/tool");
+
+    assertThrows(IOException.class, () -> sources.linkOrCopy(original(), DIGEST, existing));
+    assertThrows(
+        IOException.class, () -> sources.linkOrCopy(original(), DIGEST, inMissingDirectory));
+    Path first = sandboxBase.getRelative("first");
+    Path second = sandboxBase.getRelative("second");
+
+    assertThat(sources.linkOrCopy(original(), DIGEST, first)).isTrue();
+    assertThat(sources.linkOrCopy(original(), DIGEST, second)).isTrue();
+    assertThat(read(existing)).isEqualTo("other");
+    assertThat(read(first)).isEqualTo("first");
+    // The copy made for the first failed link is the one that the later links share.
+    assertThat(sourcesDir.getDirectoryEntries()).containsExactly(sourcesDir.getChild("0"));
+    assertThat(linksTo(sourcesDir.getChild("0"))).isEqualTo(2);
   }
 
   @Test
