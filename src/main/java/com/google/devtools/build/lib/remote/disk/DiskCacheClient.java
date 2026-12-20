@@ -38,6 +38,7 @@ import com.google.devtools.build.lib.remote.common.RemoteCacheClient.Blob;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.Utils;
 import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -78,6 +79,7 @@ public class DiskCacheClient {
 
   private final ImmutableMap<Store, Path> storeRootMap;
   private final Path tmpRoot;
+  private final DigestUtil digestUtil;
   private final boolean checkActionResultIntegrity;
 
   // Disk cache operations are almost entirely I/O-bound as digests are only computed as part of
@@ -96,6 +98,7 @@ public class DiskCacheClient {
   public DiskCacheClient(Path root, DigestUtil digestUtil, boolean checkActionResultIntegrity)
       throws IOException {
     this.checkActionResultIntegrity = checkActionResultIntegrity;
+    this.digestUtil = digestUtil;
     Path fnRoot =
         isOldStyleDigestFunction(digestUtil.getDigestFunction())
             ? root
@@ -120,17 +123,36 @@ public class DiskCacheClient {
    * <p>Prefer calling {@link #downloadBlob} instead, which will automatically update the mtime.
    * This method should only be called by the remote worker implementation.
    *
+   * <p>An entry of another user that this user can't write to, as in a cache shared between users,
+   * keeps its mtime.
+   *
    * @throws IOException if an I/O error other than a missing file occurs.
    */
   public boolean refresh(Path path) throws IOException {
+    return tryRefresh(path) != Refresh.MISSING;
+  }
+
+  private enum Refresh {
+    MISSING,
+    REFRESHED,
+    /** The entry exists, but this user may not set its mtime. */
+    DENIED
+  }
+
+  private static Refresh tryRefresh(Path path) throws IOException {
     try {
       // Use NOW_SENTINEL_TIME instead of obtaining the current time so that the operation succeeds
       // even when the file has a different owner, as might be the case for a shared cache.
       path.setLastModifiedTime(Path.NOW_SENTINEL_TIME);
     } catch (FileNotFoundException e) {
-      return false;
+      return Refresh.MISSING;
+    } catch (FileAccessException e) {
+      // Only the owner of an entry this user can't write to may set its mtime, e.g. of an entry of
+      // another user that a file links (see linkBlob). That only makes it look older to the
+      // garbage collection.
+      return path.exists(Symlinks.NOFOLLOW) ? Refresh.DENIED : Refresh.MISSING;
     }
-    return true;
+    return Refresh.REFRESHED;
   }
 
   /**
@@ -216,14 +238,18 @@ public class DiskCacheClient {
    * shares their permissions, is read-only once it is linked, so that a write to a file can't
    * change it.
    *
-   * <p>An entry is linked if it already has the given permissions. A writable entry, which no file
-   * links yet, is copied to {@code path} and then replaced by a link to the copy, so that the copy
-   * is all that is stored. An entry linked with other permissions, i.e. for a file with the other
-   * executable bit, is copied. A copy is also made where the file systems don't allow the link,
-   * e.g. if the cache is on another one. A copy shares the blocks of the entry where the file
-   * system supports that.
+   * <p>An entry of this user is linked if it already has the given permissions. A writable entry,
+   * which no file links yet, is copied to {@code path} and verified, as anyone who can write to it
+   * may have changed it, e.g. through a file that linked it until someone made it writable. An
+   * entry with other contents is deleted. Otherwise, an entry of this user is then replaced by a
+   * link to the copy, so that the copy is all that is stored. An entry linked with other
+   * permissions, i.e. for a file with the other executable bit, is copied, as is an entry of
+   * another user, which this user must not make read-only. A copy is also made where the file
+   * systems don't allow the link, e.g. if the cache is on another one. A copy of a read-only entry
+   * shares the blocks of the entry where the file system supports that.
    *
-   * @throws CacheNotFoundException in the future if the blob isn't in the cache
+   * @throws CacheNotFoundException in the future if the blob isn't in the cache or the writable
+   *     entry had other contents
    */
   public ListenableFuture<Void> linkBlob(Digest digest, Path path, int permissions) {
     checkArgument((permissions & 0222) == 0, "linked files must be read-only");
@@ -231,24 +257,44 @@ public class DiskCacheClient {
         () -> {
           Path entry = toPath(digest, Store.CAS);
           FileStatus status = entry.statIfFound(Symlinks.NOFOLLOW);
-          if (status == null || !refresh(entry)) {
+          Refresh refresh = status == null ? Refresh.MISSING : tryRefresh(entry);
+          if (refresh == Refresh.MISSING) {
             throw new CacheNotFoundException(digest);
           }
           int entryPermissions = status.getPermissions() & 07777;
+          boolean writableEntry = (entryPermissions & 0222) != 0;
+          // Setting the mtime of a read-only entry requires owning it, and that of a writable one
+          // requires owning it or the permission to write to it, which the replacement below needs
+          // as well. An entry of another user must neither be pinned by a link nor made read-only.
+          boolean ownEntry = refresh == Refresh.REFRESHED;
           path.delete();
           try {
-            if (entryPermissions == permissions && tryLink(entry, path)) {
-              return null;
+            if (!writableEntry) {
+              if (entryPermissions == permissions && ownEntry && tryLink(entry, path)) {
+                return null;
+              }
+              FileSystemUtils.copyFile(entry, path);
+            } else if (!copyVerified(entry, path, digest)) {
+              path.delete();
+              FileStatus current = entry.statIfFound(Symlinks.NOFOLLOW);
+              // Leave an entry that a concurrent download replaced since.
+              if (current != null && current.getNodeId() == status.getNodeId()) {
+                try {
+                  entry.delete();
+                } catch (IOException e) {
+                  // The entry stays a miss for this call; another user may own its directory.
+                }
+              }
+              throw new CacheNotFoundException(digest);
             }
-            FileSystemUtils.copyFile(entry, path);
-          } catch (FileNotFoundException e) {
+          } catch (FileNotFoundException | NoSuchFileException e) {
             // A concurrent garbage collection deleted the entry since the refresh above.
             var cacheNotFoundException = new CacheNotFoundException(digest);
             cacheNotFoundException.addSuppressed(e);
             throw cacheNotFoundException;
           }
           path.chmod(permissions);
-          if ((entryPermissions & 0222) != 0) {
+          if (writableEntry && ownEntry) {
             replaceWithLink(entry, path);
           }
           return null;
@@ -258,7 +304,9 @@ public class DiskCacheClient {
   /**
    * Whether {@code file} is a link to the entry of the blob with the given digest that no write can
    * have changed, i.e. it still holds the blob: entries are only ever replaced, not written to, and
-   * a linked one is read-only until someone changes its permissions.
+   * a linked one is read-only until someone changes its permissions. A file that was written to in
+   * place while someone had restored its write permission and that is read-only again can't be told
+   * apart without hashing it: linking the entry changes its ctime and refreshing it its mtime.
    */
   public boolean isLinkedEntry(Path file, Digest digest) throws IOException {
     FileStatus fileStatus = file.statIfFound(Symlinks.NOFOLLOW);
@@ -281,6 +329,15 @@ public class DiskCacheClient {
     }
     FileStatus entryStatus = entry.statIfFound(Symlinks.NOFOLLOW);
     return entryStatus != null && entryStatus.getNodeId() == fileStatus.getNodeId();
+  }
+
+  /** Copies the entry to {@code path} and returns whether it had the given digest. */
+  private boolean copyVerified(Path entry, Path path, Digest digest) throws IOException {
+    try (InputStream in = entry.getInputStream();
+        var out = digestUtil.newDigestOutputStream(path.getOutputStream())) {
+      in.transferTo(out);
+      return out.digest().equals(digest);
+    }
   }
 
   private boolean tryLink(Path entry, Path path) throws IOException {

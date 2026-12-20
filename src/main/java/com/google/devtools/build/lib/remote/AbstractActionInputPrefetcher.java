@@ -66,6 +66,8 @@ import com.google.devtools.build.lib.vfs.Symlinks;
 import io.reactivex.rxjava3.core.Completable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -352,6 +354,50 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     // Compare as fragments since execRoot may be located on a file system overlaying the host
     // file system where the download is written to.
     return !path.asFragment().startsWith(execRoot.asFragment());
+  }
+
+  /**
+   * Whether the file of an external repo at the given path may share its contents with a cache
+   * entry, see {@link LazyMaterializer#mayLinkRepoFile}.
+   */
+  protected boolean mayLinkRepoFile(Path path) {
+    return execRoot.getFileSystem() instanceof LazyMaterializer materializer
+        && materializer.mayLinkRepoFile(path.asFragment());
+  }
+
+  /**
+   * Replaces the file of an external repo at the given path by a copy if it shares its contents
+   * through a hard link, e.g. with a cache entry, so that a write to it changes nothing else.
+   */
+  public void unshareRepoFile(Path path) throws IOException {
+    Path hostPath = path.forHostFileSystem();
+    Lock lock = downloadedFileLocks.get(hostPath.asFragment()).writeLock();
+    lock.lock();
+    try {
+      unshareLocked(hostPath);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void unshareLocked(Path path) throws IOException {
+    var nioPath = path.getFileSystem().getNioPath(path.asFragment());
+    if (nioPath == null
+        || !nioPath.getFileSystem().supportedFileAttributeViews().contains("unix")
+        || (int) Files.getAttribute(nioPath, "unix:nlink", LinkOption.NOFOLLOW_LINKS) <= 1) {
+      // Links are only created where they can be counted.
+      return;
+    }
+    // Like downloads, written to the host file system that holds the repo, not any overlay.
+    Path temp = tempPathGenerator.generateTempPath().forHostFileSystem();
+    try {
+      // Keeps the permissions. A file system with copy-on-write support may share the blocks.
+      FileSystemUtils.copyFile(path, temp);
+      temp.renameTo(path);
+    } catch (IOException e) {
+      deletePartialDownload(temp);
+      throw e;
+    }
   }
 
   /**
@@ -929,22 +975,27 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
    */
   private void moveIntoRepo(Path source, Path finalPath, FileArtifactValue metadata)
       throws IOException {
+    Lock lock = downloadedFileLocks.get(finalPath.asFragment()).writeLock();
+    lock.lock();
     try {
-      Lock lock = downloadedFileLocks.get(finalPath.asFragment()).writeLock();
-      lock.lock();
       try {
         source.renameTo(finalPath);
-      } finally {
-        lock.unlock();
+      } catch (IOException e) {
+        // The file may have been made available at the path in the meantime, e.g. by a concurrent
+        // materialization of the repo. Some platforms can't replace a file while it is in use,
+        // which doesn't matter if it already has the expected contents.
+        if (shouldDownloadFileLocked(finalPath, metadata)) {
+          throw e;
+        }
+        var unused = source.delete();
       }
-    } catch (IOException e) {
-      // The file may have been made available at the path in the meantime, e.g. by a concurrent
-      // materialization of the repo. Some platforms can't replace a file while it is in use, which
-      // doesn't matter if it already has the expected contents.
-      if (shouldDownloadFile(finalPath, metadata)) {
-        throw e;
+      // The repo may have started to be materialized since the download, which must not leave a
+      // link behind. Its materialization unshares the files that were there before.
+      if (!mayLinkRepoFile(finalPath)) {
+        unshareLocked(finalPath);
       }
-      var unused = source.delete();
+    } finally {
+      lock.unlock();
     }
   }
 

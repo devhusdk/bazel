@@ -147,10 +147,10 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
             },
             input.getExecPathString(),
             digest.getSizeBytes());
-    // Files of external repos are never written to, so they can share their contents with the
-    // disk cache entry, which other output bases and later servers then reuse.
+    // Files of external repos held in memory are never written to, so they can share their
+    // contents with the disk cache entry, which other output bases and later servers then reuse.
     ListenableFuture<Void> download =
-        isRepoFile(finalPath)
+        isRepoFile(finalPath) && mayLinkRepoFile(finalPath)
             ? combinedCache.downloadRepoFile(
                 context,
                 input.getExecPathString(),

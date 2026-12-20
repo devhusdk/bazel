@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -694,6 +695,98 @@ public class DiskCacheClientTest {
   }
 
   @Test
+  public void linkBlob_withChangedWritableEntry_deletesEntryAndThrowsCacheNotFoundException()
+      throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+    getFromFuture(client.linkBlob(digest, out, 0444));
+    // Someone makes a linked file writable and edits it in place, which changes the entry.
+    out.chmod(0644);
+    FileSystemUtils.writeContent(out, UTF_8, "changed!");
+    Path other = fs.getPath("/other/file");
+    other.getParentDirectory().createDirectoryAndParents();
+
+    assertThrows(
+        CacheNotFoundException.class, () -> getFromFuture(client.linkBlob(digest, other, 0444)));
+
+    assertThat(other.exists()).isFalse();
+    assertThat(cas.exists()).isFalse();
+  }
+
+  @Test
+  public void linkBlob_withReadOnlyEntryOfOtherUser_copiesEntry() throws Exception {
+    var sharedFs = new OtherUserFileSystem();
+    var sharedClient =
+        new DiskCacheClient(
+            sharedFs.getPath("/disk_cache"), DIGEST_UTIL, /* checkActionResultIntegrity= */ true);
+    try {
+      Digest digest = getDigest("contents");
+      Path cas = populateCas(sharedClient, digest, "contents".getBytes(UTF_8));
+      cas.chmod(0444);
+      sharedFs.setOtherUser(cas);
+      Path out = sharedFs.getPath("/repo/file");
+      out.getParentDirectory().createDirectoryAndParents();
+
+      getFromFuture(sharedClient.linkBlob(digest, out, 0444));
+
+      assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+      assertThat(out.stat().getNodeId()).isNotEqualTo(cas.stat().getNodeId());
+      assertThat(sharedClient.isLinkedEntry(out, digest)).isFalse();
+    } finally {
+      sharedClient.close();
+    }
+  }
+
+  @Test
+  public void linkBlob_withWritableEntryOfOtherUser_copiesEntryAndKeepsIt() throws Exception {
+    var sharedFs = new OtherUserFileSystem();
+    var sharedClient =
+        new DiskCacheClient(
+            sharedFs.getPath("/disk_cache"), DIGEST_UTIL, /* checkActionResultIntegrity= */ true);
+    try {
+      Digest digest = getDigest("contents");
+      Path cas = populateCas(sharedClient, digest, "contents".getBytes(UTF_8));
+      sharedFs.setOtherUser(cas);
+      long casNodeId = cas.stat().getNodeId();
+      Path out = sharedFs.getPath("/repo/file");
+      out.getParentDirectory().createDirectoryAndParents();
+
+      getFromFuture(sharedClient.linkBlob(digest, out, 0444));
+
+      assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+      assertThat(out.stat().getPermissions()).isEqualTo(0444);
+      assertThat(cas.stat().getNodeId()).isEqualTo(casNodeId);
+      assertThat(cas.stat().getPermissions() & 0222).isNotEqualTo(0);
+    } finally {
+      sharedClient.close();
+    }
+  }
+
+  @Test
+  public void downloadBlob_withEntryOfOtherUser_isHit() throws Exception {
+    var sharedFs = new OtherUserFileSystem();
+    var sharedClient =
+        new DiskCacheClient(
+            sharedFs.getPath("/disk_cache"), DIGEST_UTIL, /* checkActionResultIntegrity= */ true);
+    try {
+      Digest digest = getDigest("contents");
+      Path cas = populateCas(sharedClient, digest, "contents".getBytes(UTF_8));
+      cas.chmod(0444);
+      sharedFs.setOtherUser(cas);
+      var out = new ByteArrayOutputStream();
+
+      getFromFuture(sharedClient.downloadBlob(digest, out));
+
+      assertThat(out.toString(UTF_8)).isEqualTo("contents");
+      assertThat(sharedClient.refresh(cas)).isTrue();
+    } finally {
+      sharedClient.close();
+    }
+  }
+
+  @Test
   public void isLinkedEntry_withCopyOrChangedFile_returnsFalse() throws Exception {
     Digest digest = getDigest("contents");
     populateCas(digest, "contents").chmod(0444);
@@ -794,6 +887,31 @@ public class DiskCacheClientTest {
    * simulating a concurrent garbage collection that removes a cache entry in the window between
    * {@link DiskCacheClient#refresh} and the read that follows it.
    */
+  /**
+   * Denies setting the mtime of a file of another user, as utimensat does for a file this user
+   * doesn't own and can't write to.
+   */
+  private static final class OtherUserFileSystem extends InMemoryFileSystem {
+    private PathFragment otherUserPath;
+
+    OtherUserFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    void setOtherUser(Path path) {
+      otherUserPath = path.asFragment();
+    }
+
+    @Override
+    public synchronized void setLastModifiedTime(PathFragment path, long newTime)
+        throws IOException {
+      if (path.equals(otherUserPath)) {
+        throw new FileAccessException(path + " (Permission denied)");
+      }
+      super.setLastModifiedTime(path, newTime);
+    }
+  }
+
   private static final class DeleteOnMtimeUpdateFileSystem extends InMemoryFileSystem {
     private PathFragment pathToDelete;
 

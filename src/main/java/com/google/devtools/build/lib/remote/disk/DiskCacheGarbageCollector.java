@@ -62,8 +62,10 @@ public final class DiskCacheGarbageCollector {
    * @param path path relative to the root directory of the disk cache
    * @param size file size in bytes
    * @param mtime file modification time
+   * @param linked whether a file of an external repo links the entry, so that deleting it frees no
+   *     space outside the disk cache
    */
-  private record Entry(String path, long size, long mtime) {}
+  private record Entry(String path, long size, long mtime, boolean linked) {}
 
   /**
    * The attributes of a file in the disk cache.
@@ -82,10 +84,12 @@ public final class DiskCacheGarbageCollector {
 
     // Sort older entries before newer ones, tie breaking by path. This causes AC entries to be
     // sorted before CAS entries with the same age, making it less likely for garbage collection
-    // to break referential integrity in the event that mtime resolution is insufficient.
+    // to break referential integrity in the event that mtime resolution is insufficient. Linked
+    // entries come last, as deleting one only makes other output bases download the file again.
     private static final Comparator<Entry> COMPARATOR =
         (x, y) ->
             ComparisonChain.start()
+                .compareFalseFirst(x.linked(), y.linked())
                 .compare(x.mtime(), y.mtime())
                 .compare(x.path(), y.path())
                 .result();
@@ -103,7 +107,9 @@ public final class DiskCacheGarbageCollector {
 
       int i = 0;
       for (; i < entries.size(); i++) {
-        if (excessSizeBytes <= 0 && entries.get(i).mtime() >= timeCutoff) {
+        Entry entry = entries.get(i);
+        // A linked entry is in use by an output base, so it is only deleted to bound the size.
+        if (excessSizeBytes <= 0 && (entry.linked() || entry.mtime() >= timeCutoff)) {
           break;
         }
         excessSizeBytes -= entries.get(i).size();
@@ -280,15 +286,15 @@ public final class DiskCacheGarbageCollector {
           if (dirent.getType().equals(Dirent.Type.FILE)) {
             // The file may be gone by the time we stat it.
             Attributes attributes = readAttributes(childPath);
-            // A file of an external repo may link the entry it was created from. Deleting the
-            // entry would free no space and only make other output bases download the file
-            // again, so it neither counts nor is deleted until the cache holds its only link.
-            if (attributes != null && attributes.links() == 1) {
+            if (attributes != null) {
+              // A file of an external repo may link the entry it was created from. It still
+              // counts, as it takes up space in the disk cache directory.
               Entry entry =
                   new Entry(
                       childPath.relativeTo(root).getPathString(),
                       attributes.size(),
-                      attributes.mtime());
+                      attributes.mtime(),
+                      attributes.links() > 1);
               synchronized (entries) {
                 entries.add(entry);
               }
@@ -331,7 +337,8 @@ public final class DiskCacheGarbageCollector {
                 concurrentUpdate.set(true);
                 return;
               }
-              if (attributes.mtime() != entry.mtime() || attributes.links() != 1) {
+              if (attributes.mtime() != entry.mtime()
+                  || (!entry.linked() && attributes.links() > 1)) {
                 // The entry was likely accessed by a build since we statted it.
                 concurrentUpdate.set(true);
                 return;

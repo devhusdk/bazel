@@ -40,6 +40,15 @@ public interface LazyMaterializer {
   int getMaterializationPermissions(PathFragment path, int defaultPermissions) throws IOException;
 
   /**
+   * Whether the file at the given path, once downloaded, may share its contents with a cache entry
+   * through a hard link. Only true for a file of a repo whose contents are served from memory, as
+   * its metadata never comes from the local file system, so that neither a change of the ctime of
+   * the link nor its link count affects anything but the prefetcher. A repo that is materialized,
+   * e.g. to be vendored and edited, gets copies.
+   */
+  boolean mayLinkRepoFile(PathFragment path);
+
+  /**
    * Materializes the subtree rooted at the given path to the local file system if its contents are
    * currently only available in memory, together with the targets of any symlinks below it.
    *
