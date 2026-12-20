@@ -481,6 +481,11 @@ On top:
   end of a fetch bump the generation of the affected repo after the change, so concurrent reads
   can't cache a stale result. Upstream: not filed yet; related to the TODO about symlinks across
   the backing file systems (#30160).
+- Reading back a tree artifact that an action materialized as a symlink to another directory, like
+  a symlink action to another tree artifact, no longer sets the output permissions on the target
+  directory and its files. Before, that made another action's output read-only while a prefetch
+  was writing into it, and every remaining download into it failed with "<path> (Permission
+  denied)". Not filed upstream yet.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
   #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
