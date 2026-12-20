@@ -30,12 +30,14 @@ import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.shell.Subprocess;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.SortedMap;
 
 /** Utilities that come in handy when unit-testing the worker code. */
 public class WorkerTestUtils {
@@ -179,6 +181,21 @@ public class WorkerTestUtils {
         /* workerFiles= */ ImmutableSortedMap.of(),
         workerOptions,
         dynamic,
+        WorkerProtocolFormat.PROTO);
+  }
+
+  /** Creates a worker key for a spawn of {@code mnemonic} whose tools are {@code workerFiles}. */
+  static WorkerKey createWorkerKeyWithFiles(
+      FileSystem fs, String mnemonic, SortedMap<PathFragment, byte[]> workerFiles) {
+    return WorkerParser.createWorkerKey(
+        createSpawn(execRequirementsBuilder(mnemonic).buildOrThrow()),
+        /* workerArgs= */ ImmutableList.of(),
+        /* env= */ ImmutableMap.of(),
+        /* execRoot= */ fs.getPath("/outputbase/execroot"),
+        WorkerFilesHash.getCombinedHash(workerFiles),
+        workerFiles,
+        new WorkerOptions(),
+        /* dynamic= */ false,
         WorkerProtocolFormat.PROTO);
   }
 

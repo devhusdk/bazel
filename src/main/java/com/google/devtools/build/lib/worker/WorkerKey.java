@@ -13,16 +13,21 @@
 // limitations under the License.
 package com.google.devtools.build.lib.worker;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.hash.HashCode;
+import com.google.common.hash.Hasher;
+import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat;
 import com.google.devtools.build.lib.util.CommandDescriptionForm;
 import com.google.devtools.build.lib.util.CommandFailureUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.util.Objects;
+import java.util.Set;
 import java.util.SortedMap;
 
 /**
@@ -54,6 +59,13 @@ public final class WorkerKey {
 
   /** Worker files with the corresponding digest. */
   private final SortedMap<PathFragment, byte[]> workerFilesWithDigests;
+
+  /**
+   * Hash of the paths of the worker files, without their digests. Spawns of one mnemonic that run
+   * different tools get different keys, so they keep their own workers instead of destroying each
+   * other's. A spawn whose tools changed on disk keeps its key and replaces the stale worker.
+   */
+  private final HashCode workerFilePathsHash;
 
   /** If true, the workers run inside a sandbox. */
   private final boolean sandboxed;
@@ -94,6 +106,7 @@ public final class WorkerKey {
     this.mnemonic = Preconditions.checkNotNull(mnemonic);
     this.workerFilesCombinedHash = Preconditions.checkNotNull(workerFilesCombinedHash);
     this.workerFilesWithDigests = Preconditions.checkNotNull(workerFilesWithDigests);
+    this.workerFilePathsHash = pathsHash(workerFilesWithDigests.keySet());
     this.sandboxed = sandboxed;
     this.useInMemoryTracking = useInMemoryTracking;
     this.multiplex = multiplex;
@@ -102,6 +115,16 @@ public final class WorkerKey {
     hash = calculateHashCode();
   }
 
+
+  private static HashCode pathsHash(Set<PathFragment> paths) {
+    Hasher hasher = Hashing.sha256().newHasher();
+    for (PathFragment path : paths) {
+      String pathString = path.getPathString();
+      hasher.putInt(pathString.length());
+      hasher.putString(pathString, UTF_8);
+    }
+    return hasher.hash();
+  }
 
   public ImmutableList<String> getArgs() {
     return args;
@@ -198,6 +221,9 @@ public final class WorkerKey {
     if (!this.protocolFormat.equals(workerKey.protocolFormat)) {
       return false;
     }
+    if (!workerFilePathsHash.equals(workerKey.workerFilePathsHash)) {
+      return false;
+    }
     return mnemonic.equals(workerKey.mnemonic);
   }
 
@@ -219,7 +245,8 @@ public final class WorkerKey {
         cancellable,
         sandboxed,
         useInMemoryTracking,
-        protocolFormat.toString());
+        protocolFormat.toString(),
+        workerFilePathsHash);
   }
 
   @Override

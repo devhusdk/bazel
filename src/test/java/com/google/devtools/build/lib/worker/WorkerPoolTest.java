@@ -26,12 +26,14 @@ import static org.mockito.Mockito.verify;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.lib.worker.WorkerProcessStatus.Status;
 import org.junit.Before;
@@ -143,6 +145,25 @@ public class WorkerPoolTest {
     assertThat(worker2.getWorkerId()).isEqualTo(3);
     verify(factoryMock, times(2)).create(workerKey1);
     verify(factoryMock).create(workerKey2);
+  }
+
+  @Test
+  public void testBorrow_toolsOfOneMnemonicKeepTheirOwnWorkers() throws Exception {
+    WorkerKey ruff =
+        WorkerTestUtils.createWorkerKeyWithFiles(
+            fileSystem, "mnem", ImmutableSortedMap.of(PathFragment.create("bin/ruff"), new byte[] {1}));
+    WorkerKey erlc =
+        WorkerTestUtils.createWorkerKeyWithFiles(
+            fileSystem, "mnem", ImmutableSortedMap.of(PathFragment.create("bin/erlc"), new byte[] {1}));
+    Worker ruffWorker = workerPool.borrowWorker(ruff);
+    workerPool.returnWorker(ruff, ruffWorker);
+
+    Worker erlcWorker = workerPool.borrowWorker(erlc);
+    workerPool.returnWorker(erlc, erlcWorker);
+
+    assertThat(erlcWorker).isNotSameInstanceAs(ruffWorker);
+    assertThat(workerPool.borrowWorker(ruff)).isSameInstanceAs(ruffWorker);
+    verify(factoryMock, never()).destroyWorker(any(), any());
   }
 
   @Test
