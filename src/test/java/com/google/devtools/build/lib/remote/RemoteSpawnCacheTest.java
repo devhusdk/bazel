@@ -965,6 +965,86 @@ public class RemoteSpawnCacheTest {
   }
 
   @Test
+  public void pathMappedActionIsDeduplicatedAfterCompletionWithoutUpload() throws Exception {
+    RemoteOptions options = Options.getDefaults(RemoteOptions.class);
+    options.remoteUploadLocalResults = false;
+    pathMappedActionIsDeduplicatedAfterCompletion(options);
+  }
+
+  @Test
+  public void pathMappedActionIsDeduplicatedAfterCompletionWithoutAcceptingCachedResults()
+      throws Exception {
+    RemoteOptions options = Options.getDefaults(RemoteOptions.class);
+    options.remoteAcceptCached = false;
+    pathMappedActionIsDeduplicatedAfterCompletion(options);
+  }
+
+  private void pathMappedActionIsDeduplicatedAfterCompletion(RemoteOptions options)
+      throws Exception {
+    // arrange
+    RemoteSpawnCache cache = remoteSpawnCacheWithOptions(options);
+
+    SimpleSpawn firstSpawn = simplePathMappedSpawn("k8-fastbuild");
+    FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
+    firstFakeFileCache.createScratchInput(firstSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext firstPolicy =
+        createSpawnExecutionContext(firstSpawn, execRoot, firstFakeFileCache, outErr);
+
+    SimpleSpawn secondSpawn = simplePathMappedSpawn("k8-opt");
+    FakeActionInputFileCache secondFakeFileCache = new FakeActionInputFileCache(execRoot);
+    secondFakeFileCache.createScratchInput(secondSpawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext secondPolicy =
+        createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
+
+    RemoteExecutionService remoteExecutionService = cache.getRemoteExecutionService();
+    Mockito.doCallRealMethod().when(remoteExecutionService).waitForAndReuseOutputs(any(), any());
+    doNothing().when(remoteExecutionService).uploadOutputs(any(), any(), any(), any());
+
+    // act
+    try (CacheHandle firstCacheHandle = cache.lookup(firstSpawn, firstPolicy)) {
+      assertThat(firstCacheHandle.willStore()).isTrue();
+      FileSystemUtils.writeContent(
+          fs.getPath("/exec/root/bazel-bin/k8-fastbuild/bin/output"), UTF_8, "hello");
+      firstCacheHandle.store(executedResult());
+    }
+    CacheHandle secondCacheHandle = cache.lookup(secondSpawn, secondPolicy);
+
+    // assert
+    assertThat(secondCacheHandle.hasResult()).isTrue();
+    assertThat(secondCacheHandle.getResult().getRunnerName()).isEqualTo("deduplicated");
+    assertThat(
+            FileSystemUtils.readContent(
+                fs.getPath("/exec/root/bazel-bin/k8-opt/bin/output"), UTF_8))
+        .isEqualTo("hello");
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(1);
+  }
+
+  @Test
+  public void pathMappedActionWithStderrNotUploadedRemovesInFlightExecution() throws Exception {
+    // arrange
+    RemoteOptions options = Options.getDefaults(RemoteOptions.class);
+    options.remoteUploadLocalResults = false;
+    RemoteSpawnCache cache = remoteSpawnCacheWithOptions(options);
+
+    SimpleSpawn spawn = simplePathMappedSpawn("k8-fastbuild");
+    FakeActionInputFileCache fakeFileCache = new FakeActionInputFileCache(execRoot);
+    fakeFileCache.createScratchInput(spawn.getInputFiles().getSingleton(), "xyz");
+    SpawnExecutionContext policy =
+        createSpawnExecutionContext(spawn, execRoot, fakeFileCache, outErr);
+
+    // act
+    try (CacheHandle cacheHandle = cache.lookup(spawn, policy)) {
+      FileSystemUtils.writeContent(
+          fs.getPath("/exec/root/bazel-bin/k8-fastbuild/bin/output"), UTF_8, "hello");
+      outErr.printErr("warning: deleted with the action's output\n");
+      cacheHandle.store(executedResult());
+    }
+
+    // assert
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+  }
+
+  @Test
   public void pathMappedActionWithTreeOutputIsDeduplicatedWithoutReplacingDirectoriesOnRename()
       throws Exception {
     // arrange
