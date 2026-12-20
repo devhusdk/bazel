@@ -783,17 +783,17 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
-  public void getRemoteHitsReadFromDisk_keepsTheHitsUntilForgotten() throws Exception {
+  public void getMaterializedRemoteHits_keepsTheHitsUntilForgotten() throws Exception {
     var cache = newCache(newCachePath());
     cache.recordRemoteHit("host_tool", "host_hash");
     cache.recordRemoteHit("other_tool", "other_hash");
 
-    assertThat(cache.getRemoteHitsReadFromDisk("host_tool"::equals))
+    assertThat(cache.getMaterializedRemoteHits("host_tool"::equals))
         .containsExactly("host_tool", "host_hash");
-    assertThat(cache.getRemoteHitsReadFromDisk("host_tool"::equals))
+    assertThat(cache.getMaterializedRemoteHits("host_tool"::equals))
         .containsExactly("host_tool", "host_hash");
     cache.forgetRemoteHit("host_tool");
-    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true))
+    assertThat(cache.getMaterializedRemoteHits(repoName -> true))
         .containsExactly("other_tool", "other_hash");
   }
 
@@ -968,7 +968,7 @@ public final class LocalRepoContentsCacheTest {
 
     cache.forgetRemoteHit("repo");
 
-    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true))
+    assertThat(cache.getMaterializedRemoteHits(repoName -> true))
         .containsExactly("other", "other_hash");
   }
 
@@ -981,7 +981,7 @@ public final class LocalRepoContentsCacheTest {
 
     var unused = moveToCache(cache, outputBase, new StoredEventHandler());
 
-    assertThat(cache.getRemoteHitsReadFromDisk(repoName -> true)).isEmpty();
+    assertThat(cache.getMaterializedRemoteHits(repoName -> true)).isEmpty();
   }
 
   /** Returns the stored hits as {@code key=contents}. */

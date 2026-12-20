@@ -1231,25 +1231,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   }
 
   /**
-   * Whether files of the given repo exist on the native file system besides those that injecting it
-   * prefetches, e.g. because a local action read them or the repo has been materialized. The
-   * targets of prefetched symlinks count as such files if their own path isn't prefetched.
+   * Whether the given repo is held in memory: it has been injected and neither materialized in full
+   * nor evicted since.
    */
-  public boolean hasFilesOnDisk(String repoName) throws IOException {
-    var repoDir = nativeFs.getPath(externalDirectory.getChild(repoName));
-    return repoDir.isDirectory(Symlinks.NOFOLLOW) && hasFilesOnDisk(repoDir);
-  }
-
-  private static boolean hasFilesOnDisk(Path dir) throws IOException {
-    for (var dirent : dir.readdir(Symlinks.NOFOLLOW)) {
-      var child = dir.getChild(dirent.getName());
-      if (dirent.getType() == Dirent.Type.DIRECTORY
-          ? hasFilesOnDisk(child)
-          : !shouldPrefetch(child.asFragment())) {
-        return true;
-      }
-    }
-    return false;
+  public boolean isHeldInMemory(String repoName) {
+    return markerFileContents.containsKey(repoName);
   }
 
   /**

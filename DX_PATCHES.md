@@ -18,14 +18,14 @@ On top:
 - With the local repo contents cache enabled, a remote repo contents cache hit still stays in
   memory and only the files read are downloaded, since analysis fetches the repos of every
   toolchain it considers and every target it configures, including those whose actions never run.
-  If a command reads files of such a repo from disk, as inputs of a local action or by
-  materializing it for a repo rule, the end of the same command downloads the rest of it in place
-  and hard links it into the local repo contents cache, so other output bases share it instead of
-  downloading it again. The repo stays where it is under `external/`, with a marker file of its own.
-  A repo whose files are never read shows up, as upstream, as an `external/<repo>` directory that
-  holds only its prefetched `.bzl`, `REPO.bazel` and `.bazelignore` files, and without a marker
-  file there. A command that is interrupted or finds the remote cache unreachable leaves its hits
-  for the next command of the server to share.
+  A local action downloads only the files it reads, and the repo stays in memory. If a command
+  materializes such a repo in full, e.g. for a repo rule that uses its files by path, the end of
+  the same command hard links it into the local repo contents cache, so other output bases share it
+  instead of downloading it again. The repo stays where it is under `external/`, with a marker file
+  of its own. A repo held in memory shows up, as upstream, as an `external/<repo>` directory that
+  holds only its prefetched `.bzl`, `REPO.bazel` and `.bazelignore` files and the files local
+  actions read, and without a marker file there. An interrupted command leaves its hits for the
+  next command of the server to share.
 - A remote repo contents cache hit is also stored in the local repo contents cache as
   `<hash>/<key>.remote_hit`: its marker file, Tree, the files injecting it prefetches and the end
   of its `--remote_cache_ttl`. The end of each command adds the files that Bazel read from the

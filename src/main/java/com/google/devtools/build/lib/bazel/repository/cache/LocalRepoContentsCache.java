@@ -611,7 +611,7 @@ public final class LocalRepoContentsCache {
    * Records that the remote repo contents cache hit of {@code repoName} stays in memory, with its
    * files downloaded only once read, as analysis fetches the repos of every toolchain it considers
    * and every target it configures, including those whose actions never run. {@link
-   * #getRemoteHitsReadFromDisk} returns it once a command reads files of the repo from disk.
+   * #getMaterializedRemoteHits} returns it once a command materializes the repo in full.
    */
   public synchronized void recordRemoteHit(String repoName, String predeclaredInputHash) {
     remoteHitsInMemory.put(repoName, predeclaredInputHash);
@@ -619,14 +619,14 @@ public final class LocalRepoContentsCache {
 
   /**
    * Returns the predeclared input hash of each repo of {@link #recordRemoteHit} that {@code
-   * readFromDisk} accepts. Called at the end of a command, whose caller copies them into this
-   * cache, so that other output bases share them, and then calls {@link #forgetRemoteHit} for
-   * each one it copied. The others stay for the next command of this server to try again.
+   * materialized} accepts. Called at the end of a command, whose caller links them into this cache,
+   * so that other output bases share them, and then calls {@link #forgetRemoteHit} for each one it
+   * linked. The others stay for the next command of this server to try again.
    */
-  public synchronized ImmutableMap<String, String> getRemoteHitsReadFromDisk(
-      Predicate<String> readFromDisk) {
+  public synchronized ImmutableMap<String, String> getMaterializedRemoteHits(
+      Predicate<String> materialized) {
     return remoteHitsInMemory.entrySet().stream()
-        .filter(repoAndHash -> readFromDisk.test(repoAndHash.getKey()))
+        .filter(repoAndHash -> materialized.test(repoAndHash.getKey()))
         .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
   }
 

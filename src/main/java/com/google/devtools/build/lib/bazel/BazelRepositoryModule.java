@@ -998,17 +998,18 @@ public class BazelRepositoryModule extends BlazeModule {
   }
 
   /**
-   * Adds the remote repo contents cache hits whose files the command read from disk, e.g. as inputs
-   * of local actions, to the local repo contents cache, so that other output bases use them instead
-   * of downloading the files again. The other hits stay in memory, as analysis fetches the repos of
-   * every toolchain it considers, including those whose actions never run. Their stored hits get
-   * the contents of the files that Bazel read from them, such as BUILD files, so that other servers
-   * and output bases don't download these again.
+   * Adds the remote repo contents cache hits that the command materialized in full, e.g. for a repo
+   * rule that uses their files by path, to the local repo contents cache, so that other output
+   * bases use them instead of downloading them again. The other hits stay in memory, as analysis
+   * fetches the repos of every toolchain it considers, including those whose actions never run, and
+   * a local action only reads some files of a repo. Their stored hits get the contents of the files
+   * that Bazel read from them, such as BUILD files, so that other servers and output bases don't
+   * download these again.
    *
    * <p>This runs when the command precompletes rather than in {@link #afterCommand}, as the remote
-   * module's afterCommand, which runs first, ends the materializations of the command. The repo is
-   * completed in place and then hard linked into the cache, so it never goes missing from the
-   * external directory, which other tools may be reading.
+   * module's afterCommand, which runs first, evicts the materialized repos from memory. The repo is
+   * hard linked into the cache, so it never goes missing from the external directory, which other
+   * tools may be reading.
    */
   private final class RemoteHitSharer {
     private final RemoteExternalOverlayFileSystem overlay;
@@ -1030,22 +1031,18 @@ public class BazelRepositoryModule extends BlazeModule {
       if (event.getExitCode() == ExitCode.INTERRUPTED || !repoContentsCache.holdsSharedLock()) {
         return;
       }
-      // The hits also stay if this command can't download them as it found the remote cache
-      // unreachable.
-      if (!overlay.isRemoteUnreachable()
-          && (remoteRepoContentsCache == null || !remoteRepoContentsCache.isUnreachable())) {
-        ImmutableMap<String, String> hits =
-            repoContentsCache.getRemoteHitsReadFromDisk(this::hasFilesOnDisk);
-        // Each repo downloads on its own thread, as the repos that analysis fetches do.
-        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
-          for (var repoAndHash : hits.entrySet()) {
-            executor.execute(
-                () ->
-                    share(
-                        repoContentsCache,
-                        RepositoryName.createUnvalidated(repoAndHash.getKey()),
-                        repoAndHash.getValue()));
-          }
+      ImmutableMap<String, String> hits =
+          repoContentsCache.getMaterializedRemoteHits(
+              repoName -> !overlay.isHeldInMemory(repoName));
+      // Each repo is linked on its own thread, as the repos that analysis fetches are.
+      try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+        for (var repoAndHash : hits.entrySet()) {
+          executor.execute(
+              () ->
+                  share(
+                      repoContentsCache,
+                      RepositoryName.createUnvalidated(repoAndHash.getKey()),
+                      repoAndHash.getValue()));
         }
       }
       // After sharing, which leaves the shared repos without read contents to store.
@@ -1079,7 +1076,6 @@ public class BazelRepositoryModule extends BlazeModule {
         return;
       }
       try {
-        overlay.ensureMaterialized(repo, "the repo contents cache");
         Path markerFile = externalDirectory.getChild(repo.getMarkerFileName());
         // Missing if the repo has been fetched again meanwhile.
         if (markerFile.exists()) {
@@ -1099,17 +1095,6 @@ public class BazelRepositoryModule extends BlazeModule {
                 String.format(
                     "could not add %s to the repo contents cache: %s",
                     repo.getNameWithAt(), e.getMessage())));
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
-    }
-
-    /** If this can't be told, the repo is treated as read. */
-    private boolean hasFilesOnDisk(String repoName) {
-      try {
-        return overlay.hasFilesOnDisk(repoName);
-      } catch (IOException e) {
-        return true;
       }
     }
   }
