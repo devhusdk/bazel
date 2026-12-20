@@ -1,0 +1,91 @@
+# A/B benchmark for batched Starlark flag loading: upstream master (A) vs master plus the change (B).
+# Not for upstream.
+name: bench starlark flags
+
+on:
+  push:
+    branches: [bench-starlark-flags]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+  BASE: 1d29529090d6bd00f701a6b752df43e5868f3a63
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        variant: [A, B]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - if: matrix.variant == 'A'
+        shell: bash
+        run: git checkout "$BASE" -- src
+      - if: runner.os == 'Windows'
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          root=(); flags=(); target=//src:bazel; out=bazel
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            root=(--output_user_root=C:/bb)
+            flags=(--copt=-w --host_copt=-w --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 --repo_env=BAZEL_WINDOWS_SDK_EULA=1)
+            target=//src:bazel.exe; out=bazel.exe
+          fi
+          bazel "${root[@]}" build -c opt --stamp --embed_label=10.0.0 "${flags[@]}" "$target"
+          mkdir -p out && cp "bazel-bin/src/$out" "out/${{ matrix.variant }}-$out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ runner.os }}-${{ matrix.variant }}
+          path: out/*
+
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          "BAZEL_SH=C:\Program Files\Git\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-${{ runner.os }}-*
+          merge-multiple: true
+          path: bin
+      - name: Bench
+        shell: bash
+        run: |
+          a=$(ls "$PWD"/bin/A-bazel*); b=$(ls "$PWD"/bin/B-bazel*); chmod +x "$a" "$b"
+          root=$RUNNER_TEMP/res
+          [[ "$RUNNER_OS" == Windows ]] && root=C:/r
+          .github/bench-starlark-flags/bench.sh "$a" "$b" 7 "$PWD/.github/bench-starlark-flags/ws" "$root"
+          mkdir -p "$RUNNER_TEMP/res" && cp "$root"/summary.txt "$root"/wall.txt "$RUNNER_TEMP/res/"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ runner.os }}
+          path: ${{ runner.temp }}/res
