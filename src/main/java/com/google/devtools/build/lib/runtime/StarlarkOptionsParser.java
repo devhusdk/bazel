@@ -14,6 +14,7 @@
 
 package com.google.devtools.build.lib.runtime;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.devtools.build.lib.analysis.config.CoreOptionConverters.BUILD_SETTING_CONVERTERS;
 import static com.google.devtools.build.lib.packages.RuleClass.Builder.STARLARK_BUILD_SETTING_DEFAULT_ATTR_NAME;
@@ -81,6 +82,13 @@ public class StarlarkOptionsParser {
      */
     @Nullable
     Target loadBuildSetting(String name) throws InterruptedException, TargetParsingException;
+
+    /**
+     * Loads the given flags, and the targets of the aliases among them, together, so that the
+     * {@link #loadBuildSetting} calls that follow for each of them don't each wait for their own
+     * packages and repos. Errors are left to those calls.
+     */
+    default void prefetchBuildSettings(ImmutableList<String> names) throws InterruptedException {}
   }
 
   /** Create a new {@link Builder} instance for {@link StarlarkOptionsParser}. */
@@ -174,6 +182,12 @@ public class StarlarkOptionsParser {
     // Map of <option name (label), <unparsed option value, loaded option>>.
     Multimap<String, Pair<String, Target>> unparsedOptions = LinkedListMultimap.create();
 
+    buildSettingLoader.prefetchBuildSettings(
+        args.stream()
+            .map(StarlarkOptionsParser::buildSettingName)
+            .filter(name -> !name.isBlank() && !buildSettings.containsKey(name))
+            .distinct()
+            .collect(toImmutableList()));
     boolean allTargetsAvailable = true;
     for (String arg : args) {
       if (!parseArg(arg, unparsedOptions)) {
@@ -303,6 +317,18 @@ public class StarlarkOptionsParser {
         ImmutableMap.copyOf(parsedOptions), getStarlarkOptionsAllowingMultiple());
     this.starlarkOptions.putAll(parsedOptions);
     return true;
+  }
+
+  private static String buildSettingName(String arg) {
+    if (!arg.startsWith("--")) {
+      return "";
+    }
+    int equalsAt = arg.indexOf('=');
+    if (equalsAt != -1) {
+      return arg.substring(2, equalsAt);
+    }
+    String name = arg.substring(2);
+    return name.startsWith("no") ? name.substring(2) : name;
   }
 
   /**

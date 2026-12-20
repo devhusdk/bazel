@@ -26,6 +26,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.analysis.config.CoreOptionConverters;
+import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
@@ -58,6 +59,7 @@ import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -421,6 +423,56 @@ public final class BlazeOptionHandler {
             TargetPatterns.Code.TARGET_FORMAT_INVALID);
       }
       return Iterables.getOnlyElement(result);
+    }
+
+    @Override
+    public void prefetchBuildSettings(ImmutableList<String> names) throws InterruptedException {
+      var eventHandler = new FetchProgressOnlyEventHandler(reporter);
+      Set<String> requested = new HashSet<>(names);
+      ImmutableList<String> level = names;
+      while (!level.isEmpty()) {
+        ImmutableSet<Target> targets;
+        try {
+          targets =
+              skyframeExecutor
+                  .loadTargetPatternsWithoutFilters(
+                      eventHandler,
+                      level,
+                      relativeWorkingDirectory,
+                      SkyframeExecutor.DEFAULT_THREAD_COUNT,
+                      /* keepGoing= */ true)
+                  .getTargets(eventHandler, skyframeExecutor.getPackageManager());
+        } catch (TargetParsingException e) {
+          return;
+        }
+        level =
+            targets.stream()
+                .map(Target::getAssociatedRule)
+                .filter(rule -> rule != null && rule.getRuleClass().equals("alias"))
+                .map(rule -> rule.getAttr("actual"))
+                .filter(Label.class::isInstance)
+                .map(actual -> ((Label) actual).getUnambiguousCanonicalForm())
+                .filter(requested::add)
+                .collect(toImmutableList());
+      }
+    }
+  }
+
+  private static class FetchProgressOnlyEventHandler implements ExtendedEventHandler {
+    private final ExtendedEventHandler delegate;
+
+    FetchProgressOnlyEventHandler(ExtendedEventHandler delegate) {
+      this.delegate = delegate;
+    }
+
+    @Override
+    public void handle(Event e) {}
+
+    @Override
+    public void post(ExtendedEventHandler.Postable e) {
+      if (e instanceof FetchProgress) {
+        delegate.post(e);
+      }
     }
   }
 
