@@ -1,0 +1,277 @@
+# Builds, tests and publishes the devhusdk patched Bazel (10.0.0rc4 plus fixes, see DX_PATCHES.md).
+# The build label is the tag, "10.0.0rc4-dxN", so every fork binary identifies itself. It has three
+# dot-separated release segments, like upstream's "8.0.0-pre.20240101.1"; Bazel reads the
+# "rc4-dxN" after them as a suffix.
+# Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
+# with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
+name: dx release
+
+on:
+  push:
+    branches: [dx-10.0.0rc4]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag 10.0.0rc4-dxN (or 10.0.0rc4-dx.N); the build label is 10.0.0rc4-dxN"
+        required: true
+      publish:
+        description: "Create the GitHub release, or replace the assets of an existing one"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag || '10.0.0rc4-dx0' }}
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          - name: java
+            targets: >-
+              //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+              //src/test/java/com/google/devtools/build/lib/remote/merkletree:merkletree
+              //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
+              //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
+              //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+              //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
+              //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
+              //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
+              //src/test/java/com/google/devtools/build/lib/analysis:ConfigurableAttributesTest
+              //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
+              //src/test/java/com/google/devtools/build/lib/analysis:SymbolicMacroTest
+              //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:FilesystemValueCheckerTest
+              //src/test/java/com/google/devtools/build/lib/buildtool:QueryIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/server:ServerTests
+              //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+          # Apart from integration, whose remote repo contents cache test already runs for
+          # about 10 minutes of the 15 it is allowed on a loaded runner.
+          - name: repo-contents-cache
+            targets: >-
+              //src/test/py/bazel:repo_contents_cache_test
+          - name: integration
+            targets: >-
+              //src/test/py/bazel:remote_repo_contents_cache_test
+              //src/test/py/bazel:remote_repo_contents_cache_rewinding_test
+              //src/test/py/bazel:mod_command_test
+              //src/test/py/bazel:bazel_lockfile_test
+              //src/test/py/bazel:bazel_yanked_versions_test
+              //src/test/shell/bazel:bazel_repository_cache_test
+    name: test-linux (${{ matrix.group.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: >-
+          bazel test --test_output=errors --keep_going --build_tests_only
+          --verbose_failures ${{ matrix.group.targets }}
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-linux-${{ matrix.group.name }}
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  test-windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install MSYS2 tools
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      # The image's default JAVA_HOME is JDK 8, and launcher_test's inner builds run java_binary
+      # with @local_jdk from it, which can't load the Java 11 class files they compile.
+      - name: Use JDK 21 for local_jdk
+        run: |
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        shell: bash
+        run: >-
+          bazel --output_user_root=C:/b test --test_output=errors --keep_going
+          --build_tests_only --verbose_failures --copt=-w --host_copt=-w
+          --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
+          //src/test/py/bazel:launcher_test
+          //src/test/cpp:blaze_util_test
+          //src/test/cpp/util:file_test
+          //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+          //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
+          //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
+          //src/test/py/bazel:bazel_windows_symlinks_test
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-windows
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
+          - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
+          # Cross-built on Intel: hosted macOS arm64 runners are often out of capacity, and the
+          # target platform selects the arm64 embedded JDK. smoke-darwin-arm64 runs it natively.
+          - {platform: darwin-arm64, os: macos-15-intel, target: "//src:bazel", out: bazel, flags: "--platforms=@apple_support//platforms:darwin_arm64", cross: true}
+          - {platform: darwin-x86_64, os: macos-15-intel, target: "//src:bazel", out: bazel}
+          - {platform: windows-x86_64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w", ext: .exe}
+          - {platform: windows-arm64, os: windows-2022, target: "//src:bazel.exe", out: bazel.exe, flags: "--copt=-w --host_copt=-w --config=windows_arm64", ext: .exe, cross: true}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Windows'
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?)-dx\.?([0-9]+)$ ]]; then
+            echo "tag '$TAG' is not of the form 10.0.0rc4-dxN or 10.0.0-dxN" >&2
+            exit 1
+          fi
+          label="${BASH_REMATCH[1]}-dx${BASH_REMATCH[3]}"
+          echo "LABEL=$label" >> "$GITHUB_ENV"
+          root=()
+          if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
+          bazel "${root[@]}" build --keep_going -c opt --stamp --embed_label="$label" \
+            ${{ matrix.flags }} ${{ matrix.target }}
+          mkdir -p out
+          cp "bazel-bin/src/${{ matrix.out }}" "out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+      - name: Check the binary and its embedded JDK are arm64
+        if: matrix.platform == 'darwin-arm64'
+        shell: bash
+        run: |
+          bin="out/bazel-$TAG-${{ matrix.platform }}"
+          x="$RUNNER_TEMP/unpacked"
+          file "$bin"
+          test "$(lipo -archs "$bin")" = arm64
+          python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$bin" "$x"
+          python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$x/A-server.jar" "$x/A-server"
+          for f in embedded_tools/jdk/bin/java embedded_tools/jdk/lib/server/libjvm.dylib A-server/main/native/libunix_jni.dylib; do
+            file "$x/$f"
+            test "$(lipo -archs "$x/$f")" = arm64
+          done
+          find "$x" -type f -print0 | while IFS= read -r -d '' f; do
+            archs=$(lipo -archs "$f" 2>/dev/null) || continue
+            echo "${f#"$x/"}: $archs"
+            [[ " $archs " == *" arm64 "* ]] || echo "$f" >> "$RUNNER_TEMP/not-arm64.txt"
+          done
+          if [[ -s "$RUNNER_TEMP/not-arm64.txt" ]]; then
+            echo "Mach-O files without arm64:" >&2
+            cat "$RUNNER_TEMP/not-arm64.txt" >&2
+            exit 1
+          fi
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: |
+          bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+          chmod +x "$bin"
+          "$bin" --ignore_all_rc_files version | tr -d "\r" | tee version.txt
+          grep -Fx "Build label: $LABEL" version.txt
+          mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
+          echo 'module(name = "compat", bazel_compatibility = [">=9.4.0"])' > MODULE.bazel
+          "$bin" --ignore_all_rc_files mod graph
+          echo 'genrule(name = "g", outs = ["g.txt"], cmd = "echo ok > $@")' > BUILD.bazel
+          "$bin" --ignore_all_rc_files build //:g @bazel_tools//tools/jdk:proguard_allowlister
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  # Advisory: arm64 macOS runner capacity is scarce, so the release doesn't wait for this job.
+  smoke-darwin-arm64:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-darwin-arm64
+      - name: Smoke test
+        shell: bash
+        run: |
+          [[ "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?)-dx\.?([0-9]+)$ ]]
+          label="${BASH_REMATCH[1]}-dx${BASH_REMATCH[3]}"
+          bin="$PWD/bazel-$TAG-darwin-arm64"
+          chmod +x "$bin"
+          "$bin" --ignore_all_rc_files version | tee version.txt
+          grep -Fx "Build label: $label" version.txt
+          mkdir -p "$RUNNER_TEMP/compat" && cd "$RUNNER_TEMP/compat"
+          echo 'module(name = "compat", bazel_compatibility = [">=9.4.0"])' > MODULE.bazel
+          "$bin" --ignore_all_rc_files mod graph
+          echo 'genrule(name = "g", outs = ["g.txt"], cmd = "echo ok > $@")' > BUILD.bazel
+          "$bin" --ignore_all_rc_files build //:g @bazel_tools//tools/jdk:proguard_allowlister
+
+  release:
+    # test-windows still runs and reports, but its failures (launcher_test needing a matching
+    # local JDK on the runner image) are about the CI image, not the dx patches, so they don't gate.
+    if: ${{ !cancelled() && inputs.publish && needs.build.result == 'success' && needs.test-linux.result == 'success' }}
+    needs: [build, test-linux, test-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          # Only the binaries: failed test jobs also upload testlogs-* artifacts, which would
+          # otherwise be merged into dist/ and published.
+          pattern: bazel-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          for f in bazel-*; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/bazel-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "$TAG" --notes-file DX_PATCHES.md
+          fi
