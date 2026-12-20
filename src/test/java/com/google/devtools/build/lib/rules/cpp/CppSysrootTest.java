@@ -204,6 +204,16 @@ public final class CppSysrootTest extends BuildViewTestCase {
   }
 
   @Test
+  public void testExecCoptsAreTheHostCopts() throws Exception {
+    useConfiguration("--host_copt=-foo", "--host_cxxopt=-bar");
+    CppConfiguration exec = getExecConfiguration().getFragment(CppConfiguration.class);
+
+    // Debug info for exec tools is controlled by toolchain features, not a hardcoded -g0.
+    assertThat(exec.getCopts()).containsExactly("-foo");
+    assertThat(exec.getCxxopts()).containsExactly("-bar");
+  }
+
+  @Test
   public void testOverrideHostGrteTop() throws Exception {
     scratch.file("a/grte/top/BUILD", "filegroup(name='everything')");
     scratch.file("b/grte/top/BUILD", "filegroup(name='everything')");
