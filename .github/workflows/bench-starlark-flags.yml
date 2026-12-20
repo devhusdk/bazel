@@ -86,10 +86,10 @@ jobs:
         run: |
           a=$(ls "$PWD"/bin/A-bazel*); b=$(ls "$PWD"/bin/B-bazel*); c=$(ls "$PWD"/bin/C-bazel*)
           chmod +x "$a" "$b" "$c"
-          root=$RUNNER_TEMP/res
-          [[ "$RUNNER_OS" == Windows ]] && root=C:/r
-          .github/bench-starlark-flags/bench.sh "$a" "$b" "$c" 7 "$PWD/.github/bench-starlark-flags/ws" "$root"
-          mkdir -p "$RUNNER_TEMP/res" && cp "$root"/summary.txt "$root"/wall.txt "$RUNNER_TEMP/res/"
+          out=$RUNNER_TEMP/out
+          [[ "$RUNNER_OS" == Windows ]] && out=C:/r
+          .github/bench-starlark-flags/bench.sh "$a" "$b" "$c" 7 "$PWD/.github/bench-starlark-flags/ws" "$out"
+          mkdir -p "$RUNNER_TEMP/res" && cp "$out"/summary.txt "$out"/wall.txt "$RUNNER_TEMP/res/"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
