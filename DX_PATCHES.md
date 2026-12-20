@@ -133,6 +133,8 @@ One commit per PR, its head adapted to the base where needed.
   The test depends on `actions`, because the base has no `completion_context` target.
 - Store blobs that the remote cache inlined in an action result in the disk cache too, so its
   entries also work without the remote (#33676).
+- Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
+  empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
 
 ## Fork patches
 
