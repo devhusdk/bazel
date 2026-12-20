@@ -491,6 +491,12 @@ On top:
   the computation finishes on the pool for the spawns that joined it. Before, reading input
   metadata turned the interrupt into `IllegalStateException: java.lang.InterruptedException`,
   which failed the joined spawns. Not filed upstream yet.
+- `subpackages()` no longer returns a directory that `.bazelignore` or `ignore_directories()` in
+  `REPO.bazel` excludes, and `glob(exclude_directories = 0)` no longer returns such a directory
+  either, as Skyframe globbing already didn't. Before, the non-Skyframe glob that package loading
+  runs on a glob cache miss didn't descend into the ignored directory but still returned it, so a
+  label built from `subpackages()` named a package Bazel considers deleted. Backport of
+  bazelbuild/bazel#31832 (fixes #31831). Drop once a Bazel release carries it.
 - Open upstream PRs: #33136, #33172, #33173, #31046, #31309, #31592, #31301, #30789, #33253,
   #33254, #33304, #33323, #33373, #33406, #33408, #33409, #33412, #33100, #33187, #32470, #33171,
-  #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563.
+  #33095, #33089, #33445, #31730, #33554, #33555, #33560, #33563, #31832.
