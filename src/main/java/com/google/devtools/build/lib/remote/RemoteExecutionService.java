@@ -1586,7 +1586,13 @@ public class RemoteExecutionService {
 
   /** An ongoing local execution of a spawn. */
   public static final class LocalExecution implements SilentCloseable {
-    private final RemoteAction action;
+    // Only what output reuse reads is kept, not the RemoteAction with its command and Merkle tree,
+    // since a completed execution can stay registered for the rest of the build.
+    private final ActionKey actionKey;
+    private final ImmutableList<ActionInput> outputFiles;
+    private final RemotePathResolver remotePathResolver;
+    @Nullable private final Artifact stdout;
+    private final FileOutErr fileOutErr;
     private final SettableFuture<SpawnResult> spawnResultFuture;
     private final Runnable onClose;
     private final AtomicBoolean closeManually = new AtomicBoolean(false);
@@ -1600,7 +1606,11 @@ public class RemoteExecutionService {
         };
 
     private LocalExecution(RemoteAction action, Runnable onClose) {
-      this.action = action;
+      this.actionKey = action.getActionKey();
+      this.outputFiles = ImmutableList.copyOf(action.getSpawn().getOutputFiles());
+      this.remotePathResolver = action.getRemotePathResolver();
+      this.stdout = action.getSpawn().getStdout();
+      this.fileOutErr = action.getSpawnExecutionContext().getFileOutErr();
       this.spawnResultFuture = SettableFuture.create();
       this.onClose = onClose;
     }
@@ -1732,11 +1742,10 @@ public class RemoteExecutionService {
       return null;
     }
 
-    Preconditions.checkArgument(
-        action.getActionKey().equals(previousExecution.action.getActionKey()));
+    Preconditions.checkArgument(action.getActionKey().equals(previousExecution.actionKey));
 
     ImmutableMap<Path, ActionInput> previousOutputs =
-        previousExecution.action.getSpawn().getOutputFiles().stream()
+        previousExecution.outputFiles.stream()
             .collect(toImmutableMap(output -> execRoot.getRelative(output.getExecPath()), o -> o));
     Map<Path, Path> realToTmpPath = new HashMap<>();
     ByteString inMemoryOutputContent = null;
@@ -1752,7 +1761,7 @@ public class RemoteExecutionService {
       for (String output : outputPathsList) {
         String reencodedOutput = unicodeToInternal(output);
         Path sourcePath =
-            previousExecution.action.getRemotePathResolver().outputPathToLocalPath(reencodedOutput);
+            previousExecution.remotePathResolver.outputPathToLocalPath(reencodedOutput);
         ActionInput outputArtifact = previousOutputs.get(sourcePath);
         Path targetPath = action.getRemotePathResolver().outputPathToLocalPath(reencodedOutput);
         inMemoryOutputContent = previousSpawnResult.getInMemoryOutput(outputArtifact);
@@ -1786,7 +1795,7 @@ public class RemoteExecutionService {
       // separately.
       Artifact stdoutOutput = action.getSpawn().getStdout();
       if (stdoutOutput != null) {
-        Artifact previousStdoutOutput = previousExecution.action.getSpawn().getStdout();
+        Artifact previousStdoutOutput = previousExecution.stdout;
         if (previousStdoutOutput == null) {
           // The previous spawn reported its stdout as regular action output, so it isn't
           // available as a file. Rerun the action instead.
@@ -1809,8 +1818,7 @@ public class RemoteExecutionService {
       //     running it.
       //  If this changes, we will need to introduce a spawn-scoped OutErr.
       FileOutErr.dump(
-          previousExecution.action.getSpawnExecutionContext().getFileOutErr(),
-          action.getSpawnExecutionContext().getFileOutErr());
+          previousExecution.fileOutErr, action.getSpawnExecutionContext().getFileOutErr());
 
       action
           .getSpawnExecutionContext()
