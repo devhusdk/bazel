@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
 import com.google.devtools.build.lib.actions.SpawnResult;
+import com.google.devtools.build.lib.actions.Spawns;
 import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperException;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.events.Event;
@@ -92,7 +93,11 @@ final class RemoteSpawnCache implements SpawnCache {
         remoteExecutionService.getReadCachePolicy(spawn).allowAnyCache();
     boolean shouldUploadLocalResults =
         remoteExecutionService.getWriteCachePolicy(spawn).allowAnyCache();
-    if (!shouldAcceptCachedResult && !shouldUploadLocalResults) {
+    // Path mapped spawns are deduplicated by their action key, which needs no cache, so they are
+    // still registered without --disk_cache and --remote_cache.
+    if (!shouldAcceptCachedResult
+        && !shouldUploadLocalResults
+        && !(Spawns.usesPathMapping(spawn) && Spawns.mayBeCached(spawn))) {
       return SpawnCache.NO_RESULT_NO_STORE;
     }
 

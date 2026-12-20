@@ -271,13 +271,23 @@ public class RemoteSpawnCacheTest {
 
   private static SimpleSpawn simplePathMappedSpawn(
       String configSegment, ActionExecutionMetadata owner) {
+    return simplePathMappedSpawn(configSegment, owner, ImmutableMap.of());
+  }
+
+  private static SimpleSpawn simplePathMappedSpawn(
+      String configSegment,
+      ActionExecutionMetadata owner,
+      ImmutableMap<String, String> extraExecutionInfo) {
     String inputPath = "bazel-bin/%s/bin/input";
     String outputPath = "bazel-bin/%s/bin/output";
     return new SimpleSpawn(
         owner,
         ImmutableList.of("cp", inputPath.formatted("cfg"), outputPath.formatted("cfg")),
         ImmutableMap.of("VARIABLE", "value"),
-        ImmutableMap.of(ExecutionRequirements.SUPPORTS_PATH_MAPPING, ""),
+        ImmutableMap.<String, String>builder()
+            .put(ExecutionRequirements.SUPPORTS_PATH_MAPPING, "")
+            .putAll(extraExecutionInfo)
+            .buildOrThrow(),
         /* inputs= */ NestedSetBuilder.create(
             Order.STABLE_ORDER, ActionInputHelper.fromPath(inputPath.formatted(configSegment))),
         /* tools= */ NestedSetBuilder.emptySet(Order.STABLE_ORDER),
@@ -1017,6 +1027,36 @@ public class RemoteSpawnCacheTest {
                 fs.getPath("/exec/root/bazel-bin/k8-opt/bin/output"), UTF_8))
         .isEqualTo("hello");
     assertThat(cache.getInFlightExecutionsSize()).isEqualTo(1);
+  }
+
+  @Test
+  public void pathMappedActionIsDeduplicatedWithoutCache() throws Exception {
+    combinedCache = null;
+    pathMappedActionIsDeduplicatedAfterCompletion(Options.getDefaults(RemoteOptions.class));
+  }
+
+  @Test
+  public void spawnsThatCantBeDeduplicatedAreNotHandledWithoutCache() throws Exception {
+    combinedCache = null;
+    RemoteSpawnCache cache = createRemoteSpawnCache();
+    FakeOwner owner = new FakeOwner("Mnemonic", "Progress Message", "//dummy:label");
+    for (Spawn spawn :
+        ImmutableList.of(
+            simpleSpawn,
+            simplePathMappedSpawn(
+                "k8-fastbuild", owner, ImmutableMap.of(ExecutionRequirements.NO_CACHE, "")))) {
+      FakeActionInputFileCache fakeFileCache = new FakeActionInputFileCache(execRoot);
+      fakeFileCache.createScratchInput(spawn.getInputFiles().getSingleton(), "xyz");
+      SpawnExecutionContext policy =
+          createSpawnExecutionContext(spawn, execRoot, fakeFileCache, outErr);
+
+      try (CacheHandle cacheHandle = cache.lookup(spawn, policy)) {
+        assertThat(cacheHandle.hasResult()).isFalse();
+        assertThat(cacheHandle.willStore()).isFalse();
+      }
+      assertThat(policy.getDigest()).isNull();
+    }
+    assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
   }
 
   @Test
