@@ -7,9 +7,14 @@ on:
   push:
     branches: [bench-starlark-flags-abc]
   workflow_dispatch:
+    inputs:
+      binaries_run:
+        description: Run ID whose bazel-* artifacts to bench instead of building them again
+        default: ""
 
 permissions:
   contents: read
+  actions: read
 
 env:
   MSYS_NO_PATHCONV: "1"
@@ -19,6 +24,7 @@ env:
 
 jobs:
   build:
+    if: inputs.binaries_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +67,7 @@ jobs:
 
   bench:
     needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +88,8 @@ jobs:
           pattern: bazel-${{ runner.os }}-*
           merge-multiple: true
           path: bin
+          run-id: ${{ inputs.binaries_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Bench
         shell: bash
         run: |
@@ -88,8 +97,16 @@ jobs:
           chmod +x "$a" "$b" "$c"
           out=$RUNNER_TEMP/out
           [[ "$RUNNER_OS" == Windows ]] && out=C:/r
+          echo "BENCH_OUT=$out" >> "$GITHUB_ENV"
           .github/bench-starlark-flags/bench.sh "$a" "$b" "$c" 7 "$PWD/.github/bench-starlark-flags/ws" "$out"
-          mkdir -p "$RUNNER_TEMP/res" && cp "$out"/summary.txt "$out"/wall.txt "$RUNNER_TEMP/res/"
+      - if: always()
+        name: Collect results
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/res"
+          for f in summary.txt wall.txt; do
+            if [[ -f "$BENCH_OUT/$f" ]]; then cp "$BENCH_OUT/$f" "$RUNNER_TEMP/res/"; fi
+          done
       - if: always()
         uses: actions/upload-artifact@v4
         with:

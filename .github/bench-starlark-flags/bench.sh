@@ -6,7 +6,7 @@ set -euo pipefail
 a=$1 b=$2 c=$3 runs=$4 ws=$5 out=$6
 mkdir -p "$out"
 root=$out/root
-summary=$(cd "$(dirname "$0")" && pwd)/summary.py
+summary=$(cd "$(dirname "$0")" && if [[ $OSTYPE == msys || $OSTYPE == cygwin ]]; then pwd -W; else pwd; fi)/summary.py
 cd "$ws"
 "$a" --output_user_root="$root" --output_base="$root/warmup" build --nobuild //:t
 "$a" --output_user_root="$root" --output_base="$root/warmup" shutdown
