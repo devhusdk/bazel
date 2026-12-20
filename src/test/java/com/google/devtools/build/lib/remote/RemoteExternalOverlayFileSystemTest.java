@@ -32,6 +32,7 @@ import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.eventbus.EventBus;
 import com.google.common.util.concurrent.SettableFuture;
@@ -204,6 +205,101 @@ public final class RemoteExternalOverlayFileSystemTest {
       assertThrows(
           IOException.class,
           () -> FileSystemUtils.readContent(overlay.getPath(repoDir.getChild("modified"))));
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void prefetchFileAsync_inMemoryFile_readNeedsNoFurtherDownload() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var buildDigest = digestUtil.compute("BUILD contents".getBytes(UTF_8));
+    var bzlDigest = digestUtil.compute("bzl contents".getBytes(UTF_8));
+    var cacheClient =
+        new InMemoryCacheClient(ImmutableMap.of(buildDigest, "BUILD contents".getBytes(UTF_8)));
+    var cache = new InMemoryCombinedCache(cacheClient, digestUtil);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenReturn(immediateVoidFuture());
+    when(prefetcher.openRepoFileIfAvailable(any(), any())).thenCallRealMethod();
+    overlay.beforeCommand(
+        cache,
+        prefetcher,
+        new Reporter(new EventBus()),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1),
+        "cache");
+    try {
+      var repo = RepositoryName.create("repo");
+      var root =
+          Directory.newBuilder()
+              .addFiles(FileNode.newBuilder().setName("BUILD").setDigest(buildDigest))
+              .addFiles(FileNode.newBuilder().setName("defs.bzl").setDigest(bzlDigest));
+      assertThat(overlay.injectRemoteRepo(repo, Tree.newBuilder().setRoot(root).build(), "marker"))
+          .isTrue();
+      var buildFile = overlay.getPath(externalRoot.getRelative("repo/BUILD"));
+
+      var prefetch = buildFile.prefetchFileAsync();
+
+      assertThat(prefetch).isNotNull();
+      prefetch.get();
+      assertThat(cacheClient.getNumSuccessfulDownloads()).isEqualTo(1);
+      assertThat(FileSystemUtils.readContent(buildFile, UTF_8)).isEqualTo("BUILD contents");
+      assertThat(cacheClient.getNumSuccessfulDownloads()).isEqualTo(1);
+      assertThat(buildFile.prefetchFileAsync()).isNull();
+      // Starlark files are on disk already, as are the files of repos that aren't held in memory.
+      assertThat(overlay.getPath(externalRoot.getRelative("repo/defs.bzl")).prefetchFileAsync())
+          .isNull();
+      assertThat(overlay.getPath(externalRoot.getRelative("other/BUILD")).prefetchFileAsync())
+          .isNull();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void prefetchFileAsync_lostFile_readReportsLoss() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenReturn(immediateVoidFuture());
+    when(prefetcher.openRepoFileIfAvailable(any(), any())).thenCallRealMethod();
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(new EventBus()),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1),
+        "cache");
+    try {
+      // The remote cache doesn't have the contents of the file.
+      var repo = RepositoryName.create("repo");
+      var root =
+          Directory.newBuilder()
+              .addFiles(
+                  FileNode.newBuilder()
+                      .setName("BUILD")
+                      .setDigest(digestUtil.compute("BUILD contents".getBytes(UTF_8))));
+      assertThat(overlay.injectRemoteRepo(repo, Tree.newBuilder().setRoot(root).build(), "marker"))
+          .isTrue();
+      var buildFile = overlay.getPath(externalRoot.getRelative("repo/BUILD"));
+
+      var prefetch = buildFile.prefetchFileAsync();
+
+      assertThat(prefetch).isNotNull();
+      assertThat(prefetch.get()).isNull();
+      var e = assertThrows(IOException.class, () -> FileSystemUtils.readContent(buildFile));
+      assertThat(e).hasMessageThat().contains("no longer available");
     } finally {
       overlay.afterCommand();
     }

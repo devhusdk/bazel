@@ -46,6 +46,12 @@ On top:
   repo from it with no remote call, as a server already does with the repos it keeps in memory.
   A file lost from the remote cache meanwhile is handled as for those repos. Garbage collection
   deletes stored hits older than `--repo_contents_cache_gc_max_age`.
+- Package loading downloads the BUILD file of a repo held in memory without holding a Skyframe
+  thread: `PackageFunction` asks the file system to fetch it through
+  `FileSystem.prefetchFileAsync` and restarts once the contents are in memory. Before, each
+  package's first read blocked a loading thread for a round trip, so analysis loaded at most
+  `--loading_phase_threads` packages per round trip. The BUILD file still isn't written to disk,
+  and a failed download is reported by the read as before. Upstream: not filed yet.
 - Every remote call of the remote repo contents cache fails after `--remote_timeout`, even if it
   is stuck outside a gRPC call. The repo is then fetched and the remote repo contents cache is
   skipped for the rest of the command, with a single warning.

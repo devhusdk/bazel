@@ -22,6 +22,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.actions.ThreadStateReceiver;
 import com.google.devtools.build.lib.clock.BlazeClock;
@@ -354,6 +355,12 @@ public abstract class PackageFunction implements SkyFunction {
   }
 
   private static class State implements SkyKeyComputeState {
+    /**
+     * Whether the contents of the BUILD file have been requested from the file system ahead of the
+     * read, which happens at most once so that a failed request doesn't restart the function again.
+     */
+    private boolean buildFilePrefetched;
+
     @Nullable private CompiledBuildFile compiledBuildFile;
     @Nullable private LoadedPackage loadedPackage;
 
@@ -1148,6 +1155,20 @@ public abstract class PackageFunction implements SkyFunction {
     // it situationally, so it's not an obvious strict win.
 
     // vv ---- begin PackageCompileFunction ---- vv
+
+    // A BUILD file on a high-latency file system, such as one of an external repo held in memory
+    // by the remote repo contents cache, is fetched without holding a Skyframe thread, so that
+    // concurrent package loads aren't limited by the number of threads.
+    if (state.compiledBuildFile == null && !state.buildFilePrefetched && !env.inErrorBubbling()) {
+      state.buildFilePrefetched = true;
+      ListenableFuture<Void> buildFileContents = buildFileRootedPath.asPath().prefetchFileAsync();
+      if (buildFileContents != null) {
+        env.dependOnFuture(buildFileContents);
+        if (env.valuesMissing()) {
+          return null;
+        }
+      }
+    }
 
     if (packageProgress != null) {
       packageProgress.startReadPackage(packageId);
