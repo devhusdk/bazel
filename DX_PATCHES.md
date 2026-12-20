@@ -68,7 +68,10 @@ One commit per PR, its head adapted to 10.0.0rc4 where needed.
   entries (#33000).
 - Filter toolchain declarations by requested type (#31046).
 - Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
-  running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173).
+  running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
+  the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
+  which marks entries in use with per-entry `.lock` files in `v2`, and 10.0.0rc4-dx1 to dx5 used
+  `v2` for leases, so each one's GC deleted the entries the other used.
 - Propagate analysis phase flags to the no-config configuration (#31309).
 - Path mapping support for `cc_common` (#30789).
 - Reset `--allow_analysis_failures` in the exec transition (#33254).

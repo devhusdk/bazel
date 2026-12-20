@@ -128,7 +128,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.ScratchFile('MODULE.bazel')
     self.ScratchFile('BUILD.bazel')
     # A directory in place of the lock file makes acquiring the lock fail.
-    lock_path = os.path.join(self.repo_contents_cache, 'v2', 'gc_lock')
+    lock_path = os.path.join(self.repo_contents_cache, 'v3', 'gc_lock')
     os.makedirs(lock_path)
 
     try:
@@ -864,7 +864,7 @@ class RepoContentsCacheTest(test_base.TestBase):
       )
       # GC moved other_repo's entry to the trash and, after all entries, has
       # emptied the trash.
-      trash = os.path.join(self.repo_contents_cache, 'v2', '_trash')
+      trash = os.path.join(self.repo_contents_cache, 'v3', '_trash')
       for _ in range(600):
         if not os.path.exists(other_entry) and not any(
             name.startswith('gc-') for name in os.listdir(trash)
@@ -1297,7 +1297,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
   def recordedInputsFiles(self):
     files = []
-    entries_dir = os.path.join(self.repo_contents_cache, 'v2')
+    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
     if not os.path.isdir(entries_dir):
       return files
     for l1 in os.listdir(entries_dir):
