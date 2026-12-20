@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.sandbox.CgroupsInfo;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroupFactory;
@@ -128,7 +129,8 @@ class SingleplexWorker extends Worker {
       SandboxInputs inputFiles,
       SandboxOutputs outputs,
       Set<PathFragment> workerFiles,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException, UserExecException {
     if (process == null) {
       addShutdownHook();

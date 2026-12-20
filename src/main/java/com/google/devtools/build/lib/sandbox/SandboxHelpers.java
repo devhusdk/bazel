@@ -51,7 +51,6 @@ import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystem;
-import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
@@ -620,15 +619,21 @@ public final class SandboxHelpers {
   }
 
   /**
-   * Stages the input file {@code target} at {@code link} in a worker sandbox.
+   * Stages the input file {@code target}, whose digest is {@code digest} if known, at {@code link}
+   * in a worker sandbox.
    *
-   * <p>On Windows an existing regular file is staged as a hard link, or as a copy that keeps its
-   * modification time if it can't be hard linked, even if symlinks are enabled: tools don't
+   * <p>Where inputs are staged as copies ({@link #stagesInputFilesAsCopies}), such as on Windows
+   * even if symlinks are enabled, an existing regular file is staged as a hard link: tools don't
    * reliably read files through file symlinks there. A JVM whose {@code lib\modules} is a symlink
-   * fails to start with "Unable to load ...\lib\modules". Anything else is staged as a symlink.
+   * fails to start with "Unable to load ...\lib\modules". A file that can't be hard linked, such
+   * as one that has reached the file system's limit of links, is staged as a link to a copy in
+   * {@code linkSources}, or as a copy of its own; copies keep the modification time. Anything else
+   * is staged as a symlink.
    */
-  public static void stageInputFile(Path link, Path target) throws IOException {
-    FileStatus stat = OS.getCurrent() == OS.WINDOWS ? target.statIfFound(Symlinks.FOLLOW) : null;
+  public static void stageInputFile(
+      Path link, Path target, @Nullable byte[] digest, HardlinkSources linkSources)
+      throws IOException, InterruptedException {
+    FileStatus stat = stagesInputFilesAsCopies(link) ? target.statIfFound(Symlinks.FOLLOW) : null;
     if (stat == null || !stat.isFile()) {
       link.createSymbolicLink(target);
       return;
@@ -637,7 +642,7 @@ public final class SandboxHelpers {
     try {
       source.createHardLink(link);
     } catch (IOException e) {
-      FileSystemUtils.copyFile(source, link);
+      linkSources.linkOrCopy(source, digest, link);
     }
   }
 

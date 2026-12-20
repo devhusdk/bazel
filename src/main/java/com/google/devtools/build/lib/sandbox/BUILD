@@ -13,7 +13,10 @@ filegroup(
 
 java_library(
     name = "sandbox_helpers",
-    srcs = ["SandboxHelpers.java"],
+    srcs = [
+        "HardlinkSources.java",
+        "SandboxHelpers.java",
+    ],
     deps = [
         "//src/main/java/com/google/devtools/build/lib/actions",
         "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
@@ -176,7 +179,6 @@ java_library(
         "HardlinkSandboxStash.java",
         "HardlinkSandboxedSpawnRunner.java",
         "HardlinkSandboxedStrategy.java",
-        "HardlinkSources.java",
         "StashingHardlinkedSandboxedSpawn.java",
     ],
     deps = [

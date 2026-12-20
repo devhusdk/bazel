@@ -22,9 +22,10 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.exec.TreeDeleter;
-import com.google.devtools.build.lib.sandbox.SandboxHelpers;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.shell.Subprocess;
 import com.google.devtools.build.lib.shell.SubprocessBuilder;
 import com.google.devtools.build.lib.shell.SubprocessFactory;
@@ -178,7 +179,8 @@ public class WorkerMultiplexer {
       Set<PathFragment> workerFiles,
       SandboxInputs inputFiles,
       TreeDeleter treeDeleter,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException {
     // TODO: Make blaze clean remove the workdir.
     if (this.process == null) {
@@ -201,7 +203,8 @@ public class WorkerMultiplexer {
           workDir,
           treeDeleter);
       SandboxHelpers.createDirectories(dirsToCreate, workDir, /* strict= */ false);
-      WorkerExecRoot.createInputs(inputsToCreate, inputFiles.limitedCopy(workerFiles), workDir);
+      WorkerExecRoot.createInputs(
+          inputsToCreate, inputFiles.limitedCopy(workerFiles), workDir, linkSources);
       createProcess(workDir, clientEnv);
     }
   }

@@ -26,11 +26,12 @@ import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.sandbox.CgroupsInfo;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.LinuxSandboxCommandLineBuilder;
 import com.google.devtools.build.lib.sandbox.LinuxSandboxUtil;
-import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroupFactory;
 import com.google.devtools.build.lib.shell.Subprocess;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -200,13 +201,15 @@ final class SandboxedWorker extends SingleplexWorker {
       SandboxInputs inputFiles,
       SandboxOutputs outputs,
       Set<PathFragment> workerFiles,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException, UserExecException {
     try (SilentCloseable c = Profiler.instance().profile("workerExecRoot.createFileSystem")) {
-      workerExecRoot.createFileSystem(workerFiles, inputFiles, outputs, treeDeleter);
+      workerExecRoot.createFileSystem(
+          workerFiles, inputFiles, outputs, treeDeleter, linkSources);
     }
 
-    super.prepareExecution(inputFiles, outputs, workerFiles, clientEnv);
+    super.prepareExecution(inputFiles, outputs, workerFiles, clientEnv, linkSources);
   }
 
   @Override

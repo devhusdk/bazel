@@ -35,6 +35,7 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.commands.events.CleanStartingEvent;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.sandbox.CgroupsInfo;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.LinuxSandboxUtil;
 import com.google.devtools.build.lib.sandbox.SandboxOptions;
 import com.google.devtools.build.lib.sandbox.cgroups.VirtualCgroup;
@@ -50,6 +51,10 @@ import javax.annotation.Nullable;
 public class WorkerModule extends BlazeModule {
 
   private static final String STALE_TRASH = "_stale_trash";
+
+  /** The directory in the worker directory with the {@link HardlinkSources} of each command. */
+  private static final String LINK_SOURCES = "_link_sources";
+
   private CommandEnvironment env;
 
   @VisibleForTesting WorkerFactory workerFactory;
@@ -58,6 +63,7 @@ public class WorkerModule extends BlazeModule {
   WorkerPoolConfig config;
   @VisibleForTesting WorkerPool workerPool;
   @Nullable private WorkerLifecycleManager workerLifecycleManager;
+  @Nullable private Path linkSourcesBase;
 
   @Override
   public Iterable<Class<? extends OptionsBase>> getCommandOptions(String commandName) {
@@ -124,6 +130,8 @@ public class WorkerModule extends BlazeModule {
         removeStaleTrash(workerDir, trashBase);
       }
     }
+    linkSourcesBase = workerDir.getRelative(LINK_SOURCES);
+    removeEarlierLinkSources(linkSourcesBase);
     VirtualCgroupFactory cgroupFactory =
         OS.getCurrent() != OS.LINUX
                 || sandboxOptions == null
@@ -231,6 +239,42 @@ public class WorkerModule extends BlazeModule {
     }
   }
 
+  /**
+   * Deletes the copies that earlier commands made for workers. A worker that still runs holds its
+   * own links to the copies it uses, so their contents stay until it is destroyed. On Windows a
+   * copy that such a worker has open, such as a DLL it loaded, can't be deleted yet, so each copy
+   * is deleted on its own and those that fail are tried again by the next command.
+   */
+  private void removeEarlierLinkSources(Path linkSourcesBase) {
+    if (!linkSourcesBase.exists()) {
+      return;
+    }
+    try {
+      for (Path earlier : linkSourcesBase.getDirectoryEntries()) {
+        for (Path copy : earlier.getDirectoryEntries()) {
+          deleteIfUnused(copy);
+        }
+        deleteIfUnused(earlier);
+      }
+    } catch (IOException e) {
+      env.getReporter()
+          .handle(
+              Event.warn(
+                  String.format(
+                      "Could not delete earlier worker input copies in '%s': %s",
+                      linkSourcesBase, e.getMessage())));
+    }
+  }
+
+  /** Deletes {@code path} unless a worker has it open, or it is a directory that isn't empty. */
+  private static void deleteIfUnused(Path path) {
+    try {
+      path.delete();
+    } catch (IOException e) {
+      // Tried again by the next command; see removeEarlierLinkSources.
+    }
+  }
+
   @Override
   public void registerSpawnStrategies(
       SpawnStrategyRegistry.Builder registryBuilder, CommandEnvironment env) {
@@ -247,7 +291,9 @@ public class WorkerModule extends BlazeModule {
             RunfilesTreeUpdater.forCommandEnvironment(env),
             env.getOptions().getOptions(WorkerOptions.class),
             WorkerProcessMetricsCollector.instance(),
-            env.getClock());
+            env.getClock(),
+            new HardlinkSources(
+                checkNotNull(linkSourcesBase).getRelative(env.getCommandId().toString())));
     ExecutionOptions executionOptions =
         checkNotNull(env.getOptions().getOptions(ExecutionOptions.class));
     registryBuilder.registerStrategy(
@@ -299,6 +345,7 @@ public class WorkerModule extends BlazeModule {
   @Override
   public void afterCommand() {
     this.env = null;
+    this.linkSourcesBase = null;
 
     if (this.workerFactory != null) {
       this.workerFactory.setReporter(null);

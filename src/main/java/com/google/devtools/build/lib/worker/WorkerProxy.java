@@ -19,6 +19,7 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.sandbox.Cgroup;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.vfs.Path;
@@ -72,7 +73,8 @@ class WorkerProxy extends Worker {
       SandboxInputs inputFiles,
       SandboxOutputs outputs,
       Set<PathFragment> workerFiles,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException {
     workerMultiplexer.createProcess(workDir, clientEnv);
   }

@@ -49,6 +49,7 @@ import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
@@ -105,6 +106,7 @@ final class WorkerSpawnRunner implements SpawnRunner {
   private final WorkerOptions workerOptions;
   private final WorkerParser workerParser;
   private final WorkerProcessMetricsCollector metricsCollector;
+  private final HardlinkSources linkSources;
 
   public WorkerSpawnRunner(
       Path execRoot,
@@ -116,7 +118,8 @@ final class WorkerSpawnRunner implements SpawnRunner {
       RunfilesTreeUpdater runfilesTreeUpdater,
       WorkerOptions workerOptions,
       WorkerProcessMetricsCollector workerProcessMetricsCollector,
-      Clock clock) {
+      Clock clock,
+      HardlinkSources linkSources) {
     this.execRoot = execRoot;
     this.reporter = reporter;
     this.resourceManager = resourceManager;
@@ -126,6 +129,7 @@ final class WorkerSpawnRunner implements SpawnRunner {
     this.resourceManager.setWorkerPool(workers);
     this.metricsCollector = workerProcessMetricsCollector;
     this.metricsCollector.setClock(clock);
+    this.linkSources = linkSources;
   }
 
   @Override
@@ -567,7 +571,11 @@ final class WorkerSpawnRunner implements SpawnRunner {
       // We consider `prepareExecution` to be also part of setup.
       Stopwatch prepareExecutionStopwatch = Stopwatch.createStarted();
       worker.prepareExecution(
-          inputFiles, outputs, key.getWorkerFilesWithDigests().keySet(), context.getClientEnv());
+          inputFiles,
+          outputs,
+          key.getWorkerFilesWithDigests().keySet(),
+          context.getClientEnv(),
+          linkSources);
       initializeMetrics(key, worker);
       spawnMetrics.addSetupTime(prepareExecutionStopwatch.elapsed());
     } catch (IOException e) {

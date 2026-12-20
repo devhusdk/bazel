@@ -24,23 +24,23 @@ import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
 
 /**
- * Copies of input files that the hard link sandbox links to when it can't link to the input
- * itself.
+ * Copies of input files that the hard link sandbox and the Windows worker sandboxes link to when
+ * they can't link to the input itself.
  *
  * <p>A file system limits the number of hard links to one file: NTFS allows 1024. Every tree in
- * the {@link HardlinkSandboxStash}, and every tree that waits for the {@link
- * com.google.devtools.build.lib.exec.TreeDeleter}, holds a link to each of its inputs, so the
- * tools and libraries that all spawns of a language share reach the limit in a large build. A
- * private copy for each spawn would then fill the disk: hundreds of megabytes for each Rust
- * compilation. Instead, the first spawn that can't link an input copies it here once, and the
- * spawns after it link to that copy until it is full too.
+ * the {@code HardlinkSandboxStash}, every tree that waits for the {@link
+ * com.google.devtools.build.lib.exec.TreeDeleter}, and every persistent worker's directory holds a
+ * link to each of its inputs, so the tools and libraries that all spawns of a language share reach
+ * the limit in a large build. A private copy for each spawn or worker would then fill the disk:
+ * hundreds of megabytes for each Rust compilation. Instead, the first spawn that can't link an
+ * input copies it here once, and the spawns after it link to that copy until it is full too.
  *
  * <p>A copy is only made for an input with a known digest, and only shared by inputs with the same
  * source and digest, so that a source file that changes during the command isn't linked in its
- * old state. The copies are below the runner's directory in the sandbox base, on the same file
- * system as the trees, and are deleted with it at the end of the command.
+ * old state. The copies are made for one command, in a directory on the same file system as the
+ * trees, which the owner deletes after the command.
  */
-final class HardlinkSources {
+public final class HardlinkSources {
 
   private record Key(Path source, HashCode digest) {}
 
@@ -108,11 +108,11 @@ final class HardlinkSources {
    * @param directory where copies are made, which must be on the file system of the sandbox trees.
    *     It must not exist yet; it is created with the first copy.
    */
-  HardlinkSources(Path directory) {
+  public HardlinkSources(Path directory) {
     this.directory = directory;
   }
 
-  Path directory() {
+  public Path directory() {
     return directory;
   }
 
@@ -122,7 +122,7 @@ final class HardlinkSources {
    *
    * @return whether {@code target} is a hard link to a file with {@code digest}
    */
-  boolean linkOrCopy(Path source, @Nullable byte[] digest, Path target)
+  public boolean linkOrCopy(Path source, @Nullable byte[] digest, Path target)
       throws IOException, InterruptedException {
     if (digest == null || linksUnsupported) {
       copy(source, target);

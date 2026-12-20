@@ -20,6 +20,7 @@ import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -32,8 +33,10 @@ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.nio.file.FileSystemException;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.function.Predicate;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -74,7 +77,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     // Pretend to do some work inside the execRoot.
     workDir.getRelative("tempdir").createDirectory();
@@ -88,7 +92,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(workDir.getRelative("worker.sh").exists()).isTrue();
     assertThat(
@@ -119,7 +124,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(workDir.getRelative("dir/input_symlink_1").readSymbolicLink())
         .isEqualTo(PathFragment.create("new_content"));
@@ -144,7 +150,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(workDir.getRelative("dir/foo/_kotlinc/bar_kt_jvm/bar_kt_sourcegenfiles").exists())
         .isTrue();
@@ -175,7 +182,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(workDir.getRelative("needed_file").readSymbolicLink())
         .isEqualTo(neededWorkspaceFile.asFragment());
@@ -205,7 +213,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(
             FileSystemUtils.readContent(workDir.getRelative("some_file"), Charset.defaultCharset()))
@@ -239,7 +248,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(workDir.getRelative("../foo/bar/input1").readSymbolicLink())
         .isEqualTo(input1.asFragment());
@@ -251,10 +261,12 @@ public class WorkerExecRootTest {
   /**
    * A file system that, like Windows without symlink support, stages copies instead of symlinks and
    * cannot delete or rename files that a running process holds open, nor rename directories that
-   * contain them. Like {@code WindowsFileSystem}, it throws a {@link FileAccessException}.
+   * contain them. Like {@code WindowsFileSystem}, it throws a {@link FileAccessException}. It can't
+   * hard link files unless a test allows it, so inputs are staged as copies.
    */
   private static final class CopyingFileSystem extends InMemoryFileSystem {
     private final Set<PathFragment> openFiles = new HashSet<>();
+    private Predicate<PathFragment> linkable = path -> false;
 
     CopyingFileSystem() {
       super(DigestHashFunction.SHA256);
@@ -276,6 +288,16 @@ public class WorkerExecRootTest {
     }
 
     @Override
+    public void createFSDependentHardLink(PathFragment linkPath, PathFragment originalPath)
+        throws IOException {
+      if (!linkable.test(originalPath)) {
+        throw new FileSystemException(
+            linkPath.getPathString(), originalPath.getPathString(), "Too many links");
+      }
+      super.createFSDependentHardLink(linkPath, originalPath);
+    }
+
+    @Override
     public boolean delete(PathFragment path) throws IOException {
       if (openFiles.contains(path)) {
         throw new FileAccessException(path + " (Permission denied)");
@@ -290,6 +312,11 @@ public class WorkerExecRootTest {
       }
       super.renameTo(sourcePath, targetPath);
     }
+  }
+
+  /** Returns where the worker links to copies of inputs it can't link to, below {@code execRoot}. */
+  private HardlinkSources linkSources() {
+    return new HardlinkSources(execRoot.getRelative("link_sources"));
   }
 
   /** Sets up {@code execRoot} and {@code workDir} on {@code fileSystem}. */
@@ -314,7 +341,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
     assertThat(workDir.getRelative("worker.exe").isSymbolicLink()).isFalse();
 
     // The running worker holds its own executable open.
@@ -324,7 +352,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
         .isEqualTo("worker");
@@ -344,7 +373,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     // Change an input without changing its size or modification time, as extracting an archive
     // with fixed timestamps does.
@@ -357,7 +387,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("input.txt"), ISO_8859_1))
         .isEqualTo("new");
@@ -378,7 +409,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     // The worker holds a classpath jar of the previous request open, as Scalac does.
     fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
@@ -395,7 +427,8 @@ public class WorkerExecRootTest {
             .getSandboxInputs()
             .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("lib.jar"), ISO_8859_1))
         .isEqualTo("lib");
@@ -416,7 +449,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
     // The tool is extracted again with the same content but a new modification time.
@@ -429,7 +463,8 @@ public class WorkerExecRootTest {
             .getSandboxInputs()
             .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
         .isEqualTo("worker");
@@ -454,7 +489,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
         .isEqualTo("worker");
@@ -474,7 +510,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
     Path appJar = execRoot.getRelative("app.jar");
@@ -488,7 +525,8 @@ public class WorkerExecRootTest {
             .getSandboxInputs()
             .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
 
     assertThat(FileSystemUtils.readContent(workDir.getRelative("lib.jar"), ISO_8859_1))
         .isEqualTo("lib");
@@ -522,7 +560,8 @@ public class WorkerExecRootTest {
         firstRequest.getWorkerFiles(),
         firstRequest.getSandboxInputs(),
         firstRequest.getSandboxOutputs(),
-        treeDeleter);
+        treeDeleter,
+        linkSources());
     fileSystem.openFiles.add(workDir.getRelative("worker.exe").asFragment());
     fileSystem.openFiles.add(workDir.getRelative("maven/com/a/a.jar").asFragment());
 
@@ -530,7 +569,8 @@ public class WorkerExecRootTest {
         laterRequests.getWorkerFiles(),
         laterRequests.getSandboxInputs(),
         laterRequests.getSandboxOutputs(),
-        treeDeleter);
+        treeDeleter,
+        linkSources());
 
     assertThat(workDir.getRelative("maven/com/a/a.jar").exists()).isTrue();
     assertThat(workDir.getRelative("maven/com/b").exists()).isFalse();
@@ -544,7 +584,8 @@ public class WorkerExecRootTest {
         laterRequests.getWorkerFiles(),
         laterRequests.getSandboxInputs(),
         laterRequests.getSandboxOutputs(),
-        treeDeleter);
+        treeDeleter,
+        linkSources());
 
     assertThat(workDir.getRelative("maven").exists()).isFalse();
     assertThat(FileSystemUtils.readContent(workDir.getRelative("worker.exe"), ISO_8859_1))
@@ -581,6 +622,38 @@ public class WorkerExecRootTest {
   }
 
   @Test
+  public void linksWorkersToOneCopyOfAnInputWithTooManyLinks() throws Exception {
+    CopyingFileSystem fileSystem = new CopyingFileSystem();
+    setupTestDirs(fileSystem);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("tool.dll", "tool.dll", "tool");
+    // Like NTFS, the file system can't link to an input that has 1024 links already.
+    PathFragment tool = execRoot.getRelative("tool.dll").asFragment();
+    fileSystem.linkable = path -> !path.equals(tool);
+    HardlinkSources linkSources = linkSources();
+    ImmutableList<Path> workDirs =
+        ImmutableList.of(workDir, execRoot.getRelative("sandbox2/execroot/__main__"));
+
+    for (Path dir : workDirs) {
+      new WorkerExecRoot(dir, ImmutableList.of(), false)
+          .createFileSystem(
+              sandboxHelper.getWorkerFiles(),
+              sandboxHelper
+                  .getSandboxInputs()
+                  .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
+              sandboxHelper.getSandboxOutputs(),
+              new SynchronousTreeDeleter(),
+              linkSources);
+    }
+
+    assertThat(linkSources.directory().getDirectoryEntries()).hasSize(1);
+    for (Path dir : workDirs) {
+      assertThat(FileSystemUtils.readContent(dir.getRelative("tool.dll"), ISO_8859_1))
+          .isEqualTo("tool");
+    }
+  }
+
+  @Test
   public void failsToReplaceChangedOpenInput() throws Exception {
     CopyingFileSystem fileSystem = new CopyingFileSystem();
     setupTestDirs(fileSystem);
@@ -591,7 +664,8 @@ public class WorkerExecRootTest {
         sandboxHelper.getWorkerFiles(),
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
-        new SynchronousTreeDeleter());
+        new SynchronousTreeDeleter(),
+        linkSources());
     fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
     FileSystemUtils.writeContentAsLatin1(execRoot.getRelative("lib.jar"), "new");
 
@@ -605,6 +679,7 @@ public class WorkerExecRootTest {
                     .getSandboxInputs()
                     .withInputDigests(input -> execRoot.getRelative(input).getDigest()),
                 sandboxHelper.getSandboxOutputs(),
-                new SynchronousTreeDeleter()));
+                new SynchronousTreeDeleter(),
+                linkSources()));
   }
 }

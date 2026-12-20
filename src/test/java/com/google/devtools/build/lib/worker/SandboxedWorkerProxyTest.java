@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.UserExecException;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -87,7 +88,8 @@ public class SandboxedWorkerProxyTest {
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
         sandboxHelper.getWorkerFiles(),
-        ImmutableMap.copyOf(System.getenv()));
+        ImmutableMap.copyOf(System.getenv()),
+        new HardlinkSources(workerBaseDir.getChild("link_sources")));
 
     assertThat(workDir.isDirectory()).isTrue();
     assertThat(workDir.getChild("worker.sh").exists()).isTrue();
@@ -116,7 +118,8 @@ public class SandboxedWorkerProxyTest {
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
         sandboxHelper.getWorkerFiles(),
-        ImmutableMap.copyOf(System.getenv()));
+        ImmutableMap.copyOf(System.getenv()),
+        new HardlinkSources(workerBaseDir.getChild("link_sources")));
     worker.putRequest(WorkRequest.newBuilder().setRequestId(2).build());
     assertThat(worker.workerMultiplexer.pendingRequests).isNotEmpty();
     WorkRequest actualRequest = worker.workerMultiplexer.pendingRequests.take();
@@ -143,7 +146,8 @@ public class SandboxedWorkerProxyTest {
         sandboxHelper.getSandboxInputs(),
         sandboxHelper.getSandboxOutputs(),
         sandboxHelper.getWorkerFiles(),
-        ImmutableMap.copyOf(System.getenv()));
+        ImmutableMap.copyOf(System.getenv()),
+        new HardlinkSources(workerBaseDir.getChild("link_sources")));
     worker.putRequest(WorkRequest.newBuilder().setRequestId(2).build());
     WorkRequest actualRequest = worker.workerMultiplexer.pendingRequests.take();
     String requestSandboxSubdir = actualRequest.getSandboxDir();

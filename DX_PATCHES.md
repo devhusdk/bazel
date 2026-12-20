@@ -273,6 +273,15 @@ On top:
   that keep their modification time, instead of file symlinks. Path mapped Javac workers staged
   through symlinks failed to start their JVM ("Unable to load ...\lib\modules") while the same
   JDK ran from the hard links of `hardlink-sandbox`. Not filed upstream yet.
+- Worker sandboxes that can't hard link an input with a known digest link to a copy of it that
+  all workers share for the command, below `_link_sources` in the worker directory, like
+  `hardlink-sandbox` does, instead of each worker keeping its own copy. Every worker directory
+  holds a link to each of its inputs for as long as the worker lives, so the Rust toolchain files
+  that the quality workers share hit the NTFS limit of 1024 links, and each further worker copied
+  them: the Windows arm64 runner's 220 GB disk filled ("FileSystemException: rustc_driver-*.dll
+  -> ...\bazel-workers\worker-58-DxQualityParse_0\...: There is not enough space on the disk").
+  The next build deletes the copies of earlier commands that no running worker has open. Not filed
+  upstream yet.
 - Worker sandboxes that stage inputs as copies or hard links (Windows) leave a file that no input
   of the request needs in place while the worker holds it open, and delete the rest of its
   directory. The next request's cleanup tries again; with in-memory tracking it traverses the

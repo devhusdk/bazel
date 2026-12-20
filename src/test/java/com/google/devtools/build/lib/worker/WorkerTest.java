@@ -86,7 +86,11 @@ public final class WorkerTest {
     SandboxInputs sandboxInputs = null;
     SandboxOutputs sandboxOutputs = null;
     worker.prepareExecution(
-        sandboxInputs, sandboxOutputs, key.getWorkerFilesWithDigests().keySet(), ImmutableMap.of());
+        sandboxInputs,
+        sandboxOutputs,
+        key.getWorkerFilesWithDigests().keySet(),
+        ImmutableMap.of(),
+        /* linkSources= */ null);
 
     workerForCleanup = worker;
 

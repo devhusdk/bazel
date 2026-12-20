@@ -18,6 +18,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
@@ -59,7 +60,11 @@ public final class WorkerExecRootJdkTest {
 
     for (int request = 0; request < 2; request++) {
       workerExecRoot.createFileSystem(
-          files.keySet(), inputs, SandboxOutputs.getEmptyInstance(), new SynchronousTreeDeleter());
+          files.keySet(),
+          inputs,
+          SandboxOutputs.getEmptyInstance(),
+          new SynchronousTreeDeleter(),
+          new HardlinkSources(root.getRelative("link_sources")));
 
       Process process =
           new ProcessBuilder(java.getPathString(), "-version").redirectErrorStream(true).start();
