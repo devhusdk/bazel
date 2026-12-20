@@ -58,17 +58,7 @@ class RepoContentsCacheTest(test_base.TestBase):
       f.write('common --repo_contents_cache=%s\n' % self.repo_contents_cache)
 
   def hasCacheEntry(self):
-    entries_dir = os.path.join(self.repo_contents_cache, 'v2')
-    if not os.path.isdir(entries_dir):
-      return False
-    for l1 in os.listdir(entries_dir):
-      l1_path = os.path.join(entries_dir, l1)
-      if not l1.startswith('_') and os.path.isdir(l1_path):
-        for l2 in os.listdir(l1_path):
-          if l2.endswith('.recorded_inputs'):
-            # we still have some cache entries!
-            return True
-    return False
+    return bool(self.recordedInputsFiles())
 
   def sleepUntilCacheEmpty(self):
     for _ in range(10):
@@ -1307,9 +1297,12 @@ class RepoContentsCacheTest(test_base.TestBase):
 
   def recordedInputsFiles(self):
     files = []
-    for l1 in os.listdir(self.repo_contents_cache):
-      l1_path = os.path.join(self.repo_contents_cache, l1)
-      if l1 != '_trash' and os.path.isdir(l1_path):
+    entries_dir = os.path.join(self.repo_contents_cache, 'v2')
+    if not os.path.isdir(entries_dir):
+      return files
+    for l1 in os.listdir(entries_dir):
+      l1_path = os.path.join(entries_dir, l1)
+      if not l1.startswith('_') and os.path.isdir(l1_path):
         for l2 in os.listdir(l1_path):
           if l2.endswith('.recorded_inputs'):
             files.append(os.path.join(l1_path, l2))
