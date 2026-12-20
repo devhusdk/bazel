@@ -20,11 +20,13 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.util.ArrayList;
 import java.util.List;
@@ -134,6 +136,25 @@ public class WorkerParserTest {
     assertThat(keyDynamicMultiplexSandboxing.isMultiplex()).isTrue();
     assertThat(keyDynamicMultiplexSandboxing.isSandboxed()).isTrue();
     assertThat(keyDynamicMultiplexSandboxing.getWorkerTypeName()).isEqualTo("multiplex-worker");
+  }
+
+  @Test
+  public void createWorkerKey_keysOnToolPathsNotTheirDigests() {
+    FileSystem fs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    WorkerKey ruff =
+        WorkerTestUtils.createWorkerKeyWithFiles(
+            fs, "Lint", ImmutableSortedMap.of(PathFragment.create("bin/ruff"), new byte[] {1}));
+    WorkerKey rebuiltRuff =
+        WorkerTestUtils.createWorkerKeyWithFiles(
+            fs, "Lint", ImmutableSortedMap.of(PathFragment.create("bin/ruff"), new byte[] {2}));
+    WorkerKey erlc =
+        WorkerTestUtils.createWorkerKeyWithFiles(
+            fs, "Lint", ImmutableSortedMap.of(PathFragment.create("bin/erlc"), new byte[] {1}));
+
+    assertThat(rebuiltRuff).isEqualTo(ruff);
+    assertThat(rebuiltRuff.getWorkerFilesCombinedHash())
+        .isNotEqualTo(ruff.getWorkerFilesCombinedHash());
+    assertThat(erlc).isNotEqualTo(ruff);
   }
 
   @Test
