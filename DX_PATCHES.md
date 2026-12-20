@@ -318,6 +318,10 @@ On top:
   takes the metadata of its local contents. Before, the stale remote entry was kept, and a later
   prefetch downloaded the cached contents over the local file ("Permission denied" on Windows).
   Not filed upstream yet.
+- Path mapped spawns with the same action key run once per build even without `--disk_cache` or
+  `--remote_cache`. `RemoteSpawnCache` returned before it registered the spawn when no cache
+  could be read or written, so every configuration of a path mapped action ran again. Not filed
+  upstream yet.
 - Deleting the directory of an in-memory remote repo waits for its materializations that
   outlive their interrupted callers, and cancelling a download waits for its move into the repo.
   Before, a refetch could fail with "Directory not empty" or be undone by late downloads. Not
