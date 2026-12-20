@@ -17,7 +17,6 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.BulkTransfers.waitForBulkTransfer;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
 import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
@@ -31,7 +30,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -82,7 +80,6 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -115,11 +112,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   // externalFs.
   private final ConcurrentHashMap<String, String> markerFileContents = new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
-  // Downloads of in-memory repo files started by prefetchFileAsync, keyed by digest, for the reads
-  // that follow. Files with the same contents, such as identical BUILD files of different repos,
-  // share one download. Kept until afterCommand, except for failed downloads, which a read drops.
-  private final ConcurrentHashMap<Digest, ListenableFuture<byte[]>> prefetchedContents =
-      new ConcurrentHashMap<>();
   // A materialization writes to the native directory of its repo until its task ends, which may be
   // after the future of the task has been cancelled. It holds the read locks of both
   // allReposMaterializationLock and the lock of its repo in repoMaterializationLocks for as long as
@@ -190,7 +182,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   public void afterCommand() {
     canonicalDirectories.clear();
-    prefetchedContents.clear();
     if (cache == null) {
       // Not all commands cause beforeCommand to be called, but afterCommand is called
       // unconditionally.
@@ -1600,13 +1591,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   }
 
   @Override
-  @Nullable
-  public ListenableFuture<Void> prefetchFileAsync(PathFragment path) {
-    var p = forContentRead(path);
-    return fsForPath(p).prefetchFileAsync(p);
-  }
-
-  @Override
   public PathFragment createTempDirectory(PathFragment parent, String prefix) throws IOException {
     return fsForPath(parent).createTempDirectory(parent, prefix);
   }
@@ -1636,14 +1620,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       return FileArtifactValue.createForUnresolvedSymlink(externalFs.getPath(path));
     }
 
-    /**
-     * The file that a read resolves to, with its metadata if the read takes it from memory rather
-     * than from the prefetched copy on the native file system.
-     */
-    private record ResolvedRead(
-        PathFragment path, @Nullable RemoteActionFileSystem.RemoteInMemoryFileInfo inMemoryFile) {}
-
-    private ResolvedRead resolveRead(PathFragment path) throws IOException {
+    @Override
+    @SuppressWarnings("UnsynchronizedOverridesSynchronized")
+    public InputStream getInputStream(PathFragment path) throws IOException {
       // Symlinks are never prefetched to the native file system themselves, only the regular file
       // they resolve to, so follow them before reading a prefetched file. Either end of the chain
       // can be what makes the read eligible: a symlink named `helper.bzl` pointing at `helper.txt`
@@ -1651,99 +1630,18 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       boolean prefetched = shouldPrefetch(path);
       path = resolveSymbolicLinks(path).asFragment();
       if (prefetched || shouldPrefetch(path)) {
-        return new ResolvedRead(path, null);
+        return nativeFs.getInputStream(path);
       }
+      var relativePath = path.relativeTo(externalDirectory);
       if (!(stat(path, /* followSymlinks= */ true)
           instanceof RemoteActionFileSystem.RemoteInMemoryFileInfo info)) {
         throw Errno.EISDIR.exception(path);
       }
-      return new ResolvedRead(path, info);
-    }
-
-    /**
-     * Downloads a file of a repo held in memory that a read would otherwise wait for, so that the
-     * read takes its contents from memory.
-     */
-    @Override
-    @Nullable
-    public ListenableFuture<Void> prefetchFileAsync(PathFragment path) {
-      ResolvedRead read;
-      try {
-        read = resolveRead(path);
-        if (read.inMemoryFile() == null) {
-          return null;
-        }
-        try (var downloadedFile =
-            inputPrefetcher.openRepoFileIfAvailable(
-                nativeFs.getPath(read.path()), read.inMemoryFile().getMetadata())) {
-          if (downloadedFile != null) {
-            return null;
-          }
-        }
-      } catch (IOException e) {
-        return null;
-      }
-      var relativePath = read.path().relativeTo(externalDirectory);
-      var info = read.inMemoryFile();
-      var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
-      if (getPrefetchedContents(digest) != null) {
-        return null;
-      }
-      ListenableFuture<Void> download =
-          Futures.transform(
-              prefetchedContents.computeIfAbsent(
-                  digest,
-                  unused ->
-                      cache.downloadBlob(
-                          makeRemoteContext(relativePath),
-                          read.path().getPathString(),
-                          /* execPath= */ null,
-                          digest)),
-              contents -> (Void) null,
-              directExecutor());
-      // A failed download is left to the read, which downloads the file again and reports it.
-      return Futures.catching(download, Exception.class, e -> (Void) null, directExecutor());
-    }
-
-    /**
-     * Returns the contents of a file downloaded by {@link #prefetchFileAsync}, or null if there
-     * is no completed successful download. A failed one is dropped so that the file is downloaded
-     * again, which reports the failure if it persists.
-     */
-    @Nullable
-    private byte[] getPrefetchedContents(Digest digest) {
-      var download = prefetchedContents.get(digest);
-      if (download == null || !download.isDone()) {
-        return null;
-      }
-      try {
-        return Futures.getDone(download);
-      } catch (ExecutionException | CancellationException e) {
-        prefetchedContents.remove(digest, download);
-        return null;
-      }
-    }
-
-    @Override
-    @SuppressWarnings("UnsynchronizedOverridesSynchronized")
-    public InputStream getInputStream(PathFragment path) throws IOException {
-      var read = resolveRead(path);
-      path = read.path();
-      var info = read.inMemoryFile();
-      if (info == null) {
-        return nativeFs.getInputStream(path);
-      }
-      var relativePath = path.relativeTo(externalDirectory);
       // The file may have been downloaded before, e.g. as an input of an action.
       var downloadedFile =
           inputPrefetcher.openRepoFileIfAvailable(nativeFs.getPath(path), info.getMetadata());
       if (downloadedFile != null) {
         return downloadedFile;
-      }
-      var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
-      byte[] prefetchedContent = getPrefetchedContents(digest);
-      if (prefetchedContent != null) {
-        return new ByteArrayInputStream(prefetchedContent);
       }
       reporter.post(
           new ExtendedEventHandler.FetchProgress() {
@@ -1762,6 +1660,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
               return false;
             }
           });
+      var digest = DigestUtil.buildDigest(info.getMetadata().getDigest(), info.getSize());
       try {
         var contentFuture =
             cache.downloadBlob(

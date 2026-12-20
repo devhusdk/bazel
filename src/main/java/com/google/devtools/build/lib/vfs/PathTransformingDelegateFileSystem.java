@@ -17,7 +17,6 @@ package com.google.devtools.build.lib.vfs;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ForOverride;
 import java.io.File;
 import java.io.IOException;
@@ -306,12 +305,6 @@ public abstract class PathTransformingDelegateFileSystem extends FileSystem {
   @Override
   public void prefetchPackageAsync(PathFragment path, int maxDirs) {
     delegateFs.prefetchPackageAsync(toDelegatePath(path), maxDirs);
-  }
-
-  @Nullable
-  @Override
-  public ListenableFuture<Void> prefetchFileAsync(PathFragment path) {
-    return delegateFs.prefetchFileAsync(toDelegatePath(path));
   }
 
   @Nullable

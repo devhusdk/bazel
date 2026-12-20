@@ -20,7 +20,6 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static com.google.devtools.build.skyframe.EvaluationResultSubjectFactory.assertThatEvaluationResult;
 import static java.util.Arrays.stream;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
@@ -34,8 +33,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multiset;
-import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
@@ -101,7 +98,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -109,9 +105,6 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -1289,32 +1282,6 @@ public class PackageFunctionTest extends BuildViewTestCase {
   }
 
   @Test
-  public void testBuildFileReadWaitsForPrefetch(@TestParameter ComputationMode computationMode)
-      throws Exception {
-    Path buildFile = scratch.file("foo/BUILD", "filegroup(name = 'foo')");
-    SettableFuture<Void> prefetch = SettableFuture.create();
-    fs.stubPrefetch(buildFile, prefetch);
-    preparePackageLoading(computationMode);
-    ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
-    try {
-      // The prefetch completes well after it has been requested, so that a read that doesn't wait
-      // for it is caught.
-      fs.onPrefetch(
-          () -> {
-            var unused = executor.schedule(() -> prefetch.set(null), 100, MILLISECONDS);
-          });
-
-      Packageoid pkg = validPackageoidWithoutErrors("foo");
-
-      assertThat(pkg.getTargetOrNull("foo")).isNotNull();
-      assertThat(fs.prefetchCount(buildFile)).isGreaterThan(0);
-      assertThat(fs.readsBeforePrefetchCompleted()).isEmpty();
-    } finally {
-      executor.shutdown();
-    }
-  }
-
-  @Test
   public void testPackageLoadingErrorOnIOExceptionReadingBuildFile(
       @TestParameter ComputationMode computationMode) throws Exception {
     Path fooBuildFilePath = scratch.file("foo/BUILD");
@@ -2361,12 +2328,6 @@ public class PackageFunctionTest extends BuildViewTestCase {
     private final Map<PathFragment, FileStatusOrException> stubbedStats = new HashMap<>();
     private final Set<PathFragment> makeUnreadableAfterReaddir = new HashSet<>();
     private final Map<PathFragment, IOException> pathsToErrorOnGetInputStream = new HashMap<>();
-    private final Map<PathFragment, ListenableFuture<Void>> stubbedPrefetches =
-        new ConcurrentHashMap<>();
-    private final Map<PathFragment, Integer> prefetchCounts = new ConcurrentHashMap<>();
-    private final List<PathFragment> readsBeforePrefetchCompleted =
-        Collections.synchronizedList(new ArrayList<>());
-    @Nullable private volatile Runnable prefetchCallback;
 
     CustomInMemoryFs(ManualClock manualClock) {
       super(manualClock, DigestHashFunction.SHA256);
@@ -2406,45 +2367,11 @@ public class PackageFunctionTest extends BuildViewTestCase {
       pathsToErrorOnGetInputStream.put(path.asFragment(), exn);
     }
 
-    void stubPrefetch(Path path, ListenableFuture<Void> prefetch) {
-      stubbedPrefetches.put(path.asFragment(), prefetch);
-    }
-
-    void onPrefetch(Runnable callback) {
-      prefetchCallback = callback;
-    }
-
-    int prefetchCount(Path path) {
-      return prefetchCounts.getOrDefault(path.asFragment(), 0);
-    }
-
-    List<PathFragment> readsBeforePrefetchCompleted() {
-      return readsBeforePrefetchCompleted;
-    }
-
-    @Override
-    @Nullable
-    public ListenableFuture<Void> prefetchFileAsync(PathFragment path) {
-      ListenableFuture<Void> prefetch = stubbedPrefetches.get(path);
-      if (prefetch == null) {
-        return null;
-      }
-      prefetchCounts.merge(path, 1, Integer::sum);
-      if (prefetchCallback != null) {
-        prefetchCallback.run();
-      }
-      return prefetch;
-    }
-
     @Override
     public synchronized InputStream getInputStream(PathFragment path) throws IOException {
       IOException exnToThrow = pathsToErrorOnGetInputStream.get(path);
       if (exnToThrow != null) {
         throw exnToThrow;
-      }
-      ListenableFuture<Void> prefetch = stubbedPrefetches.get(path);
-      if (prefetch != null && !prefetch.isDone()) {
-        readsBeforePrefetchCompleted.add(path);
       }
       return super.getInputStream(path);
     }

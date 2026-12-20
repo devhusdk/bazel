@@ -17,7 +17,6 @@ package com.google.devtools.build.lib.vfs;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 
-import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.lib.util.FileType;
@@ -932,12 +931,6 @@ public class Path implements Comparable<Path>, FileType.HasFileType {
 
   public void prefetchPackageAsync(int maxDirs) {
     fileSystem.prefetchPackageAsync(asFragment(), maxDirs);
-  }
-
-  /** See {@link FileSystem#prefetchFileAsync}. */
-  @Nullable
-  public ListenableFuture<Void> prefetchFileAsync() {
-    return fileSystem.prefetchFileAsync(asFragment());
   }
 
   private void checkSameFileSystem(Path that) {
