@@ -20,11 +20,20 @@ import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.TargetParsingException;
 import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.EventCollector;
+import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
+import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.pkgcache.TargetParsingCompleteEvent;
+import com.google.devtools.build.lib.runtime.BlazeOptionHandler;
+import com.google.devtools.build.lib.runtime.StarlarkOptionsParser;
+import com.google.devtools.build.lib.runtime.StarlarkOptionsParser.BuildSettingLoader;
 import com.google.devtools.build.lib.starlark.util.StarlarkOptionsTestCase;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
@@ -1034,5 +1043,150 @@ public class StarlarkOptionsParsingTest extends StarlarkOptionsTestCase {
     assertThat(e)
         .hasMessageThat()
         .contains("Can't load flag --//test:my_flag: Invalid \"scope\" attribute value");
+  }
+
+  private void writeFlagsInTwoPackages() throws Exception {
+    writeBasicIntFlag();
+    scratch.file(
+        "other/BUILD",
+        "load('//test:build_setting.bzl', 'int_setting')",
+        "int_setting(name = 'other_int_setting', build_setting_default = 7)");
+  }
+
+  @Test
+  public void testFlagsArePrefetchedTogetherBeforeEachIsLoaded() throws Exception {
+    writeFlagsInTwoPackages();
+    var realLoader =
+        new BlazeOptionHandler.SkyframeExecutorTargetLoader(
+            skyframeExecutor, PathFragment.EMPTY_FRAGMENT, reporter);
+    List<String> calls = new ArrayList<>();
+    StarlarkOptionsParser parser =
+        StarlarkOptionsParser.builder()
+            .buildSettingLoader(
+                new BuildSettingLoader() {
+                  @Override
+                  public Target loadBuildSetting(String name)
+                      throws InterruptedException, TargetParsingException {
+                    calls.add("load " + name);
+                    return realLoader.loadBuildSetting(name);
+                  }
+
+                  @Override
+                  public void prefetchBuildSettings(ImmutableList<String> names)
+                      throws InterruptedException {
+                    calls.add("prefetch " + names);
+                    realLoader.prefetchBuildSettings(names);
+                  }
+                })
+            .nativeOptionsParser(optionsParser)
+            .build();
+    ImmutableList<String> args =
+        ImmutableList.of(
+            "--//test:my_int_setting=1",
+            "--//other:other_int_setting=2",
+            "--//test:my_int_setting=3");
+    optionsParser.parse(args);
+
+    assertThat(parser.parseGivenArgs(args)).isTrue();
+
+    assertThat(calls)
+        .containsExactly(
+            "prefetch [//test:my_int_setting, //other:other_int_setting]",
+            "load //test:my_int_setting",
+            "load //other:other_int_setting")
+        .inOrder();
+    assertThat(optionsParser.getStarlarkOptions())
+        .containsExactly(
+            "//test:my_int_setting", StarlarkInt.of(3),
+            "//other:other_int_setting", StarlarkInt.of(2));
+  }
+
+  @Test
+  public void testPrefetchLoadsThePackageOfEachFlagAndLeavesErrorsToLoading() throws Exception {
+    writeFlagsInTwoPackages();
+
+    new BlazeOptionHandler.SkyframeExecutorTargetLoader(
+            skyframeExecutor, PathFragment.EMPTY_FRAGMENT, reporter)
+        .prefetchBuildSettings(
+            ImmutableList.of(
+                "//test:my_int_setting", "//other:other_int_setting", "//missing:flag"));
+
+    assertThat(
+            skyframeExecutor
+                .getEvaluator()
+                .getExistingValue(PackageIdentifier.createInMainRepo("test")))
+        .isNotNull();
+    assertThat(
+            skyframeExecutor
+                .getEvaluator()
+                .getExistingValue(PackageIdentifier.createInMainRepo("other")))
+        .isNotNull();
+    assertThat(eventsOfType(TargetParsingCompleteEvent.class)).isEmpty();
+  }
+
+  @Test
+  public void testPrefetchFollowsAliases() throws Exception {
+    writeFlagsInTwoPackages();
+    scratch.file("aliases/BUILD", "alias(name = 'other', actual = '//other:other_int_setting')");
+
+    new BlazeOptionHandler.SkyframeExecutorTargetLoader(
+            skyframeExecutor, PathFragment.EMPTY_FRAGMENT, reporter)
+        .prefetchBuildSettings(ImmutableList.of("//aliases:other", "//test:my_int_setting"));
+
+    assertThat(
+            skyframeExecutor
+                .getEvaluator()
+                .getExistingValue(PackageIdentifier.createInMainRepo("other")))
+        .isNotNull();
+  }
+
+  @Test
+  public void testPrefetchStopsAtAliasCycles() throws Exception {
+    writeBasicIntFlag();
+    scratch.file(
+        "aliases/BUILD",
+        "alias(name = 'a', actual = '//aliases:b')",
+        "alias(name = 'b', actual = '//aliases:a')");
+
+    new BlazeOptionHandler.SkyframeExecutorTargetLoader(
+            skyframeExecutor, PathFragment.EMPTY_FRAGMENT, reporter)
+        .prefetchBuildSettings(ImmutableList.of("//aliases:a", "//test:my_int_setting"));
+
+    assertThat(
+            skyframeExecutor
+                .getEvaluator()
+                .getExistingValue(PackageIdentifier.createInMainRepo("aliases")))
+        .isNotNull();
+  }
+
+  @Test
+  public void testEventsOfFlagPackagesAreReportedOnce() throws Exception {
+    writeBasicIntFlag();
+    scratch.file(
+        "printing/BUILD",
+        "load('//test:build_setting.bzl', 'int_setting')",
+        "print('loading the printing package')",
+        "int_setting(name = 'printing_int_setting', build_setting_default = 7)");
+    EventCollector debugEvents = new EventCollector(EventKind.DEBUG);
+    reporter.addHandler(debugEvents);
+
+    parseStarlarkOptions("--//test:my_int_setting=1 --//printing:printing_int_setting=2");
+
+    assertThat(ImmutableList.copyOf(debugEvents).stream().map(Event::getMessage))
+        .containsExactly("loading the printing package");
+  }
+
+  @Test
+  public void testBadFlagNextToGoodFlagIsReported() throws Exception {
+    writeBasicIntFlag();
+    reporter.removeHandler(failFastHandler);
+
+    OptionsParsingException e =
+        assertThrows(
+            OptionsParsingException.class,
+            () -> parseStarlarkOptions("--//test:my_int_setting=1 --//fake_flag=2"));
+
+    assertThat(e).hasMessageThat().contains("Error loading option //fake_flag");
+    assertThat(e.getInvalidArgument()).isEqualTo("//fake_flag");
   }
 }

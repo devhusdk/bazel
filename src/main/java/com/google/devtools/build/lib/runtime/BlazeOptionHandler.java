@@ -26,10 +26,16 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.analysis.config.CoreOptionConverters;
+import com.google.devtools.build.lib.cmdline.Label;
+import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
+import com.google.devtools.build.lib.cmdline.TargetPattern;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.packages.NoSuchTargetException;
+import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.runtime.ConfigFlagDefinitions.ConfigDefinition;
 import com.google.devtools.build.lib.runtime.StarlarkOptionsParser.BuildSettingLoader;
@@ -39,6 +45,8 @@ import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.Command.Code;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.TargetPatterns;
+import com.google.devtools.build.lib.skyframe.PackageValue;
+import com.google.devtools.build.lib.skyframe.RepositoryMappingValue.RepositoryMappingResolutionException;
 import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.skyframe.TargetPatternPhaseValue;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -47,7 +55,9 @@ import com.google.devtools.build.lib.util.StringEncoding;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.SkyFunction;
+import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.common.options.GlobalRcUtils;
 import com.google.devtools.common.options.InvocationPolicyEnforcer;
 import com.google.devtools.common.options.IsolatedOptionsData;
@@ -63,6 +73,7 @@ import com.google.devtools.common.options.UnrecognizedOptionException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -461,6 +472,70 @@ public final class BlazeOptionHandler {
             TargetPatterns.Code.TARGET_FORMAT_INVALID);
       }
       return Iterables.getOnlyElement(result);
+    }
+
+    @Override
+    public void prefetchBuildSettings(ImmutableList<String> names) throws InterruptedException {
+      if (names.size() < 2) {
+        return;
+      }
+      TargetPattern.Parser parser;
+      try {
+        parser =
+            new TargetPattern.Parser(
+                relativeWorkingDirectory,
+                RepositoryName.MAIN,
+                skyframeExecutor.getMainRepoMapping(reporter));
+      } catch (RepositoryMappingResolutionException e) {
+        return;
+      }
+      Set<Label> requested = new HashSet<>();
+      ImmutableList<Label> level =
+          names.stream()
+              .map(name -> parseSingleTarget(parser, name))
+              .filter(label -> label != null && requested.add(label))
+              .collect(toImmutableList());
+      while (!level.isEmpty()) {
+        ImmutableList<PackageIdentifier> packages =
+            level.stream().map(Label::getPackageIdentifier).distinct().collect(toImmutableList());
+        EvaluationResult<SkyValue> result =
+            skyframeExecutor.evaluate(
+                packages, /* keepGoing= */ true, SkyframeExecutor.DEFAULT_THREAD_COUNT, reporter);
+        level =
+            level.stream()
+                .map(label -> aliasActual(result.get(label.getPackageIdentifier()), label))
+                .filter(actual -> actual != null && requested.add(actual))
+                .collect(toImmutableList());
+      }
+    }
+
+    @Nullable
+    private static Label parseSingleTarget(TargetPattern.Parser parser, String name) {
+      try {
+        TargetPattern pattern = parser.parse(name);
+        return pattern.getType() == TargetPattern.Type.SINGLE_TARGET
+            ? pattern.getSingleTargetLabel()
+            : null;
+      } catch (TargetParsingException e) {
+        return null;
+      }
+    }
+
+    @Nullable
+    private static Label aliasActual(@Nullable SkyValue packageValue, Label label) {
+      if (!(packageValue instanceof PackageValue value)) {
+        return null;
+      }
+      Rule rule;
+      try {
+        rule = value.getPackage().getTarget(label.getName()).getAssociatedRule();
+      } catch (NoSuchTargetException e) {
+        return null;
+      }
+      if (rule == null || !rule.getRuleClass().equals("alias")) {
+        return null;
+      }
+      return rule.getAttr("actual") instanceof Label actual ? actual : null;
     }
   }
 
