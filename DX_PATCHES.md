@@ -123,6 +123,9 @@ One commit per PR, its head adapted to 10.0.0rc4 where needed.
   lost remote files, so the retry fetches the repo again. This covers reading a file and
   materializing a repo for `ctx.path`.
 - Keep unmeasurable workers alive on Windows instead of taking them for dead.
+- Declare the build event stream's `TopLevelTargetsMatchStatus` proto with `syntax = "proto3"`
+  instead of `edition = "2023"`, so code generators without editions support, such as prost, can
+  read the BEP again. The open enum keeps its wire and JSON form.
 - Resolve symlinks into in-memory repos when reading external repos.
 - Deduplicate path mapped spawns also when results don't reach the cache or there is no cache.
 - Don't chmod another directory through a tree artifact's root symlink.
