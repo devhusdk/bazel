@@ -1,0 +1,79 @@
+# A/B benchmark for loading BUILD files of in-memory repos asynchronously: the fork release branch
+# with that change reverted (A) vs the branch as is (B). Not part of the fork's patches.
+name: bench build file prefetch
+
+on:
+  push:
+    branches: [bench-build-file-prefetch]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [A, B]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+      - if: matrix.variant == 'A'
+        run: git checkout HEAD~2 -- src
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        run: |
+          bazel build -c opt --stamp --embed_label=10.0.0 //src:bazel
+          mkdir -p out && cp bazel-bin/src/bazel "out/${{ matrix.variant }}-bazel"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.variant }}
+          path: out/*
+
+  bench:
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-*
+          merge-multiple: true
+          path: bin
+      - name: Start a local remote cache
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/bazel-remote" https://github.com/buchgr/bazel-remote/releases/download/v2.6.4/bazel-remote-2.6.4-linux-amd64
+          chmod +x "$RUNNER_TEMP/bazel-remote"
+          "$RUNNER_TEMP/bazel-remote" --dir "$RUNNER_TEMP/cache" --max_size 10 \
+            --grpc_address 127.0.0.1:9092 --http_address 127.0.0.1:9080 > "$RUNNER_TEMP/remote.log" 2>&1 &
+          sleep 2
+      - name: Bench without added latency
+        run: |
+          chmod +x bin/*
+          .github/bench-build-file-prefetch/bench.sh "$PWD/bin/A-bazel" "$PWD/bin/B-bazel" 7 \
+            "$PWD/.github/bench-build-file-prefetch/ws" "$RUNNER_TEMP/res" 0
+      - name: Bench with 10 ms added each way on the cache port
+        run: |
+          sudo tc qdisc add dev lo root handle 1: prio
+          sudo tc qdisc add dev lo parent 1:3 handle 30: netem delay 10ms
+          sudo tc filter add dev lo parent 1:0 protocol ip prio 1 u32 match ip dport 9092 0xffff flowid 1:3
+          sudo tc filter add dev lo parent 1:0 protocol ip prio 1 u32 match ip sport 9092 0xffff flowid 1:3
+          .github/bench-build-file-prefetch/bench.sh "$PWD/bin/A-bazel" "$PWD/bin/B-bazel" 7 \
+            "$PWD/.github/bench-build-file-prefetch/ws" "$RUNNER_TEMP/res" 10
+      - if: always()
+        run: python3 .github/bench-build-file-prefetch/summary.py "$RUNNER_TEMP/res" | tee "$RUNNER_TEMP/res/summary.txt"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res
+          path: |
+            ${{ runner.temp }}/res/*.txt
+            ${{ runner.temp }}/res/*.json.gz
+            ${{ runner.temp }}/res/*.log

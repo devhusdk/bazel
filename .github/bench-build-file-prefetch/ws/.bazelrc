@@ -1,0 +1,6 @@
+common --@bazel_lib//lib:tar_compute_unused_inputs=false
+common --@rules_go//go/config:static=false
+common --@rules_java//toolchains:incompatible_language_version_bootclasspath
+common --@rules_kotlin//kotlin/settings:jvm_emit_jdeps=false
+common --@rules_python//python/config_settings:precompile=disabled
+common --@rules_swift//swift:universal_tools=false
