@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 3
       - if: matrix.variant == 'A'
         shell: bash
-        run: git checkout "$BASE" -- src
+        run: git fetch --depth=1 origin "$BASE" && git checkout "$BASE" -- src
       - if: matrix.variant == 'C'
         shell: bash
         run: git fetch --depth=1 origin "$PR33354" && git checkout "$PR33354" -- src
