@@ -22,6 +22,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.io.CharStreams;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -878,6 +879,19 @@ public abstract class FileSystem {
    * implement this in order to warm the filesystem's internal caches.
    */
   public void prefetchPackageAsync(PathFragment path, int maxDirs) {}
+
+  /**
+   * Starts to fetch the contents of the file at "path" if reading it would otherwise wait for a
+   * high-latency remote file system, so that callers can give up their thread in the meantime.
+   *
+   * @return a future that is done once a read of the file no longer has to wait, or null if it
+   *     doesn't have to wait in the first place. The future never fails: a read reports the error
+   *     instead.
+   */
+  @Nullable
+  public ListenableFuture<Void> prefetchFileAsync(PathFragment path) {
+    return null;
+  }
 
   /**
    * Returns a {@link File} object for the given path or null if this file system implementation is
