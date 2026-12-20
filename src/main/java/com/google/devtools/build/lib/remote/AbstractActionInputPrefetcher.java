@@ -275,8 +275,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     this.outputPermissions = outputPermissions;
   }
 
-  private static boolean shouldDownloadFile(Path path, FileArtifactValue metadata)
-      throws IOException {
+  private boolean shouldDownloadFile(Path path, FileArtifactValue metadata) throws IOException {
     // The download cache doesn't prevent a concurrent move to the path: it forgets about a
     // cancelled download before an ongoing move has finished.
     Lock lock = downloadedFileLocks.get(path.asFragment()).readLock();
@@ -288,7 +287,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     }
   }
 
-  private static boolean shouldDownloadFileLocked(Path path, FileArtifactValue metadata)
+  private boolean shouldDownloadFileLocked(Path path, FileArtifactValue metadata)
       throws IOException {
     var stat = path.statIfFound();
     if (stat == null) {
@@ -304,6 +303,10 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     }
     var contentsProxy = metadata.getContentsProxy();
     if (contentsProxy != null && contentsProxy.equals(FileContentsProxy.create(stat))) {
+      return false;
+    }
+    if (isRepoFile(path) && isUnchangedCacheLink(path, metadata)) {
+      metadata.setContentsProxy(FileContentsProxy.create(stat));
       return false;
     }
 
@@ -342,6 +345,26 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
   protected abstract boolean canDownloadFile(Path path, FileArtifactValue metadata);
 
   /**
+   * Whether the given path, at which a download has been or is written, lies in an external repo
+   * rather than in the output tree.
+   */
+  protected boolean isRepoFile(Path path) {
+    // Compare as fragments since execRoot may be located on a file system overlaying the host
+    // file system where the download is written to.
+    return !path.asFragment().startsWith(execRoot.asFragment());
+  }
+
+  /**
+   * Whether the file of an external repo at the given path is known to have the given contents
+   * without reading it, although its contents proxy changed, because it shares them with a cache
+   * entry that nothing can have written to.
+   */
+  protected boolean isUnchangedCacheLink(Path path, FileArtifactValue metadata)
+      throws IOException {
+    return false;
+  }
+
+  /**
    * If true, then all previously acquired knowledge of the file system state of this path (e.g. the
    * existence of tree artifact directories or previously downloaded files) must be discarded.
    */
@@ -352,6 +375,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
    *
    * @param tempPath the temporary path which the input should be written to.
    * @param finalPath the path the downloaded file will be moved to once the download completes.
+   * @param permissions the permissions that the file gets before it is moved there.
    */
   protected abstract ListenableFuture<Void> doDownloadFile(
       @Nullable ActionExecutionMetadata action,
@@ -360,6 +384,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
       Path tempPath,
       Path finalPath,
       FileArtifactValue metadata,
+      int permissions,
       Priority priority,
       Reason reason)
       throws IOException;
@@ -803,6 +828,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
                                 tempPath.forHostFileSystem(),
                                 finalPath,
                                 metadata,
+                                permissionsMode,
                                 priority,
                                 reason),
                         directExecutor())
@@ -849,9 +875,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     }
 
     try {
-      // Compare as fragments since execRoot may be located on a file system overlaying the host
-      // file system where the download is written to.
-      if (finalPath.asFragment().startsWith(execRoot.asFragment())) {
+      if (!isRepoFile(finalPath)) {
         // Ensure the parent directory exists and is writable. We cannot rely on this precondition
         // to have been established by the execution of the owning action in a previous invocation,
         // since the output tree may have been externally modified in between invocations.
@@ -903,7 +927,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
    * Moves a file with the given metadata to the given path in an external repo, which replaces an
    * existing file atomically or not at all.
    */
-  private static void moveIntoRepo(Path source, Path finalPath, FileArtifactValue metadata)
+  private void moveIntoRepo(Path source, Path finalPath, FileArtifactValue metadata)
       throws IOException {
     try {
       Lock lock = downloadedFileLocks.get(finalPath.asFragment()).writeLock();

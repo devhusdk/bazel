@@ -795,7 +795,146 @@ public class CombinedCache extends AbstractReferenceCounted {
       Digest digest,
       DownloadProgressReporter reporter)
       throws IOException {
-    ListenableFuture<Void> f = downloadFile(context, localPath, finalPath, digest, reporter);
+    return withDownloadContext(
+        downloadFile(context, localPath, finalPath, digest, reporter),
+        outputPath,
+        execPath,
+        localPath);
+  }
+
+  /**
+   * Like {@link #downloadFile(RemoteActionExecutionContext, String, PathFragment, Path, Path,
+   * Digest, DownloadProgressReporter)}, for a file of an external repo, which is never written to
+   * and gets the given read-only permissions. With the disk cache, the file is a hard link to the
+   * entry of the blob where possible, see {@link DiskCacheClient#linkBlob}, and a download from the
+   * remote cache creates that entry first. The contents are then stored once, and other output
+   * bases and later servers get the file without a copy or a download.
+   */
+  public ListenableFuture<Void> downloadRepoFile(
+      RemoteActionExecutionContext context,
+      String outputPath,
+      @Nullable PathFragment execPath,
+      Path localPath,
+      Path finalPath,
+      Digest digest,
+      int permissions,
+      DownloadProgressReporter reporter)
+      throws IOException {
+    if (diskCacheClient == null
+        || !diskCacheClient.linksFiles()
+        || symlinkTemplate != null
+        || digest.getSizeBytes() == 0
+        || (permissions & 0222) != 0
+        || !context.getReadCachePolicy().allowDiskCache()
+        || !context.getWriteCachePolicy().allowDiskCache()) {
+      return downloadFile(context, outputPath, execPath, localPath, finalPath, digest, reporter);
+    }
+    checkNotNull(localPath.getParentDirectory()).createDirectoryAndParents();
+    reporter.started();
+    ListenableFuture<Void> f = diskCacheClient.linkBlob(digest, localPath, permissions);
+    if (remoteCacheClient != null && context.getReadCachePolicy().allowRemoteCache()) {
+      // The blob is written to the disk cache below instead of through it.
+      RemoteActionExecutionContext remoteContext =
+          context.withWriteCachePolicy(
+              RemoteActionExecutionContext.CachePolicy.create(
+                  context.getWriteCachePolicy().allowRemoteCache(), /* allowDiskCache= */ false));
+      f =
+          Futures.catchingAsync(
+              f,
+              CacheNotFoundException.class,
+              unused ->
+                  Futures.catchingAsync(
+                      Futures.transformAsync(
+                          downloadIntoDiskCache(
+                              remoteContext, digest, permissions, finalPath, reporter),
+                          downloaded -> diskCacheClient.linkBlob(digest, localPath, permissions),
+                          directExecutor()),
+                      CacheNotFoundException.class,
+                      // The garbage collection of another server sharing the disk cache removed
+                      // the entry again before it could be linked.
+                      e ->
+                          downloadFromRemote(remoteContext, digest, localPath, finalPath, reporter),
+                      directExecutor()),
+              directExecutor());
+    }
+    f.addListener(reporter::finished, directExecutor());
+    return withDownloadContext(f, outputPath, execPath, localPath);
+  }
+
+  /**
+   * Downloads a blob from the remote cache into the disk cache, with the given permissions, which
+   * the files linking the entry share.
+   */
+  private ListenableFuture<Void> downloadIntoDiskCache(
+      RemoteActionExecutionContext remoteContext,
+      Digest digest,
+      int permissions,
+      Path finalPath,
+      DownloadProgressReporter reporter) {
+    Path tempPath = diskCacheClient.getTempPath();
+    LazyFileOutputStream tempOut = new LazyFileOutputStream(tempPath);
+    ListenableFuture<Void> download =
+        downloadBlobFromRemote(
+            remoteContext, digest, new ReportingOutputStream(tempOut, reporter, finalPath));
+    return cleanupTempFileOnError(
+        Futures.transformAsync(
+            download,
+            (unused) -> {
+              try {
+                // Fsync temp before we rename it to avoid data loss in the case of machine
+                // crashes (the OS may reorder the writes and the rename).
+                tempOut.syncIfPossible();
+                tempOut.close();
+                tempPath.chmod(permissions);
+                diskCacheClient.captureFile(tempPath, digest, Store.CAS);
+              } catch (IOException e) {
+                return immediateFailedFuture(e);
+              }
+              return immediateFuture(null);
+            },
+            directExecutor()),
+        tempPath,
+        tempOut);
+  }
+
+  private ListenableFuture<Void> downloadFromRemote(
+      RemoteActionExecutionContext remoteContext,
+      Digest digest,
+      Path path,
+      Path finalPath,
+      DownloadProgressReporter reporter)
+      throws IOException {
+    path.delete();
+    LazyFileOutputStream out = new LazyFileOutputStream(path);
+    ListenableFuture<Void> f =
+        downloadBlobFromRemote(
+            remoteContext, digest, new ReportingOutputStream(out, reporter, finalPath));
+    return cleanupTempFileOnError(
+        Futures.transformAsync(
+            f,
+            unused -> {
+              out.close();
+              return immediateFuture(null);
+            },
+            directExecutor()),
+        path,
+        out);
+  }
+
+  /**
+   * Whether {@code file} still holds the blob with the given digest because it is a link to its
+   * disk cache entry, as {@link #downloadRepoFile} creates, which no write can have changed. This
+   * stays true when other output bases link the entry too, which changes the ctime of the file.
+   */
+  public boolean isDiskCacheLink(Path file, Digest digest) throws IOException {
+    return diskCacheClient != null && diskCacheClient.isLinkedEntry(file, digest);
+  }
+
+  private static ListenableFuture<Void> withDownloadContext(
+      ListenableFuture<Void> f,
+      String outputPath,
+      @Nullable PathFragment execPath,
+      Path localPath) {
     return Futures.catchingAsync(
         f,
         Throwable.class,

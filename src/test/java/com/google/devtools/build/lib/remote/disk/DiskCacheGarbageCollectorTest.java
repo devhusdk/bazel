@@ -182,6 +182,33 @@ public final class DiskCacheGarbageCollectorTest {
   }
 
   @Test
+  public void linkedEntries_areNeitherCountedNorCollected() throws Exception {
+    writeFiles(
+        Entry.of("ac/123", kbytes(1), daysAgo(1)),
+        Entry.of("cas/456", kbytes(1), daysAgo(5)),
+        Entry.of("cas/def", kbytes(1), daysAgo(5)));
+    // A file of an external repo that links an entry, as DiskCacheClient#linkBlob creates.
+    Path repoFile = TestUtils.createUniqueTmpDir(null).getChild("file");
+    rootDir.getRelative("cas/456").createHardLink(repoFile);
+
+    CollectionStats stats = runGarbageCollector(Optional.of(kbytes(1)), Optional.of(days(3)));
+
+    assertThat(stats)
+        .isEqualTo(new CollectionStats(2, kbytes(2), 1, kbytes(1), false, Duration.ZERO));
+    assertFilesExist("ac/123", "cas/456");
+    assertFilesDoNotExist("cas/def");
+
+    // Once the cache holds the only link, the entry is collected like any other.
+    repoFile.delete();
+    stats = runGarbageCollector(Optional.of(kbytes(1)), Optional.of(days(3)));
+
+    assertThat(stats)
+        .isEqualTo(new CollectionStats(2, kbytes(2), 1, kbytes(1), false, Duration.ZERO));
+    assertFilesExist("ac/123");
+    assertFilesDoNotExist("cas/456");
+  }
+
+  @Test
   public void failsWhenLockIsAlreadyHeld() throws Exception {
     try (var externalLock = ExternalFileSystemLock.getShared(rootDir.getRelative("gc/lock"))) {
       Exception e =

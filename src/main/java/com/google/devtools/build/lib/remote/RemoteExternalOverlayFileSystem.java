@@ -614,9 +614,17 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
           && digest != null
           && child.getFileSize() == digest.getSizeBytes()
           && DigestUtil.buildDigest(child.getDigest(), digest.getSizeBytes()).equals(digest)) {
-        child.chmod(getMaterializationPermissions(fragment, 0444));
-        kept.add(fragment);
-        continue;
+        int permissions = getMaterializationPermissions(fragment, 0444);
+        int currentPermissions = child.stat(Symlinks.NOFOLLOW).getPermissions() & 07777;
+        // A read-only file may be a link to a disk cache entry that other files link too, see
+        // DiskCacheClient#linkBlob, so its permissions must not change. It is fetched again.
+        if (currentPermissions == permissions || (currentPermissions & 0222) != 0) {
+          if (currentPermissions != permissions) {
+            child.chmod(permissions);
+          }
+          kept.add(fragment);
+          continue;
+        }
       }
       child.deleteTree();
     }

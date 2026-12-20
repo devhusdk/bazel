@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote.disk;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.DigestUtil.isOldStyleDigestFunction;
@@ -36,8 +37,11 @@ import com.google.devtools.build.lib.remote.common.RemoteCacheClient.ActionKey;
 import com.google.devtools.build.lib.remote.common.RemoteCacheClient.Blob;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.Utils;
+import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
 import java.io.FileInputStream;
@@ -46,6 +50,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 
@@ -162,6 +168,11 @@ public class DiskCacheClient {
               // If the output stream is path-backed, the filesystem may be able to avoid copying
               // the file.
               FileSystemUtils.copyFile(path, outPath);
+              // The copy has the permissions of the entry, which are read-only once a repo file
+              // links it, while callers expect the writable file that a stream would have written.
+              if (!outPath.isWritable()) {
+                outPath.chmod(0644);
+              }
             } else {
               try (InputStream in = path.getInputStream()) {
                 in.transferTo(out);
@@ -187,6 +198,127 @@ public class DiskCacheClient {
           }
           return null;
         });
+  }
+
+  /**
+   * Whether {@link #linkBlob} can share entries with the files it creates. Not on Windows, where a
+   * read-only file can't be deleted.
+   */
+  public boolean linksFiles() {
+    return OS.getCurrent() != OS.WINDOWS;
+  }
+
+  /**
+   * Creates the file at {@code path} with the contents of the blob with the given digest and the
+   * given read-only permissions, as a hard link to the entry of the blob where possible, so that
+   * the contents are stored once and a later call for another path costs no copy either. Only call
+   * this for files that are never written to, such as the files of external repos: the entry, which
+   * shares their permissions, is read-only once it is linked, so that a write to a file can't
+   * change it.
+   *
+   * <p>An entry is linked if it already has the given permissions. A writable entry, which no file
+   * links yet, is copied to {@code path} and then replaced by a link to the copy, so that the copy
+   * is all that is stored. An entry linked with other permissions, i.e. for a file with the other
+   * executable bit, is copied. A copy is also made where the file systems don't allow the link,
+   * e.g. if the cache is on another one. A copy shares the blocks of the entry where the file
+   * system supports that.
+   *
+   * @throws CacheNotFoundException in the future if the blob isn't in the cache
+   */
+  public ListenableFuture<Void> linkBlob(Digest digest, Path path, int permissions) {
+    checkArgument((permissions & 0222) == 0, "linked files must be read-only");
+    return executorService.submit(
+        () -> {
+          Path entry = toPath(digest, Store.CAS);
+          FileStatus status = entry.statIfFound(Symlinks.NOFOLLOW);
+          if (status == null || !refresh(entry)) {
+            throw new CacheNotFoundException(digest);
+          }
+          int entryPermissions = status.getPermissions() & 07777;
+          path.delete();
+          try {
+            if (entryPermissions == permissions && tryLink(entry, path)) {
+              return null;
+            }
+            FileSystemUtils.copyFile(entry, path);
+          } catch (FileNotFoundException e) {
+            // A concurrent garbage collection deleted the entry since the refresh above.
+            var cacheNotFoundException = new CacheNotFoundException(digest);
+            cacheNotFoundException.addSuppressed(e);
+            throw cacheNotFoundException;
+          }
+          path.chmod(permissions);
+          if ((entryPermissions & 0222) != 0) {
+            replaceWithLink(entry, path);
+          }
+          return null;
+        });
+  }
+
+  /**
+   * Whether {@code file} is a link to the entry of the blob with the given digest that no write can
+   * have changed, i.e. it still holds the blob: entries are only ever replaced, not written to, and
+   * a linked one is read-only until someone changes its permissions.
+   */
+  public boolean isLinkedEntry(Path file, Digest digest) throws IOException {
+    FileStatus fileStatus = file.statIfFound(Symlinks.NOFOLLOW);
+    if (fileStatus == null
+        || !fileStatus.isFile()
+        || (fileStatus.getPermissions() & 0222) != 0
+        || fileStatus.getSize() != digest.getSizeBytes()) {
+      return false;
+    }
+    Path entry = toPath(digest, Store.CAS);
+    var nioFile = file.getFileSystem().getNioPath(file.asFragment());
+    var nioEntry = entry.getFileSystem().getNioPath(entry.asFragment());
+    if (nioFile != null && nioEntry != null) {
+      // Compares the device as well as the inode, which may be equal on another file system.
+      try {
+        return Files.isSameFile(nioFile, nioEntry);
+      } catch (NoSuchFileException e) {
+        return false;
+      }
+    }
+    FileStatus entryStatus = entry.statIfFound(Symlinks.NOFOLLOW);
+    return entryStatus != null && entryStatus.getNodeId() == fileStatus.getNodeId();
+  }
+
+  private boolean tryLink(Path entry, Path path) throws IOException {
+    if (!linksFiles()) {
+      return false;
+    }
+    try {
+      entry.createHardLink(path);
+      return true;
+    } catch (FileNotFoundException e) {
+      throw e;
+    } catch (IOException e) {
+      // For example, the cache is on another file system or the entry has too many links.
+      return false;
+    }
+  }
+
+  /**
+   * Replaces a writable entry by a link to {@code file}, which has its contents and read-only
+   * permissions. The entry is replaced rather than changed, as a process may be copying it with
+   * its writable permissions meanwhile. If that fails, e.g. because the file is on another file
+   * system, the contents stay stored twice.
+   */
+  private void replaceWithLink(Path entry, Path file) {
+    if (!linksFiles()) {
+      return;
+    }
+    Path temp = getTempPath();
+    try {
+      file.createHardLink(temp);
+      temp.renameTo(entry);
+    } catch (IOException e) {
+      try {
+        temp.delete();
+      } catch (IOException deleteError) {
+        // The leftover in the temporary directory is just another link to the file.
+      }
+    }
   }
 
   public ListenableFuture<Void> downloadBlob(Digest digest, OutputStream out) {

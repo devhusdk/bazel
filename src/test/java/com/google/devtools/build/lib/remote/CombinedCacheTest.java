@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.devtools.build.lib.remote.common.ProgressStatusListener.NO_ACTION;
 import static com.google.devtools.build.lib.remote.util.Utils.getFromFuture;
 import static com.google.devtools.build.lib.remote.util.Utils.waitForBulkTransfer;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -1392,6 +1393,77 @@ public class CombinedCacheTest {
     // Verify disk cache has BOTH files saved
     assertThat(diskCacheClient.toPath(digest1, Store.CAS).exists()).isTrue();
     assertThat(diskCacheClient.toPath(digest2, Store.CAS).exists()).isTrue();
+  }
+
+  @Test
+  public void downloadRepoFile_linksDiskCacheEntry_andDownloadsOnce() throws Exception {
+    Path diskRoot = fs.getPath("/diskroot3");
+    diskRoot.createDirectoryAndParents();
+    DiskCacheClient diskCacheClient =
+        new DiskCacheClient(diskRoot, digestUtil, /* checkActionResultIntegrity= */ true);
+    RemoteCacheClient remoteCacheClient = spy(new InMemoryCacheClient());
+    CombinedCache combinedCache = newCombinedCache(remoteCacheClient, diskCacheClient);
+    Digest digest = digestUtil.computeAsUtf8("repo file");
+    getFromFuture(
+        remoteCacheClient.uploadBlob(
+            remoteActionExecutionContext,
+            digest,
+            ByteString.copyFromUtf8("repo file")::newInput,
+            /* force= */ true));
+    clearInvocations(remoteCacheClient);
+
+    // Two output bases fetch the same file of an external repo.
+    Path first = fs.getPath("/output_base1/external/repo/file");
+    Path second = fs.getPath("/output_base2/external/repo/file");
+    for (Path path : ImmutableList.of(first, second)) {
+      getFromFuture(
+          combinedCache.downloadRepoFile(
+              remoteActionExecutionContext,
+              "external/repo/file",
+              /* execPath= */ null,
+              path,
+              path,
+              digest,
+              0555,
+              new CombinedCache.DownloadProgressReporter(NO_ACTION, "", 0)));
+    }
+
+    verify(remoteCacheClient).downloadBlob(any(), eq(digest), any());
+    Path entry = diskCacheClient.toPath(digest, Store.CAS);
+    assertThat(first.stat().getNodeId()).isEqualTo(entry.stat().getNodeId());
+    assertThat(second.stat().getNodeId()).isEqualTo(entry.stat().getNodeId());
+    assertThat(entry.stat().getPermissions()).isEqualTo(0555);
+    assertThat(FileSystemUtils.readContent(second, UTF_8)).isEqualTo("repo file");
+    assertThat(combinedCache.isDiskCacheLink(second, digest)).isTrue();
+    assertThat(diskRoot.getRelative("tmp").getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
+  public void downloadRepoFile_withoutDiskCache_downloadsWritableFile() throws Exception {
+    RemoteCacheClient remoteCacheClient = spy(new InMemoryCacheClient());
+    CombinedCache combinedCache = newCombinedCache(remoteCacheClient);
+    Digest digest = digestUtil.computeAsUtf8("repo file");
+    getFromFuture(
+        remoteCacheClient.uploadBlob(
+            remoteActionExecutionContext,
+            digest,
+            ByteString.copyFromUtf8("repo file")::newInput,
+            /* force= */ true));
+    Path path = fs.getPath("/output_base/external/repo/file");
+
+    getFromFuture(
+        combinedCache.downloadRepoFile(
+            remoteActionExecutionContext,
+            "external/repo/file",
+            /* execPath= */ null,
+            path,
+            path,
+            digest,
+            0444,
+            new CombinedCache.DownloadProgressReporter(NO_ACTION, "", 0)));
+
+    assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("repo file");
+    assertThat(combinedCache.isDiskCacheLink(path, digest)).isFalse();
   }
 
   private InMemoryCombinedCache newCombinedCache() {

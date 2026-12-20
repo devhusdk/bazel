@@ -600,6 +600,134 @@ public class DiskCacheClientTest {
     }
   }
 
+  @Test
+  public void linkBlob_withReadOnlyEntry_linksEntry() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    cas.chmod(0555);
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+
+    getFromFuture(client.linkBlob(digest, out, 0555));
+
+    assertThat(out.stat().getNodeId()).isEqualTo(cas.stat().getNodeId());
+    assertThat(out.stat().getPermissions()).isEqualTo(0555);
+    assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+    assertThat(client.isLinkedEntry(out, digest)).isTrue();
+    assertThat(cas.getLastModifiedTime()).isNotEqualTo(0);
+  }
+
+  @Test
+  public void linkBlob_withWritableEntry_replacesEntryWithLinkToCopy() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+
+    getFromFuture(client.linkBlob(digest, out, 0444));
+
+    // The writable entry is replaced rather than changed, and the copy is all that is stored.
+    assertThat(out.stat().getPermissions()).isEqualTo(0444);
+    assertThat(cas.stat().getNodeId()).isEqualTo(out.stat().getNodeId());
+    assertThat(FileSystemUtils.readContent(cas, UTF_8)).isEqualTo("contents");
+    assertThat(root.getRelative("tmp").getDirectoryEntries()).isEmpty();
+
+    Path other = fs.getPath("/other/file");
+    other.getParentDirectory().createDirectoryAndParents();
+    getFromFuture(client.linkBlob(digest, other, 0444));
+    assertThat(other.stat().getNodeId()).isEqualTo(out.stat().getNodeId());
+  }
+
+  @Test
+  public void linkBlob_withEntryLinkedWithOtherPermissions_copiesEntry() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    cas.chmod(0555);
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+
+    getFromFuture(client.linkBlob(digest, out, 0444));
+
+    assertThat(out.stat().getNodeId()).isNotEqualTo(cas.stat().getNodeId());
+    assertThat(out.stat().getPermissions()).isEqualTo(0444);
+    assertThat(cas.stat().getPermissions()).isEqualTo(0555);
+    assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+    assertThat(client.isLinkedEntry(out, digest)).isFalse();
+  }
+
+  @Test
+  public void linkBlob_replacesExistingFile() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    cas.chmod(0444);
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(out, UTF_8, "stale");
+
+    getFromFuture(client.linkBlob(digest, out, 0444));
+
+    assertThat(FileSystemUtils.readContent(out, UTF_8)).isEqualTo("contents");
+    assertThat(out.stat().getNodeId()).isEqualTo(cas.stat().getNodeId());
+  }
+
+  @Test
+  public void linkBlob_whenMissing_throwsCacheNotFoundException() throws Exception {
+    Digest digest = getDigest("contents");
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+
+    assertThrows(
+        CacheNotFoundException.class, () -> getFromFuture(client.linkBlob(digest, out, 0444)));
+    assertThat(out.exists()).isFalse();
+  }
+
+  @Test
+  public void linkBlob_entryCannotBeWrittenThroughLink() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    Path out = fs.getPath("/repo/file");
+    out.getParentDirectory().createDirectoryAndParents();
+    getFromFuture(client.linkBlob(digest, out, 0444));
+
+    assertThrows(IOException.class, () -> FileSystemUtils.writeContent(out, UTF_8, "changed"));
+    assertThat(FileSystemUtils.readContent(cas, UTF_8)).isEqualTo("contents");
+  }
+
+  @Test
+  public void isLinkedEntry_withCopyOrChangedFile_returnsFalse() throws Exception {
+    Digest digest = getDigest("contents");
+    populateCas(digest, "contents").chmod(0444);
+    Path copy = fs.getPath("/repo/copy");
+    copy.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(copy, UTF_8, "contents");
+    copy.chmod(0444);
+    Path linked = fs.getPath("/repo/linked");
+    getFromFuture(client.linkBlob(digest, linked, 0444));
+
+    assertThat(client.isLinkedEntry(copy, digest)).isFalse();
+    assertThat(client.isLinkedEntry(linked, digest)).isTrue();
+    // A writable link may have been written to.
+    linked.chmod(0644);
+    assertThat(client.isLinkedEntry(linked, digest)).isFalse();
+  }
+
+  @Test
+  public void downloadBlob_toPath_fromLinkedEntry_isWritableCopy() throws Exception {
+    Digest digest = getDigest("contents");
+    Path cas = populateCas(digest, "contents");
+    cas.chmod(0444);
+    Path out = fs.getPath("/out/file");
+    out.getParentDirectory().createDirectoryAndParents();
+
+    try (var stream = new LazyFileOutputStream(out)) {
+      getFromFuture(client.downloadBlob(digest, stream));
+    }
+
+    assertThat(out.isWritable()).isTrue();
+    FileSystemUtils.writeContent(out, UTF_8, "changed");
+    assertThat(FileSystemUtils.readContent(cas, UTF_8)).isEqualTo("contents");
+  }
+
   private Tree getTreeWithFile(Digest fileDigest) {
     return Tree.newBuilder()
         .addChildren(Directory.newBuilder().addFiles(FileNode.newBuilder().setDigest(fileDigest)))
