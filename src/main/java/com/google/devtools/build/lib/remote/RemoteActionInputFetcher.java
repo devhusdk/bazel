@@ -117,6 +117,7 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
       Path tempPath,
       Path finalPath,
       FileArtifactValue metadata,
+      int permissions,
       Priority priority,
       Reason reason)
       throws IOException {
@@ -137,22 +138,38 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
     // correctly rewind the action/build.
     // Intentionally, do not transform IOExceptions directly thrown by downloadFile rather than in
     // the returned future, as those are likely to be caused by local FS issues.
-    return Futures.catchingAsync(
-        combinedCache.downloadFile(
-            context,
+    var progressReporter =
+        new CombinedCache.DownloadProgressReporter(
+            progress -> {
+              if (action != null) {
+                progress.postTo(reporter, action);
+              }
+            },
             input.getExecPathString(),
-            input.getExecPath(),
-            tempPath.forHostFileSystem(),
-            finalPath,
-            digest,
-            new CombinedCache.DownloadProgressReporter(
-                progress -> {
-                  if (action != null) {
-                    progress.postTo(reporter, action);
-                  }
-                },
+            digest.getSizeBytes());
+    // Files of external repos held in memory are never written to, so they can share their
+    // contents with the disk cache entry, which other output bases and later servers then reuse.
+    ListenableFuture<Void> download =
+        isRepoFile(finalPath) && mayLinkRepoFile(finalPath)
+            ? combinedCache.downloadRepoFile(
+                context,
                 input.getExecPathString(),
-                digest.getSizeBytes())),
+                input.getExecPath(),
+                tempPath.forHostFileSystem(),
+                finalPath,
+                digest,
+                permissions,
+                progressReporter)
+            : combinedCache.downloadFile(
+                context,
+                input.getExecPathString(),
+                input.getExecPath(),
+                tempPath.forHostFileSystem(),
+                finalPath,
+                digest,
+                progressReporter);
+    return Futures.catchingAsync(
+        download,
         IOException.class,
         e ->
             immediateFailedFuture(
@@ -166,6 +183,14 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
                   }
                 }),
         directExecutor());
+  }
+
+  @Override
+  protected boolean isUnchangedCacheLink(Path path, FileArtifactValue metadata)
+      throws IOException {
+    return metadata.getDigest() != null
+        && combinedCache.isDiskCacheLink(
+        path, DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize()));
   }
 
   public void handleRewoundActionOutputs(Collection<Artifact> outputs) {

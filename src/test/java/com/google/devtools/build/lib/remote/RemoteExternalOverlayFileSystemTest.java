@@ -24,6 +24,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import build.bazel.remote.execution.v2.Directory;
@@ -306,6 +307,71 @@ public final class RemoteExternalOverlayFileSystemTest {
               FileSystemUtils.readContent(
                   nativeFs.getPath(externalRoot.getChild(repo.getMarkerFileName())), UTF_8))
           .isEqualTo("marker");
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void mayLinkRepoFile_onlyWhileRepoIsHeldInMemory() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var externalRoot = PathFragment.create("/output/external");
+    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+    var repo = RepositoryName.create("repo");
+    var repoDir = externalRoot.getChild(repo.getName());
+    var data = repoDir.getRelative("sub/data");
+    var mayLinkDuringMaterialization = new ArrayList<Boolean>();
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              Iterable<ActionInput> inputs = invocation.getArgument(1);
+              for (var input : inputs) {
+                mayLinkDuringMaterialization.add(overlay.mayLinkRepoFile(input.getExecPath()));
+                FileSystemUtils.writeContent(
+                    nativeFs.getPath(input.getExecPath()), UTF_8, "contents");
+              }
+              return immediateVoidFuture();
+            });
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(new EventBus()),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1),
+        "cache");
+    try {
+      var digest = digestUtil.compute("contents".getBytes(UTF_8));
+      var sub =
+          Directory.newBuilder()
+              .addFiles(FileNode.newBuilder().setName("data").setDigest(digest))
+              .build();
+      var tree =
+          Tree.newBuilder()
+              .setRoot(
+                  Directory.newBuilder()
+                      .addDirectories(
+                          DirectoryNode.newBuilder()
+                              .setName("sub")
+                              .setDigest(digestUtil.compute(sub))))
+              .addChildren(sub)
+              .build();
+      assertThat(overlay.injectRemoteRepo(repo, tree, "marker")).isTrue();
+
+      // A file read from the repo held in memory may link a cache entry.
+      assertThat(overlay.mayLinkRepoFile(data)).isTrue();
+      assertThat(overlay.mayLinkRepoFile(PathFragment.create("/output/execroot/file"))).isFalse();
+
+      overlay.ensureMaterialized(repo, /* requester= */ null);
+
+      // Neither the files downloaded by the materialization nor any downloaded before, which it
+      // replaces by copies, link a cache entry once the repo is materialized.
+      assertThat(mayLinkDuringMaterialization).containsExactly(false);
+      verify(prefetcher).unshareRepoFile(nativeFs.getPath(data));
+      assertThat(overlay.mayLinkRepoFile(data)).isFalse();
     } finally {
       overlay.afterCommand();
     }

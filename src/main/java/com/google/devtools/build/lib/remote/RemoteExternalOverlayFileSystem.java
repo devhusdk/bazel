@@ -118,6 +118,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private final TaskDeduplicator<String, Void, Void> materializations = new TaskDeduplicator<>();
   // The names of the repos whose contents have been fully materialized to nativeFs.
   private final Set<String> materializedRepos = ConcurrentHashMap.newKeySet();
+  // The names of the repos that are being fully materialized, before they are added to
+  // materializedRepos.
+  private final Set<String> reposBeingMaterialized = ConcurrentHashMap.newKeySet();
   // As long as a repo name appears as a key in this map, the repo contents are available in
   // externalFs.
   private final ConcurrentHashMap<String, String> markerFileContents = new ConcurrentHashMap<>();
@@ -614,9 +617,21 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
           && digest != null
           && child.getFileSize() == digest.getSizeBytes()
           && DigestUtil.buildDigest(child.getDigest(), digest.getSizeBytes()).equals(digest)) {
-        child.chmod(getMaterializationPermissions(fragment, 0444));
-        kept.add(fragment);
-        continue;
+        int permissions = getMaterializationPermissions(fragment, 0444);
+        int currentPermissions = child.stat(Symlinks.NOFOLLOW).getPermissions() & 07777;
+        // A read-only file may be a link to a disk cache entry that other files link too, see
+        // DiskCacheClient#linkBlob, so its permissions must not change. It is fetched again.
+        // Windows has no such links, and reports every read-only file as 0555, so a non-executable
+        // file never has the expected permissions there.
+        if (currentPermissions == permissions
+            || (currentPermissions & 0222) != 0
+            || OS.getCurrent() == OS.WINDOWS) {
+          if (currentPermissions != permissions) {
+            child.chmod(permissions);
+          }
+          kept.add(fragment);
+          continue;
+        }
       }
       child.deleteTree();
     }
@@ -949,12 +964,17 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // SkyFunction may no longer be running by the time the materialization finishes (e.g. after an
     // interrupt).
     reporter.post(new MaterializationProgress(repo, requester, /* finished= */ false));
+    // Downloads that finish from now on copy rather than link (see mayLinkRepoFile).
+    reposBeingMaterialized.add(repo.getName());
     try {
-      materializeSubtree(externalDirectory.getChild(repo.getName()));
+      var repoDir = externalDirectory.getChild(repo.getName());
+      materializeSubtree(repoDir);
+      unshareFilesBelow(nativeFs.getPath(repoDir));
+      materializedRepos.add(repo.getName());
     } finally {
+      reposBeingMaterialized.remove(repo.getName());
       reporter.post(new MaterializationProgress(repo, requester, /* finished= */ true));
     }
-    materializedRepos.add(repo.getName());
     // Reads now follow symlinks into the repo on the native file system.
     invalidateResolutionsThrough(repo.getName());
 
@@ -969,6 +989,23 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     markerFileSibling.renameTo(markerFile);
     forgetReadContents(repo.getName());
     deleteInMemoryMarker(repo.getName());
+  }
+
+  /**
+   * Replaces the files below the given native directory that share their contents with a cache
+   * entry by copies. A materialized repo is read natively, e.g. by the check of the repo contents
+   * cache for identical entries, which skips files with other links, and may be edited, e.g. once
+   * it is vendored, which must not change the entry.
+   */
+  private void unshareFilesBelow(Path dir) throws IOException {
+    for (var dirent : dir.readdir(Symlinks.NOFOLLOW)) {
+      Path child = dir.getChild(dirent.getName());
+      switch (dirent.getType()) {
+        case DIRECTORY -> unshareFilesBelow(child);
+        case FILE -> inputPrefetcher.unshareRepoFile(child);
+        default -> {}
+      }
+    }
   }
 
   /** Shows the ongoing materialization of a repo served from memory in the progress bar. */
@@ -1033,6 +1070,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       }
     }
     return defaultPermissions;
+  }
+
+  @Override
+  public boolean mayLinkRepoFile(PathFragment path) {
+    // A repo that is being injected isn't held in memory yet, but its files that are prefetched
+    // then are only read through the in-memory file system once it is.
+    String repoName = repoOf(path);
+    return repoName != null
+        && !materializedRepos.contains(repoName)
+        && !reposBeingMaterialized.contains(repoName);
   }
 
   /**

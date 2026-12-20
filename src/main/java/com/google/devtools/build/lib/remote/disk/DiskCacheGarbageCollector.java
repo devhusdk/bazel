@@ -29,15 +29,21 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.LongAdder;
+import javax.annotation.Nullable;
 
 /**
  * A garbage collector for the disk cache.
@@ -56,8 +62,17 @@ public final class DiskCacheGarbageCollector {
    * @param path path relative to the root directory of the disk cache
    * @param size file size in bytes
    * @param mtime file modification time
+   * @param linked whether a file of an external repo links the entry, so that deleting it frees no
+   *     space outside the disk cache
    */
-  private record Entry(String path, long size, long mtime) {}
+  private record Entry(String path, long size, long mtime, boolean linked) {}
+
+  /**
+   * The attributes of a file in the disk cache.
+   *
+   * @param links the number of hard links to the file, which is 1 where they can't be told
+   */
+  private record Attributes(long size, long mtime, int links) {}
 
   /**
    * Determines which entries should be collected.
@@ -69,10 +84,12 @@ public final class DiskCacheGarbageCollector {
 
     // Sort older entries before newer ones, tie breaking by path. This causes AC entries to be
     // sorted before CAS entries with the same age, making it less likely for garbage collection
-    // to break referential integrity in the event that mtime resolution is insufficient.
+    // to break referential integrity in the event that mtime resolution is insufficient. Linked
+    // entries come last, as deleting one only makes other output bases download the file again.
     private static final Comparator<Entry> COMPARATOR =
         (x, y) ->
             ComparisonChain.start()
+                .compareFalseFirst(x.linked(), y.linked())
                 .compare(x.mtime(), y.mtime())
                 .compare(x.path(), y.path())
                 .result();
@@ -90,7 +107,9 @@ public final class DiskCacheGarbageCollector {
 
       int i = 0;
       for (; i < entries.size(); i++) {
-        if (excessSizeBytes <= 0 && entries.get(i).mtime() >= timeCutoff) {
+        Entry entry = entries.get(i);
+        // A linked entry is in use by an output base, so it is only deleted to bound the size.
+        if (excessSizeBytes <= 0 && (entry.linked() || entry.mtime() >= timeCutoff)) {
           break;
         }
         excessSizeBytes -= entries.get(i).size();
@@ -213,6 +232,30 @@ public final class DiskCacheGarbageCollector {
         elapsedTime);
   }
 
+  /** Returns the attributes of the given file, or null if it doesn't exist. */
+  @Nullable
+  private static Attributes readAttributes(Path path) throws IOException {
+    var nioPath = path.getFileSystem().getNioPath(path.asFragment());
+    if (nioPath != null && nioPath.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+      Map<String, Object> attributes;
+      try {
+        attributes =
+            Files.readAttributes(
+                nioPath, "unix:size,lastModifiedTime,nlink", LinkOption.NOFOLLOW_LINKS);
+      } catch (NoSuchFileException e) {
+        return null;
+      }
+      return new Attributes(
+          (long) attributes.get("size"),
+          ((FileTime) attributes.get("lastModifiedTime")).toMillis(),
+          (int) attributes.get("nlink"));
+    }
+    FileStatus status = path.statIfFound();
+    return status == null
+        ? null
+        : new Attributes(status.getSize(), status.getLastModifiedTime(), /* links= */ 1);
+  }
+
   /** Lists all disk cache entries, performing I/O in parallel. */
   private final class EntryScanner extends AbstractQueueVisitor {
     private final ArrayList<Entry> entries = new ArrayList<>();
@@ -242,13 +285,16 @@ public final class DiskCacheGarbageCollector {
           Path childPath = path.getChild(dirent.getName());
           if (dirent.getType().equals(Dirent.Type.FILE)) {
             // The file may be gone by the time we stat it.
-            FileStatus status = childPath.statIfFound();
-            if (status != null) {
+            Attributes attributes = readAttributes(childPath);
+            if (attributes != null) {
+              // A file of an external repo may link the entry it was created from. It still
+              // counts, as it takes up space in the disk cache directory.
               Entry entry =
                   new Entry(
                       childPath.relativeTo(root).getPathString(),
-                      status.getSize(),
-                      status.getLastModifiedTime());
+                      attributes.size(),
+                      attributes.mtime(),
+                      attributes.links() > 1);
               synchronized (entries) {
                 entries.add(entry);
               }
@@ -285,13 +331,14 @@ public final class DiskCacheGarbageCollector {
           () -> {
             Path path = root.getRelative(entry.path());
             try {
-              FileStatus status = path.statIfFound();
-              if (status == null) {
+              Attributes attributes = readAttributes(path);
+              if (attributes == null) {
                 // The entry is already gone.
                 concurrentUpdate.set(true);
                 return;
               }
-              if (status.getLastModifiedTime() != entry.mtime()) {
+              if (attributes.mtime() != entry.mtime()
+                  || (!entry.linked() && attributes.links() > 1)) {
                 // The entry was likely accessed by a build since we statted it.
                 concurrentUpdate.set(true);
                 return;

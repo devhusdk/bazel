@@ -182,6 +182,37 @@ public final class DiskCacheGarbageCollectorTest {
   }
 
   @Test
+  public void linkedEntries_areCountedAndOnlyCollectedLastToBoundSize() throws Exception {
+    writeFiles(
+        Entry.of("ac/123", kbytes(1), daysAgo(1)),
+        Entry.of("cas/456", kbytes(1), daysAgo(5)),
+        Entry.of("cas/789", kbytes(1), daysAgo(4)),
+        Entry.of("cas/def", kbytes(1), daysAgo(5)));
+    // Files of an external repo that link entries, as DiskCacheClient#linkBlob creates.
+    Path repoDir = TestUtils.createUniqueTmpDir(null);
+    rootDir.getRelative("cas/456").createHardLink(repoDir.getChild("456"));
+    rootDir.getRelative("cas/789").createHardLink(repoDir.getChild("789"));
+
+    // The age limit only applies to entries that no file links.
+    CollectionStats stats = runGarbageCollector(Optional.empty(), Optional.of(days(3)));
+
+    assertThat(stats)
+        .isEqualTo(new CollectionStats(4, kbytes(4), 1, kbytes(1), false, Duration.ZERO));
+    assertFilesExist("ac/123", "cas/456", "cas/789");
+    assertFilesDoNotExist("cas/def");
+
+    // Linked entries take up space in the disk cache, so they count towards the size limit, but
+    // they are deleted only after all other entries, oldest first.
+    stats = runGarbageCollector(Optional.of(kbytes(1)), Optional.of(days(3)));
+
+    assertThat(stats)
+        .isEqualTo(new CollectionStats(3, kbytes(3), 2, kbytes(2), false, Duration.ZERO));
+    assertFilesExist("cas/789");
+    assertFilesDoNotExist("ac/123", "cas/456");
+    assertThat(repoDir.getChild("456").exists()).isTrue();
+  }
+
+  @Test
   public void failsWhenLockIsAlreadyHeld() throws Exception {
     try (var externalLock = ExternalFileSystemLock.getShared(rootDir.getRelative("gc/lock"))) {
       Exception e =

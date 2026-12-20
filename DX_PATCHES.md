@@ -26,6 +26,18 @@ On top:
   holds only its prefetched `.bzl`, `REPO.bazel` and `.bazelignore` files and the files local
   actions read, and without a marker file there. An interrupted command leaves its hits for the
   next command of the server to share.
+- With the disk cache, a file of an external repo held in memory that is downloaded, e.g. because a
+  local action reads it, is a hard link to its disk cache entry instead of a copy, so its contents
+  are stored once and other output bases and later servers get it without a copy or a download.
+  The entry takes the read-only permissions of the file, so a write to the file can't change it; a
+  writable entry is verified while it is copied and replaced by a link to the read-only copy, and
+  an entry linked with the other executable bit, an entry of another user, a disk cache on another
+  file system or Windows get a copy as before. A repo that is materialized in full, e.g. for a repo
+  rule or `bazel vendor`, replaces its links by copies, as it is read natively and may be edited.
+  An entry of another user that can't be refreshed is still a hit. The garbage collection of the
+  disk cache counts a linked entry but deletes it only after all others and only to bound the
+  size. A linked file whose ctime changed because another output base linked the entry isn't
+  hashed again. Upstream: not filed yet.
 - A remote repo contents cache hit is also stored in the local repo contents cache as
   `<hash>/<key>.remote_hit`: its marker file, Tree, the files injecting it prefetches and the end
   of its `--remote_cache_ttl`. The end of each command adds the files that Bazel read from the

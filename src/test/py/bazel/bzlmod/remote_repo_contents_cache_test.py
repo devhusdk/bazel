@@ -521,6 +521,231 @@ class RemoteRepoContentsCacheTest(test_base.TestBase):
 
     self.RunBazel(['--output_base=' + output_base, 'shutdown'])
 
+  def testReadRepoFileLinksDiskCacheEntry(self):
+    if self.IsWindows():
+      self.skipTest('Files of external repos are copied from the disk cache')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cp $< $@",',
+            # Runs the action in every output base, which reads the file.
+            '    tags = ["no-cache"],',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", "linked data", executable = False)',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    repo_name = os.path.basename(self.RepoDir('my_repo'))
+
+    # Only the remote repo contents cache gets the repo.
+    _, _, stderr = self.RunBazel(['build', '//:gen'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    digest = hashlib.sha256(b'linked data').hexdigest()
+    disk_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    entry = os.path.join(disk_cache, 'cas', digest[:2], digest)
+    output_base_a = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    output_base_b = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+
+    def build(output_base):
+      _, _, stderr = self.RunBazel([
+          '--output_base=' + output_base,
+          'build',
+          '//:gen',
+          '--disk_cache=' + disk_cache,
+      ])
+      self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+      return os.path.join(output_base, 'external', repo_name, 'data.txt')
+
+    # The action reads the file, which is downloaded into the disk cache and
+    # linked from there, so that it is stored once.
+    data_a = build(output_base_a)
+    self.AssertFileContentContains(data_a, 'linked data')
+    self.assertEqual(os.stat(data_a).st_ino, os.stat(entry).st_ino)
+    self.assertEqual(os.stat(entry).st_nlink, 2)
+    self.assertEqual(os.stat(entry).st_mode & 0o7777, 0o444)
+
+    # Another output base links the same entry, without a download: the
+    # remote cache only has corrupted contents now, which a download would
+    # reject.
+    remote_blob = os.path.join(self._cas_path, 'cas', digest[:2], digest)
+    os.chmod(remote_blob, 0o644)
+    with open(remote_blob, 'wb') as f:
+      f.write(b'XXXXXX data')
+    data_b = build(output_base_b)
+    self.assertEqual(os.stat(data_b).st_ino, os.stat(entry).st_ino)
+    self.assertEqual(os.stat(entry).st_nlink, 3)
+
+    # A new server links the entry again when an action reads the file.
+    self.RunBazel(['--output_base=' + output_base_b, 'shutdown'])
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cat $< > $@",',
+            '    tags = ["no-cache"],',
+            ')',
+        ],
+    )
+    build(output_base_b)
+    self.assertEqual(os.stat(data_b).st_ino, os.stat(entry).st_ino)
+    self.assertEqual(os.stat(entry).st_nlink, 3)
+
+    # The files can't be written to, which would change the entry.
+    if os.geteuid() != 0:
+      with self.assertRaises(PermissionError):
+        with open(data_a, 'w') as f:
+          f.write('changed')
+    with open(entry, 'rb') as f:
+      self.assertEqual(f.read(), b'linked data')
+
+    # Deleting an output base leaves the entry intact.
+    self.RunBazel(['--output_base=' + output_base_a, 'clean', '--expunge'])
+    self.assertEqual(os.stat(entry).st_nlink, 2)
+    with open(entry, 'rb') as f:
+      self.assertEqual(f.read(), b'linked data')
+
+    self.RunBazel(['--output_base=' + output_base_b, 'shutdown'])
+
+  def _SetUpLinkedRepoFile(self, extra_module_lines=(), extra_flags=()):
+    """Sets up a fresh output base in which an action read links a file.
+
+    Returns:
+      The Bazel startup and command flags, the canonical name of the repo, the
+      path of the linked file and that of the disk cache entry it links.
+    """
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ]
+        + list(extra_module_lines),
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'genrule(',
+            '    name = "gen",',
+            '    srcs = ["@my_repo//:data.txt"],',
+            '    outs = ["out.txt"],',
+            '    cmd = "cp $< $@",',
+            # Runs the action, which reads the file, despite the remote cache.
+            '    tags = ["no-cache"],',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", "linked data", executable = False)',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    repo_name = os.path.basename(self.RepoDir('my_repo'))
+
+    # Only the remote repo contents cache gets the repo.
+    _, _, stderr = self.RunBazel(['build', '//:gen'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    digest = hashlib.sha256(b'linked data').hexdigest()
+    disk_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    entry = os.path.join(disk_cache, 'cas', digest[:2], digest)
+    output_base = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    flags = ['--output_base=' + output_base]
+    command_flags = ['--disk_cache=' + disk_cache] + list(extra_flags)
+    _, _, stderr = self.RunBazel(flags + ['build', '//:gen'] + command_flags)
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    data = os.path.join(output_base, 'external', repo_name, 'data.txt')
+    self.assertEqual(os.stat(data).st_ino, os.stat(entry).st_ino)
+    return flags, command_flags, repo_name, data, entry
+
+  def testMaterializedRepoDoesNotLinkDiskCacheEntry(self):
+    if self.IsWindows():
+      self.skipTest('Files of external repos are copied from the disk cache')
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    flags, command_flags, _, data, entry = self._SetUpLinkedRepoFile(
+        [
+            'other_repo = use_repo_rule("//:other_repo.bzl", "other_repo")',
+            'other_repo(name = "other")',
+        ],
+        ['--repo_contents_cache=' + repo_contents_cache],
+    )
+    self.ScratchFile(
+        'other_repo.bzl',
+        [
+            'def _other_repo_impl(rctx):',
+            '  rctx.path(Label("@my_repo//:data.txt"))',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            'other_repo = repository_rule(_other_repo_impl)',
+        ],
+    )
+
+    # The repo rule of another repo materializes the repo in full, which may
+    # read and change it natively, so its files must not share the entry. This
+    # includes the file the action read before.
+    _, _, stderr = self.RunBazel(
+        flags + ['build', '@other//:haha'] + command_flags
+    )
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.AssertFileContentContains(data, 'linked data')
+    self.assertNotEqual(os.stat(data).st_ino, os.stat(entry).st_ino)
+    self.assertEqual(os.stat(entry).st_nlink, 1)
+    # The repo is shared through the local repo contents cache instead.
+    self.assertLen(self._MyRepoEntries(repo_contents_cache), 1)
+
+    self.RunBazel(flags + ['shutdown'])
+
+  def testVendoredRepoDoesNotLinkDiskCacheEntry(self):
+    if self.IsWindows():
+      self.skipTest('Files of external repos are copied from the disk cache')
+    flags, command_flags, repo_name, _, entry = self._SetUpLinkedRepoFile()
+
+    # Vendoring moves the materialized repo into the workspace, where it is
+    # meant to be edited, which must not change the entry.
+    self.RunBazel(
+        flags
+        + ['vendor', '--vendor_dir=vendor', '--repo=@@' + repo_name]
+        + command_flags
+    )
+    vendored = self.Path('vendor/%s/data.txt' % repo_name)
+    self.assertEqual(os.stat(vendored).st_nlink, 1)
+    self.assertEqual(os.stat(entry).st_nlink, 1)
+    os.chmod(vendored, 0o644)
+    with open(vendored, 'w') as f:
+      f.write('edited data')
+    with open(entry, 'rb') as f:
+      self.assertEqual(f.read(), b'linked data')
+
+    self.RunBazel(flags + ['shutdown'])
+
   def testRemoteHitMaterializedByRepoRuleSharedWithOtherOutputBases(self):
     self.ScratchFile(
         'MODULE.bazel',
