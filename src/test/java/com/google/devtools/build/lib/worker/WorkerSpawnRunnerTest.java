@@ -67,6 +67,7 @@ import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.exec.util.FakeActionInputFileCache;
 import com.google.devtools.build.lib.exec.util.FakeOwner;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
@@ -239,7 +240,7 @@ public class WorkerSpawnRunnerTest {
 
   private void assertWorkerReturnedUnused() throws Exception {
     verify(resourceManager).acquireResources(any(), any(), any());
-    verify(worker, never()).prepareExecution(any(), any(), any(), any());
+    verify(worker, never()).prepareExecution(any(), any(), any(), any(), any());
     verify(worker, never()).putRequest(any());
     verify(context, never()).report(SpawnExecutingEvent.create("worker"));
     verify(context, never()).lockOutputFiles(anyInt(), any(), any());
@@ -263,7 +264,8 @@ public class WorkerSpawnRunnerTest {
             /* runfilesTreeUpdater= */ null,
             new WorkerOptions(),
             metricsCollector,
-            new JavaClock());
+            new JavaClock(),
+            new HardlinkSources(fs.getPath("/link_sources")));
     WorkerKey key = createWorkerKey(fs, "mnem", false);
     Path logFile = fs.getPath("/worker.log");
 
@@ -662,7 +664,8 @@ public class WorkerSpawnRunnerTest {
         runfilesTreeUpdater,
         workerOptions,
         metricsCollector,
-        new JavaClock());
+        new JavaClock(),
+        new HardlinkSources(fs.getPath("/link_sources")));
   }
 
   @Test

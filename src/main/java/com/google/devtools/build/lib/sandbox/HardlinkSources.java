@@ -14,33 +14,37 @@
 
 package com.google.devtools.build.lib.sandbox;
 
+import com.google.common.flogger.GoogleLogger;
 import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
 
 /**
- * Copies of input files that the hard link sandbox links to when it can't link to the input
- * itself.
+ * Copies of input files that the hard link sandbox and the Windows worker sandboxes link to when
+ * they can't link to the input itself.
  *
  * <p>A file system limits the number of hard links to one file: NTFS allows 1024. Every tree in
- * the {@link HardlinkSandboxStash}, and every tree that waits for the {@link
- * com.google.devtools.build.lib.exec.TreeDeleter}, holds a link to each of its inputs, so the
- * tools and libraries that all spawns of a language share reach the limit in a large build. A
- * private copy for each spawn would then fill the disk: hundreds of megabytes for each Rust
- * compilation. Instead, the first spawn that can't link an input copies it here once, and the
- * spawns after it link to that copy until it is full too.
+ * the {@code HardlinkSandboxStash}, every tree that waits for the {@link
+ * com.google.devtools.build.lib.exec.TreeDeleter}, and every persistent worker's directory holds a
+ * link to each of its inputs, so the tools and libraries that all spawns of a language share reach
+ * the limit in a large build. A private copy for each spawn or worker would then fill the disk:
+ * hundreds of megabytes for each Rust compilation. Instead, the first spawn that can't link an
+ * input copies it here once, and the spawns after it link to that copy until it is full too.
  *
  * <p>A copy is only made for an input with a known digest, and only shared by inputs with the same
  * source and digest, so that a source file that changes during the command isn't linked in its
- * old state. The copies are below the runner's directory in the sandbox base, on the same file
- * system as the trees, and are deleted with it at the end of the command.
+ * old state. The copies are made for one command, in a directory on the same file system as the
+ * trees, which the owner deletes after the command.
  */
-final class HardlinkSources {
+public final class HardlinkSources {
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private record Key(Path source, HashCode digest) {}
 
@@ -75,14 +79,22 @@ final class HardlinkSources {
           directory.createDirectoryAndParents();
           Path fresh = directory.getChild(Integer.toString(nextCopy.getAndIncrement()));
           copy(source, fresh);
-          if (tryLink(fresh, target)) {
+          boolean linked;
+          try {
+            linked = tryLink(fresh, target);
+          } catch (IOException e) {
+            // Only the target was the problem, so the copy is still good for the next spawns.
+            current = fresh;
+            throw e;
+          }
+          if (linked) {
             current = fresh;
             return true;
           }
           // A new file has a single link, so the file system can't link the copies into the
           // trees at all. The spawn keeps this copy as its own, and later ones copy without
           // waiting for each other.
-          linksUnsupported = true;
+          stopSharing();
           try {
             fresh.renameTo(target);
           } catch (IOException e) {
@@ -103,16 +115,17 @@ final class HardlinkSources {
   private final AtomicInteger nextCopy = new AtomicInteger();
   private final ConcurrentHashMap<Key, Source> sources = new ConcurrentHashMap<>();
   private volatile boolean linksUnsupported;
+  private final AtomicBoolean loggedStopSharing = new AtomicBoolean();
 
   /**
    * @param directory where copies are made, which must be on the file system of the sandbox trees.
    *     It must not exist yet; it is created with the first copy.
    */
-  HardlinkSources(Path directory) {
+  public HardlinkSources(Path directory) {
     this.directory = directory;
   }
 
-  Path directory() {
+  public Path directory() {
     return directory;
   }
 
@@ -122,7 +135,7 @@ final class HardlinkSources {
    *
    * @return whether {@code target} is a hard link to a file with {@code digest}
    */
-  boolean linkOrCopy(Path source, @Nullable byte[] digest, Path target)
+  public boolean linkOrCopy(Path source, @Nullable byte[] digest, Path target)
       throws IOException, InterruptedException {
     if (digest == null || linksUnsupported) {
       copy(source, target);
@@ -133,11 +146,32 @@ final class HardlinkSources {
         .link(target);
   }
 
-  private static boolean tryLink(Path original, Path target) {
+  /** Makes later inputs that can't be linked be copied for each spawn, without waiting. */
+  private void stopSharing() {
+    linksUnsupported = true;
+    if (loggedStopSharing.compareAndSet(false, true)) {
+      logger.atWarning().log(
+          "Can't hard link copies in %s; inputs that can't be linked are copied for each spawn",
+          directory);
+    }
+  }
+
+  /**
+   * Links {@code target} to {@code original}.
+   *
+   * @return false if that fails because of {@code original}, such as when it has reached the file
+   *     system's limit of links or the file system doesn't support them
+   * @throws IOException if it fails because of {@code target}: it exists or its parent directory
+   *     doesn't. Linking to another copy wouldn't help, and isn't a sign that links don't work.
+   */
+  private static boolean tryLink(Path original, Path target) throws IOException {
     try {
       original.createHardLink(target);
       return true;
     } catch (IOException e) {
+      if (target.exists(Symlinks.NOFOLLOW) || !target.getParentDirectory().isDirectory()) {
+        throw e;
+      }
       return false;
     }
   }

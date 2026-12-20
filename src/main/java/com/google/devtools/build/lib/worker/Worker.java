@@ -18,6 +18,7 @@ import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.sandbox.Cgroup;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.vfs.Path;
@@ -102,12 +103,17 @@ public abstract class Worker {
   /**
    * Performs the necessary steps to prepare for execution. Once this is done, the worker should be
    * able to receive a WorkRequest without further setup.
+   *
+   * @param linkSources the command's copies of inputs that a sandboxed worker links to when it
+   *     can't link to an input itself; see {@link
+   *     com.google.devtools.build.lib.sandbox.SandboxHelpers#stageInputFile}
    */
   public abstract void prepareExecution(
       SandboxInputs inputFiles,
       SandboxOutputs outputs,
       Set<PathFragment> workerFiles,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException, UserExecException;
 
   /**

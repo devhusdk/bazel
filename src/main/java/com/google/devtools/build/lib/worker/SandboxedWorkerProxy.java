@@ -20,9 +20,10 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.exec.TreeDeleter;
-import com.google.devtools.build.lib.sandbox.SandboxHelpers;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.worker.WorkerProtocol.WorkRequest;
@@ -76,10 +77,11 @@ public class SandboxedWorkerProxy extends WorkerProxy {
       SandboxInputs inputFiles,
       SandboxOutputs outputs,
       Set<PathFragment> workerFiles,
-      ImmutableMap<String, String> clientEnv)
+      ImmutableMap<String, String> clientEnv,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException {
     workerMultiplexer.createSandboxedProcess(
-        workDir, workerFiles, inputFiles, treeDeleter, clientEnv);
+        workDir, workerFiles, inputFiles, treeDeleter, clientEnv, linkSources);
 
     sandboxDir.createDirectoryAndParents();
     LinkedHashSet<PathFragment> dirsToCreate = new LinkedHashSet<>();
@@ -101,7 +103,7 @@ public class SandboxedWorkerProxy extends WorkerProxy {
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
     SandboxHelpers.createDirectories(dirsToCreate, sandboxDir, /* strict= */ false);
-    WorkerExecRoot.createInputs(inputsToCreate, inputFiles, sandboxDir);
+    WorkerExecRoot.createInputs(inputsToCreate, inputFiles, sandboxDir, linkSources);
   }
 
   /** Send the WorkRequest to multiplexer. */

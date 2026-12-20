@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.worker;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.exec.TreeDeleter;
+import com.google.devtools.build.lib.sandbox.HardlinkSources;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxContents;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
@@ -56,7 +57,8 @@ final class WorkerExecRoot {
       Set<PathFragment> workerFiles,
       SandboxInputs inputs,
       SandboxOutputs outputs,
-      TreeDeleter treeDeleter)
+      TreeDeleter treeDeleter,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException {
     if (!cleared) {
       // A directory left by an earlier worker with the same ID (e.g. of a killed server, or one
@@ -105,7 +107,7 @@ final class WorkerExecRoot {
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
     SandboxHelpers.createDirectories(dirsToCreate, workDir, /* strict= */ false);
-    createInputs(inputsToCreate, inputs, workDir);
+    createInputs(inputsToCreate, inputs, workDir, linkSources);
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
     // Files that the worker held open and no input needs are not in the content map, so the next
@@ -118,7 +120,11 @@ final class WorkerExecRoot {
     }
   }
 
-  static void createInputs(Iterable<PathFragment> inputsToCreate, SandboxInputs inputs, Path dir)
+  static void createInputs(
+      Iterable<PathFragment> inputsToCreate,
+      SandboxInputs inputs,
+      Path dir,
+      HardlinkSources linkSources)
       throws IOException, InterruptedException {
     for (PathFragment fragment : inputsToCreate) {
       if (Thread.interrupted()) {
@@ -128,7 +134,7 @@ final class WorkerExecRoot {
       if (inputs.getFiles().containsKey(fragment)) {
         Path fileDest = inputs.getFiles().get(fragment);
         if (fileDest != null) {
-          SandboxHelpers.stageInputFile(key, fileDest);
+          SandboxHelpers.stageInputFile(key, fileDest, fragment, inputs, linkSources);
         } else {
           FileSystemUtils.createEmptyFile(key);
         }
