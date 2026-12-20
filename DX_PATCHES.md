@@ -120,6 +120,8 @@ One commit per PR, its head adapted to 10.0.0rc4 where needed.
 - Don't chmod another directory through a tree artifact's root symlink.
 - Keep interrupts as interrupts while building shared Merkle subtrees.
 - Load BUILD files of in-memory repos without holding a Skyframe thread (devhusdk/bazel#118).
+- Load all Starlark flags of a command together, so flags in different repos share one fetch
+  round (devhusdk/bazel#119).
 
 ## Dropped on 10.0
 
