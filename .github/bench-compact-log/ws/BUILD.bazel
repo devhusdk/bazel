@@ -1,0 +1,26 @@
+load(":defs.bzl", "lib", "tree")
+
+TREES = 200
+
+LIBS = 1500
+
+# A source directory, created by bench.sh, as toolchains and SDKs in external repositories have.
+filegroup(
+    name = "srcdir",
+    srcs = ["big"],
+)
+
+[tree(name = "t%d" % i) for i in range(TREES)]
+
+[
+    lib(
+        name = "l%d" % i,
+        deps = [":t%d" % ((i * 7 + k * 31) % TREES) for k in range(3)],
+    )
+    for i in range(LIBS)
+]
+
+filegroup(
+    name = "all",
+    srcs = [":l%d" % i for i in range(LIBS)],
+)

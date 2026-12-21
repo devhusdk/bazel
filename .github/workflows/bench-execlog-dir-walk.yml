@@ -1,0 +1,143 @@
+# Benchmark for walking directories for the compact execution log on the calling thread:
+# dx-10.0.0rc4-dx6 (A) and dx-10.0.0rc4-dx6 with the fix (B), on a build whose cache hits have
+# tree outputs and a source directory input. Also runs CompactSpawnLogContextTest for B, and the
+# worker tests of dx-10.0.0rc4-dx7 on Windows. Not for upstream.
+name: bench execlog dir walk
+
+on:
+  push:
+    branches: [bench-execlog-dir-walk]
+  workflow_dispatch:
+    inputs:
+      binaries_run:
+        description: Run ID whose bazel-* artifacts to bench instead of building them again
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+  BASE: 304a0b0bc4ee5e1a5fa1a58f730af563b0be0278
+
+jobs:
+  build:
+    if: inputs.binaries_run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        variant: [A, B]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - if: matrix.variant == 'A'
+        shell: bash
+        run: git fetch --depth=1 origin "$BASE" && git checkout "$BASE" -- src
+      - if: runner.os == 'Windows'
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          root=(); flags=(); target=//src:bazel; out=bazel
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            root=(--output_user_root=C:/bb)
+            flags=(--copt=-w --host_copt=-w --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 --repo_env=BAZEL_WINDOWS_SDK_EULA=1)
+            target=//src:bazel.exe; out=bazel.exe
+          fi
+          bazel "${root[@]}" build -c opt --stamp --embed_label=10.0.0 "${flags[@]}" "$target"
+          mkdir -p out && cp "bazel-bin/src/$out" "out/${{ matrix.variant }}-$out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ runner.os }}-${{ matrix.variant }}
+          path: out/*
+      - if: matrix.variant == 'B'
+        name: CompactSpawnLogContextTest
+        shell: bash
+        run: |
+          root=(); flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            root=(--output_user_root=C:/bb)
+            flags=(--copt=-w --host_copt=-w --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 --repo_env=BAZEL_WINDOWS_SDK_EULA=1)
+          fi
+          bazel "${root[@]}" test -c opt "${flags[@]}" --test_filter=CompactSpawnLogContextTest \
+            --test_output=errors //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+
+  worker-tests-windows:
+    if: inputs.binaries_run == ''
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - run: |
+          git config --global core.autocrlf false
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          ref: dx-10.0.0rc4-dx7
+      - run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: WorkerTests and WindowsFileSystemTest
+        shell: bash
+        run: |
+          bazel --output_user_root=C:/bb test -c opt --copt=-w --host_copt=-w \
+            --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1 --repo_env=BAZEL_WINDOWS_SDK_EULA=1 \
+            --test_output=errors //src/test/java/com/google/devtools/build/lib/worker:WorkerTests \
+            //src/test/java/com/google/devtools/build/lib/windows:windows-tests
+
+  bench:
+    needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          "BAZEL_SH=C:\Program Files\Git\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-${{ runner.os }}-*
+          merge-multiple: true
+          path: bin
+          run-id: ${{ inputs.binaries_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Bench
+        shell: bash
+        run: |
+          a=$(ls "$PWD"/bin/A-bazel*); b=$(ls "$PWD"/bin/B-bazel*)
+          chmod +x "$a" "$b"
+          out=$RUNNER_TEMP/out
+          [[ "$RUNNER_OS" == Windows ]] && out=C:/r
+          echo "BENCH_OUT=$out" >> "$GITHUB_ENV"
+          .github/bench-compact-log/bench.sh "$a" "$b" 5 "$PWD/.github/bench-compact-log/ws" "$out"
+      - if: always()
+        name: Collect results
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/res"
+          for f in summary.txt wall.txt populate.log A-1.log B-1.log A-1.json.gz B-1.json.gz A-2.json.gz B-2.json.gz; do
+            if [[ -f "$BENCH_OUT/$f" ]]; then cp "$BENCH_OUT/$f" "$RUNNER_TEMP/res/"; fi
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ runner.os }}
+          path: ${{ runner.temp }}/res
