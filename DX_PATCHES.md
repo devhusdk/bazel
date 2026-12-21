@@ -115,6 +115,8 @@ One commit per PR, its head adapted to the base where needed.
   `--override_platform_cpu_name` entry names it (#33760, fixes #33759). Same-named platforms
   (`@llvm//platforms:linux_x86_64`, `//tools/platforms:linux_x86_64`) no longer share an output
   directory and conflict; the baseline platform keeps the bare name.
+- Report a failed repo fetch behind a source symlink as an I/O error (#33758, fixes #33757),
+  not a crash with exit code 37.
 
 ## Fork patches
 
