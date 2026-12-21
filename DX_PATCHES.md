@@ -109,6 +109,11 @@ One commit per PR, its head adapted to the base where needed.
 - Key configurations by the platform an alias in `--platforms` points to (#33736, fixes #33735),
   so an alias and its platform no longer get conflicting configurations with one output
   directory. Replaces the fork's `--experimental_resolve_platform_aliases`, by default.
+- With the legacy platform-in-output-dir heuristic, the default, a configuration whose platform
+  isn't the baseline's has the platform label in its `-ST-<hash>` unless an
+  `--override_platform_cpu_name` entry names it (#33760, fixes #33759). Same-named platforms
+  (`@llvm//platforms:linux_x86_64`, `//tools/platforms:linux_x86_64`) no longer share an output
+  directory and conflict; the baseline platform keeps the bare name.
 
 ## Fork patches
 
