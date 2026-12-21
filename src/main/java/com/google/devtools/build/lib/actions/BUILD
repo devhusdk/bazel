@@ -261,8 +261,8 @@ java_library(
 )
 
 java_library(
-    name = "changed_files_message",
-    srcs = ["ChangedFilesMessage.java"],
+    name = "changed_files",
+    srcs = ["ChangedFiles.java"],
     visibility = [
         "//src/main/java/com/google/devtools/build/lib:build_lib",
         "//src/main/java/com/google/devtools/build/lib:full_access",
@@ -307,6 +307,7 @@ java_library(
         "ActionCacheChecker.java",
         "ActionCacheUtils.java",
         "NotifyOnActionCacheHit.java",
+        "SymlinkOutputAction.java",
     ],
     visibility = [
         "//src/main/java/com/google/devtools/build/lib:build_lib",
@@ -394,7 +395,7 @@ java_library(
         ":action_key_context",
         ":action_log_buffer_path_generator",
         ":action_lookup_value",
-        ":changed_files_message",
+        ":changed_files",
         ":commandline",
         ":commandline_limits",
         ":completion_context",

@@ -72,6 +72,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactFactory;
 import com.google.devtools.build.lib.actions.ArtifactPathResolver;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
+import com.google.devtools.build.lib.actions.ChangedFiles;
 import com.google.devtools.build.lib.actions.CompletionContext.PathResolverFactory;
 import com.google.devtools.build.lib.actions.DiscoveredModulesPruner;
 import com.google.devtools.build.lib.actions.EnvironmentalExecException;
@@ -236,6 +237,7 @@ import com.google.devtools.build.lib.skyframe.toolchains.RegisteredToolchainsCyc
 import com.google.devtools.build.lib.skyframe.toolchains.RegisteredToolchainsFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.SingleToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainContextKey;
+import com.google.devtools.build.lib.skyframe.toolchains.ToolchainDeclarationsFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.ToolchainResolutionFunction;
 import com.google.devtools.build.lib.skyframe.toolchains.UnloadedToolchainContext;
 import com.google.devtools.build.lib.util.AbruptExitException;
@@ -424,9 +426,16 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   /** True if loading and analysis nodes were cleared (discarded) after analysis to save memory. */
   private boolean analysisCacheCleared;
 
+  private final Object changedFilesLock = new Object();
+
+  @Nullable private volatile ChangedFiles drainedChangedFiles;
+
+  @Nullable private Consumer<ChangedFiles> changedFilesListener;
+
   private final ImmutableMap<SkyFunctionName, SkyFunction> extraSkyFunctions;
 
-  SkyframeIncrementalBuildMonitor incrementalBuildMonitor = new SkyframeIncrementalBuildMonitor();
+  volatile SkyframeIncrementalBuildMonitor incrementalBuildMonitor =
+      new SkyframeIncrementalBuildMonitor();
 
   /**
    * Analysis-phase {@link ActionLookupKey} and {@code PACKAGE} nodes built during this command's
@@ -825,7 +834,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     map.put(
         FileSymlinkInfiniteExpansionUniquenessFunction.NAME,
         new FileSymlinkInfiniteExpansionUniquenessFunction());
-    map.put(SkyFunctions.FILE, new FileFunction(pkgLocator, directories, externalFilesHelper));
+    map.put(SkyFunctions.FILE, new FileFunction(pkgLocator, directories));
     map.put(SkyFunctions.DIRECTORY_LISTING, new DirectoryListingFunction());
     map.put(SkyFunctions.DIRECTORY_TREE_DIGEST, new DirectoryTreeDigestFunction());
     map.put(
@@ -988,6 +997,7 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     map.put(
         SkyFunctions.REGISTERED_EXECUTION_PLATFORMS, new RegisteredExecutionPlatformsFunction());
     map.put(SkyFunctions.REGISTERED_TOOLCHAINS, new RegisteredToolchainsFunction());
+    map.put(SkyFunctions.TOOLCHAIN_DECLARATIONS, new ToolchainDeclarationsFunction());
     map.put(SkyFunctions.SINGLE_TOOLCHAIN_RESOLUTION, new SingleToolchainResolutionFunction());
     map.put(SkyFunctions.TOOLCHAIN_RESOLUTION, new ToolchainResolutionFunction());
     map.put(SkyFunctions.REPOSITORY_MAPPING, new RepositoryMappingFunction(ruleClassProvider));
@@ -1108,21 +1118,63 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     }
   }
 
+  /** Clears per-command changed-files state and any registered listener. */
+  public void resetChangedFiles() {
+    synchronized (changedFilesLock) {
+      drainedChangedFiles = null;
+      changedFilesListener = null;
+    }
+  }
+
   /**
-   * Notify listeners about changed files, and release any associated memory afterwards.
+   * Registers a single listener to be notified when changed files are drained, or {@code null} to
+   * clear it.
+   */
+  public void setChangedFilesListener(@Nullable Consumer<ChangedFiles> changedFilesListener) {
+    synchronized (changedFilesLock) {
+      checkState(
+          this.changedFilesListener == null || changedFilesListener == null,
+          "Changed files listener already registered");
+      this.changedFilesListener = changedFilesListener;
+    }
+  }
+
+  /**
+   * Captures the changed files for the current command, notifies any registered listener, and
+   * releases the underlying monitor state.
    *
    * <p>It's called at the end of the execution of a Blaze command and if the command builds, before
    * the execution phase starts. In the latter case, the invocation at the end of the command will
-   * be a no-op so that the event about changed files is posted only once.
+   * be a no-op so that changed files are captured and dispatched only once.
    *
-   * <p>The reason why the event about changed files is posted early if the command builds is that
-   * it's used in the execution phase.
+   * <p>The reason changed files are drained early if the command builds is that the execution phase
+   * consumes them.
    */
   public void drainChangedFiles() {
-    if (incrementalBuildMonitor != null) {
-      incrementalBuildMonitor.alertListeners(getEventBus());
+    ChangedFiles changedFiles;
+    Consumer<ChangedFiles> listener;
+    synchronized (changedFilesLock) {
+      if (incrementalBuildMonitor == null) {
+        return;
+      }
+      changedFiles = incrementalBuildMonitor.buildChangedFiles();
       incrementalBuildMonitor = null;
+      drainedChangedFiles = changedFiles;
+      listener = changedFilesListener;
+      changedFilesListener = null;
     }
+    if (listener != null) {
+      listener.accept(changedFiles);
+    }
+  }
+
+  /**
+   * Returns the changed files captured by {@link #drainChangedFiles()} for the current command, or
+   * {@code null} if none were drained yet.
+   */
+  @Nullable
+  public ChangedFiles getDrainedChangedFiles() {
+    return drainedChangedFiles;
   }
 
   /**
@@ -1276,6 +1328,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       // between builds on idle servers.
       skycacheCoordinator = RemoteAnalysisCacheManager.createDisabled();
       skycacheReaderDepsProvider = SkycacheDeps.createDisabled();
+      synchronized (changedFilesLock) {
+        changedFilesListener = null;
+      }
     }
   }
 
@@ -3278,7 +3333,10 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       setDeletedPackages(packageOptions.getDeletedPackagesOrEmptySet());
     }
 
-    incrementalBuildMonitor = new SkyframeIncrementalBuildMonitor();
+    synchronized (changedFilesLock) {
+      incrementalBuildMonitor = new SkyframeIncrementalBuildMonitor();
+      drainedChangedFiles = null;
+    }
     analysisEvaluationsDuringExecution.clear();
     invalidateTransientErrors();
     sourceArtifactsSeen.reset();
@@ -4251,7 +4309,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
       if (externalDirtinessChecker != null) {
         recordingDiffer.invalidate(
             externalFilesHelper.getExtraKeysToInvalidate(
-                externalDirtinessChecker.getDirtyExternalRepos(), eventHandler));
+                externalDirtinessChecker.getDirtyExternalRepos(),
+                externalDirtinessChecker.getDirtyLinkedRepos(),
+                eventHandler));
       }
       handleChangedFiles(
           diffPackageRootsUnderWhichToCheck,
@@ -4358,8 +4418,11 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
         getNumberOfModifiedFiles(keysToBeChangedLaterInThisBuild)
             + getNumberOfModifiedFiles(changedKeysWithNewValues.keySet()));
     numSourceFilesCheckedBecauseOfMissingDiffs += numSourceFilesCheckedIfDiffWasMissing;
-    incrementalBuildMonitor.accrue(keysToBeChangedLaterInThisBuild);
-    incrementalBuildMonitor.accrue(changedKeysWithNewValues.keySet());
+    SkyframeIncrementalBuildMonitor monitor = incrementalBuildMonitor;
+    if (monitor != null) {
+      monitor.accrue(keysToBeChangedLaterInThisBuild);
+      monitor.accrue(changedKeysWithNewValues.keySet());
+    }
   }
 
   private static final int MAX_NUMBER_OF_CHANGED_KEYS_TO_LOG = 10;
