@@ -1,0 +1,23 @@
+load(":defs.bzl", "lib", "tools")
+
+tools(name = "tools", n = 500)
+
+LAYERS = 6
+WIDTH = 700
+
+[
+    lib(
+        name = "l%d_%d" % (layer, i),
+        deps = [] if layer == 0 else [
+            ":l%d_%d" % (layer - 1, (i * 7 + k * 131) % WIDTH)
+            for k in range(3)
+        ],
+    )
+    for layer in range(LAYERS)
+    for i in range(WIDTH)
+]
+
+filegroup(
+    name = "all",
+    srcs = [":l%d_%d" % (layer, i) for layer in range(LAYERS) for i in range(WIDTH)],
+)
