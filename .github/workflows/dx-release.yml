@@ -1,7 +1,7 @@
-# Builds, tests and publishes the devhusdk patched Bazel (10.0.0rc4 plus fixes, see DX_PATCHES.md).
-# The build label is the tag, "10.0.0-rc4dxN", so every fork binary identifies itself. Bazel reads
-# it as release 10.0.0 with the suffix "-rc4dxN", and Bazelisk accepts it as a patch version
-# because the suffix after the single hyphen is one word.
+# Builds, tests and publishes the devhusdk patched Bazel (release-10.0.0 plus fixes, see
+# DX_PATCHES.md). The build label is the tag, "10.0.0-dxN", so every fork binary identifies itself.
+# Bazel reads it as release 10.0.0 with the suffix "-dxN", and Bazelisk accepts it as a patch
+# version because the suffix after the single hyphen is one word.
 # Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
 # with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
 name: dx release
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag 10.0.0-rc4dxN or 10.0.0-dxN; the build label is the tag"
+        description: "Release tag 10.0.0-dxN; the build label is the tag"
         required: true
       publish:
         description: "Create the GitHub release, or replace the assets of an existing one"
@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TAG: ${{ inputs.tag || '10.0.0-rc4dx0' }}
+  TAG: ${{ inputs.tag || '10.0.0-dx0' }}
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
 
@@ -162,8 +162,8 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(rc[0-9]+)?dx[0-9]+$ ]]; then
-            echo "tag '$TAG' is not of the form 10.0.0-rc4dxN or 10.0.0-dxN" >&2
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dx[0-9]+$ ]]; then
+            echo "tag '$TAG' is not of the form 10.0.0-dxN" >&2
             exit 1
           fi
           label="$TAG"
