@@ -26,6 +26,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.DirectoryNode;
 import build.bazel.remote.execution.v2.FileNode;
@@ -38,6 +39,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.ActionInput;
+import com.google.devtools.build.lib.actions.FileStatusWithMetadata;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.FetchProgress;
 import com.google.devtools.build.lib.events.Reporter;
@@ -49,11 +51,13 @@ import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.lib.vfs.inmemoryfs.FileSystemSnapshot;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunction;
 import java.io.IOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
@@ -1465,6 +1469,130 @@ public final class RemoteExternalOverlayFileSystemTest {
                         .setName(name)
                         .setDigest(digestUtil.compute(contents.getBytes(UTF_8)))))
         .build();
+  }
+
+  @Test
+  public void injectRemoteRepo_sameDirectoryDigestHasIndependentMetadata() throws Exception {
+    var digests = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var directory =
+        Directory.newBuilder()
+            .addFiles(
+                FileNode.newBuilder()
+                    .setName("script")
+                    .setIsExecutable(true)
+                    .setDigest(digests.compute("script".getBytes(UTF_8))))
+            .build();
+    var child = DirectoryNode.newBuilder().setDigest(digests.compute(directory));
+    var tree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addDirectories(child.setName("a"))
+                    .addDirectories(child.setName("b")))
+            .addChildren(directory)
+            .build();
+
+    var overlay = newOverlay(digests);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, digests.compute(tree), tree, "marker", env))
+          .isTrue();
+      var repo = overlay.getPath("/output/external/repo");
+      var a = repo.getRelative("a/script");
+      var lease = Instant.parse("2035-01-01T00:00:00Z");
+      var metadataA = ((FileStatusWithMetadata) a.stat()).getMetadata();
+      metadataA.setExpirationTime(lease);
+      a.setExecutable(false);
+
+      var b = repo.getRelative("b/script");
+      assertThat(b.isExecutable()).isTrue();
+      var metadataB = ((FileStatusWithMetadata) b.stat()).getMetadata();
+      assertThat(metadataB.getExpirationTime()).isNotEqualTo(lease);
+      assertThat(metadataB.getDigest()).isNotSameInstanceAs(metadataA.getDigest());
+      assertThat(a.isExecutable()).isFalse();
+      assertThat(metadataA.getExpirationTime()).isEqualTo(lease);
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_validatesLinkAtEachMountPoint() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var shared =
+        Directory.newBuilder()
+            .addSymlinks(SymlinkNode.newBuilder().setName("unused").setTarget("../../file"))
+            .build();
+    var deep =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("nested").setDigest(digestUtil.compute(shared)))
+            .build();
+    var root =
+        Directory.newBuilder()
+            .addDirectories(
+                DirectoryNode.newBuilder().setName("deep").setDigest(digestUtil.compute(deep)))
+            .addDirectories(
+                DirectoryNode.newBuilder()
+                    .setName("shallow")
+                    .setDigest(digestUtil.compute(shared)));
+    var tree = Tree.newBuilder().setRoot(root).addChildren(deep).addChildren(shared).build();
+    var overlay = newOverlay(digestUtil);
+    try {
+      // deep/nested/unused resolves inside the repo. shallow/unused escapes.
+      var error =
+          assertThrows(
+              IOException.class,
+              () -> overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env));
+      assertThat(error)
+          .hasMessageThat()
+          .contains("symlink target /output/external/file is outside");
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void treeReader_internsOnlyMatchingSnapshots() throws Exception {
+    var reader = new RemoteRepositoryTreeReader();
+    var digests = mock(DigestUtil.class);
+    var withLink =
+        Directory.newBuilder()
+            .addSymlinks(SymlinkNode.newBuilder().setName("link").setTarget("../../file"))
+            .build();
+    var empty = Directory.getDefaultInstance();
+    var digest = Digest.getDefaultInstance();
+    when(digests.compute(withLink)).thenReturn(digest);
+    when(digests.compute(empty)).thenReturn(digest);
+    var root =
+        Directory.newBuilder()
+            .addDirectories(DirectoryNode.newBuilder().setName("child").setDigest(digest))
+            .build();
+    var rootDigest = Digest.newBuilder().setHash("01").build();
+    when(digests.compute(root)).thenReturn(rootDigest);
+    var deep =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addDirectories(
+                        DirectoryNode.newBuilder().setName("dir").setDigest(rootDigest)))
+            .addChildren(root)
+            .addChildren(withLink)
+            .build();
+    var shallow = Tree.newBuilder().setRoot(root).addChildren(empty).build();
+
+    var a = readSnapshot(reader, digests, deep, "/a");
+    var b = readSnapshot(reader, digests, deep, "/b");
+    assertThat(a.children().get("dir")).isSameInstanceAs(b.children().get("dir"));
+
+    // Reusing dir/child from the other Tree would put its ../../file link outside /c.
+    var c = readSnapshot(reader, digests, shallow, "/c");
+    assertThat(((FileSystemSnapshot.Directory) c.children().get("child")).children()).isEmpty();
+  }
+
+  private static FileSystemSnapshot.Directory readSnapshot(
+      RemoteRepositoryTreeReader reader, DigestUtil digests, Tree tree, String path)
+      throws IOException {
+    return reader.read(digests, tree, PathFragment.create(path), ignored -> {}, ignored -> {});
   }
 
   private static RemoteExternalOverlayFileSystem newOverlay(DigestUtil digestUtil)
