@@ -1,7 +1,7 @@
 Patched Bazel 10.0.0rc4. Bazelisk: put `devhusdk/<tag>` in `.bazelversion`.
 
-The build label of release `10.0.0rc4-dxN` is `10.0.0rc4-dxN`. Bazel's `bazel_compatibility` check
-reads it as release 10.0.0 with the suffix `rc4-dxN`.
+Releases are tagged `10.0.0-rc4dxN`, which Bazelisk accepts; the build label is the tag. Bazel's
+`bazel_compatibility` check reads it as release 10.0.0 with the suffix `-rc4dxN`.
 
 Base: the upstream release candidate 10.0.0rc4 (tag `10.0.0rc4`).
 

@@ -1,7 +1,7 @@
 # Builds, tests and publishes the devhusdk patched Bazel (10.0.0rc4 plus fixes, see DX_PATCHES.md).
-# The build label is the tag, "10.0.0rc4-dxN", so every fork binary identifies itself. It has three
-# dot-separated release segments, like upstream's "8.0.0-pre.20240101.1"; Bazel reads the
-# "rc4-dxN" after them as a suffix.
+# The build label is the tag, "10.0.0-rc4dxN", so every fork binary identifies itself. Bazel reads
+# it as release 10.0.0 with the suffix "-rc4dxN", and Bazelisk accepts it as a patch version
+# because the suffix after the single hyphen is one word.
 # Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
 # with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
 name: dx release
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag 10.0.0rc4-dxN (or 10.0.0rc4-dx.N); the build label is 10.0.0rc4-dxN"
+        description: "Release tag 10.0.0-rc4dxN or 10.0.0-dxN; the build label is the tag"
         required: true
       publish:
         description: "Create the GitHub release, or replace the assets of an existing one"
@@ -27,7 +27,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  TAG: ${{ inputs.tag || '10.0.0rc4-dx0' }}
+  TAG: ${{ inputs.tag || '10.0.0-rc4dx0' }}
   MSYS_NO_PATHCONV: "1"
   MSYS2_ARG_CONV_EXCL: "*"
 
@@ -162,11 +162,11 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          if [[ ! "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?)-dx\.?([0-9]+)$ ]]; then
-            echo "tag '$TAG' is not of the form 10.0.0rc4-dxN or 10.0.0-dxN" >&2
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(rc[0-9]+)?dx[0-9]+$ ]]; then
+            echo "tag '$TAG' is not of the form 10.0.0-rc4dxN or 10.0.0-dxN" >&2
             exit 1
           fi
-          label="${BASH_REMATCH[1]}-dx${BASH_REMATCH[3]}"
+          label="$TAG"
           echo "LABEL=$label" >> "$GITHUB_ENV"
           root=()
           if [[ "$RUNNER_OS" == Windows ]]; then root=(--output_user_root=C:/b); fi
@@ -229,8 +229,7 @@ jobs:
       - name: Smoke test
         shell: bash
         run: |
-          [[ "$TAG" =~ ^([0-9]+\.[0-9]+\.[0-9]+(rc[0-9]+)?)-dx\.?([0-9]+)$ ]]
-          label="${BASH_REMATCH[1]}-dx${BASH_REMATCH[3]}"
+          label="$TAG"
           bin="$PWD/bazel-$TAG-darwin-arm64"
           chmod +x "$bin"
           "$bin" --ignore_all_rc_files version | tee version.txt
