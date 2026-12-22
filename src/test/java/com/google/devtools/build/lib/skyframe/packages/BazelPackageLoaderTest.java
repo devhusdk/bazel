@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.skyframe.packages;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.devtools.build.lib.testutil.MoreAsserts.assertContainsEvent;
 import static com.google.devtools.build.lib.testutil.MoreAsserts.assertNoEvents;
 import static org.junit.Assert.assertThrows;
 
@@ -178,5 +179,22 @@ public final class BazelPackageLoaderTest extends AbstractPackageLoaderTest {
     assertThat(aPkg.containsErrors()).isFalse();
     assertThrows(NoSuchTargetException.class, () -> aPkg.getTarget("sub/a.txt"));
     assertNoEvents(handler.getEvents());
+  }
+
+  @Test
+  public void buildFileSymlinkCycleInGlobbedDirectory() throws Exception {
+    file("a/BUILD", "filegroup(name = 'fg', srcs = glob(['sub/a.txt']))");
+    file("a/sub/a.txt");
+    symlink("a/sub/BUILD", path("a/sub/BUILD"));
+
+    PackageIdentifier pkgId = PackageIdentifier.createInMainRepo(PathFragment.create("a"));
+    Package aPkg;
+    try (PackageLoader pkgLoader = newPackageLoader()) {
+      aPkg = pkgLoader.loadPackage(pkgId);
+    }
+    assertThat(aPkg.containsErrors()).isTrue();
+    assertContainsEvent(
+        handler.getEvents(),
+        "no such package 'a/sub': Symlink cycle detected while trying to find BUILD file");
   }
 }
