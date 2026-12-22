@@ -1,0 +1,952 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java b/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
+index 5c8ee4ce06..79922a3ffd 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
+@@ -504,12 +504,6 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
+       // exist, so we plant symlinks in reverse order and only after any download has completed.
+       var plantSymlinks = concat(Lists.transform(symlinks.reverse(), this::plantSymlink));
+ 
+-      if (!canDownloadFile(inputPath, metadata)) {
+-        // If the artifact is a declared ("unresolved") symlink, it can't be "downloaded", but the
+-        // symlink logic above creates it.
+-        return toListenableFuture(plantSymlinks);
+-      }
+-
+       for (var symlink : symlinks) {
+         // A symlink may be located at an ancestor of the path, e.g. at the root of the tree
+         // artifact that a TreeFileArtifact belongs to or at a directory of an external repo, so the
+@@ -517,6 +511,12 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
+         inputPath = symlink.resolveOne(inputPath);
+       }
+ 
++      if (!canDownloadFile(inputPath, metadata)) {
++        // If the artifact is a declared ("unresolved") symlink, it can't be "downloaded", but the
++        // symlink logic above creates it.
++        return toListenableFuture(plantSymlinks);
++      }
++
+       @Nullable Path treeRootPath = maybeGetTreeRoot(input, metadataSupplier);
+ 
+       Completable result =
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
+index d282d1e42e..9c1c42136a 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
+@@ -228,7 +228,7 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
+     }
+     try (SilentCloseable c =
+         Profiler.instance().profile(ProfilerTask.INFO, "action.prepareOutputsForRewinding")) {
+-      prepareOutputsForRewinding(action);
++      prepareOutputsForDeletion(action);
+     } catch (Throwable t) {
+       writeLock.unlockWrite();
+       throw t;
+@@ -240,7 +240,8 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
+    * Cancels all async tasks that operate on the action's outputs and resets any cached data about
+    * their prefetching state.
+    */
+-  private void prepareOutputsForRewinding(Action action) throws InterruptedException {
++  @Override
++  public void prepareOutputsForDeletion(Action action) throws InterruptedException {
+     ImmutableList<Cancellable> tasks = outputUploadTasks.remove(actionKeyFor(action));
+     if (tasks != null) {
+       // Request cancellation from every task before awaiting any one of them so that an
+@@ -334,7 +335,7 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
+   @CheckReturnValue
+   public Runnable registerOutputUploadTask(ActionExecutionMetadata action, Cancellable task) {
+     PathFragment key = actionKeyFor(action);
+-    // merge is atomic with respect to the removal of the entry in prepareOutputsForRewinding.
++    // merge is atomic with respect to the removal of the entry in prepareOutputsForDeletion.
+     outputUploadTasks.merge(
+         key,
+         ImmutableList.of(task),
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/ActionExecutionState.java b/src/main/java/com/google/devtools/build/lib/skyframe/ActionExecutionState.java
+index e2a5814e2a..2155e0b24e 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/ActionExecutionState.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/ActionExecutionState.java
+@@ -308,6 +308,11 @@ final class ActionExecutionState {
+      */
+     boolean isDone();
+ 
++    /** Returns true if and only if the action is complete and failed rather than interrupted. */
++    default boolean isFailure() {
++      return false;
++    }
++
+     /**
+      * Returns the next state of the state machine after performing some work towards the end goal
+      * of executing the action. This must only be called if {@link #isDone} returns false, and must
+@@ -390,6 +395,11 @@ final class ActionExecutionState {
+       return true;
+     }
+ 
++    @Override
++    public boolean isFailure() {
++      return e instanceof ActionExecutionException;
++    }
++
+     @Override
+     public ActionStepOrResult run(SkyFunction.Environment env) {
+       throw new IllegalStateException();
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/SkyframeActionExecutor.java b/src/main/java/com/google/devtools/build/lib/skyframe/SkyframeActionExecutor.java
+index 7df785dfa5..e97e56eeaf 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/SkyframeActionExecutor.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/SkyframeActionExecutor.java
+@@ -1266,11 +1266,7 @@ public final class SkyframeActionExecutor {
+                 // This call generally deletes any files at locations that are declared outputs of
+                 // the action, although some actions perform additional work, while others
+                 // intentionally keep previous outputs in place.
+-                action.prepare(
+-                    actionExecutionContext.getExecRoot(),
+-                    actionExecutionContext.getPathResolver(),
+-                    outputService.bulkDeleter(),
+-                    useArchivedTreeArtifacts(action));
++                prepareAction();
+               } catch (IOException e) {
+                 logger.atWarning().withCause(e).log(
+                     "failed to delete output files before executing action: '%s'", action);
+@@ -1298,7 +1294,19 @@ public final class SkyframeActionExecutor {
+                     wasRewound,
+                     discoveredInputs,
+                     actionExecutionContext.getInputMetadataProvider())) {
+-              return executeAction(env.getListener(), action);
++              ActionStepOrResult result;
++              try {
++                result = executeAction(env.getListener(), action);
++              } catch (LostInputsActionExecutionException e) {
++                if (wasRewound) {
++                  deleteIncompleteOutputs();
++                }
++                throw e;
++              }
++              if (wasRewound && result.isFailure()) {
++                deleteIncompleteOutputs();
++              }
++              return result;
+             }
+           }
+         } catch (LostInputsActionExecutionException e) {
+@@ -1312,6 +1320,52 @@ public final class SkyframeActionExecutor {
+       }
+     }
+ 
++    private void prepareAction() throws IOException, InterruptedException {
++      action.prepare(
++          actionExecutionContext.getExecRoot(),
++          actionExecutionContext.getPathResolver(),
++          outputService.bulkDeleter(),
++          useArchivedTreeArtifacts(action));
++    }
++
++    /**
++     * Deletes the outputs of a rewound action that failed or lost an input when executed again.
++     *
++     * <p>Other actions may have obtained the metadata of the outputs before the action was rewound
++     * and may still run after it has failed, e.g. with {@code --keep_going}. They download a
++     * missing output again or report it as lost, but would mistake a partial output for the one
++     * described by the metadata. This must thus be called before the lock acquired by {@link
++     * OutputService.RewoundActionSynchronizer#enterActionPreparation} is released.
++     *
++     * <p>Must not be called after an interrupt, when a spawn may still write to the outputs and
++     * make the deletion fail. The interrupt also stops the actions that could consume the outputs,
++     * although not at the same moment: threads are interrupted one by one, so an action waiting for
++     * the lock can still acquire it and run until its own thread is interrupted.
++     */
++    private void deleteIncompleteOutputs() throws ActionExecutionException, InterruptedException {
++      if (!actionFileSystemType().shouldDoEagerActionPrep()) {
++        return;
++      }
++      try (SilentCloseable c =
++          Profiler.instance().profile(ProfilerTask.INFO, "action.deleteIncompleteOutputs")) {
++        // An upload lists the outputs on disk and could thus store a partially deleted tree as the
++        // result of a spawn that succeeded.
++        outputService.getRewoundActionSynchronizer().prepareOutputsForDeletion(action);
++        prepareAction();
++      } catch (IOException e) {
++        String message = "failed to delete incomplete output files of rewound action";
++        logger.atWarning().withCause(e).log("%s: '%s'", message, action);
++        printError(message + ": " + e.getMessage(), action);
++        // Stop the build even with --keep_going since other actions could consume the outputs.
++        throw new ActionExecutionException(
++            message,
++            e,
++            action,
++            /* catastrophe= */ true,
++            createDetailedExitCode(message, Code.ACTION_OUTPUTS_DELETION_FAILURE));
++      }
++    }
++
+     private String getOwnerLabelAsString(Action action) {
+       ActionOwner owner = action.getOwner();
+       if (owner == null) {
+diff --git a/src/main/java/com/google/devtools/build/lib/vfs/OutputService.java b/src/main/java/com/google/devtools/build/lib/vfs/OutputService.java
+index 4f59234e92..e637ba2909 100644
+--- a/src/main/java/com/google/devtools/build/lib/vfs/OutputService.java
++++ b/src/main/java/com/google/devtools/build/lib/vfs/OutputService.java
+@@ -312,6 +312,15 @@ public interface OutputService {
+         Action action, NestedSet<Artifact> evaluatedInputs, InputMetadataProvider metadataProvider)
+         throws InterruptedException;
+ 
++    /**
++     * Waits until no background work started by the current execution of a rewound action, such as
++     * the upload of the outputs of a spawn that succeeded, accesses the action's outputs anymore.
++     *
++     * <p>Must be called before these outputs are deleted after an execution that didn't complete,
++     * while the guard returned by {@link #enterActionPreparation} is still held.
++     */
++    void prepareOutputsForDeletion(Action action) throws InterruptedException;
++
+     /**
+      * A no-op implementation of {@link RewoundActionSynchronizer}, suitable for action filesystems
+      * that support racy access to action outputs.
+@@ -339,6 +348,9 @@ public interface OutputService {
+               InputMetadataProvider metadataProvider) {
+             return () -> {};
+           }
++
++          @Override
++          public void prepareOutputsForDeletion(Action action) {}
+         };
+   }
+ }
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/BUILD b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+index b82f7ba870..5f65e606fe 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+@@ -391,6 +391,7 @@ java_test(
+         "//src/main/java/com/google/devtools/build/lib/runtime:blaze_command_cluster",
+         "//src/main/java/com/google/devtools/build/lib/runtime:block_waiting_module",
+         "//src/main/java/com/google/devtools/build/lib/runtime:build_summary_stats_module",
++        "//src/main/java/com/google/devtools/build/lib/skyframe/rewinding:action_rewound_event",
+         "//src/main/java/com/google/devtools/build/lib/standalone",
+         "//src/main/java/com/google/devtools/build/lib/util:abrupt_exit_exception",
+         "//src/main/java/com/google/devtools/build/lib/util:os",
+@@ -403,6 +404,8 @@ java_test(
+         "//src/test/java/com/google/devtools/build/lib/skyframe/rewinding:rewinding_tests_helper",
+         "//src/test/java/com/google/devtools/build/lib/testutil:action_event_recorder",
+         "//third_party/java/guava:collect",
++        "//third_party/java/guava:concurrent",
++        "//third_party/java/guava:eventbus",
+         "//third_party/java/junit",
+         "//third_party/java/testparameterinjector",
+         "//third_party/java/truth",
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/BuildWithoutTheBytesIntegrationTest.java b/src/test/java/com/google/devtools/build/lib/remote/BuildWithoutTheBytesIntegrationTest.java
+index 2968969dc7..1beebfe6d1 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/BuildWithoutTheBytesIntegrationTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/BuildWithoutTheBytesIntegrationTest.java
+@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.remote;
+ 
+ import static com.google.common.collect.Iterables.getOnlyElement;
+ import static com.google.common.truth.Truth.assertThat;
++import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
+ import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContent;
+ import static java.nio.charset.StandardCharsets.UTF_8;
+ import static org.junit.Assert.assertThrows;
+@@ -23,7 +24,11 @@ import static org.junit.Assume.assumeTrue;
+ 
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.Sets;
++import com.google.common.eventbus.AllowConcurrentEvents;
++import com.google.common.eventbus.Subscribe;
++import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
+ import com.google.devtools.build.lib.actions.ActionLookupData;
++import com.google.devtools.build.lib.actions.ActionStartedEvent;
+ import com.google.devtools.build.lib.actions.Artifact;
+ import com.google.devtools.build.lib.actions.BuildFailedException;
+ import com.google.devtools.build.lib.actions.SpawnResult;
+@@ -38,6 +43,7 @@ import com.google.devtools.build.lib.runtime.BlazeRuntime;
+ import com.google.devtools.build.lib.runtime.BlockWaitingModule;
+ import com.google.devtools.build.lib.runtime.BuildSummaryStatsModule;
+ import com.google.devtools.build.lib.server.FailureDetails;
++import com.google.devtools.build.lib.skyframe.rewinding.ActionRewoundEvent;
+ import com.google.devtools.build.lib.skyframe.rewinding.RewindingTestsHelper;
+ import com.google.devtools.build.lib.standalone.StandaloneModule;
+ import com.google.devtools.build.lib.testutil.ActionEventRecorder;
+@@ -54,6 +60,7 @@ import com.google.testing.junit.testparameterinjector.TestParameterInjector;
+ import java.io.IOException;
+ import java.util.List;
+ import java.util.UUID;
++import java.util.concurrent.CountDownLatch;
+ import org.junit.ClassRule;
+ import org.junit.Rule;
+ import org.junit.Test;
+@@ -1153,6 +1160,112 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
+     }
+   }
+ 
++  @Test
++  public void actionRewinding_rewoundActionFailsWithPartialOutput(
++      @TestParameter boolean remoteConsumer) throws Exception {
++    // With a disk cache, foo.out would never be lost.
++    assumeFalse(useDiskCache);
++    // Tells //a:foo to fail after it has written a part of its output.
++    Path fail = getWorkspace().getRelative("fail");
++    Path failed = getWorkspace().getRelative("failed");
++    write(
++        "a/BUILD",
++        """
++        genrule(
++            name = "foo",
++            outs = ["foo.out"],
++            cmd = "if [ -e '%s' ]; then echo -n fo > $@; touch '%s'; exit 1; fi; echo -n foo > $@",
++        )
++
++        [
++            genrule(
++                name = name,
++                srcs = [":foo.out"],
++                outs = [name + ".out"],
++                cmd = "cat $(location :foo.out) > $@",
++            )
++            for name in ["bar", "baz"]
++        ]
++
++        genrule(
++            name = "qux",
++            srcs = [
++                ":foo.out",
++                ":bar.out",
++            ],
++            outs = ["qux.out"],
++            cmd = "cat $(SRCS) > $@",
++        )
++        """
++            .formatted(fail.getPathString(), failed.getPathString()));
++    enableActionRewinding();
++
++    // Execute remotely without downloading outputs, so that foo.out only exists in the CAS, and
++    // delete it from there.
++    buildTarget("//a:foo");
++    worker.evictBlob("foo".getBytes(UTF_8));
++
++    // Both //a:bar and //a:baz discover that foo.out is lost and rewind //a:foo, but //a:baz only
++    // does so after //a:foo has been executed again for //a:bar and //a:qux has obtained the now
++    // local metadata of foo.out. When //a:foo is executed for //a:baz, it fails after writing a
++    // part of foo.out. //a:qux only consumes foo.out after that.
++    addOptions("--strategy_regexp=.*=local", "--noremote_upload_local_results", "--keep_going");
++    if (remoteConsumer) {
++      addOptions("--strategy_regexp=//a:qux=remote");
++    }
++    ensureMinimumJobs(5);
++    var bazLostInput = new CountDownLatch(1);
++    var quxStarted = new CountDownLatch(1);
++    getRuntimeWrapper()
++        .registerSubscriber(
++            new Object() {
++              @Subscribe
++              @AllowConcurrentEvents
++              @SuppressWarnings("unused")
++              void actionRewound(ActionRewoundEvent event) {
++                switch (getLabel(event.getFailedRewoundAction())) {
++                  case "//a:bar" -> awaitUninterruptibly(bazLostInput);
++                  case "//a:baz" -> {
++                    bazLostInput.countDown();
++                    awaitUninterruptibly(quxStarted);
++                  }
++                  default -> {}
++                }
++              }
++
++              @Subscribe
++              @AllowConcurrentEvents
++              @SuppressWarnings("unused")
++              void actionStarted(ActionStartedEvent event) throws Exception {
++                if (!getLabel(event.getAction()).equals("//a:qux") || quxStarted.getCount() == 0) {
++                  return;
++                }
++                FileSystemUtils.touchFile(fail);
++                quxStarted.countDown();
++                // No events are posted for the execution of a rewound action.
++                while (!failed.exists()) {
++                  Thread.sleep(10);
++                }
++              }
++
++              private static String getLabel(ActionExecutionMetadata action) {
++                return action.getOwner().getLabel().getCanonicalForm();
++              }
++            });
++    var rewoundKeys = rewindingTestsHelper.collectOrderedRewoundKeys();
++    assertThrows(
++        BuildFailedException.class, () -> buildTarget("//a:bar", "//a:baz", "//a:qux"));
++    assertRewoundActions(rewoundKeys, "//a:foo", "//a:foo");
++    // //a:qux has to find foo.out lost rather than fail because it uploaded the partial contents.
++    assertDoesNotContainEvent("Executing genrule //a:qux failed");
++
++    // //a:qux must not have been cached with the partial contents of foo.out.
++    fail.delete();
++    setDownloadToplevel();
++    buildTarget("//a:qux");
++    assertValidOutputFile("a/qux.out", "foofoo");
++  }
++
+   @Test
+   public void downloadTopLevel_deepSymlinkToFile() throws Exception {
+     setDownloadToplevel();
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteActionInputFetcherTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteActionInputFetcherTest.java
+index e58175a0b5..6c57b054bc 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteActionInputFetcherTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteActionInputFetcherTest.java
+@@ -14,6 +14,7 @@
+ package com.google.devtools.build.lib.remote;
+ 
+ import static com.google.common.truth.Truth.assertThat;
++import static java.nio.charset.StandardCharsets.UTF_8;
+ import static org.junit.Assert.assertThrows;
+ import static org.mockito.Mockito.mock;
+ 
+@@ -285,6 +286,64 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase
+         .isEqualTo("hello world");
+   }
+ 
++  @Test
++  public void rewoundActionOutput_localDeletedAndNotInCache_lost() throws Exception {
++    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
++    Artifact a = createLocalArtifact("file", "hello world", metadata);
++    AbstractActionInputPrefetcher prefetcher = createPrefetcher(new HashMap<>());
++
++    // The action is rewound again and fails, which deletes its output.
++    prefetcher.handleRewoundActionOutputs(ImmutableList.of(a));
++    a.getPath().delete();
++
++    var e =
++        assertThrows(
++            BulkTransferException.class,
++            () ->
++                wait(
++                    prefetcher.prefetchFilesInterruptibly(
++                        action,
++                        metadata.keySet(),
++                        metadata::get,
++                        Priority.MEDIUM,
++                        Reason.INPUTS)));
++
++    assertThat(
++            e.getLostArtifacts(execPath -> execPath.equals(a.getExecPath()) ? a : null)
++                .byDigest()
++                .values())
++        .containsExactly(a);
++  }
++
++  @Test
++  public void rewoundActionOutput_localDeletedAndConsumedThroughSymlinkArtifact_redownloaded()
++      throws Exception {
++    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
++    Map<HashCode, byte[]> cas = new HashMap<>();
++    Artifact target = createLocalArtifact("target", "hello world", metadata);
++    FileArtifactValue targetMetadata = metadata.remove(target);
++    cas.put(HashCode.fromBytes(targetMetadata.getDigest()), "hello world".getBytes(UTF_8));
++    Path linkPath = artifactRoot.getRoot().getRelative("link");
++    linkPath.createSymbolicLink(target.getPath());
++    Artifact link = ActionsTestUtil.createArtifact(artifactRoot, linkPath);
++    metadata.put(
++        link,
++        FileArtifactValue.createFromExistingWithResolvedPath(
++            targetMetadata, target.getPath().asFragment()));
++    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
++
++    // Only the action that generates the target is rewound, so the symlink still exists.
++    prefetcher.handleRewoundActionOutputs(ImmutableList.of(target));
++    target.getPath().delete();
++
++    wait(
++        prefetcher.prefetchFilesInterruptibly(
++            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
++
++    assertThat(linkPath.isSymbolicLink()).isTrue();
++    assertThat(FileSystemUtils.readContent(linkPath, UTF_8)).isEqualTo("hello world");
++  }
++
+   @Test
+   public void prefetchFiles_execRootOnOverlayFileSystem_replacesParentFile() throws Exception {
+     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+@@ -313,6 +372,21 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase
+         .isEqualTo("hello world");
+   }
+ 
++  /** Creates an artifact with the metadata of the output of a locally executed action. */
++  private Artifact createLocalArtifact(
++      String rootRelativePath, String contents, Map<ActionInput, FileArtifactValue> metadata)
++      throws IOException {
++    Path path = artifactRoot.getRoot().getRelative(rootRelativePath);
++    path.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.writeContent(path, UTF_8, contents);
++    Artifact artifact = ActionsTestUtil.createArtifact(artifactRoot, path);
++    metadata.put(
++        artifact,
++        FileArtifactValue.createForNormalFile(
++            path.getDigest(), FileContentsProxy.create(path.stat()), path.getFileSize()));
++    return artifact;
++  }
++
+   private CombinedCache newCombinedCache(DigestUtil digestUtil, Map<HashCode, byte[]> cas) {
+     Map<Digest, byte[]> cacheEntries = Maps.newHashMapWithExpectedSize(cas.size());
+     for (Map.Entry<HashCode, byte[]> entry : cas.entrySet()) {
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java
+index 50d3c05d6c..7756b2f15d 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java
+@@ -136,6 +136,24 @@ public final class RemoteRewoundActionSynchronizerTest {
+     verify(actionInputFetcher).handleRewoundActionOutputs(any());
+   }
+ 
++  @Test
++  public void prepareOutputsForDeletion_cancelsTaskRegisteredWhileRewound() throws Exception {
++    Action action = newAction();
++    var task = mock(RemoteRewoundActionSynchronizer.Cancellable.class);
++
++    try (SilentCloseable preparation =
++        synchronizer.enterActionPreparation(action, /* wasRewound= */ true)) {
++      var unused = synchronizer.registerOutputUploadTask(action, task);
++      synchronizer.prepareOutputsForDeletion(action);
++
++      InOrder order = inOrder(task);
++      order.verify(task).requestCancellation();
++      order.verify(task).awaitCompletion();
++    }
++
++    assertThat(synchronizer.hasRegisteredOutputUploadTasks(action)).isFalse();
++  }
++
+   @Test
+   public void unregisterHandle_preventsCancellation() throws Exception {
+     Action action = newAction();
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/BUILD b/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
+index 909b8c50ba..b7252fc2ac 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/BUILD
+@@ -1774,6 +1774,37 @@ java_test(
+     ],
+ )
+ 
++java_test(
++    name = "RewoundActionOutputsTest",
++    timeout = "short",
++    srcs = ["RewoundActionOutputsTest.java"],
++    deps = [
++        ":TimestampBuilderTestCase",
++        "//src/main/java/com/google/devtools/build/lib/actions",
++        "//src/main/java/com/google/devtools/build/lib/actions:artifacts",
++        "//src/main/java/com/google/devtools/build/lib/analysis:blaze_directories",
++        "//src/main/java/com/google/devtools/build/lib/clock",
++        "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
++        "//src/main/java/com/google/devtools/build/lib/events",
++        "//src/main/java/com/google/devtools/build/lib/remote:abstract_action_input_prefetcher",
++        "//src/main/java/com/google/devtools/build/lib/remote:remote_rewound_action_synchronizer",
++        "//src/main/java/com/google/devtools/build/lib/skyframe/rewinding:rewindable_graph_inconsistency_receiver",
++        "//src/main/java/com/google/devtools/build/lib/util:crash_failure_details",
++        "//src/main/java/com/google/devtools/build/lib/vfs",
++        "//src/main/java/com/google/devtools/build/lib/vfs:output_service",
++        "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
++        "//src/main/java/com/google/devtools/build/lib/vfs/inmemoryfs",
++        "//src/main/java/com/google/devtools/build/skyframe",
++        "//src/main/java/com/google/devtools/common/options",
++        "//src/test/java/com/google/devtools/build/lib/actions/util",
++        "//src/test/java/com/google/devtools/build/lib/testutil",
++        "//third_party/java/guava:collect",
++        "//third_party/java/junit",
++        "//third_party/java/mockito",
++        "//third_party/java/truth",
++    ],
++)
++
+ java_test(
+     name = "CachedBzlLoadDataTest",
+     timeout = "short",
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/RewoundActionOutputsTest.java b/src/test/java/com/google/devtools/build/lib/skyframe/RewoundActionOutputsTest.java
+new file mode 100644
+index 0000000000..71da60dac8
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/RewoundActionOutputsTest.java
+@@ -0,0 +1,358 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.skyframe;
++
++import static com.google.common.truth.Truth.assertThat;
++import static com.google.devtools.build.lib.actions.util.ActionCacheTestHelper.AMNESIAC_CACHE;
++import static java.nio.charset.StandardCharsets.UTF_8;
++import static org.junit.Assert.assertThrows;
++import static org.mockito.Mockito.mock;
++
++import com.google.common.collect.ImmutableSet;
++import com.google.common.collect.ImmutableSetMultimap;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
++import com.google.devtools.build.lib.actions.ActionExecutionException;
++import com.google.devtools.build.lib.actions.ActionResult;
++import com.google.devtools.build.lib.actions.Artifact;
++import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
++import com.google.devtools.build.lib.actions.ArtifactRoot;
++import com.google.devtools.build.lib.actions.BuildFailedException;
++import com.google.devtools.build.lib.actions.LostInputsExecException;
++import com.google.devtools.build.lib.actions.util.TestAction;
++import com.google.devtools.build.lib.analysis.BlazeDirectories;
++import com.google.devtools.build.lib.clock.BlazeClock;
++import com.google.devtools.build.lib.collect.nestedset.NestedSet;
++import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
++import com.google.devtools.build.lib.collect.nestedset.Order;
++import com.google.devtools.build.lib.remote.AbstractActionInputPrefetcher;
++import com.google.devtools.build.lib.remote.RemoteRewoundActionSynchronizer;
++import com.google.devtools.build.lib.skyframe.rewinding.RewindableGraphInconsistencyReceiver;
++import com.google.devtools.build.lib.util.CrashFailureDetails;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
++import com.google.devtools.build.lib.vfs.LocalOutputService;
++import com.google.devtools.build.lib.vfs.OutputService;
++import com.google.devtools.build.lib.vfs.OutputService.RewoundActionSynchronizer;
++import com.google.devtools.build.lib.vfs.PathFragment;
++import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import com.google.devtools.build.skyframe.WalkableGraph;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import org.junit.Before;
++import org.junit.Test;
++import org.junit.runner.RunWith;
++import org.junit.runners.JUnit4;
++
++/** Tests for the outputs that a rewound action leaves behind when it doesn't complete again. */
++@RunWith(JUnit4.class)
++public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
++
++  /** The output that can't be deleted, if any. */
++  private volatile PathFragment undeletablePath;
++
++  private RewoundActionSynchronizer rewoundActionSynchronizer = RewoundActionSynchronizer.NOOP;
++
++  @Override
++  protected FileSystem createFileSystem() {
++    return new InMemoryFileSystem(BlazeClock.instance(), DigestHashFunction.SHA256) {
++      @Override
++      public boolean delete(PathFragment path) throws IOException {
++        if (path.equals(undeletablePath)) {
++          throw new IOException("file is in use");
++        }
++        return super.delete(path);
++      }
++    };
++  }
++
++  @Override
++  protected OutputService createOutputService(BlazeDirectories directories) {
++    return new LocalOutputService(directories) {
++      @Override
++      public RewoundActionSynchronizer getRewoundActionSynchronizer() {
++        return rewoundActionSynchronizer;
++      }
++    };
++  }
++
++  @Before
++  public void enableRewinding() throws Exception {
++    options.parse("--rewind_lost_inputs");
++    graphInconsistencyReceiver =
++        new RewindableGraphInconsistencyReceiver(
++            /* heuristicallyDropNodes= */ false, /* skymeldInconsistenciesExpected= */ false);
++    reporter.removeHandler(failFastHandler);
++  }
++
++  @Test
++  public void rewoundActionFails_partialOutputDeleted() throws Exception {
++    Artifact foo = createDerivedArtifact("foo");
++    Artifact bar = createDerivedArtifact("bar");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            foo,
++            (action, execution) -> {
++              if (execution == 1) {
++                write(foo, "foo");
++                return;
++              }
++              write(foo, "fo");
++              throw new IOException("disk full");
++            }));
++    registerAction(losesInputOnce(foo, bar));
++
++    assertThrows(BuildFailedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
++
++    assertContainsEvent("disk full");
++    assertThat(foo.getPath().exists()).isFalse();
++  }
++
++  @Test
++  public void rewoundActionFails_partialTreeDeleted() throws Exception {
++    ArtifactRoot root = createDerivedArtifact("tree").getRoot();
++    TreeArtifact tree =
++        TreeArtifact.create(root, root.getExecPath().getRelative("tree"), ACTION_LOOKUP_KEY);
++    Artifact bar = createDerivedArtifact("bar");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            tree,
++            (action, execution) -> {
++              FileSystemUtils.writeContent(tree.getPath().getChild("child"), UTF_8, "foo");
++              if (execution == 1) {
++                return;
++              }
++              // Not part of the metadata that consumers may have obtained.
++              FileSystemUtils.writeContent(tree.getPath().getChild("temporary"), UTF_8, "fo");
++              throw new IOException("disk full");
++            }));
++    registerAction(losesInputOnce(tree, bar));
++
++    assertThrows(BuildFailedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
++
++    assertContainsEvent("disk full");
++    assertThat(tree.getPath().getChild("child").exists()).isFalse();
++    assertThat(tree.getPath().getChild("temporary").exists()).isFalse();
++  }
++
++  @Test
++  public void rewoundActionFails_partialOutputDeletedAfterUploadHasEnded() throws Exception {
++    // The graph is only used for actions that have inputs and execute after another action has been
++    // rewound, which this test doesn't have.
++    var remoteSynchronizer =
++        new RemoteRewoundActionSynchronizer(
++            mock(AbstractActionInputPrefetcher.class), mock(WalkableGraph.class));
++    rewoundActionSynchronizer = remoteSynchronizer;
++    Artifact foo = createDerivedArtifact("foo");
++    Artifact bar = createDerivedArtifact("bar");
++    var upload =
++        new RemoteRewoundActionSynchronizer.Cancellable() {
++          private boolean cancelled = false;
++          private boolean endedBeforeDeletion = false;
++
++          @Override
++          public void requestCancellation() {
++            cancelled = true;
++          }
++
++          @Override
++          public void awaitCompletion() {
++            try {
++              endedBeforeDeletion = foo.getPath().exists();
++            } catch (IOException e) {
++              throw new UncheckedIOException(e);
++            }
++          }
++        };
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            foo,
++            (action, execution) -> {
++              write(foo, "foo");
++              if (execution == 1) {
++                return;
++              }
++              // One spawn has succeeded and its outputs are uploaded while the next one fails.
++              var unused = remoteSynchronizer.registerOutputUploadTask(action, upload);
++              throw new IOException("disk full");
++            }));
++    registerAction(losesInputOnce(foo, bar));
++
++    assertThrows(BuildFailedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
++
++    assertContainsEvent("disk full");
++    assertThat(upload.cancelled).isTrue();
++    assertThat(upload.endedBeforeDeletion).isTrue();
++    assertThat(foo.getPath().exists()).isFalse();
++  }
++
++  @Test
++  public void rewoundActionLosesInput_partialOutputDeletedBeforeInputIsRecreated()
++      throws Exception {
++    Artifact dep = createDerivedArtifact("dep");
++    Artifact foo = createDerivedArtifact("foo");
++    Artifact bar = createDerivedArtifact("bar");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            dep,
++            (action, execution) -> {
++              if (execution == 2) {
++                assertThat(foo.getPath().exists()).isFalse();
++              }
++              write(dep, "dep");
++            }));
++    registerAction(
++        new FakeAction(
++            NestedSetBuilder.create(Order.STABLE_ORDER, dep),
++            foo,
++            (action, execution) -> {
++              if (execution == 2) {
++                write(foo, "fo");
++                throw lostInput(action, dep);
++              }
++              write(foo, "foo");
++            }));
++    registerAction(losesInputOnce(foo, bar));
++
++    buildArtifacts(amnesiacBuilder(), bar);
++
++    assertThat(FileSystemUtils.readContent(bar.getPath(), UTF_8)).isEqualTo("foo");
++  }
++
++  @Test
++  public void rewoundActionFails_partialOutputCannotBeDeleted_stopsBuildWithKeepGoing()
++      throws Exception {
++    Artifact foo = createDerivedArtifact("foo");
++    Artifact bar = createDerivedArtifact("bar");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            foo,
++            (action, execution) -> {
++              if (execution == 1) {
++                write(foo, "foo");
++                return;
++              }
++              write(foo, "fo");
++              undeletablePath = foo.getPath().asFragment();
++              throw new IOException("disk full");
++            }));
++    registerAction(losesInputOnce(foo, bar));
++    BuilderWithResult builder =
++        createBuilder(AMNESIAC_CACHE, /* threadCount= */ 1, /* keepGoing= */ true);
++
++    assertThrows(BuildFailedException.class, () -> buildArtifacts(builder, bar));
++
++    assertContainsEvent(
++        "failed to delete incomplete output files of rewound action: file is in use");
++    assertThat(builder.getLatestResult().getCatastrophe()).isNotNull();
++  }
++
++  @Test
++  public void rewoundActionInterrupted_partialOutputCannotBeDeleted_buildInterrupted()
++      throws Exception {
++    Artifact foo = createDerivedArtifact("foo");
++    Artifact bar = createDerivedArtifact("bar");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            foo,
++            (action, execution) -> {
++              if (execution == 1) {
++                write(foo, "foo");
++                return;
++              }
++              // With dynamic execution, a branch may still be writing after an interrupt.
++              write(foo, "fo");
++              undeletablePath = foo.getPath().asFragment();
++              throw new InterruptedException();
++            }));
++    registerAction(losesInputOnce(foo, bar));
++
++    assertThrows(InterruptedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
++
++    assertDoesNotContainEvent("failed to delete incomplete output files");
++  }
++
++  @Test
++  public void actionFailsWithoutRewinding_partialOutputKept() throws Exception {
++    Artifact foo = createDerivedArtifact("foo");
++    registerAction(
++        new FakeAction(
++            emptyNestedSet,
++            foo,
++            (action, execution) -> {
++              write(foo, "fo");
++              throw new IOException("disk full");
++            }));
++
++    assertThrows(BuildFailedException.class, () -> buildArtifacts(amnesiacBuilder(), foo));
++
++    assertThat(FileSystemUtils.readContent(foo.getPath(), UTF_8)).isEqualTo("fo");
++  }
++
++  /** Returns an action that copies its input, but reports it as lost when it is first executed. */
++  private static FakeAction losesInputOnce(Artifact input, Artifact output) {
++    return new FakeAction(
++        NestedSetBuilder.create(Order.STABLE_ORDER, input),
++        output,
++        (action, execution) -> {
++          if (execution == 1) {
++            throw lostInput(action, input);
++          }
++          write(output, FileSystemUtils.readContent(input.getPath(), UTF_8));
++        });
++  }
++
++  private static ActionExecutionException lostInput(FakeAction action, Artifact input) {
++    return ActionExecutionException.fromExecException(
++        new LostInputsExecException(ImmutableSetMultimap.of("digest", input)), action);
++  }
++
++  private static void write(Artifact output, String content) throws IOException {
++    FileSystemUtils.writeContent(output.getPath(), UTF_8, content);
++  }
++
++  /** An action whose behavior depends on how many times it has been executed. */
++  private static final class FakeAction extends TestAction {
++    interface Behavior {
++      void run(FakeAction action, int execution)
++          throws ActionExecutionException, InterruptedException, IOException;
++    }
++
++    private final Behavior behavior;
++    private int executions = 0;
++
++    FakeAction(NestedSet<Artifact> inputs, Artifact output, Behavior behavior) {
++      super(NO_EFFECT, inputs, ImmutableSet.of(output));
++      this.behavior = behavior;
++    }
++
++    @Override
++    public ActionResult execute(ActionExecutionContext actionExecutionContext)
++        throws ActionExecutionException, InterruptedException {
++      try {
++        behavior.run(this, ++executions);
++      } catch (IOException e) {
++        throw new ActionExecutionException(
++            e, this, /* catastrophe= */ false, CrashFailureDetails.detailedExitCodeForThrowable(e));
++      }
++      return ActionResult.EMPTY;
++    }
++  }
++}
+diff --git a/src/test/java/com/google/devtools/build/lib/skyframe/TimestampBuilderTestCase.java b/src/test/java/com/google/devtools/build/lib/skyframe/TimestampBuilderTestCase.java
+index 077e6d68b0..e42d2cca34 100644
+--- a/src/test/java/com/google/devtools/build/lib/skyframe/TimestampBuilderTestCase.java
++++ b/src/test/java/com/google/devtools/build/lib/skyframe/TimestampBuilderTestCase.java
+@@ -98,6 +98,7 @@ import com.google.devtools.build.lib.vfs.FileStateKey;
+ import com.google.devtools.build.lib.vfs.FileSystem;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.LocalOutputService;
++import com.google.devtools.build.lib.vfs.OutputService;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Root;
+@@ -353,7 +354,7 @@ public abstract class TimestampBuilderTestCase extends FoundationTestCase {
+                 ProxyMetadataFactory.NO_PROXIES,
+                 null),
+             ActionOutputDirectoryHelper.createForTesting(),
+-            new LocalOutputService(directories),
++            createOutputService(directories),
+             /* keepStateAfterBuild= */ true);
+         skyframeActionExecutor.setActionExecutionProgressReportingObjects(
+             () -> "", EMPTY_COMPLETION_RECEIVER);
+@@ -452,6 +453,11 @@ public abstract class TimestampBuilderTestCase extends FoundationTestCase {
+         ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "out"), execPath, ACTION_LOOKUP_KEY);
+   }
+ 
++  /** Returns the output service used by the builders. */
++  protected OutputService createOutputService(BlazeDirectories directories) {
++    return new LocalOutputService(directories);
++  }
++
+   /** Creates and returns a new "amnesiac" builder based on the amnesiac cache. */
+   protected BuilderWithResult amnesiacBuilder() throws Exception {
+     return createBuilder(AMNESIAC_CACHE);

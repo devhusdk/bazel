@@ -1,0 +1,809 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkAction.java b/src/main/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkAction.java
+index bcfab41e42..8e7f63bd88 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkAction.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkAction.java
+@@ -32,6 +32,7 @@ import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
+ import com.google.devtools.build.lib.server.FailureDetails.SymlinkAction.Code;
+ import com.google.devtools.build.lib.util.DetailedExitCode;
+ import com.google.devtools.build.lib.util.Fingerprint;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
+@@ -97,7 +98,8 @@ public class UnresolvedSymlinkAction extends AbstractAction {
+ 
+     Path outputPath = actionExecutionContext.getInputPath(getPrimaryOutput());
+     try {
+-      outputPath.createSymbolicLink(getTargetPathFragment(), targetType);
++      FileSystemUtils.createUnresolvedSymbolicLink(
++          outputPath, getTargetPathFragment(), targetType);
+     } catch (IOException e) {
+       String message =
+           String.format(
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+index 67ec99132d..fd3e474f7f 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+@@ -17,6 +17,7 @@ import static com.google.common.base.Preconditions.checkArgument;
+ import static com.google.common.base.Preconditions.checkNotNull;
+ import static com.google.common.base.Preconditions.checkState;
+ import static com.google.common.collect.ImmutableMap.toImmutableMap;
++import static com.google.common.collect.ImmutableSet.toImmutableSet;
+ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+ import static com.google.common.util.concurrent.Futures.immediateFuture;
+ import static com.google.common.util.concurrent.Futures.transform;
+@@ -122,12 +123,14 @@ import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.util.StringEncoding;
+ import com.google.devtools.build.lib.util.TempPathGenerator;
+ import com.google.devtools.build.lib.util.io.FileOutErr;
++import com.google.devtools.build.lib.vfs.Dirent;
+ import com.google.devtools.build.lib.vfs.FileSystem;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.OsPathPolicy;
+ import com.google.devtools.build.lib.vfs.OutputService;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
++import com.google.devtools.build.lib.vfs.SymlinkTargetType;
+ import com.google.devtools.build.lib.vfs.Symlinks;
+ import com.google.devtools.build.lib.worker.WorkerKey;
+ import com.google.devtools.build.lib.worker.WorkerOptions;
+@@ -998,7 +1001,12 @@ public class RemoteExecutionService {
+     }
+   }
+ 
+-  private void createSymlinks(Iterable<SymlinkMetadata> symlinks) throws IOException {
++  private void createSymlinks(Iterable<SymlinkMetadata> symlinks, Spawn spawn) throws IOException {
++    ImmutableSet<Path> declaredSymlinks =
++        spawn.getOutputFiles().stream()
++            .filter(ActionInput::isSymlink)
++            .map(output -> execRoot.getRelative(output.getExecPath()))
++            .collect(toImmutableSet());
+     for (SymlinkMetadata symlink : symlinks) {
+       // Defense-in-depth: ensure the symlink is a strict descendant of the exec root even though
+       // parseActionResultMetadata already confines output paths to declared spawn outputs and
+@@ -1019,18 +1027,30 @@ public class RemoteExecutionService {
+       // BwoB may no longer eagerly create these directories), we don't delete the directory
+       // beforehand.
+       try {
+-        symlink.path().createSymbolicLink(symlink.target());
++        createSymlink(symlink, declaredSymlinks);
+       } catch (IOException e) {
+         if (!symlink.path().isDirectory(Symlinks.NOFOLLOW)) {
+           throw e;
+         }
+         // Retry after deleting the directory.
+         symlink.path().delete();
+-        symlink.path().createSymbolicLink(symlink.target());
++        createSymlink(symlink, declaredSymlinks);
+       }
+     }
+   }
+ 
++  private static void createSymlink(SymlinkMetadata symlink, ImmutableSet<Path> declaredSymlinks)
++      throws IOException {
++    if (declaredSymlinks.contains(symlink.path())) {
++      FileSystemUtils.createUnresolvedSymbolicLink(
++          symlink.path(), symlink.target(), SymlinkTargetType.UNSPECIFIED);
++    } else {
++      // Consumers read the target through this output, so without native support for symlinks, it
++      // has to be a copy if the target is a file.
++      symlink.path().createSymbolicLink(symlink.target());
++    }
++  }
++
+   /** In-memory representation of action result metadata. */
+   static class ActionResultMetadata {
+ 
+@@ -1546,7 +1566,7 @@ public class RemoteExecutionService {
+ 
+     // Create the symbolic links after all downloads are finished, because dangling symlinks
+     // might not be supported on all platforms.
+-    createSymlinks(symlinks);
++    createSymlinks(symlinks, action.getSpawn());
+ 
+     if (result.success()) {
+       // Check that all mandatory outputs are created.
+@@ -1737,6 +1757,9 @@ public class RemoteExecutionService {
+         previousExecution.action.getSpawn().getOutputFiles().stream()
+             .collect(toImmutableMap(output -> execRoot.getRelative(output.getExecPath()), o -> o));
+     Map<Path, Path> realToTmpPath = new HashMap<>();
++    // Created in their final location after everything else has been moved there: on Windows, a
++    // relative target is resolved against the location of the link when the link is created.
++    List<SymlinkMetadata> symlinks = new ArrayList<>();
+     ByteString inMemoryOutputContent = null;
+     String inMemoryOutputPath = null;
+     var outputPathsList =
+@@ -1761,11 +1784,12 @@ public class RemoteExecutionService {
+         Path tmpPath = tempPathGenerator.generateTempPath();
+         tmpPath.getParentDirectory().createDirectoryAndParents();
+         try {
++          if (outputArtifact.isSymlink()) {
++            symlinks.add(new SymlinkMetadata(targetPath, sourcePath.readSymbolicLink()));
++            continue;
++          }
+           if (outputArtifact.isDirectory()) {
+-            tmpPath.createDirectory();
+-            FileSystemUtils.copyTreesBelow(sourcePath, tmpPath);
+-          } else if (outputArtifact.isSymlink()) {
+-            FileSystemUtils.ensureSymbolicLink(tmpPath, sourcePath.readSymbolicLink());
++            copyTreeWithoutSymlinks(sourcePath, tmpPath, targetPath, symlinks);
+           } else {
+             FileSystemUtils.copyFile(sourcePath, tmpPath);
+           }
+@@ -1818,6 +1842,7 @@ public class RemoteExecutionService {
+               action.getSpawnExecutionContext().getFileOutErr());
+       // All outputs are created locally.
+       moveOutputsToFinalLocation(realToTmpPath.keySet(), realToTmpPath);
++      createSymlinks(symlinks, action.getSpawn());
+     } catch (InterruptedException | IOException e) {
+       // Delete any copied output files.
+       for (Path tmpPath : realToTmpPath.values()) {
+@@ -1848,6 +1873,27 @@ public class RemoteExecutionService {
+     return previousSpawnResult;
+   }
+ 
++  /**
++   * Copies the tree at {@code source} to {@code tmp}, except for its symlinks, which are added to
++   * {@code symlinks} with their path below {@code target}.
++   */
++  private static void copyTreeWithoutSymlinks(
++      Path source, Path tmp, Path target, List<SymlinkMetadata> symlinks) throws IOException {
++    tmp.createDirectory();
++    for (Dirent dirent : source.readdir(Symlinks.NOFOLLOW)) {
++      String name = dirent.getName();
++      Path child = source.getChild(name);
++      switch (dirent.getType()) {
++        case FILE -> FileSystemUtils.copyFile(child, tmp.getChild(name));
++        case DIRECTORY ->
++            copyTreeWithoutSymlinks(child, tmp.getChild(name), target.getChild(name), symlinks);
++        case SYMLINK ->
++            symlinks.add(new SymlinkMetadata(target.getChild(name), child.readSymbolicLink()));
++        case UNKNOWN -> throw new IOException("Don't know how to copy " + child);
++      }
++    }
++  }
++
+   private boolean shouldDownload(
+       RemoteActionResult result, PathFragment execPath, @Nullable PathFragment treeRootExecPath) {
+     if (outputService instanceof BazelOutputService) {
+diff --git a/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java b/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
+index 5c92d316b2..0cf14be08c 100644
+--- a/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
++++ b/src/main/java/com/google/devtools/build/lib/starlarkbuildapi/StarlarkActionFactoryApi.java
+@@ -299,7 +299,8 @@ This function must be top-level, i.e. lambdas and nested functions are not allow
+                     + " symlink to create (directory or file). Unless both"
+                     + " <code>--windows_enable_symlinks</code> and"
+                     + " <code>--windows_enable_directory_symlinks</code> are enabled, directories"
+-                    + " use junctions instead."
++                    + " use junctions instead. Without <code>--windows_enable_symlinks</code>, files"
++                    + " use junctions too."
+                     + " It has no effect on other operating systems."),
+         @Param(
+             name = "is_executable",
+diff --git a/src/main/java/com/google/devtools/build/lib/vfs/FileSystemUtils.java b/src/main/java/com/google/devtools/build/lib/vfs/FileSystemUtils.java
+index 520d35a8a1..e396a31ee9 100644
+--- a/src/main/java/com/google/devtools/build/lib/vfs/FileSystemUtils.java
++++ b/src/main/java/com/google/devtools/build/lib/vfs/FileSystemUtils.java
+@@ -378,6 +378,23 @@ public class FileSystemUtils {
+     link.createSymbolicLink(target);
+   }
+ 
++  /**
++   * Creates a symbolic link that is never a copy of its target.
++   *
++   * <p>Without native support for symlinks, {@link Path#createSymbolicLink(PathFragment)} copies an
++   * existing file. That is wrong if the link itself is the output: whether the target exists isn't
++   * tracked, and a copy isn't a symlink. Declaring the target to be a directory always results in a
++   * link (a junction on Windows).
++   *
++   * @param type the target file type, used only if symlinks are supported natively
++   */
++  @ThreadSafe
++  public static void createUnresolvedSymbolicLink(
++      Path link, PathFragment target, SymlinkTargetType type) throws IOException {
++    boolean nativeSymlinks = link.getFileSystem().supportsSymbolicLinksNatively(link.asFragment());
++    link.createSymbolicLink(target, nativeSymlinks ? type : SymlinkTargetType.DIRECTORY);
++  }
++
+   public static ByteSource asByteSource(final Path path) {
+     return new ByteSource() {
+       @Override public InputStream openStream() throws IOException {
+diff --git a/src/main/java/com/google/devtools/build/lib/vfs/Path.java b/src/main/java/com/google/devtools/build/lib/vfs/Path.java
+index fcb487783d..0b708c42fa 100644
+--- a/src/main/java/com/google/devtools/build/lib/vfs/Path.java
++++ b/src/main/java/com/google/devtools/build/lib/vfs/Path.java
+@@ -518,7 +518,8 @@ public class Path implements Comparable<Path>, FileType.HasFileType {
+    *
+    * <p>The {@code type} argument denotes the file type of the target, if known. Some filesystems
+    * require this information to correctly create a symlink. This argument may be ignored if the
+-   * target can be observed to exist and is of a different type.
++   * target can be observed to exist and is of a different type, except that {@link
++   * SymlinkTargetType#DIRECTORY} never results in a copy of the target.
+    *
+    * @param type the target file type
+    * @throws IOException if the creation of the symbolic link was unsuccessful for any reason
+@@ -546,7 +547,8 @@ public class Path implements Comparable<Path>, FileType.HasFileType {
+    *
+    * <p>The {@code type} argument denotes the file type of the target, if known. Some filesystems
+    * require this information to correctly create a symlink. This argument may be ignored if the
+-   * target can be observed to exist and is of a different type.
++   * target can be observed to exist and is of a different type, except that {@link
++   * SymlinkTargetType#DIRECTORY} never results in a copy of the target.
+    *
+    * @param type the target file type
+    * @throws IOException if the creation of the symbolic link was unsuccessful for any reason
+diff --git a/src/main/java/com/google/devtools/build/lib/windows/WindowsFileSystem.java b/src/main/java/com/google/devtools/build/lib/windows/WindowsFileSystem.java
+index bf70ada8ed..ded6e33ec9 100644
+--- a/src/main/java/com/google/devtools/build/lib/windows/WindowsFileSystem.java
++++ b/src/main/java/com/google/devtools/build/lib/windows/WindowsFileSystem.java
+@@ -101,8 +101,9 @@ public class WindowsFileSystem extends JavaIoFileSystem {
+       Path link = getNioPath(linkPath);
+       Path target = getNioPath(targetPath);
+ 
+-      if (!createSymbolicLinks && existingFile) {
+-        // If symlinks aren't enabled and the target is an existing file, fall back to a copy.
++      if (!createSymbolicLinks && existingFile && type != SymlinkTargetType.DIRECTORY) {
++        // If symlinks aren't enabled and the target is an existing file, fall back to a copy. With
++        // type DIRECTORY, create a junction below instead, as callers may rely on getting a link.
+         Files.copy(target, link);
+       } else if (createSymbolicLinks && (!directory || createDirectorySymbolicLinks)) {
+         WindowsFileOperations.createSymlink(link.toString(), target.toString(), directory);
+diff --git a/src/test/java/com/google/devtools/build/lib/analysis/starlark/BUILD b/src/test/java/com/google/devtools/build/lib/analysis/starlark/BUILD
+index f6d4db2c69..03e3a6fe2b 100644
+--- a/src/test/java/com/google/devtools/build/lib/analysis/starlark/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/analysis/starlark/BUILD
+@@ -240,6 +240,7 @@ java_test(
+         "//src/test/java/com/google/devtools/build/lib/actions/util",
+         "//src/test/java/com/google/devtools/build/lib/analysis/util",
+         "//src/test/java/com/google/devtools/build/lib/exec/util",
++        "//src/test/java/com/google/devtools/build/lib/vfs/util",
+         "//third_party/java/guava:collect",
+         "//third_party/java/junit",
+         "//third_party/java/truth",
+diff --git a/src/test/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkActionTest.java b/src/test/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkActionTest.java
+index 6b88e9a98d..fcf685aa81 100644
+--- a/src/test/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkActionTest.java
++++ b/src/test/java/com/google/devtools/build/lib/analysis/starlark/UnresolvedSymlinkActionTest.java
+@@ -36,11 +36,13 @@ import com.google.devtools.build.lib.skyframe.serialization.testutils.Serializat
+ import com.google.devtools.build.lib.skyframe.serialization.testutils.SerializationTester;
+ import com.google.devtools.build.lib.util.Fingerprint;
+ import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Root;
+ import com.google.devtools.build.lib.vfs.SymlinkTargetType;
+ import com.google.devtools.build.lib.vfs.SyscallCache;
++import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
+ import org.junit.Before;
+ import org.junit.Test;
+ import org.junit.runner.RunWith;
+@@ -54,6 +56,11 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
+   private Artifact.DerivedArtifact outputArtifact;
+   private UnresolvedSymlinkAction action;
+ 
++  @Override
++  protected FileSystem createFileSystem() {
++    return new EmulatedSymlinksFileSystem();
++  }
++
+   @Before
+   public final void setUp() throws Exception {
+     ArtifactRoot binDir = targetConfig.getBinDirectory();
+@@ -134,24 +141,8 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
+ 
+   @Test
+   public void testSymlink() throws Exception {
+-    Executor executor = new TestExecutorBuilder(fileSystem, directories).build();
+-    ActionResult actionResult =
+-        action.execute(
+-            new ActionExecutionContext(
+-                executor,
+-                /* inputMetadataProvider= */ null,
+-                ActionInputPrefetcher.NONE,
+-                actionKeyContext,
+-                /* outputMetadataStore= */ null,
+-                /* rewindingEnabled= */ false,
+-                LostInputsCheck.NONE,
+-                /* fileOutErr= */ null,
+-                new StoredEventHandler(),
+-                /* clientEnv= */ ImmutableMap.of(),
+-                /* actionFileSystem= */ null,
+-                DiscoveredModulesPruner.DEFAULT,
+-                SyscallCache.NO_CACHE,
+-                ThreadStateReceiver.NULL_INSTANCE));
++    ((EmulatedSymlinksFileSystem) fileSystem).setEmulateSymlinks(false);
++    ActionResult actionResult = execute(action);
+     assertThat(actionResult.spawnResults()).isEmpty();
+     assertThat(output.isSymbolicLink()).isTrue();
+     assertThat(output.readSymbolicLink()).isEqualTo(PathFragment.create("../some/relative/path"));
+@@ -159,6 +150,33 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
+     assertThat(action.getPrimaryOutput()).isEqualTo(outputArtifact);
+   }
+ 
++  @Test
++  public void testEmulatedSymlink_sameLinkBeforeAndAfterTargetIsCreated() throws Exception {
++    PathFragment target = PathFragment.create("../some/relative/path");
++    Path targetPath = output.getParentDirectory().getRelative(target);
++    targetPath.getParentDirectory().createDirectoryAndParents();
++
++    for (SymlinkTargetType targetType : SymlinkTargetType.values()) {
++      UnresolvedSymlinkAction action =
++          UnresolvedSymlinkAction.create(
++              NULL_ACTION_OWNER,
++              outputArtifact,
++              target.getPathString(),
++              targetType,
++              "Creating unresolved symlink");
++
++      execute(action);
++      assertThat(output.readSymbolicLink()).isEqualTo(targetPath.asFragment());
++      output.delete();
++
++      FileSystemUtils.writeContentAsLatin1(targetPath, "content");
++      execute(action);
++      assertThat(output.readSymbolicLink()).isEqualTo(targetPath.asFragment());
++      output.delete();
++      targetPath.delete();
++    }
++  }
++
+   @Test
+   public void testCodec() throws Exception {
+     ImmutableList.Builder<UnresolvedSymlinkAction> actions = ImmutableList.builder();
+@@ -194,6 +212,26 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
+         .runTests();
+   }
+ 
++  private ActionResult execute(UnresolvedSymlinkAction action) throws Exception {
++    Executor executor = new TestExecutorBuilder(fileSystem, directories).build();
++    return action.execute(
++        new ActionExecutionContext(
++            executor,
++            /* inputMetadataProvider= */ null,
++            ActionInputPrefetcher.NONE,
++            actionKeyContext,
++            /* outputMetadataStore= */ null,
++            /* rewindingEnabled= */ false,
++            LostInputsCheck.NONE,
++            /* fileOutErr= */ null,
++            new StoredEventHandler(),
++            /* clientEnv= */ ImmutableMap.of(),
++            /* actionFileSystem= */ null,
++            DiscoveredModulesPruner.DEFAULT,
++            SyscallCache.NO_CACHE,
++            ThreadStateReceiver.NULL_INSTANCE));
++  }
++
+   private String computeKey(UnresolvedSymlinkAction action) {
+     Fingerprint fp = new Fingerprint();
+     action.computeKey(actionKeyContext, /* inputMetadataProvider= */ null, fp);
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/BUILD b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+index b82f7ba870..c697854a26 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+@@ -235,6 +235,7 @@ java_library(
+         "//src/test/java/com/google/devtools/build/lib/testutil:TestConstants",
+         "//src/test/java/com/google/devtools/build/lib/testutil:TestThread",
+         "//src/test/java/com/google/devtools/build/lib/testutil:TestUtils",
++        "//src/test/java/com/google/devtools/build/lib/vfs/util",
+         "//third_party/google/bytestream:bytestream_grpc",
+         "//third_party/google/bytestream:bytestream_java_proto",
+         "//third_party/google/longrunning:operations_java_proto",
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+index ee1d235fb5..fbe63d81f8 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+@@ -103,7 +103,6 @@ import com.google.devtools.build.lib.analysis.SymlinkEntry;
+ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+ import com.google.devtools.build.lib.analysis.constraints.ConstraintConstants;
+ import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
+-import com.google.devtools.build.lib.clock.JavaClock;
+ import com.google.devtools.build.lib.cmdline.LabelConstants;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+@@ -146,7 +145,7 @@ import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.util.TempPathGenerator;
+ import com.google.devtools.build.lib.util.io.FileOutErr;
+ import com.google.devtools.build.lib.vfs.DigestHashFunction;
+-import com.google.devtools.build.lib.vfs.FileSystem;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.OutputPermissions;
+ import com.google.devtools.build.lib.vfs.OutputService;
+ import com.google.devtools.build.lib.vfs.Path;
+@@ -154,7 +153,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Root;
+ import com.google.devtools.build.lib.vfs.Symlinks;
+ import com.google.devtools.build.lib.vfs.SyscallCache;
+-import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
+ import com.google.devtools.build.skyframe.WalkableGraph;
+ import com.google.devtools.common.options.Options;
+ import com.google.errorprone.annotations.CanIgnoreReturnValue;
+@@ -239,7 +238,7 @@ public class RemoteExecutionServiceTest {
+ 
+   RemoteOptions remoteOptions;
+   private ExecutionOptions executionOptions;
+-  private FileSystem fs;
++  private EmulatedSymlinksFileSystem fs;
+   private Path execRoot;
+   private ArtifactRoot sourceRoot;
+   private ArtifactRoot artifactRoot;
+@@ -258,7 +257,8 @@ public class RemoteExecutionServiceTest {
+     remoteOptions = Options.getDefaults(RemoteOptions.class);
+     executionOptions = Options.getDefaults(ExecutionOptions.class);
+ 
+-    fs = new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256);
++    fs = new EmulatedSymlinksFileSystem();
++    fs.setEmulateSymlinks(false);
+ 
+     execRoot = fs.getPath("/execroot/_main");
+     execRoot.createDirectoryAndParents();
+@@ -1393,6 +1393,35 @@ public class RemoteExecutionServiceTest {
+     assertThrows(IOException.class, () -> service.downloadOutputs(action, poisonedResult));
+   }
+ 
++  @Test
++  public void downloadOutputs_emulatedSymlinksToExistingFile_linkOnlyIfDeclared() throws Exception {
++    fs.setEmulateSymlinks(true);
++    Path target = execRoot.getRelative("outputs/target");
++    FileSystemUtils.writeContent(target, UTF_8, "content");
++    ActionResult.Builder builder = ActionResult.newBuilder();
++    builder.addOutputSymlinksBuilder().setPath("outputs/link").setTarget("target");
++    builder.addOutputSymlinksBuilder().setPath("outputs/file").setTarget("target");
++    RemoteActionResult result =
++        RemoteActionResult.createFromCache(CachedActionResult.remote(builder.build()));
++    Spawn spawn =
++        newSpawn(
++            ImmutableMap.of(),
++            ImmutableSet.of(
++                ActionsTestUtil.createUnresolvedSymlinkArtifact(artifactRoot, "link"),
++                ActionsTestUtil.createArtifact(artifactRoot, "file")));
++    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
++    RemoteExecutionService service = newRemoteExecutionService();
++    RemoteAction action = service.buildRemoteAction(spawn, context);
++
++    service.downloadOutputs(action, result);
++
++    assertThat(execRoot.getRelative("outputs/link").readSymbolicLink())
++        .isEqualTo(target.asFragment());
++    Path file = execRoot.getRelative("outputs/file");
++    assertThat(file.isSymbolicLink()).isFalse();
++    assertThat(readContent(file, UTF_8)).isEqualTo("content");
++  }
++
+   @Test
+   public void downloadOutputs_outputSymlinksCompatibility_success() throws Exception {
+     // Test that download outputs works when the action result contains both output_symlinks
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
+index 04cfea3623..3963008b79 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteSpawnCacheTest.java
+@@ -67,7 +67,6 @@ import com.google.devtools.build.lib.actions.SpawnResult;
+ import com.google.devtools.build.lib.actions.SpawnResult.Status;
+ import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
+ import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialHelperException;
+-import com.google.devtools.build.lib.clock.JavaClock;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+ import com.google.devtools.build.lib.collect.nestedset.Order;
+ import com.google.devtools.build.lib.events.Event;
+@@ -107,7 +106,7 @@ import com.google.devtools.build.lib.vfs.OutputService;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.SyscallCache;
+-import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
+ import com.google.devtools.common.options.Options;
+ import com.google.protobuf.ByteString;
+ import java.io.IOException;
+@@ -145,7 +144,7 @@ public class RemoteSpawnCacheTest {
+ 
+   @Mock private Predicate<ActionAnalysisMetadata> wasRewound;
+ 
+-  private FileSystem fs;
++  private EmulatedSymlinksFileSystem fs;
+   private boolean renameReplacesDirectories = true;
+   private DigestUtil digestUtil;
+   private Path execRoot;
+@@ -331,6 +330,13 @@ public class RemoteSpawnCacheTest {
+   }
+ 
+   private static Spawn pathMappedSpawnWithTreeOutput(String configSegment, ArtifactRoot root) {
++    return pathMappedSpawnWithOutput(
++        configSegment,
++        ActionsTestUtil.createTreeArtifactWithGeneratingAction(
++            root, "%s/bin/dir".formatted(configSegment)));
++  }
++
++  private static Spawn pathMappedSpawnWithOutput(String configSegment, Artifact output) {
+     return new SimpleSpawn(
+         new FakeOwner("Mnemonic", "Progress Message", "//dummy:label"),
+         ImmutableList.of("tool"),
+@@ -341,9 +347,7 @@ public class RemoteSpawnCacheTest {
+             ImmutableList.of(
+                 ActionInputHelper.fromPath("bazel-bin/%s/bin/input".formatted(configSegment)))),
+         /* tools= */ NestedSetBuilder.emptySet(Order.STABLE_ORDER),
+-        /* outputs= */ ImmutableSet.of(
+-            ActionsTestUtil.createTreeArtifactWithGeneratingAction(
+-                root, "%s/bin/dir".formatted(configSegment))),
++        /* outputs= */ ImmutableSet.of(output),
+         /* mandatoryOutputs= */ null,
+         ResourceSet.ZERO,
+         execPath ->
+@@ -400,7 +404,7 @@ public class RemoteSpawnCacheTest {
+   public final void setUp() throws Exception {
+     MockitoAnnotations.initMocks(this);
+     fs =
+-        new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256) {
++        new EmulatedSymlinksFileSystem() {
+           @Override
+           public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+               throws IOException {
+@@ -411,6 +415,7 @@ public class RemoteSpawnCacheTest {
+             super.renameTo(sourcePath, targetPath);
+           }
+         };
++    fs.setEmulateSymlinks(false);
+     digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+     execRoot = fs.getPath("/exec/root");
+     execRoot.createDirectoryAndParents();
+@@ -1046,6 +1051,103 @@ public class RemoteSpawnCacheTest {
+     assertThat(cache.getInFlightExecutionsSize()).isEqualTo(0);
+   }
+ 
++  @Test
++  public void pathMappedActionWithSymlinkToExistingFileIsDeduplicatedWithEmulatedSymlinks()
++      throws Exception {
++    Path target = execRoot.getRelative("target");
++    assertSymlinkIsDeduplicatedWithEmulatedSymlinks(target.asFragment(), target);
++  }
++
++  @Test
++  public void pathMappedActionWithRelativeSymlinkIsDeduplicatedWithEmulatedSymlinks()
++      throws Exception {
++    assertSymlinkIsDeduplicatedWithEmulatedSymlinks(
++        PathFragment.create("target"), execRoot.getRelative("bazel-bin/k8-opt/bin/target"));
++  }
++
++  private void assertSymlinkIsDeduplicatedWithEmulatedSymlinks(
++      PathFragment firstTarget, Path expectedSecondTarget) throws Exception {
++    ArtifactRoot outputRoot = ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-bin");
++    Artifact firstLink =
++        ActionsTestUtil.createUnresolvedSymlinkArtifact(outputRoot, "k8-fastbuild/bin/link");
++    Artifact secondLink =
++        ActionsTestUtil.createUnresolvedSymlinkArtifact(outputRoot, "k8-opt/bin/link");
++    firstLink.getPath().getParentDirectory().createDirectoryAndParents();
++    firstLink.getPath().createSymbolicLink(firstTarget);
++    expectedSecondTarget.getParentDirectory().createDirectoryAndParents();
++    FileSystemUtils.writeContent(expectedSecondTarget, UTF_8, "hello");
++
++    deduplicateWithEmulatedSymlinks(
++        pathMappedSpawnWithOutput("k8-fastbuild", firstLink),
++        pathMappedSpawnWithOutput("k8-opt", secondLink));
++
++    assertThat(secondLink.getPath().readSymbolicLink())
++        .isEqualTo(expectedSecondTarget.asFragment());
++  }
++
++  @Test
++  public void pathMappedActionWithSymlinksInTreeOutputIsDeduplicatedWithEmulatedSymlinks()
++      throws Exception {
++    ArtifactRoot outputRoot = ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-bin");
++    Path firstDir = execRoot.getRelative("bazel-bin/k8-fastbuild/bin/dir");
++    Path secondDir = execRoot.getRelative("bazel-bin/k8-opt/bin/dir");
++    firstDir.getRelative("subdir").createDirectoryAndParents();
++    FileSystemUtils.writeContent(firstDir.getRelative("file"), UTF_8, "hello");
++    // Sorted before the target, so that the link can't rely on the order of the directory entries.
++    firstDir.getRelative("a_file_link").createSymbolicLink(PathFragment.create("file"));
++    firstDir.getRelative("a_dir_link").createSymbolicLink(PathFragment.create("subdir"));
++    firstDir.getRelative("subdir/link").createSymbolicLink(PathFragment.create("../file"));
++    secondDir.createDirectoryAndParents();
++
++    deduplicateWithEmulatedSymlinks(
++        pathMappedSpawnWithTreeOutput("k8-fastbuild", outputRoot),
++        pathMappedSpawnWithTreeOutput("k8-opt", outputRoot));
++
++    assertThat(FileSystemUtils.readContent(secondDir.getRelative("a_file_link"), UTF_8))
++        .isEqualTo("hello");
++    assertThat(secondDir.getRelative("a_dir_link").readSymbolicLink())
++        .isEqualTo(secondDir.getRelative("subdir").asFragment());
++    assertThat(FileSystemUtils.readContent(secondDir.getRelative("subdir/link"), UTF_8))
++        .isEqualTo("hello");
++  }
++
++  /**
++   * Deduplicates the second spawn against the first one, whose outputs must already exist. Only
++   * Bazel emulates symlinks, so the first spawn's outputs can contain native ones.
++   */
++  private void deduplicateWithEmulatedSymlinks(Spawn firstSpawn, Spawn secondSpawn)
++      throws Exception {
++    RemoteSpawnCache cache = createRemoteSpawnCache();
++    FakeActionInputFileCache firstFakeFileCache = new FakeActionInputFileCache(execRoot);
++    firstFakeFileCache.createScratchInput(
++        Iterables.getOnlyElement(firstSpawn.getInputFiles().flatten()), "xyz");
++    SpawnExecutionContext firstPolicy =
++        createSpawnExecutionContext(firstSpawn, execRoot, firstFakeFileCache, outErr);
++    FakeActionInputFileCache secondFakeFileCache = new FakeActionInputFileCache(execRoot);
++    secondFakeFileCache.createScratchInput(
++        Iterables.getOnlyElement(secondSpawn.getInputFiles().flatten()), "xyz");
++    SpawnExecutionContext secondPolicy =
++        createSpawnExecutionContext(secondSpawn, execRoot, secondFakeFileCache, outErr);
++
++    RemoteExecutionService remoteExecutionService = cache.getRemoteExecutionService();
++    Mockito.doCallRealMethod().when(remoteExecutionService).waitForAndReuseOutputs(any(), any());
++    Mockito.doNothing().when(remoteExecutionService).uploadOutputs(any(), any(), any(), any());
++
++    try (CacheHandle firstCacheHandle = cache.lookup(firstSpawn, firstPolicy)) {
++      firstCacheHandle.store(
++          new SpawnResult.Builder()
++              .setExitCode(0)
++              .setStatus(Status.SUCCESS)
++              .setRunnerName("test")
++              .build());
++    }
++    fs.setEmulateSymlinks(true);
++    CacheHandle secondCacheHandle = cache.lookup(secondSpawn, secondPolicy);
++
++    assertThat(secondCacheHandle.hasResult()).isTrue();
++    assertThat(secondCacheHandle.getResult().getRunnerName()).isEqualTo("deduplicated");
++  }
++
+   @Test
+   public void pathMappedActionWithStdoutIsDeduplicated() throws Exception {
+     // arrange
+diff --git a/src/test/java/com/google/devtools/build/lib/vfs/util/BUILD b/src/test/java/com/google/devtools/build/lib/vfs/util/BUILD
+index bea98421b3..bd18dca7d0 100644
+--- a/src/test/java/com/google/devtools/build/lib/vfs/util/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/vfs/util/BUILD
+@@ -20,6 +20,7 @@ java_library(
+     name = "util",
+     srcs = [
+         "CaseInsensitiveFileSystem.java",
++        "EmulatedSymlinksFileSystem.java",
+         "FileSystems.java",
+         "FsApparatus.java",
+     ],
+diff --git a/src/test/java/com/google/devtools/build/lib/vfs/util/EmulatedSymlinksFileSystem.java b/src/test/java/com/google/devtools/build/lib/vfs/util/EmulatedSymlinksFileSystem.java
+new file mode 100644
+index 0000000000..51cdb3c5ac
+--- /dev/null
++++ b/src/test/java/com/google/devtools/build/lib/vfs/util/EmulatedSymlinksFileSystem.java
+@@ -0,0 +1,62 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++package com.google.devtools.build.lib.vfs.util;
++
++import com.google.devtools.build.lib.clock.JavaClock;
++import com.google.devtools.build.lib.vfs.DigestHashFunction;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
++import com.google.devtools.build.lib.vfs.Path;
++import com.google.devtools.build.lib.vfs.PathFragment;
++import com.google.devtools.build.lib.vfs.SymlinkTargetType;
++import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
++import java.io.IOException;
++
++/**
++ * An in-memory file system that emulates symlinks like WindowsFileSystem does without
++ * --windows_enable_symlinks: files are copied, unless the target is declared to be a directory, and
++ * everything else gets a junction, for which a regular symlink with an absolute target stands in.
++ */
++public class EmulatedSymlinksFileSystem extends InMemoryFileSystem {
++  private boolean emulateSymlinks = true;
++
++  public EmulatedSymlinksFileSystem() {
++    super(new JavaClock(), DigestHashFunction.SHA256);
++  }
++
++  /** Sets whether symlinks are emulated. If not, this is a regular in-memory file system. */
++  public void setEmulateSymlinks(boolean emulateSymlinks) {
++    this.emulateSymlinks = emulateSymlinks;
++  }
++
++  @Override
++  public boolean supportsSymbolicLinksNatively(PathFragment path) {
++    return !emulateSymlinks;
++  }
++
++  @Override
++  public void createSymbolicLink(
++      PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
++      throws IOException {
++    if (!emulateSymlinks) {
++      super.createSymbolicLink(linkPath, targetFragment, type);
++      return;
++    }
++    Path target = getPath(linkPath.getParentDirectory().getRelative(targetFragment));
++    if (type != SymlinkTargetType.DIRECTORY && target.isFile()) {
++      FileSystemUtils.copyFile(target, getPath(linkPath));
++    } else {
++      super.createSymbolicLink(linkPath, target.asFragment(), type);
++    }
++  }
++}
+diff --git a/src/test/java/com/google/devtools/build/lib/windows/WindowsFileSystemTest.java b/src/test/java/com/google/devtools/build/lib/windows/WindowsFileSystemTest.java
+index a5af348a5c..59c7b682b0 100644
+--- a/src/test/java/com/google/devtools/build/lib/windows/WindowsFileSystemTest.java
++++ b/src/test/java/com/google/devtools/build/lib/windows/WindowsFileSystemTest.java
+@@ -321,6 +321,16 @@ public class WindowsFileSystemTest {
+ 
+     linkPath.createSymbolicLink(targetPath, targetType);
+ 
++    if (!createSymbolicLinks && targetType == SymlinkTargetType.DIRECTORY) {
++      // A junction to a file can't be followed, but it can be read and deleted like any other.
++      assertThat(linkPath.isSymbolicLink()).isTrue();
++      assertThat(linkPath.readSymbolicLink()).isEqualTo(targetPath.asFragment());
++      assertThat(linkPath.delete()).isTrue();
++      assertThat(linkPath.exists(Symlinks.NOFOLLOW)).isFalse();
++      assertThat(FileSystemUtils.readContent(targetPath, ISO_8859_1)).isEqualTo("hello");
++      return;
++    }
++
+     if (createSymbolicLinks) {
+       assertThat(linkPath.isSymbolicLink()).isTrue();
+       assertThat(linkPath.readSymbolicLink()).isEqualTo(targetPath.asFragment());
+diff --git a/src/test/py/bazel/bazel_windows_symlinks_test.py b/src/test/py/bazel/bazel_windows_symlinks_test.py
+index 9d9b9cb2a0..caef0b34e7 100644
+--- a/src/test/py/bazel/bazel_windows_symlinks_test.py
++++ b/src/test/py/bazel/bazel_windows_symlinks_test.py
+@@ -12,6 +12,8 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import os
++
+ from absl.testing import absltest
+ from src.test.py.bazel import test_base
+ 
+@@ -59,6 +61,41 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
+     if not any(['is a dangling symbolic link' in l for l in stderr]):
+       self.fail('FAIL:\n | stderr:\n | %s' % '\n | '.join(stderr))
+ 
++  def testTargetPathToExistingFile(self):
++    self.ScratchFile(
++        'foo/defs.bzl',
++        [
++            'def _link_impl(ctx):',
++            '    link = ctx.actions.declare_symlink(ctx.label.name)',
++            '    ctx.actions.symlink(',
++            '        output = link,',
++            '        target_path = ctx.attr.target_path,',
++            '    )',
++            '    return DefaultInfo(files = depset([link]))',
++            'link = rule(',
++            '    implementation = _link_impl,',
++            '    attrs = {"target_path": attr.string()},',
++            ')',
++        ],
++    )
++    target = self.ScratchFile('foo/sample', ['sample'])
++    self.ScratchFile(
++        'foo/BUILD',
++        [
++            'load(":defs.bzl", "link")',
++            'link(',
++            '    name = "link",',
++            '    target_path = "%s",' % target.replace('\\', '/'),
++            ')',
++        ],
++    )
++    # The target isn't an input of the action, so the output must be a link even
++    # if the target already exists.
++    self.RunBazel(['build', '//foo:link'])
++    link = self.Path('bazel-bin/foo/link')
++    self.AssertPathIsSymlink(link)
++    self.assertTrue(os.readlink(link).endswith('\\foo\\sample'))
++
+ 
+ if __name__ == '__main__':
+   absltest.main()

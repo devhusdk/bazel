@@ -1,0 +1,134 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/dynamic/Branch.java b/src/main/java/com/google/devtools/build/lib/dynamic/Branch.java
+index 1cd3d4809e..cf53737aa4 100644
+--- a/src/main/java/com/google/devtools/build/lib/dynamic/Branch.java
++++ b/src/main/java/com/google/devtools/build/lib/dynamic/Branch.java
+@@ -32,9 +32,9 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import java.io.IOException;
+ import java.util.concurrent.Callable;
+-import java.util.concurrent.CountDownLatch;
+ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.Future;
++import java.util.concurrent.Semaphore;
+ import java.util.concurrent.atomic.AtomicBoolean;
+ import java.util.concurrent.atomic.AtomicReference;
+ 
+@@ -67,11 +67,11 @@ abstract class Branch implements Callable<ImmutableList<SpawnResult>> {
+   protected final AtomicReference<DynamicMode> strategyThatCancelled;
+ 
+   /**
+-   * Latch that indicates whether this branch is done, i.e. either completed or cancelled. This is
+-   * needed to wait for the branch to finish its own cleanup (e.g. terminating subprocesses) once it
+-   * has been cancelled.
++   * Semaphore that indicates whether this branch is done, i.e. either completed or cancelled. This
++   * is needed to wait for the branch to finish its own cleanup (e.g. terminating subprocesses) once
++   * it has been cancelled.
+    */
+-  protected final CountDownLatch done = new CountDownLatch(1);
++  protected final Semaphore done = new Semaphore(0);
+ 
+   protected final DynamicExecutionOptions options;
+   protected final ActionExecutionContext context;
+@@ -99,12 +99,9 @@ abstract class Branch implements Callable<ImmutableList<SpawnResult>> {
+     return future.isDone();
+   }
+ 
+-  /**
+-   * Waits until this branch is done and thus no longer accesses the outputs of the spawn. If it was
+-   * cancelled, this may be later than the completion of its future.
+-   */
+-  void awaitDone() throws InterruptedException {
+-    done.await();
++  /** Returns the {@code Semaphore} indicating whether this branch is done. */
++  Semaphore getDoneSemaphore() {
++    return done;
+   }
+ 
+   /** Returns whether this branch has already been cancelled. */
+@@ -146,9 +143,9 @@ abstract class Branch implements Callable<ImmutableList<SpawnResult>> {
+     future.addListener(
+         () -> {
+           if (starting.compareAndSet(true, false)) {
+-            // If the current branch got cancelled before even starting, we count down its latch
++            // If the current branch got cancelled before even starting, we release its semaphore
+             // for it.
+-            done.countDown();
++            done.release();
+           }
+           // If the current branch succeeds, there is no need to keep the other branch running.
+           // If the current branch fails, cancel the other branch as well. However, that one may
+diff --git a/src/main/java/com/google/devtools/build/lib/dynamic/DynamicSpawnStrategy.java b/src/main/java/com/google/devtools/build/lib/dynamic/DynamicSpawnStrategy.java
+index 171cbbfb91..565ca85b4d 100644
+--- a/src/main/java/com/google/devtools/build/lib/dynamic/DynamicSpawnStrategy.java
++++ b/src/main/java/com/google/devtools/build/lib/dynamic/DynamicSpawnStrategy.java
+@@ -502,8 +502,7 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
+    * Waits for the two branches of a spawn's execution to complete.
+    *
+    * <p>This guarantees that the two branches are stopped both on successful termination and on an
+-   * exception. If the spawn failed, neither branch writes any outputs after this method returns.
+-   * This allows the outputs to be deleted then, which is required for a rewound action.
++   * exception.
+    *
+    * @param localBranch the future running the local side of the spawn. This future must cancel
+    *     {@code remoteBranch} at some point during its successful execution to guarantee
+@@ -555,9 +554,6 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
+                         getSpawnReadableId(spawn), e.getMessage())));
+       }
+       remoteBranch.cancel();
+-      if (e instanceof ExecException) {
+-        remoteBranch.awaitDone();
+-      }
+       throw e;
+     }
+ 
+@@ -565,14 +561,7 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
+       return localResult;
+     }
+ 
+-    ImmutableList<SpawnResult> remoteResult;
+-    try {
+-      remoteResult = waitBranch(remoteBranch, options, context);
+-    } catch (ExecException e) {
+-      // The local branch has succeeded or been cancelled, but may still be terminating.
+-      localBranch.awaitDone();
+-      throw e;
+-    }
++    ImmutableList<SpawnResult> remoteResult = waitBranch(remoteBranch, options, context);
+ 
+     if (remoteResult != null && localResult != null) {
+       throw new AssertionError(
+@@ -748,7 +737,7 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
+                         cancellingStrategy, cancellingStrategy.other()));
+               }
+             }
+-            otherBranch.awaitDone();
++            otherBranch.getDoneSemaphore().acquire();
+           }
+         }
+       } else {
+diff --git a/src/main/java/com/google/devtools/build/lib/dynamic/LocalBranch.java b/src/main/java/com/google/devtools/build/lib/dynamic/LocalBranch.java
+index 50a94ff1cb..ced416839f 100644
+--- a/src/main/java/com/google/devtools/build/lib/dynamic/LocalBranch.java
++++ b/src/main/java/com/google/devtools/build/lib/dynamic/LocalBranch.java
+@@ -186,7 +186,7 @@ class LocalBranch extends Branch {
+       }
+       throw e;
+     } finally {
+-      done.countDown();
++      done.release();
+     }
+   }
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/dynamic/RemoteBranch.java b/src/main/java/com/google/devtools/build/lib/dynamic/RemoteBranch.java
+index 431387d4a5..13e60ef1d0 100644
+--- a/src/main/java/com/google/devtools/build/lib/dynamic/RemoteBranch.java
++++ b/src/main/java/com/google/devtools/build/lib/dynamic/RemoteBranch.java
+@@ -152,7 +152,7 @@ class RemoteBranch extends Branch {
+       }
+       throw e;
+     } finally {
+-      done.countDown();
++      done.release();
+     }
+   }
+ 
