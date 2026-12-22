@@ -3413,7 +3413,17 @@ class RemoteRepoContentsCacheTest(
 
   def testRunWithSourceDirectoryInRunfiles(self):
     if self.IsWindows():
-      self.skipTest('requires a shell script')
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks', 'build --enable_runfiles'],
+          mode='a',
+      )
+      ext = '.bat'
+      # cmd refuses to open a file through a file symlink to a directory.
+      script_content = '@type "%~f0.runfiles\\data\\data.txt"'
+    else:
+      ext = '.sh'
+      script_content = '#!/bin/sh\ncat "$0.runfiles/data/data.txt"'
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -3437,12 +3447,9 @@ class RemoteRepoContentsCacheTest(
         'main/launcher.bzl',
         [
             'def _launcher_impl(ctx):',
-            '  exe = ctx.actions.declare_file(ctx.label.name + ".sh")',
-            '  ctx.actions.write(',
-            '    exe,',
-            '    "#!/bin/sh\\ncat \\"$0.runfiles/data/data.txt\\"\\n",',
-            '    is_executable = True,',
-            '  )',
+            f'  exe = ctx.actions.declare_file(ctx.label.name + "{ext}")',
+            f"  ctx.actions.write(exe, r'''{script_content}",
+            "''', is_executable = True)",
             '  return [DefaultInfo(',
             '    executable = exe,',
             (
