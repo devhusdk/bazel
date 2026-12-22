@@ -228,9 +228,10 @@ Not filed yet:
 - Compact execution log: take the files of a source directory from its metadata instead of reading
   the directory again. Skyframe has already found and digested them, and the thread of the action
   walked and digested the directory a second time while every action with the same input waited: in
-  one Windows test step of rules_dx, actions spent 332,936 thread-seconds there, 171.6 s at most
-  for one spawn. A directory with a dangling symlink is still read, and so is every source
-  directory with `BAZEL_TRACK_SOURCE_DIRECTORIES=0`.
+  one Windows test step of rules_dx, about 400 threads waited for one 168.8 s walk. This includes
+  directories of an external repository whose files are only in memory (remote repo contents
+  cache). A directory with a dangling symlink is still read, and so is every source directory with
+  `BAZEL_TRACK_SOURCE_DIRECTORIES=0`.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
