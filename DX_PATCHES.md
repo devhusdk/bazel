@@ -50,6 +50,7 @@ Cherry-picked as they are; drop each once a release carries it.
   only one of `ctx.version_file` and `ctx.info_file`, such as a stamped `Rustc`, gets
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
+- Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -197,6 +198,9 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
+  next command took a server for gone once its main thread was a zombie, although other threads
+  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

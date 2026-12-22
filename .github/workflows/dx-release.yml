@@ -94,6 +94,7 @@ jobs:
               //src/test/py/bazel:bazel_lockfile_test
               //src/test/py/bazel:bazel_yanked_versions_test
               //src/test/shell/bazel:bazel_repository_cache_test
+              //src/test/cpp:proc_stat_parse_test
     name: test-linux (${{ matrix.group.name }})
     steps:
       - uses: actions/checkout@v4
