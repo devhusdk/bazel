@@ -27,8 +27,8 @@ HEADS = {
     130: "c3a7b68b0977577c8d366e17ef817a4aedae75d3",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
-    # Stacked on 137. Gets one more commit, for java.exe at a path of 260 or more characters.
-    138: "9bb3e3c55c2024994b5fa9d3e9b41bf6ee8690f8",
+    # Stacked on 137.
+    138: "b91edd4e7d0b1598156ae5ee19d52931c08eeefb",
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
     141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
@@ -37,7 +37,7 @@ HEADS = {
     148: "f315076aee2756f21a460b2249ed139065ef13b0",
     # Stacked on 148.
     150: "ed4818f245453c7352f547823cb691151942e4c3",
-    155: "08eb7089b77ac2630093fba6583932986817a7c1",
+    155: "a2c3f0518b4f2510382c0e052b64c26687150eb6",
     157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
     # Only bazel_downloader.cfg: the downloads of all jobs test it.
     158: "7ba1c07e99da99d90c3d5f1784a55286382ab96d",
@@ -207,7 +207,9 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
         155: (
             f"{_LIB}/actions:ActionsTests",
             f"{_LIB}/exec:ExecTests",
+            f"{_LIB}/exec/local:ExecLocalTests",
             f"{_LIB}/sandbox:SmallTests",
+            f"{_LIB}/sandbox:SpawnRunnerTests",
             f"{_LIB}/worker:WorkerTests",
         ),
         157: (f"{_LIB}/skyframe:LocalRepositoryLookupFunctionTest",),
@@ -515,9 +517,24 @@ CASES = [
                 "case LOCAL_COMPLETING -> localRequests.addLast(waitingRequest);",
             ),
         ],
-        targets=[f"{_LIB}/actions:ActionsTests", f"{_LIB}/exec:ExecTests"],
+        targets=[
+            f"{_LIB}/actions:ActionsTests",
+            f"{_LIB}/exec:ExecTests",
+            f"{_LIB}/exec/local:ExecLocalTests",
+            f"{_LIB}/sandbox:SpawnRunnerTests",
+            f"{_LIB}/worker:WorkerTests",
+        ],
         fails={
             "ResourceManagerTest#testRelease_localCompletingBeforeEarlierLocal": r"expected *: 1",
+            "LocalSpawnRunnerTest#exec_spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns": (
+                r"Argument\(s\) are different"
+            ),
+            "ProcessWrapperSandboxedSpawnRunnerTest#spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns": (
+                r"Argument\(s\) are different"
+            ),
+            "WorkerSpawnRunnerTest#testExecInWorker_spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns": (
+                r"Argument\(s\) are different"
+            ),
             "StandaloneTestStrategyTest#xmlGeneratingSpawnDoesNotInheritTestResourceDeclarations": (
                 r"expected *: LOCAL_COMPLETING"
             ),
