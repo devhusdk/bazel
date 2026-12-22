@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkSemantics;
@@ -52,12 +53,23 @@ public class DigestWriter {
 
   private final BlazeDirectories directories;
   final String predeclaredInputHash;
+
+  /**
+   * A description of the inputs covered by {@link #predeclaredInputHash}. Names the environment
+   * variables declared by the repo rule but doesn't contain their values, which can be secret.
+   */
+  final String predeclaredInputs;
+
   final Path markerPath;
 
   private DigestWriter(
-      BlazeDirectories directories, RepositoryName repositoryName, String predeclaredInputHash) {
+      BlazeDirectories directories,
+      RepositoryName repositoryName,
+      String predeclaredInputHash,
+      String predeclaredInputs) {
     this.directories = directories;
     this.predeclaredInputHash = predeclaredInputHash;
+    this.predeclaredInputs = predeclaredInputs;
     this.markerPath = getMarkerPath(directories, repositoryName);
   }
 
@@ -75,7 +87,11 @@ public class DigestWriter {
     if (predeclaredInputHash == null) {
       return null;
     }
-    return new DigestWriter(directories, repositoryName, predeclaredInputHash);
+    return new DigestWriter(
+        directories,
+        repositoryName,
+        predeclaredInputHash,
+        describePredeclaredInputs(repoDefinition.repoRule().environ()));
   }
 
   void writeMarkerFile(List<RepoRecordedInput.WithValue> recordedInputValues)
@@ -126,7 +142,7 @@ public class DigestWriter {
       Optional<ImmutableList<RepoRecordedInput.WithValue>> recordedInputValues =
           readMarkerFile(content, Preconditions.checkNotNull(predeclaredInputHash));
       if (recordedInputValues.isEmpty()) {
-        return Optional.of("Bazel version, flags, repo rule definition or attributes changed");
+        return Optional.of("one of these changed: " + predeclaredInputs);
       }
       // Check inputs in batches to prevent Skyframe cycles caused by outdated dependencies.
       for (ImmutableList<RepoRecordedInput.WithValue> batch :
@@ -181,6 +197,15 @@ public class DigestWriter {
     return Optional.of(recordedInputValues.build());
   }
 
+  private static String describePredeclaredInputs(Set<String> environ) {
+    String inputs =
+        "Bazel version, flags, host OS and architecture, repo rule definition, attributes";
+    return environ.isEmpty()
+        ? inputs
+        : inputs + ", environment variables " + String.join(", ", environ);
+  }
+
+  // Keep describePredeclaredInputs in sync with the inputs of this hash.
   @Nullable
   static String computePredeclaredInputHash(
       Environment env, RepoDefinition repoDefinition, StarlarkSemantics starlarkSemantics)

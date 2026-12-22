@@ -15,6 +15,7 @@
 # pylint: disable=g-long-ternary
 # pylint: disable=g-bad-todo
 
+import hashlib
 import os
 import tempfile
 from absl.testing import absltest
@@ -441,7 +442,7 @@ class RemoteRepoContentsCacheTest(
             '  if rctx.attr.link_to:',
             '    rctx.symlink(rctx.attr.link_to, "link")',
             '  return rctx.repo_metadata(reproducible=True)',
-            'repo = repository_rule(_repo_impl,'
+            'repo = repository_rule(_repo_impl, environ=["DECLARED"],'
             ' attrs={"link_to": attr.label()})',
         ],
     )
@@ -451,7 +452,7 @@ class RemoteRepoContentsCacheTest(
       self.RunBazel(['clean', '--expunge'])
       self.RunBazel(
           ['build', '@%s//:haha' % repo, '--profile=' + profile],
-          env_add={'LOLOL': value},
+          env_add={'LOLOL': value, 'DECLARED': 'secret_declared'},
       )
       # Values of environment variables can be secret.
       self.assertNotIn(b'secret_', read(profile))
@@ -465,8 +466,9 @@ class RemoteRepoContentsCacheTest(
         build_and_get_events('my_repo', 'secret_one'),
         [
             miss
-            + 'no usable entry for this Bazel version, flags, repo rule'
-            ' definition and attributes',
+            + 'no usable entry for the current Bazel version, flags, host OS'
+            ' and architecture, repo rule definition, attributes, environment'
+            ' variables DECLARED',
             not_fetched,
         ],
     )
@@ -485,6 +487,85 @@ class RemoteRepoContentsCacheTest(
         events[2],
         r'^Not caching @@\+repo\+linking remotely: symlink link -> .+data\.txt'
         r" doesn't resolve within the repo$",
+    )
+
+  def testProfileDoesNotExplainDisabledUpload(self):
+    if self.IsWindows():
+      # Otherwise the repo rule copies the file instead of linking to it.
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks'],
+          mode='a',
+      )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'linking = use_repo_rule("//:repo.bzl", "linking")',
+            'linking(name = "linking")',
+            'local = use_repo_rule("//:repo.bzl", "local")',
+            'local(name = "local")',
+            'not_reproducible = use_repo_rule("//:repo.bzl",'
+            ' "not_reproducible")',
+            'not_reproducible(name = "not_reproducible")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile('data.txt')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _linking_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.symlink(Label("//:data.txt"), "link")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'linking = repository_rule(_linking_impl)',
+            '',
+            'def _not_reproducible_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            'local = repository_rule(_not_reproducible_impl, local=True)',
+            'not_reproducible = repository_rule(_not_reproducible_impl)',
+        ],
+    )
+    profile = self.Path('profile.json')
+
+    def build_and_get_repos_not_cached(startup_options=(), options=()):
+      self.RunBazel(['clean', '--expunge'])
+      self.RunBazel([
+          *startup_options,
+          'build',
+          '@linking//:haha',
+          '@local//:haha',
+          '@not_reproducible//:haha',
+          '--profile=' + profile,
+          *options,
+      ])
+      return [
+          repo
+          for repo in ('linking', 'local', 'not_reproducible')
+          if any(
+              e.startswith('Not caching @@+%s+%s' % (repo, repo))
+              for e in read_fetch_events(profile)
+          )
+      ]
+
+    self.assertEqual(
+        build_and_get_repos_not_cached(),
+        ['linking', 'local', 'not_reproducible'],
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            options=['--noremote_upload_local_results']
+        )
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            options=['--remote_cache=', '--disk_cache=' + self.Path('disk')]
+        )
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            startup_options=['--noexperimental_remote_repo_contents_cache']
+        )
     )
 
   def testRecordedInputs_differentValues(self):
@@ -657,6 +738,71 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # The refetch rewrote the entry, so it is found after expunging.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testRecordedInputs_unknownType(self):
+    # A Bazel version with more types of recorded inputs may have written an
+    # intermediate cache entry.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel', ['exports_files(["input.txt"])'])
+    self.ScratchFile('input.txt', ['input'])
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    # Replace the entry's stdout with one of the same size, as the entry has the
+    # hash and the size.
+    old_hash = hashlib.sha256(b'FILE:@@//input.txt\n').hexdigest().encode()
+    new_stdout = b'NEW_:@@//input.txt\n'
+    new_hash = hashlib.sha256(new_stdout).hexdigest()
+    new_blob = os.path.join(self._cas_path, 'cas', new_hash[:2], new_hash)
+    os.makedirs(os.path.dirname(new_blob), exist_ok=True)
+    with open(new_blob, 'wb') as f:
+      f.write(new_stdout)
+    entries_with_old_stdout = []
+    for root, _, files in os.walk(os.path.join(self._cas_path, 'ac')):
+      for name in files:
+        path = os.path.join(root, name)
+        entry = read(path)
+        if old_hash in entry:
+          entries_with_old_stdout.append(path)
+          with open(path, 'wb') as f:
+            f.write(entry.replace(old_hash, new_hash.encode()))
+    self.assertLen(entries_with_old_stdout, 1)
+
+    self.RunBazel(['clean', '--expunge'])
+    profile = self.Path('profile.json')
+    _, _, stderr = self.RunBazel(
+        ['build', '@my_repo//:data.txt', '--profile=' + profile]
+    )
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertIn(
+        'Remote repo contents cache miss for @@+repo+my_repo: no usable entry'
+        " for the current value of an input that this Bazel version can't"
+        ' parse',
+        read_fetch_events(profile),
+    )
+
+    # The refetch added its inputs to the entry.
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))

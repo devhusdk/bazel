@@ -85,8 +85,8 @@ are events without a duration in the `Fetching repository` category:
 ```
 $ zcat $(bazel info output_base)/command.profile.gz | jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'
 Fetching @@+repo+foo: local repo contents cache: environment variable CC changed
-Not caching @@+repo+foo: the repo rule didn't return repo_metadata(reproducible = True)
-Fetching @@+repo+bar: file info or contents of @@//bar.lock changed
+Fetching @@+repo+bar: file info or contents of @@//bar.lock changed; local repo contents cache: no entry for the current Bazel version, flags, host OS and architecture, repo rule definition, attributes
+Not caching @@+repo+bar: the repo rule didn't return repo_metadata(reproducible = True)
 ```
 
 The events contain the names of environment variables, but not their values.

@@ -23,6 +23,7 @@ import static com.google.common.util.concurrent.Futures.whenAllSucceed;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.BulkTransfers.waitForBulkTransfer;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
+import static com.google.devtools.build.lib.rules.repository.RepoRecordedInput.NeverUpToDateRepoRecordedInput.PARSE_FAILURE;
 import static com.google.devtools.build.lib.unsafe.StringUnsafe.getInternalStringBytes;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.stream.Collectors.joining;
@@ -173,6 +174,13 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   }
 
   @Override
+  public boolean isUploadEnabled(Path fetchedRepoDir) {
+    return uploadLocalResults
+        && cache.hasRemoteCache()
+        && fetchedRepoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem;
+  }
+
+  @Override
   public void addToCache(
       RepositoryName repoName,
       Path fetchedRepoDir,
@@ -254,6 +262,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
+      String predeclaredInputs,
       SkyFunction.Environment env)
       throws IOException, InterruptedException {
     var profiler = Profiler.instance();
@@ -261,7 +270,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         profiler.isProfiling(ProfilerTask.REPO_CONTENTS_CACHE) ? profiler.nanoTimeMaybe() : -1;
     String outcome = "error";
     try {
-      boolean hit = doLookupCache(repoName, repoDir, predeclaredInputHash, env);
+      boolean hit = doLookupCache(repoName, repoDir, predeclaredInputHash, predeclaredInputs, env);
       if (profileStart != -1) {
         outcome = hit ? "hit" : env.valuesMissing() ? "restart" : "miss";
       }
@@ -283,6 +292,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
+      String predeclaredInputs,
       SkyFunction.Environment env)
       throws IOException, InterruptedException {
     if (!(repoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem remoteFs)) {
@@ -295,7 +305,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
     CacheEntry.Final finalEntry;
     try (var span = profile(repoName, "Resolve cache entry")) {
-      finalEntry = fetchFinalCacheEntry(env, context, repoName, predeclaredInputHash);
+      finalEntry =
+          fetchFinalCacheEntry(env, context, repoName, predeclaredInputHash, predeclaredInputs);
     }
     if (env.valuesMissing() || finalEntry == null) {
       return false;
@@ -539,7 +550,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       SkyFunction.Environment env,
       RemoteActionExecutionContext context,
       RepositoryName repoName,
-      String predeclaredInputHash)
+      String predeclaredInputHash,
+      String predeclaredInputs)
       throws IOException, InterruptedException {
     var currentHashes = ImmutableList.of(predeclaredInputHash);
     // The inputs with which the lookup got furthest.
@@ -578,19 +590,28 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         .logEvent(
             ProfilerTask.REPOSITORY_FETCH,
             "Remote repo contents cache miss for %s: no usable entry for %s"
-                .formatted(repoName, describeInputs(lastRecordedInputs)));
+                .formatted(repoName, describeInputs(lastRecordedInputs, predeclaredInputs)));
     return null;
   }
 
-  /** Names the given recorded inputs. Doesn't contain their values, which can be secret. */
-  private static String describeInputs(ImmutableSet<RepoRecordedInput> inputs) {
+  /**
+   * Names the given recorded inputs, or describes the predeclared inputs if there are none. Doesn't
+   * contain values, which can be secret.
+   */
+  private static String describeInputs(
+      ImmutableSet<RepoRecordedInput> inputs, String predeclaredInputs) {
     if (inputs.isEmpty()) {
-      return "this Bazel version, flags, repo rule definition and attributes";
+      return "the current " + predeclaredInputs;
     }
     var names =
         inputs.stream()
             .limit(MAX_DESCRIBED_INPUTS)
-            .map(RepoRecordedInput::toString)
+            // The entry can be corrupt or come from a Bazel version with more types of inputs.
+            .map(
+                input ->
+                    input == PARSE_FAILURE
+                        ? "an input that this Bazel version can't parse"
+                        : input.toString())
             .collect(joining(", "));
     return "the current value of "
         + names
