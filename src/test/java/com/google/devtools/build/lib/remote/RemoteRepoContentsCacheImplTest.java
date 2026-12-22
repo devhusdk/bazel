@@ -140,11 +140,13 @@ public final class RemoteRepoContentsCacheImplTest {
   @Test
   public void lookupCache_unreachable_skipsRemoteCacheForRestOfCommand() throws Exception {
     cacheClient.failure = Status.Code.UNAVAILABLE;
+    assertThat(repoContentsCache.isUploadEnabled(repoDir("first"))).isTrue();
 
     var e = assertThrows(IOException.class, () -> lookup("first"));
     assertThat(e).hasMessageThat().contains("not using the remote repo contents cache");
     assertThat(cacheClient.requests.get()).isEqualTo(1);
 
+    assertThat(repoContentsCache.isUploadEnabled(repoDir("first"))).isFalse();
     // Neither further lookups nor uploads wait for the unreachable remote cache.
     assertThat(lookup("second")).isFalse();
     upload("third");
@@ -203,7 +205,11 @@ public final class RemoteRepoContentsCacheImplTest {
 
   private boolean lookup(String name) throws Exception {
     return repoContentsCache.lookupCache(
-        RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env);
+        RepositoryName.create(name),
+        repoDir(name),
+        "predeclared-hash-" + name,
+        /* predeclaredInputs= */ "Bazel version",
+        env);
   }
 
   private void upload(String name) throws Exception {

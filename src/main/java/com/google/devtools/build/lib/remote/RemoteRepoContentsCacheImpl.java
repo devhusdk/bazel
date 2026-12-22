@@ -23,6 +23,7 @@ import static com.google.common.util.concurrent.Futures.whenAllSucceed;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.BulkTransfers.waitForBulkTransfer;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
+import static com.google.devtools.build.lib.rules.repository.RepoRecordedInput.NeverUpToDateRepoRecordedInput.PARSE_FAILURE;
 import static com.google.devtools.build.lib.unsafe.StringUnsafe.getInternalStringBytes;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.stream.Collectors.joining;
@@ -50,6 +51,8 @@ import com.google.devtools.build.lib.bazel.repository.DigestWriter;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.remote.common.ActionKey;
 import com.google.devtools.build.lib.exec.SpawnRunner;
 import com.google.devtools.build.lib.remote.Retrier.CircuitBreakerException;
@@ -119,6 +122,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private static final Splitter SPLIT_ON_SPACE = Splitter.on(' ');
   private static final Splitter SPLIT_ON_NEWLINE = Splitter.on('\n').omitEmptyStrings();
 
+  /** Repo rules can record thousands of inputs. */
+  private static final int MAX_DESCRIBED_INPUTS = 10;
+
   // addOutputFiles and addOutputDirectories are deprecated in REAPI v2 in favor of addOutputPaths,
   // but are populated here for backwards compatibility with older RE backends.
   @SuppressWarnings("deprecation")
@@ -177,6 +183,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
             .setPlatform(Platform.getDefaultInstance())
             .build();
     this.commandDigest = cache.digestUtil().compute(COMMAND);
+  }
+
+  @Override
+  public boolean isUploadEnabled(Path fetchedRepoDir) {
+    return uploadLocalResults
+        && cache.hasRemoteCache()
+        && !unreachable.get()
+        && fetchedRepoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem;
   }
 
   @Override
@@ -257,13 +271,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
+      String predeclaredInputs,
       SkyFunction.Environment env)
       throws IOException, InterruptedException {
     if (unreachable.get()) {
       return false;
     }
     try {
-      return doLookupCache(repoName, repoDir, predeclaredInputHash, env);
+      return doLookupCache(repoName, repoDir, predeclaredInputHash, predeclaredInputs, env);
     } catch (IOException e) {
       throw new IOException(
           "Failed to look up repo %s in the remote repo contents cache: %s%s"
@@ -276,6 +291,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       RepositoryName repoName,
       Path repoDir,
       String predeclaredInputHash,
+      String predeclaredInputs,
       SkyFunction.Environment env)
       throws IOException, InterruptedException {
     if (!(repoDir.getFileSystem() instanceof RemoteExternalOverlayFileSystem remoteFs)) {
@@ -286,7 +302,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     if (!context.getReadCachePolicy().allowRemoteCache()) {
       return false;
     }
-    var finalEntry = fetchFinalCacheEntry(env, context, predeclaredInputHash);
+    var finalEntry =
+        fetchFinalCacheEntry(env, context, repoName, predeclaredInputHash, predeclaredInputs);
     if (env.valuesMissing() || finalEntry == null) {
       return false;
     }
@@ -322,7 +339,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return false;
     }
     var outdatedReason =
-        RepoRecordedInput.isAnyValueOutdated(env, directories, maybeRecordedInputs.get());
+        RepoRecordedInput.isAnyValueOutdated(
+            env, directories, maybeRecordedInputs.get(), /* includeEnvValues= */ false);
     if (env.valuesMissing() || outdatedReason.isPresent()) {
       env.getListener()
           .handle(
@@ -494,8 +512,11 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
      * try them in order.
      *
      * @param nextInputHashes the keys under which the next AC entries should be looked up
+     * @param recordedInputs the inputs whose current values are part of the keys
      */
-    record Intermediate(ImmutableList<String> nextInputHashes) implements CacheEntry {}
+    record Intermediate(
+        ImmutableList<String> nextInputHashes, ImmutableSet<RepoRecordedInput> recordedInputs)
+        implements CacheEntry {}
 
     /**
      * The cache entry didn't match any of the formats expected by this version of the remote repo
@@ -513,18 +534,27 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private CacheEntry.Final fetchFinalCacheEntry(
       SkyFunction.Environment env,
       RemoteActionExecutionContext context,
-      String predeclaredInputHash)
+      RepositoryName repoName,
+      String predeclaredInputHash,
+      String predeclaredInputs)
       throws IOException, InterruptedException {
     var currentHashes = ImmutableList.of(predeclaredInputHash);
+    // The inputs with which the lookup got furthest.
+    var lastRecordedInputs = ImmutableSet.<RepoRecordedInput>of();
     while (!currentHashes.isEmpty()) {
       var nextHashes = ImmutableList.<String>builder();
+      var recordedInputs = ImmutableSet.<RepoRecordedInput>builder();
       for (var hash : currentHashes) {
         switch (fetchCacheEntry(env, context, hash)) {
           case CacheEntry.Final finalEntry -> {
             return finalEntry;
           }
-          case CacheEntry.Intermediate(ImmutableList<String> nextInputHashes) ->
-              nextHashes.addAll(nextInputHashes);
+          case CacheEntry.Intermediate(
+              ImmutableList<String> nextInputHashes,
+              ImmutableSet<RepoRecordedInput> entryInputs) -> {
+            nextHashes.addAll(nextInputHashes);
+            recordedInputs.addAll(entryInputs);
+          }
           case CacheEntry.Invalid(String reason) -> env.getListener().handle(Event.warn(reason));
           case null -> {
             // Keep checking hashes to batch missing values in fewer restarts.
@@ -536,8 +566,43 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         return null;
       }
       currentHashes = nextHashes.build();
+      var currentRecordedInputs = recordedInputs.build();
+      if (!currentRecordedInputs.isEmpty()) {
+        lastRecordedInputs = currentRecordedInputs;
+      }
     }
+    Profiler.instance()
+        .logEvent(
+            ProfilerTask.REPOSITORY_FETCH,
+            "Remote repo contents cache miss for %s: no usable entry for %s"
+                .formatted(repoName, describeInputs(lastRecordedInputs, predeclaredInputs)));
     return null;
+  }
+
+  /**
+   * Names the given recorded inputs, or describes the predeclared inputs if there are none. Doesn't
+   * contain values, which can be secret.
+   */
+  private static String describeInputs(
+      ImmutableSet<RepoRecordedInput> inputs, String predeclaredInputs) {
+    if (inputs.isEmpty()) {
+      return "the current " + predeclaredInputs;
+    }
+    var names =
+        inputs.stream()
+            .limit(MAX_DESCRIBED_INPUTS)
+            // The entry can be corrupt or come from a Bazel version with more types of inputs.
+            .map(
+                input ->
+                    input == PARSE_FAILURE
+                        ? "an input that this Bazel version can't parse"
+                        : input.toString())
+            .collect(joining(", "));
+    return "the current value of "
+        + names
+        + (inputs.size() > MAX_DESCRIBED_INPUTS
+            ? " and %d more".formatted(inputs.size() - MAX_DESCRIBED_INPUTS)
+            : "");
   }
 
   // Returns null if and only if values are missing.
@@ -555,7 +620,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     WorkerSkyKeyComputeState.yieldForFuture(env, cachedActionResultFuture);
     var cachedActionResult = getFromFuture(cachedActionResultFuture);
     if (cachedActionResult == null) {
-      return new CacheEntry.Intermediate(ImmutableList.of());
+      return new CacheEntry.Intermediate(ImmutableList.of(), ImmutableSet.of());
     }
     var actionResult = cachedActionResult.actionResult();
 
@@ -616,7 +681,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       }
       nextHashes.add(rollingHash);
     }
-    return new CacheEntry.Intermediate(nextHashes.build());
+    return new CacheEntry.Intermediate(nextHashes.build(), uniqueNextInputs);
   }
 
   private String rollForwardHash(String hash, RepoRecordedInput input, @Nullable String value) {
