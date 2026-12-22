@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -24,6 +25,7 @@ import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.ActionInput;
@@ -32,6 +34,8 @@ import com.google.devtools.build.lib.actions.ActionInputPrefetcher.Priority;
 import com.google.devtools.build.lib.actions.ActionInputPrefetcher.Reason;
 import com.google.devtools.build.lib.actions.ActionOutputDirectoryHelper;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
 import com.google.devtools.build.lib.actions.FileStatusWithMetadata;
@@ -46,6 +50,7 @@ import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
 import com.google.devtools.build.lib.testutil.TestThread;
 import com.google.devtools.build.lib.testutil.TestUtils;
+import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
@@ -384,6 +389,92 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
   }
 
   @Test
+  public void rewoundActionOutput_localDeletedAndNotInCache_lost() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createLocalArtifact("file", "hello world", metadata);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(new HashMap<>());
+
+    // The action is rewound again and fails, which deletes its output.
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(a));
+    a.getPath().delete();
+
+    var e =
+        assertThrows(
+            BulkTransferException.class,
+            () ->
+                wait(
+                    prefetcher.prefetchFilesInterruptibly(
+                        action,
+                        metadata.keySet(),
+                        metadata::get,
+                        Priority.MEDIUM,
+                        Reason.INPUTS)));
+
+    assertThat(
+            e.getLostArtifacts(execPath -> execPath.equals(a.getExecPath()) ? a : null)
+                .byDigest()
+                .values())
+        .containsExactly(a);
+  }
+
+  @Test
+  public void rewoundActionOutput_localDeletedAndConsumedThroughSymlinkArtifact_redownloaded()
+      throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact target = createLocalArtifact("target", "hello world", metadata);
+    FileArtifactValue targetMetadata = metadata.remove(target);
+    cas.put(HashCode.fromBytes(targetMetadata.getDigest()), "hello world".getBytes(UTF_8));
+    Path linkPath = artifactRoot.getRoot().getRelative("link");
+    linkPath.createSymbolicLink(target.getPath());
+    Artifact link = ActionsTestUtil.createArtifact(artifactRoot, linkPath);
+    metadata.put(
+        link,
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            targetMetadata, target.getPath().asFragment()));
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+
+    // Only the action that generates the target is rewound, so the symlink still exists.
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(target));
+    target.getPath().delete();
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(linkPath.isSymbolicLink()).isTrue();
+    assertThat(FileSystemUtils.readContent(linkPath, UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void rewoundActionOutput_deletedTreeWithSubdirectory_redownloaded() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Pair<TreeArtifact, ImmutableList<TreeFileArtifact>> treeAndChildren =
+        createRemoteTreeArtifact(
+            "tree",
+            /* localContentMap= */ ImmutableMap.of(),
+            /* remoteContentMap= */ ImmutableMap.of("sub/dir/file", "hello world"),
+            metadata,
+            cas);
+    TreeArtifact tree = treeAndChildren.getFirst();
+    Artifact file = treeAndChildren.getSecond().get(0);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+    assertThat(file.getPath().exists()).isTrue();
+
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(tree));
+    tree.getPath().deleteTree();
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(file.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
   public void prefetchFiles_execRootOnOverlayFileSystem_replacesParentFile() throws Exception {
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
     Map<HashCode, byte[]> cas = new HashMap<>();
@@ -409,6 +500,21 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
 
     assertThat(FileSystemUtils.readContent(a.getPath(), StandardCharsets.UTF_8))
         .isEqualTo("hello world");
+  }
+
+  /** Creates an artifact with the metadata of the output of a locally executed action. */
+  private Artifact createLocalArtifact(
+      String rootRelativePath, String contents, Map<ActionInput, FileArtifactValue> metadata)
+      throws IOException {
+    Path path = artifactRoot.getRoot().getRelative(rootRelativePath);
+    path.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(path, UTF_8, contents);
+    Artifact artifact = ActionsTestUtil.createArtifact(artifactRoot, path);
+    metadata.put(
+        artifact,
+        FileArtifactValue.createForNormalFile(
+            path.getDigest(), FileContentsProxy.create(path.stat()), path.getFileSize()));
+    return artifact;
   }
 
   private CombinedCache newCombinedCache(DigestUtil digestUtil, Map<HashCode, byte[]> cas) {
