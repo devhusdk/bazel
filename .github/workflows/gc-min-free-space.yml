@@ -25,59 +25,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: all commits
-            ref: 365364babfd9937fe2050065006fa4d611eeb7f1
-            java: true
+          # Run 50972842514 tests the other targets and jobs at 365364babf. BazelRepositoryModuleTest
+          # didn't compile there.
+          - name: all commits, module tests
+            ref: 575d1e30c216f5acb8dda34958c473817e52a21e
             module: true
-            worker: true
-            py: true
-          - name: trash first
-            ref: beadb3263709878c4aac1f5ee3f16606ffa95366
-            java: true
-          # The new tests must fail with the sources of the parent commit. The Java tests of the
-          # flag don't compile there, so only its Python test runs.
-          - name: trash first, sources before
-            ref: beadb3263709878c4aac1f5ee3f16606ffa95366
-            java: true
-            before: HEAD^
-            expected: gc_deletesTheTrashOfAnInterruptedGcFirst
-          - name: flag, sources before
-            ref: 8752ca654bc98b49e4fad5cb62a07f306e9f8ceb
-            py: true
-            before: HEAD^
-            expected: testGc_minFreeSpace
-          - name: review fixes, sources before
-            ref: 7e52c79fa6e4d2e5339f16310eaa591d414ac4f0
-            java: true
-            py: true
-            before: HEAD^
-            # They call a method that is new in this commit.
-            drop: missingSpace_
-            expected: >-
-              startCommand_marksLinkedEntriesAsUsedAfterTheMachineWasSuspended
-              endCommand_marksLinkedEntriesAsUsedAfterALongCommand
-              gc_maxSizeKeepsAnEntryItCannotMoveAndDeletesTheNextOne
-              freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne
-              freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree
-              freeSpace_keepsAnEntryForTwoHoursAfterTheLastCommandThatUsedIt
-              gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash
-              testGc_minFreeSpace
-          # The new Java tests don't compile there.
-          - name: worker restart, sources before
-            ref: c1140106ccf7f0750cd93d7ece0845a544479b38
-            py: true
-            before: HEAD^
-            expected: >-
-              testWorkerRestartedAfterItsRepoWasDeleted
-              testWorkerRestartedAfterItsRepoWasFetchedAgain
-          # Not d3da6d594c and 4e7d68503b, whose jobs passed in runs 50969944390 and 50965328057.
-          - name: earlier cache path, sources before
-            ref: 750529cdbf559f35fe1ef64f89a2392e8cf5727d
-            java: true
-            before: HEAD^
-            expected: >-
-              startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath
-              useLinkedEntry_leasesAnEntryInAnotherCache
           # Four commits with the sources from before the first of them.
           - name: full disk and other caches, sources before
             ref: f9a3f2c0bed3ee3f0d4ff4fc45f1a476fc29d2b5
@@ -127,6 +79,14 @@ jobs:
         run: |
           git checkout ${{ matrix.before }} -- src/main
           git diff --cached --stat
+      - name: Add the missing dependency of BazelRepositoryModuleTest
+        if: matrix.before && matrix.module
+        working-directory: bazel
+        run: |
+          file=src/test/java/com/google/devtools/build/lib/bazel/BUILD
+          sed -i 's|^ *"//src/main/java/com/google/devtools/build/lib/util/io",$|&\n        "//src/main/java/com/google/devtools/build/lib/util/io:io-proto",|' "$file"
+          git diff "$file"
+          [[ $(git diff --numstat "$file" | cut -f1,2) == $'1\t0' ]]
       - name: Drop the tests that don't compile with the earlier sources
         if: matrix.drop
         working-directory: bazel
@@ -144,30 +104,3 @@ jobs:
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" ${{ matrix.expected }} | tee -a "$GITHUB_STEP_SUMMARY"
           exit "${PIPESTATUS[0]}"
 
-  windows:
-    runs-on: windows-2022
-    timeout-minutes: 240
-    env:
-      BAZEL_SH: C:\msys64\usr\bin\bash.exe
-      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          ref: 365364babfd9937fe2050065006fa4d611eeb7f1
-      - name: Install MSYS2 tools
-        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
-      - uses: bazelbuild/setup-bazelisk@v3
-      # Maven Central answers runners with "429 Too Many Requests" at times.
-      - name: Download from a mirror of Maven Central first
-        shell: bash
-        run: |
-          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
-          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
-      - name: Test
-        shell: bash
-        run: >-
-          bazel --output_user_root=C:/b test --test_output=errors --keep_going
-          --build_tests_only --verbose_failures --copt=-w --host_copt=-w
-          --test_env=BAZEL_SH --test_env=BAZEL_VC
-          "$JAVA_TESTS" "$MODULE_TESTS" "$PY_TESTS"
