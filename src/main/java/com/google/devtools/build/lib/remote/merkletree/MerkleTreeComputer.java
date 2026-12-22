@@ -100,6 +100,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -153,15 +154,24 @@ public final class MerkleTreeComputer {
   private static final ImmutableList<Map.Entry<PathFragment, ActionInput>> END_OF_INPUTS_SENTINEL =
       ImmutableList.of(entry(PathFragment.EMPTY_FRAGMENT, VirtualActionInput.EMPTY_MARKER));
 
+  private static final int MERKLE_TREE_POOL_SIZE =
+      // Run with reduced parallelism in tests to reproduce potential deadlocks more easily.
+      Math.min(
+          TestType.isInTest() ? 4 : Integer.MAX_VALUE, Runtime.getRuntime().availableProcessors());
+
   // Building Merkle trees mostly involves computing hashes of protos and is thus CPU-bound.
-  // TODO: Source directories are also visited on this pool in a single-threaded manner.
   private static final ExecutorService MERKLE_TREE_BUILD_POOL =
       Executors.newFixedThreadPool(
-          // Run with reduced parallelism in tests to reproduce potential deadlocks more easily.
-          Math.min(
-              TestType.isInTest() ? 4 : Integer.MAX_VALUE,
-              Runtime.getRuntime().availableProcessors()),
-          Thread.ofPlatform().name("merkle-tree-build-", 0).factory());
+          MERKLE_TREE_POOL_SIZE, Thread.ofPlatform().name("merkle-tree-build-", 0).factory());
+
+  // Building the tree of files without known digests, which are those of source directories and of
+  // remotely executed repository rules, waits for the file system. It runs on a separate pool so
+  // that trees whose digests are all known don't queue behind it. The size of the pool also bounds
+  // the number of source directories whose files are held in memory.
+  // TODO: Each source directory is visited in a single-threaded manner.
+  private static final ExecutorService MERKLE_TREE_FILE_SYSTEM_POOL =
+      Executors.newFixedThreadPool(
+          MERKLE_TREE_POOL_SIZE, Thread.ofPlatform().name("merkle-tree-fs-", 0).factory());
 
   // Uploading Merkle trees mostly involves waiting on networking futures, for which virtual threads
   // are ideal.
@@ -377,48 +387,43 @@ public final class MerkleTreeComputer {
             CachePolicy.REMOTE_CACHE_ONLY,
             // Inputs missing from the remote cache may be uploaded from the disk cache.
             CachePolicy.DISK_CACHE_ONLY);
+    SortedInputsSupplier sortedInputsSupplier =
+        () -> {
+          // Reduce peak memory usage by avoiding the allocation of intermediate arrays and sorted
+          // map, as well as the prolonged retention of mapped paths. All of these can be
+          // reconstructed on-the-fly while iterating over the inputs, only the sorted order has to
+          // be retained.
+          List<ActionInput> inputsToBuild =
+              ImmutableList.sortedCopyOf(
+                  comparing(input -> pathMapper.map(input.getExecPath()), HIERARCHICAL_COMPARATOR),
+                  concat(spawn.getInputFiles().flatten(), outputDirectories));
+          if (blobPolicy == BlobPolicy.DISCARD
+              && toolInputs.isEmpty()
+              && scrubber == null
+              && pathMapper.isNoop()) {
+            inputsToBuild =
+                collapseExternalSubtrees(
+                    inputsToBuild,
+                    spawnExecutionContext.getInputMetadataProvider(),
+                    spawnExecutionContext.getPathResolver());
+          }
+          return Lists.transform(
+              inputsToBuild, input -> entry(pathMapper.map(input.getExecPath()), input));
+        };
     try {
       // Sorting the inputs and building the tree are CPU-bound, so they run on the build pool
       // rather than on the potentially many threads that call this method.
       return getFromFuture(
           Futures.submitAsync(
-              () -> {
-                // Reduce peak memory usage by avoiding the allocation of intermediate arrays and
-                // sorted map, as well as the prolonged retention of mapped paths. All of these can
-                // be reconstructed on-the-fly while iterating over the inputs, only the sorted
-                // order has to be retained.
-                var allInputs =
-                    ImmutableList.sortedCopyOf(
-                        comparing(
-                            input -> pathMapper.map(input.getExecPath()), HIERARCHICAL_COMPARATOR),
-                        concat(spawn.getInputFiles().flatten(), outputDirectories));
-                List<ActionInput> inputsToBuild = allInputs;
-                if (blobPolicy == BlobPolicy.DISCARD
-                    && toolInputs.isEmpty()
-                    && scrubber == null
-                    && spawn.getPathMapper().isNoop()) {
-                  try {
-                    inputsToBuild =
-                        collapseExternalSubtrees(
-                            allInputs,
-                            spawnExecutionContext.getInputMetadataProvider(),
-                            spawnExecutionContext.getPathResolver());
-                  } catch (IOException e) {
-                    throw new WrappedException(e);
-                  } catch (InterruptedException e) {
-                    throw new WrappedException(e);
-                  }
-                }
-                return build(
-                    Lists.transform(
-                        inputsToBuild, input -> entry(pathMapper.map(input.getExecPath()), input)),
-                    toolInputs::contains,
-                    scrubber != null ? scrubber.forSpawn(spawn) : null,
-                    spawnExecutionContext.getInputMetadataProvider(),
-                    spawnExecutionContext.getPathResolver(),
-                    remoteActionExecutionContext,
-                    blobPolicy);
-              },
+              () ->
+                  build(
+                      sortedInputsSupplier,
+                      toolInputs::contains,
+                      scrubber != null ? scrubber.forSpawn(spawn) : null,
+                      spawnExecutionContext.getInputMetadataProvider(),
+                      spawnExecutionContext.getPathResolver(),
+                      remoteActionExecutionContext,
+                      blobPolicy),
               MERKLE_TREE_BUILD_POOL));
     } catch (BulkTransferException e) {
       e.getLostArtifacts(spawnExecutionContext.getInputMetadataProvider()::getInput)
@@ -676,56 +681,96 @@ public final class MerkleTreeComputer {
       // BlobPolicy.KEEP_AND_REUPLOAD always results in a MerkleTree.Uploadable.
       return (MerkleTree.Uploadable)
           getFromFuture(
-              build(
-                  Lists.transform(
-                      ImmutableList.sortedCopyOf(
-                          Map.Entry.comparingByKey(HIERARCHICAL_COMPARATOR), inputs.entrySet()),
-                      e -> entry(e.getKey(), new PathActionInput(e.getKey(), e.getValue()))),
-                  alwaysFalse(),
-                  /* spawnScrubber= */ null,
-                  StaticInputMetadataProvider.empty(),
-                  PATH_ACTION_INPUT_RESOLVER,
-                  /* remoteActionExecutionContext= */ null,
-                  BlobPolicy.KEEP_AND_REUPLOAD));
+              Futures.submitAsync(
+                  () ->
+                      build(
+                          () ->
+                              Lists.transform(
+                                  ImmutableList.sortedCopyOf(
+                                      Map.Entry.comparingByKey(HIERARCHICAL_COMPARATOR),
+                                      inputs.entrySet()),
+                                  e ->
+                                      entry(
+                                          e.getKey(),
+                                          new PathActionInput(e.getKey(), e.getValue()))),
+                          alwaysFalse(),
+                          /* spawnScrubber= */ null,
+                          StaticInputMetadataProvider.empty(),
+                          PATH_ACTION_INPUT_RESOLVER,
+                          /* remoteActionExecutionContext= */ null,
+                          BlobPolicy.KEEP_AND_REUPLOAD),
+                  MERKLE_TREE_FILE_SYSTEM_POOL));
     }
   }
 
+  /**
+   * Builds the Merkle tree of the inputs returned by {@code sortedInputsSupplier}.
+   *
+   * <p>Must be called on a thread of one of the pools with a limited number of threads: sorted
+   * inputs and their metadata take memory proportional to the number of inputs, so they must only
+   * be reachable while such a thread works on them. If a subtree isn't available yet, they are
+   * dropped and the inputs are sorted again once it is. This makes it possible to wait for any
+   * number of trees at the same time, even though a source directory may take arbitrarily long.
+   */
   private ListenableFuture<MerkleTree> build(
-      Collection<? extends Map.Entry<PathFragment, ? extends ActionInput>> sortedInputs,
+      SortedInputsSupplier sortedInputsSupplier,
       Predicate<PathFragment> isToolInput,
       @Nullable SpawnScrubber spawnScrubber,
       InputMetadataProvider metadataProvider,
       ArtifactPathResolver artifactPathResolver,
       @Nullable RemoteActionExecutionContext remoteActionExecutionContext,
       BlobPolicy blobPolicy) {
-    var sourceArtifactMetadata = new SourceArtifactMetadata(sortedInputs.size());
-    return transform(
-        precomputeSubTrees(
-            sortedInputs,
-            isToolInput,
-            metadataProvider,
-            sourceArtifactMetadata,
-            artifactPathResolver,
-            remoteActionExecutionContext,
-            blobPolicy),
-        subTreeRoots -> {
-          try {
-            return buildWithPrecomputedSubTrees(
-                subTreeRoots,
+    try {
+      var sortedInputs = sortedInputsSupplier.compute();
+      var sourceArtifactMetadata = new SourceArtifactMetadata(sortedInputs.size());
+      var subTreeRoots =
+          precomputeSubTrees(
+              sortedInputs,
+              isToolInput,
+              metadataProvider,
+              sourceArtifactMetadata,
+              artifactPathResolver,
+              remoteActionExecutionContext,
+              blobPolicy);
+      if (subTreeRoots.state() == Future.State.SUCCESS) {
+        return immediateFuture(
+            buildWithPrecomputedSubTrees(
+                subTreeRoots.resultNow(),
                 sortedInputs,
                 isToolInput,
                 spawnScrubber,
                 metadataProvider,
                 sourceArtifactMetadata,
                 artifactPathResolver,
-                blobPolicy);
-          } catch (IOException e) {
-            throw new WrappedException(e);
-          } catch (InterruptedException e) {
-            throw new WrappedException(e);
-          }
-        },
-        MERKLE_TREE_BUILD_POOL);
+                blobPolicy));
+      }
+      // This lambda must not capture sortedInputs or sourceArtifactMetadata.
+      return transform(
+          subTreeRoots,
+          roots -> {
+            try {
+              var inputs = sortedInputsSupplier.compute();
+              return buildWithPrecomputedSubTrees(
+                  roots,
+                  inputs,
+                  isToolInput,
+                  spawnScrubber,
+                  metadataProvider,
+                  new SourceArtifactMetadata(inputs.size()),
+                  artifactPathResolver,
+                  blobPolicy);
+            } catch (IOException e) {
+              throw new WrappedException(e);
+            } catch (InterruptedException e) {
+              throw new WrappedException(e);
+            }
+          },
+          MERKLE_TREE_BUILD_POOL);
+    } catch (IOException e) {
+      throw new WrappedException(e);
+    } catch (InterruptedException e) {
+      throw new WrappedException(e);
+    }
   }
 
   private MerkleTree buildWithPrecomputedSubTrees(
@@ -1116,6 +1161,7 @@ public final class MerkleTreeComputer {
             // Source artifacts are not path mapped.
             /* unmappedExecPath= */ null,
             () -> explodeDirectory(artifact, artifactPathResolver).entrySet(),
+            MERKLE_TREE_FILE_SYSTEM_POOL,
             isToolInput.test(mappedExecPath),
             metadataProvider,
             artifactPathResolver,
@@ -1164,6 +1210,7 @@ public final class MerkleTreeComputer {
                 Map.Entry.comparingByKey(HIERARCHICAL_COMPARATOR),
                 // Values in this entry set may be null, which represents an empty runfile.
                 runfilesArtifactValue.getRunfilesTree().getMapping().entrySet()),
+        MERKLE_TREE_BUILD_POOL,
         isTool,
         metadataProvider,
         artifactPathResolver,
@@ -1200,6 +1247,7 @@ public final class MerkleTreeComputer {
                         Artifact.TreeFileArtifact::getParentRelativePath, HIERARCHICAL_COMPARATOR),
                     treeArtifactValue.getChildren()),
                 child -> entry(child.getParentRelativePath(), child)),
+        MERKLE_TREE_BUILD_POOL,
         isTool,
         metadataProvider,
         artifactPathResolver,
@@ -1230,6 +1278,7 @@ public final class MerkleTreeComputer {
       metadataByIndex[index] = metadata;
     }
 
+    /** Returns null if the metadata wasn't put and has to be looked up. */
     @Nullable
     FileArtifactValue get(int index) {
       return metadataByIndex == null ? null : metadataByIndex[index];
@@ -1252,11 +1301,13 @@ public final class MerkleTreeComputer {
    * @param unmappedExecPath the exec path of the aggregate input before path mapping to be added to
    *     the cache key, null if this aggregate input is not subject to path mapping or the metadata
    *     already includes the path
+   * @param executor the pool that sorts the inputs and builds the tree if it isn't cached
    */
   private ListenableFuture<MerkleTree.RootOnly> computeIfAbsent(
       Object cacheKey,
       @Nullable PathFragment unmappedExecPath,
       SortedInputsSupplier sortedInputsSupplier,
+      Executor executor,
       boolean isTool,
       InputMetadataProvider metadataProvider,
       ArtifactPathResolver artifactPathResolver,
@@ -1296,26 +1347,17 @@ public final class MerkleTreeComputer {
                   || cachedRoot instanceof MerkleTree.RootOnly.BlobsUploaded)) {
             return immediateFuture(cachedRoot);
           }
-          ListenableFuture<MerkleTree> merkleTreeFuture;
-          try {
-            // Subtrees either consist entirely of tool inputs or don't contain any. The same
-            // applies to scrubbed inputs.
-            merkleTreeFuture =
-                build(
-                    sortedInputsSupplier.compute(),
-                    isTool ? alwaysTrue() : alwaysFalse(),
-                    /* spawnScrubber= */ null,
-                    metadataProvider,
-                    artifactPathResolver,
-                    remoteActionExecutionContext,
-                    blobPolicy);
-          } catch (IOException e) {
-            throw new WrappedException(e);
-          } catch (InterruptedException e) {
-            throw new WrappedException(e);
-          }
+          // Subtrees either consist entirely of tool inputs or don't contain any. The same
+          // applies to scrubbed inputs.
           return transform(
-              merkleTreeFuture,
+              build(
+                  sortedInputsSupplier,
+                  isTool ? alwaysTrue() : alwaysFalse(),
+                  /* spawnScrubber= */ null,
+                  metadataProvider,
+                  artifactPathResolver,
+                  remoteActionExecutionContext,
+                  blobPolicy),
               merkleTree -> {
                 if (merkleTree instanceof MerkleTree.Uploadable uploadable) {
                   try {
@@ -1349,7 +1391,7 @@ public final class MerkleTreeComputer {
               MERKLE_TREE_UPLOAD_POOL);
         };
     Supplier<ListenableFuture<MerkleTree.RootOnly>> buildMerkleTreeTaskSupplier =
-        () -> Futures.submitAsync(buildMerkleTreeTask, MERKLE_TREE_BUILD_POOL);
+        () -> Futures.submitAsync(buildMerkleTreeTask, executor);
     // The sequence number is claimed before the computation is registered, so every computation
     // that is already ongoing at this point has a lower one.
     var attributes =

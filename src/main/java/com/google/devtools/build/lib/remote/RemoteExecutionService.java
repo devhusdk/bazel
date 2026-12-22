@@ -431,6 +431,11 @@ public class RemoteExecutionService {
    * <p>As there is no point in letting Merkle tree input root computation use a higher concurrency
    * than the number of CPUs in the system, use a semaphore to limit the concurrency of
    * buildRemoteAction().
+   *
+   * <p>Actions that only check the remote cache don't need a permit: they use {@link
+   * MerkleTreeComputer.BlobPolicy#DISCARD}, for which {@link MerkleTreeComputer} limits both the
+   * concurrency and the memory itself. A permit would make them wait for each other's source
+   * directories to be read.
    */
   private final Semaphore remoteActionBuildingSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);
@@ -546,7 +551,10 @@ public class RemoteExecutionService {
   public RemoteAction buildRemoteAction(
       Spawn spawn, SpawnExecutionContext context, MerkleTreeComputer.BlobPolicy blobPolicy)
       throws IOException, ExecException, InterruptedException {
-    maybeAcquire(remoteActionBuildingSemaphore, ProfilerTask.REMOTE_SETUP);
+    boolean keepsBlobs = blobPolicy != MerkleTreeComputer.BlobPolicy.DISCARD;
+    if (keepsBlobs) {
+      maybeAcquire(remoteActionBuildingSemaphore, ProfilerTask.REMOTE_SETUP);
+    }
     try {
       // Create a remote path resolver that is aware of the spawn's path mapper, which rewrites
       // the paths of the inputs and outputs as well as paths appearing in the command line for
@@ -631,7 +639,9 @@ public class RemoteExecutionService {
           action,
           actionKey);
     } finally {
-      maybeRelease(remoteActionBuildingSemaphore);
+      if (keepsBlobs) {
+        maybeRelease(remoteActionBuildingSemaphore);
+      }
     }
   }
 

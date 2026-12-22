@@ -193,6 +193,13 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Don't queue remote cache checks behind source directories that are being read. Building the action
+  of a cache check no longer takes one of the permits of
+  `--experimental_throttle_remote_action_building`, of which there is one per CPU, and source
+  directories are read on a separate thread pool. Spawns that wait for a source directory don't keep
+  their sorted inputs in memory. Actions whose inputs may be uploaded are throttled as before. This
+  is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its effect on 10.0.0 is not
+  measured.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
