@@ -598,6 +598,10 @@ public class BlazeRuntimeWrapper {
     StoredEventHandler storedEventHandler = new StoredEventHandler();
     reporter.addHandler(storedEventHandler);
 
+    for (BlazeModule module : runtime.getBlazeModules()) {
+      module.finishPreviousCommand(env);
+    }
+
     env.decideKeepIncrementalState();
 
     EventBus eventBus = env.getEventBus();
