@@ -1,0 +1,149 @@
+# How long garbage collection of the repo contents cache takes, how much it allocates and how long it
+# blocks other builds, for master and three ports to it, on one runner. And tests of a change that
+# makes the query-only port read each file time once. Not for upstream.
+name: b1 gc bench
+
+on:
+  push:
+    branches: [test-b1-gc-bench]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+  TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The lines that start with RESULT are the result; it is never red because of a number.
+  benchmark:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build all versions
+        run: |
+          mkdir jars
+          git init -q bazel
+          cd bazel
+          package=src/test/java/com/google/devtools/build/lib/bazel/repository/cache/gcbench
+          while read -r name repo sha; do
+            echo "=== $name $sha"
+            git fetch -q --depth=1 "https://github.com/$repo/bazel.git" "$sha"
+            git checkout -qf FETCH_HEAD
+            # Maven Central answers runners with "429 Too Many Requests" at times.
+            echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+            echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+            python3 ../proof/proof/gcbench/prepare.py .
+            # Without stdin, which is the list of versions.
+            bazel build --check_visibility=false "//$package:GcBench" "//$package:GcBench_deploy.jar" < /dev/null
+            cp "bazel-bin/$package/GcBench_deploy.jar" "../jars/$name.jar"
+            chmod u+w "../jars/$name.jar"
+          done <<'VERSIONS'
+          upstream-master bazelbuild 59391be796e3083eafa9966f535ea7618e599e42
+          base devhusdk 2758c863b39e5f7512068cef1efad33dc13492ed
+          min-free-space devhusdk c7461c5250778b5af4ec5323c0229e4a67c33d8e
+          keep-used-entries devhusdk c0e2e7b6cff77fef734aa7629adbd990c9a9d713
+          query-only-before-fix devhusdk f72f940a201a1347fac4dde3a86e151d132529f4
+          query-only devhusdk 00184e2894c8229abaea4d6f8f1e4d18c25b32d4
+          VERSIONS
+          # All versions run on the same JDK, that of the last one.
+          java="$(find -L "bazel-bin/$package/GcBench.runfiles" -path '*/bin/java' -print -quit)"
+          "$java" -version
+          echo "JAVA_FOR_BENCH=$(realpath "$java")" >> "$GITHUB_ENV"
+          bazel shutdown
+          sha256sum ../jars/*
+      - name: Measure
+        run: |
+          nproc; free -m; df -h .
+          python3 proof/proof/gcbench/bench.py jars "$JAVA_FOR_BENCH" "$PWD/work" results.jsonl
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gc-bench-results
+          path: results.jsonl
+
+  test:
+    name: test ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: query-only, ref: 00184e2894c8229abaea4d6f8f1e4d18c25b32d4}
+          - {name: stack, ref: c0dfdd740697c7739565373bc9352290343b80bf}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/bazel
+          ref: ${{ matrix.ref }}
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Download from a mirror of Maven Central first
+        working-directory: bazel
+        run: |
+          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - name: Test
+        working-directory: bazel
+        run: |
+          targets=(
+            //src/test/java/com/google/devtools/build/lib/bazel:BazelRepositoryModuleTest
+            //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+            //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
+            //src/test/py/bazel:repo_contents_cache_test
+          )
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-${{ matrix.name }}
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  # Takes about a minute: no Bazel build. test_base.py of Bazel's Python tests makes them prefer IPv6
+  # if this function returns True.
+  ipv6:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare _HasIpv6DefaultRoute with whether IPv6 works
+        run: |
+          for v in "old bazelbuild 59391be796e3083eafa9966f535ea7618e599e42" "new devhusdk a7621e215f82c661af1c7349ae7640c5caa0456d"; do
+            read -r name repo sha <<< "$v"
+            curl -sSfL -o "$name.py" "https://raw.githubusercontent.com/$repo/bazel/$sha/src/test/py/bazel/test_base.py"
+          done
+          netstat -rn -f inet6 | grep default || echo "no IPv6 default route"
+          works=False
+          curl -sS -6 -m 20 -o /dev/null https://bcr.bazel.build/bazel_registry.json && works=True
+          old="$(python3 proof/ipv6/check.py old.py)"
+          new="$(python3 proof/ipv6/check.py new.py)"
+          # The other answer, with a route that only exists for this check.
+          sudo ifconfig lo0 inet6 2001:db8::1 prefixlen 64 alias
+          sudo route -n add -inet6 -net 2001:4860:: -prefixlen 32 2001:db8::1
+          with_route="$(python3 proof/ipv6/check.py new.py)"
+          echo "RESULT IPv6 works: $works; old: $old; new: $new; new, with a route: $with_route" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$new" == "$works" && "$with_route" == True ]]
