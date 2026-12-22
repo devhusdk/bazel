@@ -82,7 +82,9 @@ One commit per PR, its head adapted to the base where needed.
   entries (#33000).
 - Filter toolchain declarations by requested type (#31046), adapted to the base's
   `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
-  has both the requested type and the module that owns it.
+  has both the requested type and the module that owns it. A fork addition follows aliases without
+  a `select()` to the declared type. Without it, #33336, which makes the C++, Java and Python types
+  in `@bazel_tools` aliases, brings every declaration of those types back into each configuration.
 - Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
   running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
   the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
