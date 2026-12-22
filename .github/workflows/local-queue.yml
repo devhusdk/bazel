@@ -16,7 +16,7 @@ concurrency:
 
 env:
   BASE: b011f937ab02c46acfbef0932334c6cfad6f21ef
-  CHANGE: 33b128bd4de3dc97bd71ba97a5a83a83c5767323
+  CHANGE: 20a31147345a8623c7210a256e3adf0743b5fd16
   ANDROID_HOME: ""
   ANDROID_SDK_ROOT: ""
   ANDROID_NDK_HOME: ""
@@ -35,9 +35,9 @@ jobs:
       matrix:
         include:
           - branch: upstream
-            commit: 33b128bd4de3dc97bd71ba97a5a83a83c5767323
+            commit: 20a31147345a8623c7210a256e3adf0743b5fd16
           - branch: dx11
-            commit: e797da046730b3209549731d63baf64a009c8450
+            commit: 0a4bc432ab18bc6cb4bdd6e8293b0bd913976516
     steps:
       - uses: actions/checkout@v4
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
