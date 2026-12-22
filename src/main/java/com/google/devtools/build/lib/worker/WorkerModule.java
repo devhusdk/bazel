@@ -53,7 +53,6 @@ public class WorkerModule extends BlazeModule {
 
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
-  private static final String STALE_TRASH = "_stale_trash";
   private CommandEnvironment env;
 
   @VisibleForTesting WorkerFactory workerFactory;
@@ -121,10 +120,8 @@ public class WorkerModule extends BlazeModule {
     } else {
       workerSandboxOptions = null;
     }
-    Path trashBase = workerDir.getRelative(AsynchronousTreeDeleter.MOVED_TRASH_DIR);
     if (treeDeleter == null) {
-      treeDeleter = new AsynchronousTreeDeleter(trashBase);
-      deleteLeftovers(workerDir, trashBase);
+      treeDeleter = createTreeDeleter(workerDir);
     }
     VirtualCgroupFactory cgroupFactory =
         OS.getCurrent() != OS.LINUX || sandboxOptions == null
@@ -209,30 +206,28 @@ public class WorkerModule extends BlazeModule {
   }
 
   /**
-   * Deletes the directories that earlier servers left in {@code workerDir}: the sandboxes of
-   * workers whose server crashed or was killed, and trash that wasn't deleted yet. Must be called
-   * before this server creates a worker.
+   * Returns a deleter that is already deleting the directories that earlier servers left in {@code
+   * workerDir}: the sandboxes of workers whose server crashed or was killed, and trash that wasn't
+   * deleted yet. Must be called before this server creates a worker.
    */
-  private void deleteLeftovers(Path workerDir, Path trashBase) {
+  private AsynchronousTreeDeleter createTreeDeleter(Path workerDir) {
+    Path trashBase = workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR);
     // Each directory is deleted on its own, so that one that can't be deleted (on Windows, because
     // a file in it is open) doesn't keep the others. The next server tries it again.
     List<Path> leftovers = new ArrayList<>();
     try {
-      if (trashBase.exists()) {
-        // The AsynchronousTreeDeleter names the directories in the trash with a counter that starts
-        // at 0, so the old ones have to be moved out of its way.
-        Path staleTrash = workerDir.getChild(STALE_TRASH);
-        for (int i = 1; staleTrash.exists(); i++) {
-          staleTrash = workerDir.getChild(STALE_TRASH + "-" + i);
-        }
-        trashBase.renameTo(staleTrash);
+      // The AsynchronousTreeDeleter names the directories in its trash with a counter that starts
+      // at 0, so it can't use the trash of an earlier server. Renaming that would fail on Windows
+      // if a file in it is open.
+      for (int i = 1; trashBase.exists(); i++) {
+        trashBase = workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR + "-" + i);
       }
       if (workerDir.isDirectory()) {
         for (Path entry : workerDir.getDirectoryEntries()) {
           if (!entry.isDirectory(Symlinks.NOFOLLOW)) {
             continue;
           }
-          if (entry.getBaseName().startsWith(STALE_TRASH)) {
+          if (entry.getBaseName().startsWith(AsynchronousTreeDeleter.MOVED_TRASH_DIR)) {
             leftovers.addAll(entry.getDirectoryEntries());
           }
           leftovers.add(entry);
@@ -244,13 +239,15 @@ public class WorkerModule extends BlazeModule {
               Event.error(
                   String.format("Could not trash dir in '%s': %s", workerDir, e.getMessage())));
     }
+    AsynchronousTreeDeleter deleter = new AsynchronousTreeDeleter(trashBase);
     for (Path leftover : leftovers) {
       try {
-        treeDeleter.deleteTree(leftover);
+        deleter.deleteTree(leftover);
       } catch (IOException e) {
         logger.atWarning().withCause(e).log("Could not delete %s of an earlier server", leftover);
       }
     }
+    return deleter;
   }
 
   @Override

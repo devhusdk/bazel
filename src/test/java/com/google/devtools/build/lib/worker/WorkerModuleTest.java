@@ -343,10 +343,11 @@ public class WorkerModuleTest {
     module.treeDeleter.shutdown();
 
     assertThat(storedEventHandler.getEvents()).isEmpty();
-    assertThat(getFilesAndEmptyDirs(workerDir)).hasSize(2);
-    for (Path leftover : getFilesAndEmptyDirs(workerDir)) {
-      assertThat(leftover.getBaseName()).isEqualTo("locked");
-    }
+    assertThat(getFilesAndEmptyDirs(workerDir))
+        .containsExactly(
+            workerDir.getRelative("worker-2-Javac/locked"),
+            trashBase.getRelative("1/locked"),
+            workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR + "-1"));
 
     fs.lockedFile = null;
     module = new WorkerModule();
@@ -354,7 +355,8 @@ public class WorkerModuleTest {
     module.buildStarting(buildStartingEvent(request));
     module.treeDeleter.shutdown();
 
-    assertThat(getFilesAndEmptyDirs(workerDir)).containsExactly(trashBase);
+    assertThat(getFilesAndEmptyDirs(workerDir))
+        .containsExactly(workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR + "-2"));
   }
 
   private static ImmutableList<Path> getFilesAndEmptyDirs(Path dir) throws IOException {
@@ -431,7 +433,10 @@ public class WorkerModuleTest {
     return BuildStartingEvent.create("", false, request, "/workspace", "/workspace");
   }
 
-  /** Doesn't delete the files with a given name, like Windows if a process has them open. */
+  /**
+   * Doesn't delete files with a given name, and doesn't rename the directories above them, like
+   * Windows if a process has these files open.
+   */
   private static final class LockableFileSystem extends InMemoryFileSystem {
     @Nullable private volatile String lockedFile;
 
@@ -445,6 +450,16 @@ public class WorkerModuleTest {
         throw new IOException(path + " (Permission denied)");
       }
       return super.delete(path);
+    }
+
+    @Override
+    public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
+      for (Path path : getFilesAndEmptyDirs(getPath(sourcePath))) {
+        if (path.getBaseName().equals(lockedFile)) {
+          throw new IOException(sourcePath + " (Permission denied)");
+        }
+      }
+      super.renameTo(sourcePath, targetPath);
     }
   }
 }
