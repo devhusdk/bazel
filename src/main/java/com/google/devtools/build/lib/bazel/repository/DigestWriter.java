@@ -142,7 +142,10 @@ public class DigestWriter {
       Optional<ImmutableList<RepoRecordedInput.WithValue>> recordedInputValues =
           readMarkerFile(content, Preconditions.checkNotNull(predeclaredInputHash));
       if (recordedInputValues.isEmpty()) {
-        return Optional.of("one of these changed: " + predeclaredInputs);
+        return Optional.of(
+            content.startsWith(predeclaredInputHash + "\n")
+                ? "malformed marker file entry encountered"
+                : "one of these changed: " + predeclaredInputs);
       }
       // Check inputs in batches to prevent Skyframe cycles caused by outdated dependencies.
       for (ImmutableList<RepoRecordedInput.WithValue> batch :
@@ -199,8 +202,8 @@ public class DigestWriter {
 
   private static String describePredeclaredInputs(Set<String> environ) {
     String inputs =
-        "Bazel version, flags, host OS and architecture, repo rule definition, repo mapping,"
-            + " attributes";
+        "Bazel version, flags, host OS and architecture, symlink support, repo rule definition,"
+            + " repo mapping, attributes";
     return environ.isEmpty()
         ? inputs
         : inputs + ", environment variables " + String.join(", ", environ);

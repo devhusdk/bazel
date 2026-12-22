@@ -30,6 +30,12 @@ from src.test.py.bazel import test_base
 from src.test.py.bazel.bzlmod.test_utils import read
 from src.test.py.bazel.bzlmod.test_utils import read_fetch_events
 
+# The inputs that Bazel can't tell apart if one of them changed.
+PREDECLARED_INPUTS = (
+    'Bazel version, flags, host OS and architecture, symlink support, repo rule'
+    ' definition, repo mapping, attributes'
+)
+
 
 class RepoContentsCacheTest(test_base.TestBase):
 
@@ -433,8 +439,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     prefix = 'Fetching @@+repo+my_repo: '
     cache_prefix = prefix + 'local repo contents cache: '
     predeclared_inputs = (
-        'Bazel version, flags, host OS and architecture, repo rule definition,'
-        ' repo mapping, attributes, environment variables DECLARED'
+        PREDECLARED_INPUTS + ', environment variables DECLARED'
     )
     self.assertEqual(
         build_and_get_events('secret_one'),
@@ -482,6 +487,66 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertEqual(
         build_and_get_events('secret_two', no_cache, declared='secret_b'),
         [prefix + 'one of these changed: ' + predeclared_inputs],
+    )
+
+    # The inputs are the same, but the marker file is damaged.
+    _, stdout, _ = self.RunBazel(['info', 'output_base'])
+    self.RunBazel(['shutdown'])
+    marker = stdout[0].strip() + '/external/@+repo+my_repo.marker'
+    with open(marker, 'a') as f:
+      f.write('damaged\n')
+    self.assertEqual(
+        build_and_get_events('secret_two', no_cache, declared='secret_b'),
+        [prefix + 'malformed marker file entry encountered'],
+    )
+
+  def testProfileExplainsFetchAfterRepoMappingChange(self):
+    for module in ('foo', 'bar'):
+      self.ScratchFile(
+          module + '/MODULE.bazel', ['module(name = "%s")' % module]
+      )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'DATA = Label("@data")',
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    profile = self.Path('profile.json')
+
+    def build_and_get_events(foo_repo_name, bar_repo_name):
+      self.ScratchFile(
+          'MODULE.bazel',
+          [
+              'repo = use_repo_rule("//:repo.bzl", "repo")',
+              'repo(name = "my_repo")',
+              'bazel_dep(name = "foo", repo_name = "%s")' % foo_repo_name,
+              'local_path_override(module_name = "foo", path = "foo")',
+              'bazel_dep(name = "bar", repo_name = "%s")' % bar_repo_name,
+              'local_path_override(module_name = "bar", path = "bar")',
+          ],
+      )
+      self.RunBazel([
+          'build',
+          '@my_repo//:haha',
+          '--profile=' + profile,
+          '--repo_contents_cache=',
+      ])
+      return [e for e in read_fetch_events(profile) if '@@+repo+my_repo' in e]
+
+    prefix = 'Fetching @@+repo+my_repo: '
+    self.assertEqual(
+        build_and_get_events('data', 'bar'),
+        [prefix + "repo hasn't been fetched yet"],
+    )
+    # Only the repo that @data refers to changes.
+    self.assertEqual(
+        build_and_get_events('foo', 'data'),
+        [prefix + 'one of these changed: ' + PREDECLARED_INPUTS],
     )
 
   def testProfileExplainsForcedFetch(self):
