@@ -294,6 +294,9 @@ Not filed yet:
 - Don't use a closed handle when a process is terminated while Bazel cleans up after its exit
   (Windows). The next look at the exit code failed with `WaitableProcess::Terminate: The handle is
   invalid`, and for a worker that crashed the server (rules_dx run 51010981884).
+  Each thread now has its own error text for processes and their output streams. Before, the cleanup
+  could clear the error of a failed write in another thread, which gave an `IOException` without a
+  message.
 - Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
   find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
   the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
