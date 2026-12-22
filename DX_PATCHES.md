@@ -345,6 +345,11 @@ Not filed yet:
   for resources of its own after the test has run, and used to queue behind every local action that
   was already waiting, so finished tests stayed unreported. Under dynamic execution it still queues
   last, like every local branch. Split coverage post-processing keeps its place in the queue.
+- Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
+  flags and didn't name `--experimental_output_paths=strip`. It now says which strategies can run
+  the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
+  the `local` strategy. The strategy flags needn't be at fault: with the default strategies, a
+  `no-sandbox` spawn also fails unless a worker or remote execution can run it.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

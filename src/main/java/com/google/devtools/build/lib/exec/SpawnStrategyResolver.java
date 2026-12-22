@@ -78,16 +78,15 @@ public final class SpawnStrategyResolver implements ActionContext {
       String message =
           String.format(
               """
-              %s spawn%s cannot be executed with any of the available strategies: %s. Your \
-              --spawn_strategy, --genrule_strategy, --strategy and/or \
-              --allowed_strategies_by_exec_platform flags are probably too strict. \
+              %s spawn%s cannot be executed with any of the available strategies: %s. %s \
               Visit https://github.com/bazelbuild/bazel/issues/7480 for advice.
               """,
               spawn.getMnemonic(),
               Spawns.usesPathMapping(spawn)
                   ? ", which requires sandboxing due to path mapping,"
                   : "",
-              strategies);
+              strategies,
+              getNoUsableStrategyAdvice(spawn));
       throw new UserExecException(
           FailureDetail.newBuilder()
               .setMessage(message)
@@ -96,5 +95,28 @@ public final class SpawnStrategyResolver implements ActionContext {
     }
 
     return execableStrategies;
+  }
+
+  private static String getNoUsableStrategyAdvice(Spawn spawn) {
+    String strategyFlags =
+        "--spawn_strategy, --genrule_strategy, --strategy and/or"
+            + " --allowed_strategies_by_exec_platform";
+    if (!Spawns.usesPathMapping(spawn)) {
+      return "Your " + strategyFlags + " flags are probably too strict.";
+    }
+    // This can also happen without any strategy flags, if none of the default strategies both
+    // supports the spawn and can run it outside the main execroot. Turning off path mapping may not
+    // be enough either: apart from the local strategy, which runs all spawns without mapped paths,
+    // the available strategies may reject the spawn for another reason, such as its tags.
+    String usableStrategies =
+        Spawns.mayBeSandboxed(spawn)
+            ? "a sandboxed, worker or remote strategy"
+            : "a worker or remote strategy, since the spawn is marked as no-sandbox";
+    return "Path mapping is enabled by --experimental_output_paths=strip and needs "
+        + usableStrategies
+        + ". If one of them supports the spawn, allow it with "
+        + strategyFlags
+        + ". To run the spawn without path mapping, pass --experimental_output_paths=off and allow"
+        + " the local strategy.";
   }
 }
