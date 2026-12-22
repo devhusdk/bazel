@@ -1884,6 +1884,23 @@ public class GrpcCacheClientTest {
   }
 
   @Test
+  public void downloadBlob_emptyMessageAfterBlob_isIgnored(@TestParameter boolean compressed)
+      throws Exception {
+    byte[] blob = "abcdefg".getBytes(UTF_8);
+    ManualReads reads = new ManualReads(compressed, /* verify= */ true);
+
+    ListenableFuture<Void> download = reads.download("abcdefg", OutputStream.nullOutputStream());
+    reads.send(compressed ? Zstd.compress(blob) : blob);
+    reads.send(new byte[0]);
+    assertThat(reads.cancelledCalls).isEqualTo(0);
+    assertThat(download.isDone()).isFalse();
+    reads.calls.get(0).onCompleted();
+
+    assertThat(download.isDone()).isTrue();
+    getFromFuture(download);
+  }
+
+  @Test
   public void downloadBlob_compressedFrameNotEnded_waits() throws Exception {
     ByteArrayOutputStream compressed = new ByteArrayOutputStream();
     int contentEnd;
