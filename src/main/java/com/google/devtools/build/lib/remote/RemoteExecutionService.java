@@ -434,10 +434,12 @@ public class RemoteExecutionService {
    *
    * <p>Builds with {@link MerkleTreeComputer.BlobPolicy#DISCARD} don't need a permit. These are the
    * remote cache checks, including the first build of a remotely executed action unless
-   * --noexperimental_remote_discard_merkle_trees is set. {@link MerkleTreeComputer} limits their
-   * concurrency and memory with its thread pools, no matter how high --jobs is. A permit would make
-   * them wait for each other's source directories to be read. Spawns with a {@link ToolSignature}
-   * are the exception: it holds the paths of all tool inputs outside of those pools.
+   * --noexperimental_remote_discard_merkle_trees is set. A permit would make them wait for each
+   * other's source directories to be read. The thread pools of {@link MerkleTreeComputer} limit
+   * their concurrency and the number of spawns whose sorted inputs are in memory. Up to --jobs
+   * spawns may still wait for a source directory at the same time, each with a few references per
+   * tree artifact, runfiles tree and source directory among its inputs. Spawns with a {@link
+   * ToolSignature} need a permit, as it holds the paths of all tool inputs outside of those pools.
    */
   private final Semaphore remoteActionBuildingSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);

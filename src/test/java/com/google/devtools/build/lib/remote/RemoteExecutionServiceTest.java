@@ -176,7 +176,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Random;
+import java.util.Set;
 import java.util.SortedMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -312,10 +314,24 @@ public class RemoteExecutionServiceTest {
   @Test
   public void buildRemoteAction_cacheCheckIsNotQueuedBehindSourceDirectoriesBeingRead()
       throws Exception {
+    // One spawn for each permit of the semaphore that throttles the building of remote actions.
+    int permits = Runtime.getRuntime().availableProcessors();
+    var directoryLookups = new CountDownLatch(permits);
+    Set<ActionInput> lookedUpDirectories = ConcurrentHashMap.newKeySet();
+    fakeFileCache =
+        new FakeActionInputFileCache(execRoot) {
+          @Override
+          public FileArtifactValue getInputMetadataChecked(ActionInput input) {
+            if (lookedUpDirectories.add(input)) {
+              directoryLookups.countDown();
+            }
+            return super.getInputMetadataChecked(input);
+          }
+        };
     var digestUtil = new BlockingDigestUtil();
     var service = newRemoteExecutionService(remoteOptions, digestUtil);
     var directorySpawns = new ArrayList<Spawn>();
-    for (int i = 0; i < Runtime.getRuntime().availableProcessors(); i++) {
+    for (int i = 0; i < permits; i++) {
       var directory =
           ActionsTestUtil.createArtifactWithExecPath(
               sourceRoot, PathFragment.create("held_dir" + i));
@@ -336,8 +352,10 @@ public class RemoteExecutionServiceTest {
         directoryActions.add(
             executor.submit(() -> buildRemoteActionForCacheCheck(service, directorySpawn)));
       }
-      // The number of source directories read at the same time is limited in tests.
-      digestUtil.awaitHeld(Math.min(4, directorySpawns.size()));
+      // Every spawn is past the semaphore once it has looked up its directory, so none of them can
+      // take or return a permit from here on. The directories keep the pool that reads them busy.
+      assertThat(directoryLookups.await(1, MINUTES)).isTrue();
+      digestUtil.awaitHeld(Math.min(MerkleTreeComputer.MERKLE_TREE_POOL_SIZE, permits));
 
       var action = executor.submit(() -> buildRemoteActionForCacheCheck(service, spawn));
       assertThat(action.get(60, SECONDS).getInputFiles()).isEqualTo(0);

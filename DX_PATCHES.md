@@ -214,11 +214,14 @@ Not filed yet:
   `--experimental_throttle_remote_action_building`, of which there is one per CPU, and source
   directories are read on a separate thread pool. That includes the first build of a remotely
   executed action, unless `--noexperimental_remote_discard_merkle_trees` is set. The thread pools
-  bound these builds instead, also with a high `--jobs`: spawns that wait for a source directory
-  don't keep their sorted inputs in memory and sort them again afterwards. Builds that keep blobs
-  for an upload, and spawns with a tool signature (`--experimental_remote_mark_tool_inputs`), are
-  throttled as before. This is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its
-  effect on build time and memory in 10.0.0 is not measured.
+  bound how many of these builds run, and spawns that wait for a source directory don't keep their
+  sorted inputs in memory but sort them again afterwards. What they keep still grows with `--jobs`:
+  about 10 bytes for each tree artifact, runfiles tree and source directory of each waiting spawn,
+  and more for those that are not built yet. In a benchmark of the class alone, 1,000 spawns that
+  waited with 2,000 tree artifacts each held 21 to 23 MB. Builds that keep blobs for an upload, and
+  spawns with a tool signature (`--experimental_remote_mark_tool_inputs`), are throttled as before.
+  This is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its effect on the time and
+  peak memory of a whole build in 10.0.0 is not measured.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

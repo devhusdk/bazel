@@ -28,6 +28,7 @@ import static com.google.devtools.build.lib.vfs.PathFragment.HIERARCHICAL_COMPAR
 import static java.lang.Math.max;
 import static java.util.Comparator.comparing;
 import static java.util.Map.entry;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.Digest;
@@ -37,7 +38,6 @@ import build.bazel.remote.execution.v2.NodeProperty;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -104,6 +104,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingDeque;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -155,15 +157,20 @@ public final class MerkleTreeComputer {
       ImmutableList.of(entry(PathFragment.EMPTY_FRAGMENT, VirtualActionInput.EMPTY_MARKER));
 
   @VisibleForTesting
-  static final int MERKLE_TREE_POOL_SIZE =
+  public static final int MERKLE_TREE_POOL_SIZE =
       // Run with reduced parallelism in tests to reproduce potential deadlocks more easily.
       Math.min(
           TestType.isInTest() ? 4 : Integer.MAX_VALUE, Runtime.getRuntime().availableProcessors());
 
   // Building Merkle trees mostly involves computing hashes of protos and is thus CPU-bound.
   private static final ExecutorService MERKLE_TREE_BUILD_POOL =
-      Executors.newFixedThreadPool(
-          MERKLE_TREE_POOL_SIZE, Thread.ofPlatform().name("merkle-tree-build-", 0).factory());
+      new ThreadPoolExecutor(
+          MERKLE_TREE_POOL_SIZE,
+          MERKLE_TREE_POOL_SIZE,
+          /* keepAliveTime= */ 0,
+          SECONDS,
+          new NewSpawnsLastQueue(),
+          Thread.ofPlatform().name("merkle-tree-build-", 0).factory());
 
   // Building the tree of files without known digests, which are those of source directories and of
   // remotely executed repository rules, waits for the file system. It runs on a separate pool so
@@ -425,11 +432,35 @@ public final class MerkleTreeComputer {
                       spawnExecutionContext.getPathResolver(),
                       remoteActionExecutionContext,
                       blobPolicy),
-              MERKLE_TREE_BUILD_POOL));
+              task -> MERKLE_TREE_BUILD_POOL.execute(new NewSpawnTask(task))));
     } catch (BulkTransferException e) {
       e.getLostArtifacts(spawnExecutionContext.getInputMetadataProvider()::getInput)
           .throwIfNotEmpty();
       throw e;
+    }
+  }
+
+  /** Sorts the inputs of a spawn and looks up its subtrees. */
+  private record NewSpawnTask(Runnable task) implements Runnable {
+    @Override
+    public void run() {
+      task.run();
+    }
+  }
+
+  /**
+   * Runs subtrees and spawns whose subtrees have completed before spawns that haven't been started.
+   *
+   * <p>A spawn that has been started holds a future for each subtree that wasn't available yet. If
+   * all of up to --jobs spawns were started before the first subtree is built, each of them would
+   * do so for all of its subtrees. With this order, the number of spawns that wait for subtrees
+   * built on the pool is limited by the number of its threads.
+   */
+  private static final class NewSpawnsLastQueue extends LinkedBlockingDeque<Runnable> {
+    // The only method that ThreadPoolExecutor adds tasks with.
+    @Override
+    public boolean offer(Runnable task) {
+      return task instanceof NewSpawnTask ? offerLast(task) : offerFirst(task);
     }
   }
 
@@ -508,7 +539,7 @@ public final class MerkleTreeComputer {
         if (root == null) {
           root =
               buildWithPrecomputedSubTrees(
-                      ImmutableMap.of(),
+                      new SubTreeRoots(ImmutableList.of(), ImmutableList.of()),
                       Lists.transform(
                           inputs, input -> entry(input.getExecPath().relativeTo(directory), input)),
                       alwaysFalse(),
@@ -710,8 +741,8 @@ public final class MerkleTreeComputer {
    * <p>Must be called on a thread of one of the pools with a limited number of threads: sorted
    * inputs and their metadata take memory proportional to the number of inputs, so they must only
    * be reachable while such a thread works on them. If a subtree isn't available yet, they are
-   * dropped and the inputs are sorted again once it is. This makes it possible to wait for any
-   * number of trees at the same time, even though a source directory may take arbitrarily long. The
+   * dropped and the inputs are sorted again once it is. Only the {@link SubTreeRoots} are kept, as
+   * a source directory may take arbitrarily long and up to --jobs spawns may wait for one. The
    * second sort takes a few milliseconds for 10,000 inputs and is only needed until the subtree is
    * cached.
    */
@@ -777,8 +808,7 @@ public final class MerkleTreeComputer {
   }
 
   private MerkleTree buildWithPrecomputedSubTrees(
-      ImmutableMap<? extends Map.Entry<PathFragment, ? extends ActionInput>, MerkleTree.RootOnly>
-          subTreeRoots,
+      SubTreeRoots subTreeRoots,
       Collection<? extends Map.Entry<PathFragment, ? extends ActionInput>> sortedInputs,
       Predicate<PathFragment> isToolInput,
       @Nullable SpawnScrubber spawnScrubber,
@@ -895,8 +925,7 @@ public final class MerkleTreeComputer {
 
       switch (input) {
         case TreeArtifact _, RunfilesArtifact _ -> {
-          var subTreeRoot =
-              Preconditions.checkNotNull(subTreeRoots.get(entry), "missing subtree for %s", input);
+          var subTreeRoot = subTreeRoots.next(input);
           currentDirectory.addDirectoriesBuilder().setName(name).setDigest(subTreeRoot.digest());
           inputFiles += subTreeRoot.inputFiles();
           inputBytes += subTreeRoot.inputBytes();
@@ -925,9 +954,7 @@ public final class MerkleTreeComputer {
                     fileOrSourceDirectory);
           }
           if (metadata.getType() == FileStateType.DIRECTORY) {
-            var subTreeRoot =
-                Preconditions.checkNotNull(
-                    subTreeRoots.get(entry), "missing subtree for %s", input);
+            var subTreeRoot = subTreeRoots.next(input);
             currentDirectory.addDirectoriesBuilder().setName(name).setDigest(subTreeRoot.digest());
             inputFiles += subTreeRoot.inputFiles();
             inputBytes += subTreeRoot.inputBytes();
@@ -1009,21 +1036,51 @@ public final class MerkleTreeComputer {
     throw new IllegalStateException("not reached");
   }
 
-  private ListenableFuture<
-          ImmutableMap<
-              ? extends Map.Entry<PathFragment, ? extends ActionInput>, MerkleTree.RootOnly>>
-      precomputeSubTrees(
-          Collection<? extends Map.Entry<PathFragment, ? extends ActionInput>> sortedInputs,
-          Predicate<PathFragment> isToolInput,
-          InputMetadataProvider metadataProvider,
-          SourceArtifactMetadata sourceArtifactMetadata,
-          ArtifactPathResolver artifactPathResolver,
-          RemoteActionExecutionContext remoteActionExecutionContext,
-          BlobPolicy blobPolicy) {
-    var subTreeFutures =
-        new ArrayList<
-            ListenableFuture<
-                Map.Entry<Map.Entry<PathFragment, ? extends ActionInput>, MerkleTree.RootOnly>>>();
+  /**
+   * The roots of the subtrees among sorted inputs, to be read once in the order of these inputs.
+   *
+   * <p>Spawns keep this while they wait for a subtree, so it only holds two references for each
+   * subtree. The inputs belong to the spawn and the roots are shared with the persistent caches.
+   */
+  private static final class SubTreeRoots {
+    private final List<ActionInput> inputs;
+    private final List<MerkleTree.RootOnly> roots;
+    private int nextIndex = 0;
+
+    SubTreeRoots(List<ActionInput> inputs, List<MerkleTree.RootOnly> roots) {
+      this.inputs = inputs;
+      this.roots = roots;
+    }
+
+    /**
+     * Returns the root of the given input, which must come after that of the previous call.
+     *
+     * <p>Inputs without a call, such as duplicates, are skipped.
+     */
+    MerkleTree.RootOnly next(ActionInput input) {
+      while (nextIndex < inputs.size()) {
+        int index = nextIndex++;
+        if (inputs.get(index).equals(input)) {
+          return roots.get(index);
+        }
+      }
+      throw new IllegalStateException("missing subtree for " + input);
+    }
+  }
+
+  private ListenableFuture<SubTreeRoots> precomputeSubTrees(
+      Collection<? extends Map.Entry<PathFragment, ? extends ActionInput>> sortedInputs,
+      Predicate<PathFragment> isToolInput,
+      InputMetadataProvider metadataProvider,
+      SourceArtifactMetadata sourceArtifactMetadata,
+      ArtifactPathResolver artifactPathResolver,
+      RemoteActionExecutionContext remoteActionExecutionContext,
+      BlobPolicy blobPolicy) {
+    var inputs = new ArrayList<ActionInput>();
+    // Contains null for each subtree that isn't available yet, whose futures are in pendingRoots in
+    // the same order.
+    var roots = new ArrayList<MerkleTree.RootOnly>();
+    var pendingRoots = new ArrayList<ListenableFuture<MerkleTree.RootOnly>>();
     int index = -1;
     try {
       for (var entry : sortedInputs) {
@@ -1039,25 +1096,36 @@ public final class MerkleTreeComputer {
                 artifactPathResolver,
                 remoteActionExecutionContext,
                 blobPolicy);
-        if (future != null) {
-          subTreeFutures.add(
-              transform(future, subTree -> entry(entry, subTree), directExecutor()));
+        if (future == null) {
+          continue;
+        }
+        inputs.add(entry.getValue());
+        if (future.state() == Future.State.SUCCESS) {
+          roots.add(future.resultNow());
+        } else {
+          roots.add(null);
+          pendingRoots.add(future);
         }
       }
     } catch (IOException e) {
-      if (subTreeFutures.isEmpty()) {
-        return immediateFailedFuture(new WrappedException(e));
-      }
       // Report the failure once the subtrees scheduled so far have completed.
-      subTreeFutures.add(immediateFailedFuture(new WrappedException(e)));
+      pendingRoots.add(immediateFailedFuture(new WrappedException(e)));
     }
-    if (subTreeFutures.isEmpty()) {
-      return immediateFuture(ImmutableMap.of());
+    if (pendingRoots.isEmpty()) {
+      return immediateFuture(new SubTreeRoots(inputs, roots));
     }
+    inputs.trimToSize();
+    roots.trimToSize();
     // Subtree computations read the inputs of the spawn, which may change once it has failed, so
     // wait for all of them before reporting a failure.
-    return Futures.whenAllComplete(subTreeFutures)
-        .call(() -> collectSubTrees(subTreeFutures), directExecutor());
+    return Futures.whenAllComplete(pendingRoots)
+        .call(
+            () -> {
+              var completedRoots = collectRoots(pendingRoots).iterator();
+              roots.replaceAll(root -> root != null ? root : completedRoots.next());
+              return new SubTreeRoots(inputs, roots);
+            },
+            directExecutor());
   }
 
   /**
@@ -1067,16 +1135,15 @@ public final class MerkleTreeComputer {
    * {@link BulkTransferException} that reports all lost inputs. Otherwise, an unexpected failure or
    * the first other failure is rethrown unchanged.
    */
-  private static <T> ImmutableMap<T, MerkleTree.RootOnly> collectSubTrees(
-      List<ListenableFuture<Map.Entry<T, MerkleTree.RootOnly>>> subTreeFutures) {
-    var subTrees =
-        ImmutableMap.<T, MerkleTree.RootOnly>builderWithExpectedSize(subTreeFutures.size());
+  private static List<MerkleTree.RootOnly> collectRoots(
+      List<ListenableFuture<MerkleTree.RootOnly>> completedRoots) {
+    var roots = new ArrayList<MerkleTree.RootOnly>(completedRoots.size());
     // Subtree computations are shared, so the same failure may be reported for multiple entries.
     Set<Throwable> failures = null;
-    for (var future : subTreeFutures) {
+    for (var future : completedRoots) {
       Throwable failure;
       try {
-        subTrees.put(Futures.getDone(future));
+        roots.add(Futures.getDone(future));
         continue;
       } catch (ExecutionException e) {
         failure = e.getCause();
@@ -1091,8 +1158,7 @@ public final class MerkleTreeComputer {
       failures.add(failure);
     }
     if (failures == null) {
-      // The same entry may appear multiple times (see SpawnInputs#flatten()).
-      return subTrees.buildKeepingLast();
+      return roots;
     }
 
     var lostInputs = new BulkTransferException();

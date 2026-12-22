@@ -35,6 +35,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactRoot;
@@ -96,6 +97,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -692,6 +694,140 @@ public class MerkleTreeComputerTest {
           spawns.get(i),
           metadata,
           trees.get(i).get());
+    }
+  }
+
+  @Test
+  public void spawnWaitingForASourceDirectory_usesTheRootOfEachSubtree() throws Exception {
+    var metadata = new FakeActionInputFileCache();
+    // Every other tree is available when the spawn is started. Each tree is followed by one that is
+    // mapped to the same path and thus not staged. Its content differs so that using its root would
+    // be noticed.
+    PathMapper mapper = path -> PathFragment.create(path.getPathString().replace("_st", ""));
+    var trees = new ArrayList<ActionInput>();
+    var availableTrees = new ArrayList<ActionInput>();
+    var expectedNodes = new ArrayList<DirectoryNode>();
+    var digestUtil = new BlockingDigestUtil();
+    for (int i = 0; i < 6; i++) {
+      var tree = addTreeArtifactWithFile(metadata, "tree" + i, "content " + i).getParent();
+      trees.add(tree);
+      trees.add(addTreeArtifactWithFile(metadata, "tree" + i + "_st", "other " + i).getParent());
+      if (i % 2 == 0) {
+        availableTrees.add(tree);
+      }
+      var file =
+          FileNode.newBuilder()
+              .setName("file")
+              .setDigest(digestUtil.compute(("content " + i).getBytes(UTF_8)))
+              .setIsExecutable(true);
+      expectedNodes.add(
+          DirectoryNode.newBuilder()
+              .setName("tree" + i)
+              .setDigest(digestUtil.compute(Directory.newBuilder().addFiles(file).build()))
+              .build());
+    }
+    var computer = createMerkleTreeComputer(digestUtil, /* uploader= */ null);
+    var unused =
+        buildDiscarded(
+            computer,
+            new SpawnBuilder().withInputs(availableTrees).setPathMapper(mapper).build(),
+            metadata);
+    var spawn =
+        new SpawnBuilder()
+            .withInputs(trees)
+            .withInput(createSourceDirectoryWithFile(metadata, "held_dir"))
+            .setPathMapper(mapper)
+            .build();
+    var executor = Executors.newSingleThreadExecutor();
+    Future<MerkleTree> tree;
+    try {
+      tree = executor.submit(() -> buildDiscarded(computer, spawn, metadata));
+      digestUtil.awaitHeld(1);
+    } finally {
+      digestUtil.release();
+      executor.shutdown();
+    }
+
+    assertThat(tree.get().inputFiles()).isEqualTo(7);
+    assertThat(buildDiscarded(computer, spawn, metadata)).isEqualTo(tree.get());
+    var retained =
+        (MerkleTree.Uploadable)
+            computer.buildForSpawn(
+                spawn,
+                ImmutableSet.of(),
+                /* scrubber= */ null,
+                createSpawnExecutionContext(spawn, metadata),
+                MerkleTreeComputer.BlobPolicy.KEEP_AND_REUPLOAD);
+    assertThat(retained.digest()).isEqualTo(tree.get().digest());
+    assertThat(findDirectory(retained, "outputs", "dir").getDirectoriesList())
+        .containsExactlyElementsIn(expectedNodes)
+        .inOrder();
+  }
+
+  @Test
+  public void queuedSpawns_areNotStartedBeforeTheSubtreesOfStartedSpawns() throws Exception {
+    int poolSize = MerkleTreeComputer.MERKLE_TREE_POOL_SIZE;
+    var metadata = new FakeActionInputFileCache();
+    // Enough subtrees to keep every thread of the build pool busy.
+    var trees = new ArrayList<ActionInput>();
+    for (int i = 0; i < poolSize; i++) {
+      trees.add(addTreeArtifactWithFile(metadata, "tree" + i, "content " + i).getParent());
+    }
+    var allSpawnsQueued = new CountDownLatch(1);
+    var startedSpawns = new AtomicInteger();
+    var heldSubtrees = new CountDownLatch(poolSize);
+    var releaseSubtrees = new CountDownLatch(1);
+    var blockingMetadata =
+        new DelegatingPairInputMetadataProvider(
+            new NullInputMetadataProvider() {
+              @Nullable
+              @Override
+              public TreeArtifactValue getTreeMetadata(ActionInput input) {
+                if (input.equals(trees.getFirst())) {
+                  startedSpawns.incrementAndGet();
+                  Uninterruptibles.awaitUninterruptibly(allSpawnsQueued);
+                }
+                return null;
+              }
+
+              @Nullable
+              @Override
+              public FileArtifactValue getInputMetadataChecked(ActionInput input)
+                  throws InterruptedException {
+                heldSubtrees.countDown();
+                releaseSubtrees.await();
+                return null;
+              }
+            },
+            metadata);
+    var spawn = new SpawnBuilder().withInputs(trees).build();
+    var computer = createMerkleTreeComputer(/* uploader= */ null);
+    var builds = new ArrayList<FutureTask<MerkleTree>>();
+    var threads = new ArrayList<Thread>();
+    try {
+      for (int i = 0; i < 2 * poolSize + 1; i++) {
+        var build = new FutureTask<>(() -> buildDiscarded(computer, spawn, blockingMetadata));
+        builds.add(build);
+        threads.add(Thread.ofPlatform().start(build));
+      }
+      // The only thing that these threads wait for is the result of their queued spawn.
+      for (var thread : threads) {
+        while (thread.getState() != Thread.State.WAITING) {
+          assertThat(thread.isAlive()).isTrue();
+          Thread.yield();
+        }
+      }
+      allSpawnsQueued.countDown();
+
+      // Each thread of the pool turns to the subtrees after it has started at most one spawn.
+      assertThat(heldSubtrees.await(1, MINUTES)).isTrue();
+      assertThat(startedSpawns.get()).isAtMost(poolSize);
+    } finally {
+      allSpawnsQueued.countDown();
+      releaseSubtrees.countDown();
+    }
+    for (var build : builds) {
+      assertThat(build.get().inputFiles()).isEqualTo(poolSize);
     }
   }
 
