@@ -51,6 +51,7 @@ import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.RequireR
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.PackageLoadingListener;
@@ -59,6 +60,7 @@ import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue.Failure;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue.Success;
+import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
 import com.google.devtools.build.lib.skyframe.BazelSkyframeExecutorConstants;
 import com.google.devtools.build.lib.skyframe.BzlCompileFunction;
 import com.google.devtools.build.lib.skyframe.BzlLoadFunction;
@@ -80,11 +82,16 @@ import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.StarlarkBuiltinsFunction;
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
 import com.google.devtools.build.lib.testutil.TestConstants;
+import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
+import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileStateKey;
+import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.SyscallCache;
+import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.EvaluationContext;
 import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.InMemoryMemoizingEvaluator;
@@ -95,8 +102,15 @@ import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import net.starlark.java.eval.StarlarkSemantics;
 import org.junit.Before;
 import org.junit.Test;
@@ -112,9 +126,68 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
   private Path rootPath;
   private FakeRegistry.Factory registryFactory;
 
+  /**
+   * What runs once, just before the given file is written or renamed. This lets another server act
+   * at a fixed point of a fetch.
+   */
+  private final Map<PathFragment, FetchAction> beforeWrite = new ConcurrentHashMap<>();
+
+  private final Map<PathFragment, FetchAction> beforeRename = new ConcurrentHashMap<>();
+
+  private interface FetchAction {
+    void run() throws IOException;
+  }
+
+  /** The Skyframe state of a server. */
+  private record Server(MemoizingEvaluator evaluator, RecordingDifferencer differencer) {}
+
+  @Override
+  protected FileSystem createFileSystem() {
+    return new InMemoryFileSystem(BlazeClock.instance(), DigestHashFunction.SHA256) {
+      @Override
+      public OutputStream getOutputStream(PathFragment path, boolean append, boolean internal)
+          throws IOException {
+        runOnce(beforeWrite, path);
+        return super.getOutputStream(path, append, internal);
+      }
+
+      @Override
+      public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
+        runOnce(beforeRename, sourcePath);
+        super.renameTo(sourcePath, targetPath);
+      }
+
+      private void runOnce(Map<PathFragment, FetchAction> actions, PathFragment path)
+          throws IOException {
+        FetchAction action = actions.remove(path);
+        if (action != null) {
+          action.run();
+        }
+      }
+    };
+  }
+
   @Before
   public void setupDelegator() throws Exception {
     rootPath = scratch.dir("/outputbase");
+    Server server = setUpServer(rootPath, new LocalRepoContentsCache());
+    evaluator = server.evaluator();
+    differencer = server.differencer();
+    overrideDirectory = scratch.dir("/foo");
+    scratch.file("/foo/REPO.bazel");
+  }
+
+  /** Sets up a server whose output base is also its workspace. */
+  private Server setUpServer(Path rootPath, LocalRepoContentsCache repoContentsCache)
+      throws Exception {
+    return setUpServer(rootPath, repoContentsCache, /* remoteRepoContentsCache= */ null);
+  }
+
+  private Server setUpServer(
+      Path rootPath,
+      LocalRepoContentsCache repoContentsCache,
+      @Nullable RemoteRepoContentsCache remoteRepoContentsCache)
+      throws Exception {
     scratch.file(
         rootPath.getRelative("MODULE.bazel").getPathString(),
         "module(name='test',version='0.1')",
@@ -126,7 +199,8 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
             TestConstants.PRODUCT_NAME);
     RepositoryFetchFunction delegatorFunction =
         new RepositoryFetchFunction(
-            ImmutableMap::of, ImmutableMap::of, directories, new LocalRepoContentsCache());
+            ImmutableMap::of, ImmutableMap::of, directories, repoContentsCache);
+    delegatorFunction.setRemoteRepoContentsCache(remoteRepoContentsCache);
     AtomicReference<PathPackageLocator> pkgLocator =
         new AtomicReference<>(
             new PathPackageLocator(
@@ -138,7 +212,7 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
             pkgLocator,
             ExternalFileAction.DEPEND_ON_EXTERNAL_PKG_FOR_EXTERNAL_REPO_PATHS,
             directories);
-    differencer = new SequencedRecordingDifferencer();
+    RecordingDifferencer differencer = new SequencedRecordingDifferencer();
 
     ConfiguredRuleClassProvider ruleClassProvider = AnalysisMock.get().createRuleClassProvider();
 
@@ -152,7 +226,7 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     ModuleFileFunction.REGISTRIES.set(differencer, ImmutableList.of(registry.getUrl()));
 
     HashFunction hashFunction = fileSystem.getDigestFunction().getHashFunction();
-    evaluator =
+    MemoizingEvaluator evaluator =
         new InMemoryMemoizingEvaluator(
             ImmutableMap.<SkyFunctionName, SkyFunction>builder()
                 .put(
@@ -227,8 +301,6 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
                     new ClientEnvironmentFunction(new AtomicReference<>(ImmutableMap.of())))
                 .build(),
             differencer);
-    overrideDirectory = scratch.dir("/foo");
-    scratch.file("/foo/REPO.bazel");
     RepoDefinitionFunction.REPOSITORY_OVERRIDES.set(differencer, ImmutableMap.of());
     RepositoryDirectoryValue.IS_VENDOR_COMMAND.set(differencer, false);
     RepositoryDirectoryValue.VENDOR_DIRECTORY.set(differencer, Optional.empty());
@@ -250,6 +322,217 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     RepoMetadataRequirements.REQUIRE_REPO_EXTENSION_METADATA.set(
         differencer, RequireRepoExtensionMetadataMode.FALSE);
     BazelLockFileFunction.LOCKFILE_MODE.set(differencer, LockfileMode.UPDATE);
+    return new Server(evaluator, differencer);
+  }
+
+  private static final RepositoryName CACHED_REPO =
+      RepositoryName.createUnvalidated("+cached_repo+cached");
+
+  /** Creates the path of a repo contents cache that several servers can use. */
+  private Path newRepoContentsCachePath() throws Exception {
+    Path cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    // The entries are in memory, but servers always lock files on the real file system.
+    Files.createDirectories(
+        java.nio.file.Path.of(cachePath.getPathString(), LocalRepoContentsCache.LAYOUT_DIR));
+    return cachePath;
+  }
+
+  /** Sets up a server with the given output base that defines {@link #CACHED_REPO}. */
+  private Server setUpServerWithCachedRepo(Path rootPath, Path cachePath) throws Exception {
+    return setUpServerWithCachedRepo(rootPath, cachePath, /* remoteRepoContentsCache= */ null);
+  }
+
+  private Server setUpServerWithCachedRepo(
+      Path rootPath, Path cachePath, @Nullable RemoteRepoContentsCache remoteRepoContentsCache)
+      throws Exception {
+    var repoContentsCache = new LocalRepoContentsCache();
+    repoContentsCache.setPath(cachePath);
+    Server server = setUpServer(rootPath, repoContentsCache, remoteRepoContentsCache);
+    scratch.file(rootPath.getRelative("BUILD").getPathString());
+    scratch.file(
+        rootPath.getRelative("cached_repo.bzl").getPathString(),
+        "def _impl(repo_ctx):",
+        "    repo_ctx.file('BUILD')",
+        "    return repo_ctx.repo_metadata(reproducible = True)",
+        "cached_repo = repository_rule(implementation = _impl)");
+    scratch.overwriteFile(
+        rootPath.getRelative("MODULE.bazel").getPathString(),
+        "cached_repo = use_repo_rule('//:cached_repo.bzl', 'cached_repo')",
+        "cached_repo(name = 'cached')");
+    return server;
+  }
+
+  /** Fetches {@link #CACHED_REPO} and returns its directory. */
+  private static Path fetchCachedRepo(Server server) throws InterruptedException {
+    SkyKey key = RepositoryDirectoryValue.key(CACHED_REPO);
+    EvaluationResult<SkyValue> result =
+        server
+            .evaluator()
+            .evaluate(
+                ImmutableList.of(key),
+                EvaluationContext.newBuilder()
+                    .setKeepGoing(false)
+                    .setParallelism(8)
+                    .setEventHandler(new StoredEventHandler())
+                    .build());
+    assertThat(result.hasError()).isFalse();
+    return ((Success) result.get(key)).root().asPath();
+  }
+
+  /** Returns the contents directories of all entries in the cache. */
+  private static ImmutableList<Path> cacheEntries(Path cachePath) throws IOException {
+    var entries = ImmutableList.<Path>builder();
+    for (Path entryDir :
+        cachePath.getChild(LocalRepoContentsCache.LAYOUT_DIR).getDirectoryEntries()) {
+      if (entryDir.getBaseName().startsWith("_")) {
+        continue;
+      }
+      for (Path file : entryDir.getDirectoryEntries()) {
+        if (file.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+          entries.add(
+              file.replaceName(
+                  file.getBaseName().replace(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX, "")));
+        }
+      }
+    }
+    return entries.build();
+  }
+
+  private static PathFragment repoDirectory(Path rootPath) {
+    return rootPath.getRelative("external/" + CACHED_REPO.getName()).asFragment();
+  }
+
+  private static PathFragment markerFile(Path rootPath) {
+    return rootPath.getRelative("external/@" + CACHED_REPO.getName() + ".marker").asFragment();
+  }
+
+  /** Returns an action in which another server fetches {@link #CACHED_REPO}. */
+  private FetchAction fetchInAnotherServer(Path cachePath, AtomicReference<Path> fetchedRepo)
+      throws Exception {
+    Server server = setUpServerWithCachedRepo(scratch.dir("/other_outputbase"), cachePath);
+    return () -> {
+      try {
+        fetchedRepo.set(fetchCachedRepo(server));
+      } catch (InterruptedException e) {
+        throw new InterruptedIOException(e.getMessage());
+      }
+    };
+  }
+
+  @Test
+  public void fetch_usesTheEntryThatAnotherServerAddedDuringTheFetch() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    Server server = setUpServerWithCachedRepo(rootPath, cachePath);
+    var otherRepo = new AtomicReference<Path>();
+    beforeWrite.put(
+        repoDirectory(rootPath).getRelative("BUILD"), fetchInAnotherServer(cachePath, otherRepo));
+
+    Path repo = fetchCachedRepo(server);
+
+    assertThat(otherRepo.get()).isNotNull();
+    assertThat(cacheEntries(cachePath)).hasSize(1);
+    assertThat(repo.resolveSymbolicLinks()).isEqualTo(cacheEntries(cachePath).getFirst());
+    assertThat(otherRepo.get().resolveSymbolicLinks())
+        .isEqualTo(cacheEntries(cachePath).getFirst());
+    assertThat(repo.getRelative("BUILD").exists()).isTrue();
+    assertThat(fileSystem.getPath(markerFile(rootPath)).exists()).isFalse();
+  }
+
+  @Test
+  public void fetch_uploadsTheContentsThatTheEntryOfAnotherServerShares() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    var uploadedDir = new AtomicReference<Path>();
+    Server server =
+        setUpServerWithCachedRepo(rootPath, cachePath, new RecordingRemoteCache(uploadedDir));
+    Path shared =
+        cachePath.getRelative(
+            LocalRepoContentsCache.LAYOUT_DIR
+                + "/"
+                + LocalRepoContentsCache.SHARED_CONTENTS_DIR
+                + "/digest");
+    FetchAction fetchInAnotherServer =
+        fetchInAnotherServer(cachePath, /* fetchedRepo= */ new AtomicReference<>());
+    beforeWrite.put(
+        repoDirectory(rootPath).getRelative("BUILD"),
+        () -> {
+          fetchInAnotherServer.run();
+          // What garbage collection does with entries whose contents are identical.
+          Path contentsDir = cacheEntries(cachePath).getFirst();
+          shared.getParentDirectory().createDirectory();
+          contentsDir.renameTo(shared);
+          contentsDir.createSymbolicLink(
+              PathFragment.create("../" + LocalRepoContentsCache.SHARED_CONTENTS_DIR + "/digest"));
+        });
+
+    fetchCachedRepo(server);
+
+    assertThat(cacheEntries(cachePath)).hasSize(1);
+    // An upload of the symlink would lack the files.
+    assertThat(uploadedDir.get()).isEqualTo(shared);
+  }
+
+  /** A remote cache without entries that records the directory it gets. */
+  private record RecordingRemoteCache(AtomicReference<Path> uploadedDir)
+      implements RemoteRepoContentsCache {
+    @Override
+    public boolean isUploadEnabled(Path fetchedRepoDir) {
+      return true;
+    }
+
+    @Override
+    public void addToCache(
+        RepositoryName repoName,
+        Path fetchedRepoDir,
+        Path fetchedRepoMarkerFile,
+        String predeclaredInputHash,
+        ExtendedEventHandler reporter) {
+      uploadedDir.set(fetchedRepoDir);
+    }
+
+    @Override
+    public boolean lookupCache(
+        RepositoryName repoName,
+        Path repoDir,
+        String predeclaredInputHash,
+        String predeclaredInputs,
+        SkyFunction.Environment env) {
+      return false;
+    }
+  }
+
+  @Test
+  public void fetch_addsAnEntryIfAnotherServerAddsOneJustBeforeTheMove() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    Server server = setUpServerWithCachedRepo(rootPath, cachePath);
+    var otherRepo = new AtomicReference<Path>();
+    // Moving the marker file is the first step of the move into the cache.
+    beforeRename.put(markerFile(rootPath), fetchInAnotherServer(cachePath, otherRepo));
+
+    Path repo = fetchCachedRepo(server);
+
+    assertThat(cacheEntries(cachePath))
+        .containsExactly(repo.resolveSymbolicLinks(), otherRepo.get().resolveSymbolicLinks());
+    assertThat(repo.getRelative("BUILD").exists()).isTrue();
+    assertThat(otherRepo.get().getRelative("BUILD").exists()).isTrue();
+  }
+
+  @Test
+  public void forcedFetch_addsAnEntryEvenIfAnotherServerAddedOneDuringTheFetch() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    Server server = setUpServerWithCachedRepo(rootPath, cachePath);
+    RepositoryDirectoryValue.FORCE_FETCH.set(server.differencer(), "forced");
+    var otherRepo = new AtomicReference<Path>();
+    beforeWrite.put(
+        repoDirectory(rootPath).getRelative("BUILD"), fetchInAnotherServer(cachePath, otherRepo));
+
+    Path repo = fetchCachedRepo(server);
+
+    assertThat(cacheEntries(cachePath))
+        .containsExactly(repo.resolveSymbolicLinks(), otherRepo.get().resolveSymbolicLinks());
   }
 
   @Test

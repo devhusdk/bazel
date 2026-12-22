@@ -337,6 +337,9 @@ Not filed yet:
   starts again with every command of a server whose repos link the entry, also if the server answers
   a query from memory. Goes on top of the free space limit above, which records that time. In
   9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything again.
+- Use the repo contents cache entry that another server added while this one fetched the same repo
+  (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
+  collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

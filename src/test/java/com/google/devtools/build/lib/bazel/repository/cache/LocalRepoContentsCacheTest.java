@@ -1369,6 +1369,114 @@ public final class LocalRepoContentsCacheTest {
     cache.endCommand();
   }
 
+  /** A repo that a server fetched, but hasn't moved into the cache yet. */
+  private record FetchedRepo(Path dir, Path markerFile) {
+    static FetchedRepo create(Path cachePath, String recordedInputs) throws IOException {
+      Path outputBase = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+      Path dir = outputBase.getChild("repo");
+      dir.createDirectory();
+      FileSystemUtils.writeContentAsLatin1(dir.getChild("data"), "data");
+      Path markerFile = outputBase.getChild("@repo.marker");
+      FileSystemUtils.writeContentAsLatin1(markerFile, recordedInputs);
+      return new FetchedRepo(dir, markerFile);
+    }
+
+    void assertUnchanged() throws IOException {
+      assertThat(dir.isDirectory(Symlinks.NOFOLLOW)).isTrue();
+      assertThat(dir.getChild("data").exists()).isTrue();
+      assertThat(markerFile.exists()).isTrue();
+    }
+  }
+
+  @Test
+  public void useIdenticalEntry_linksAndLeasesTheEntry() throws Exception {
+    var cachePath = newCachePath();
+    var existing = addRepo(cachePath, "first", "existing");
+    addRepo(cachePath, "first", "other");
+    var fetched = FetchedRepo.create(cachePath, "firstexisting");
+    var cache = newCache(cachePath);
+    cache.startCommand();
+
+    var entry = cache.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("first"));
+    runGc(cache);
+
+    assertThat(entry.contentsDir()).isEqualTo(existing);
+    assertThat(fetched.dir().readSymbolicLink()).isEqualTo(existing.asFragment());
+    assertThat(fetched.dir().getChild("data").exists()).isTrue();
+    assertThat(fetched.markerFile().exists()).isFalse();
+    cache.endCommand();
+  }
+
+  @Test
+  public void useIdenticalEntry_keepsTheFetchedRepoIfNoEntryIsUsable() throws Exception {
+    var cachePath = newCachePath();
+    addRepo(cachePath, "first", "other");
+    addRepo(cachePath, "first", "withoutContents").deleteTree();
+    var fetched = FetchedRepo.create(cachePath, "firstwithoutContents");
+    var cache = newCache(cachePath);
+    cache.startCommand();
+
+    assertThat(cache.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("first")))
+        .isNull();
+    assertThat(cache.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("missing")))
+        .isNull();
+
+    fetched.assertUnchanged();
+    cache.endCommand();
+  }
+
+  @Test
+  public void useIdenticalEntry_keepsTheFetchedRepoIfTheEntryIsCollectedBeforeTheLease()
+      throws Exception {
+    var gcAfterRead = new AtomicReference<LocalRepoContentsCache>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public InputStream getInputStream(PathFragment path) throws IOException {
+                InputStream in = super.getInputStream(path);
+                if (!path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+                  return in;
+                }
+                LocalRepoContentsCache cache = gcAfterRead.getAndSet(null);
+                return new FilterInputStream(in) {
+                  @Override
+                  public void close() throws IOException {
+                    super.close();
+                    if (cache != null) {
+                      try {
+                        runGc(cache);
+                      } catch (Exception e) {
+                        throw new IOException(e);
+                      }
+                    }
+                  }
+                };
+              }
+            });
+    var existing = addRepo(cachePath, "first", "existing");
+    var fetched = FetchedRepo.create(cachePath, "firstexisting");
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    gcAfterRead.set(cache);
+
+    assertThat(cache.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("first")))
+        .isNull();
+
+    assertThat(existing.exists()).isFalse();
+    fetched.assertUnchanged();
+    var entry =
+        cache.moveToCache(
+            "repo",
+            fetched.dir(),
+            fetched.markerFile(),
+            hashOf("first"),
+            new StoredEventHandler());
+    assertThat(fetched.dir().resolveSymbolicLinks()).isEqualTo(entry.contentsDir());
+    assertThat(entry.contentsDir().getChild("data").exists()).isTrue();
+    cache.endCommand();
+  }
+
   @Test
   public void gc_keepsMarkersStagedByRunningCommands() throws Exception {
     var cachePath = newCachePath();
