@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: glob-memory
+  cancel-in-progress: true
+
 # With pipefail, unlike the default shell.
 defaults:
   run:
@@ -69,11 +73,11 @@ jobs:
               GlobsValueTest#testDoesNotRetainMatches ~ second timeout
           - name: lookups on release-10.0.0
             repository: devhusdk/bazel
-            ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0
+            ref: 4771d7e1878e1048d250efced664fb8238dc8069
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
           - name: lookups on release-10.0.0, sources before the review
             repository: devhusdk/bazel
-            ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0
+            ref: 4771d7e1878e1048d250efced664fb8238dc8069
             before: c1ee752f441d30b85f62d90f9328f667ba478020
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
             expected: |
@@ -86,7 +90,7 @@ jobs:
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest
           - name: lookups and digest on release-10.0.0
             repository: devhusdk/bazel
-            ref: d249dec3b00a1ed056c2452e108cca2728bca3c7
+            ref: 7ca99e6ae9a6aab9819fdcb68650123068d6a0ce
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -136,7 +140,7 @@ jobs:
           - {variant: lookups, repository: TrapsterDK/bazel, ref: 968973d63527946d03da213fa070348678e27849, refetch: refetched}
           - {variant: digest, repository: TrapsterDK/bazel, ref: d7a6c5c2aee6ac685efe052dafdae976a40878b8, refetch: refetched}
           - {variant: before-review, repository: TrapsterDK/bazel, ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6, refetch: missed}
-          - {variant: release-lookups, repository: devhusdk/bazel, ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0, refetch: refetched}
+          - {variant: release-lookups, repository: devhusdk/bazel, ref: 4771d7e1878e1048d250efced664fb8238dc8069, refetch: refetched}
           - {variant: release-before-review, repository: devhusdk/bazel, ref: c1ee752f441d30b85f62d90f9328f667ba478020, refetch: missed}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
