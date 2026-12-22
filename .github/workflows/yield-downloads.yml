@@ -1,0 +1,67 @@
+# Measurements of dx11-yield-downloads. Not for a release.
+name: yield downloads
+
+on:
+  push:
+    branches: [test-dx11-yield-downloads]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  BASE: b011f937ab02c46acfbef0932334c6cfad6f21ef
+  CHANGE: 113ec308fa08b3311a3779a32acffbb245e4d81e
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Kept as an artifact, so that a failed measurement can be rerun without a new build.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - run: bash bench/build.sh "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+
+  bench:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin
+          path: ${{ runner.temp }}/bin
+      - name: Measure
+        run: |
+          nproc; free -m
+          chmod +x "$RUNNER_TEMP"/bin/*
+          python3 bench/bench.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          cat "$RUNNER_TEMP/out/summary.md"
+          cat "$RUNNER_TEMP/out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results
+          path: ${{ runner.temp }}/out
+          if-no-files-found: ignore
