@@ -245,6 +245,11 @@ Not filed yet:
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
   outdated vendored and remotely cached repos.
+- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
+  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
+  every other fetch, downloads included.
+- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
+  threads through it, and with none left the fetch would hang and keep its place.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
