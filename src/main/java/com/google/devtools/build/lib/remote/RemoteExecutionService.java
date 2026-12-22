@@ -432,10 +432,12 @@ public class RemoteExecutionService {
    * than the number of CPUs in the system, use a semaphore to limit the concurrency of
    * buildRemoteAction().
    *
-   * <p>Actions that only check the remote cache don't need a permit: they use {@link
-   * MerkleTreeComputer.BlobPolicy#DISCARD}, for which {@link MerkleTreeComputer} limits both the
-   * concurrency and the memory itself. A permit would make them wait for each other's source
-   * directories to be read.
+   * <p>Builds with {@link MerkleTreeComputer.BlobPolicy#DISCARD} don't need a permit. These are the
+   * remote cache checks, including the first build of a remotely executed action unless
+   * --noexperimental_remote_discard_merkle_trees is set. {@link MerkleTreeComputer} limits their
+   * concurrency and memory with its thread pools, no matter how high --jobs is. A permit would make
+   * them wait for each other's source directories to be read. Spawns with a {@link ToolSignature}
+   * are the exception: it holds the paths of all tool inputs outside of those pools.
    */
   private final Semaphore remoteActionBuildingSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);
@@ -449,14 +451,16 @@ public class RemoteExecutionService {
   private final Semaphore inputUploadSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);
 
+  private boolean hasToolSignature(Spawn spawn) {
+    return remoteOptions.getMarkToolInputs()
+        && Spawns.supportsWorkers(spawn)
+        && !spawn.getToolFiles().isEmpty();
+  }
+
   @Nullable
   private ToolSignature getToolSignature(Spawn spawn, SpawnExecutionContext context)
       throws IOException, ExecException, InterruptedException {
-    return remoteOptions.getMarkToolInputs()
-            && Spawns.supportsWorkers(spawn)
-            && !spawn.getToolFiles().isEmpty()
-        ? computePersistentWorkerSignature(spawn, context)
-        : null;
+    return hasToolSignature(spawn) ? computePersistentWorkerSignature(spawn, context) : null;
   }
 
   private void maybeAcquire(Semaphore semaphore, ProfilerTask task) throws InterruptedException {
@@ -551,8 +555,9 @@ public class RemoteExecutionService {
   public RemoteAction buildRemoteAction(
       Spawn spawn, SpawnExecutionContext context, MerkleTreeComputer.BlobPolicy blobPolicy)
       throws IOException, ExecException, InterruptedException {
-    boolean keepsBlobs = blobPolicy != MerkleTreeComputer.BlobPolicy.DISCARD;
-    if (keepsBlobs) {
+    boolean needsPermit =
+        blobPolicy != MerkleTreeComputer.BlobPolicy.DISCARD || hasToolSignature(spawn);
+    if (needsPermit) {
       maybeAcquire(remoteActionBuildingSemaphore, ProfilerTask.REMOTE_SETUP);
     }
     try {
@@ -639,7 +644,7 @@ public class RemoteExecutionService {
           action,
           actionKey);
     } finally {
-      if (keepsBlobs) {
+      if (needsPermit) {
         maybeRelease(remoteActionBuildingSemaphore);
       }
     }

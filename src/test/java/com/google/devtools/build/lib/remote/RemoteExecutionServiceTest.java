@@ -28,6 +28,8 @@ import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContent;
 import static com.google.devtools.build.lib.vfs.FileSystemUtils.writeContent;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Comparator.naturalOrder;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.function.Function.identity;
 import static org.junit.Assert.assertThrows;
@@ -345,6 +347,59 @@ public class RemoteExecutionServiceTest {
     }
     for (var directoryAction : directoryActions) {
       assertThat(directoryAction.get().getInputFiles()).isEqualTo(1);
+    }
+  }
+
+  @Test
+  public void buildRemoteAction_cacheCheckWithToolSignatureIsThrottled() throws Exception {
+    var tool = ActionsTestUtil.createArtifact(artifactRoot, "tool");
+    var toolLookups = new Semaphore(0);
+    fakeFileCache =
+        new FakeActionInputFileCache(execRoot) {
+          @Override
+          public FileArtifactValue getInputMetadataChecked(ActionInput input) {
+            if (input.equals(tool)) {
+              toolLookups.release();
+            }
+            return super.getInputMetadataChecked(input);
+          }
+        };
+    var unused = fakeFileCache.createScratchInput(tool, "tool");
+    var directory =
+        ActionsTestUtil.createArtifactWithExecPath(sourceRoot, PathFragment.create("held_dir"));
+    unused =
+        fakeFileCache.createScratchInputDirectory(
+            directory,
+            Tree.newBuilder()
+                .setRoot(dir(ImmutableList.of(file("file", "content")), ImmutableMap.of()))
+                .build());
+    writeContent(directory.getPath().getChild("file"), UTF_8, "content");
+    var spawn =
+        new SpawnBuilder("@flagfile")
+            .withExecutionInfo(ExecutionRequirements.SUPPORTS_WORKERS, "1")
+            .withInputs(directory, tool)
+            .withTools(tool)
+            .build();
+    remoteOptions.setMarkToolInputs(true);
+    var digestUtil = new BlockingDigestUtil();
+    var service = newRemoteExecutionService(remoteOptions, digestUtil);
+    int permits = Runtime.getRuntime().availableProcessors();
+    var executor = Executors.newFixedThreadPool(permits + 1);
+    var actions = new ArrayList<Future<RemoteAction>>();
+    try {
+      for (int i = 0; i < permits + 1; i++) {
+        actions.add(executor.submit(() -> buildRemoteActionForCacheCheck(service, spawn)));
+      }
+
+      // While the directory is being read, the tool is only looked up for the signatures.
+      assertThat(toolLookups.tryAcquire(permits, 1, MINUTES)).isTrue();
+      assertThat(toolLookups.tryAcquire(100, MILLISECONDS)).isFalse();
+    } finally {
+      digestUtil.release();
+      executor.shutdown();
+    }
+    for (var action : actions) {
+      assertThat(action.get().getInputFiles()).isEqualTo(2);
     }
   }
 

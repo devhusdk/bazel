@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
 /**
  * A {@link DigestUtil} that holds every digest of a file read from the file system until {@link
@@ -36,9 +37,12 @@ public final class BlockingDigestUtil extends DigestUtil {
     super(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   }
 
-  /** Waits until the given number of digests are being held. */
+  /** Waits until the given number of digests are being held, but fails after a minute. */
   public void awaitHeld(int count) throws InterruptedException {
-    entered.acquire(count);
+    if (!entered.tryAcquire(count, 1, TimeUnit.MINUTES)) {
+      throw new AssertionError(
+          "%d of %d digests are being held".formatted(entered.availablePermits(), count));
+    }
     entered.release(count);
   }
 

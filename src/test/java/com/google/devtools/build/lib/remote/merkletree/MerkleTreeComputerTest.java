@@ -21,6 +21,7 @@ import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
@@ -87,9 +88,12 @@ import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
@@ -134,7 +138,7 @@ public class MerkleTreeComputerTest {
     var merkleTreeComputer = createMerkleTreeComputer(/* uploader= */ null);
 
     var treeFileMetadataAccessed = new CountDownLatch(1);
-    var treeFileMetadataInterrupted = new CountDownLatch(1);
+    var subtreeComputationInterrupted = new CountDownLatch(1);
     var delayedMetadataProvider =
         new DelegatingPairInputMetadataProvider(
             new InputMetadataProvider() {
@@ -148,8 +152,9 @@ public class MerkleTreeComputerTest {
                 treeFileMetadataAccessed.countDown();
                 try {
                   Thread.sleep(Long.MAX_VALUE);
-                } finally {
-                  treeFileMetadataInterrupted.countDown();
+                } catch (InterruptedException e) {
+                  subtreeComputationInterrupted.countDown();
+                  throw e;
                 }
                 throw new IllegalStateException("not reached");
               }
@@ -221,10 +226,10 @@ public class MerkleTreeComputerTest {
     buildThread.interrupt();
     buildThread.join();
     assertThat(capturedThrowable.get()).isInstanceOf(InterruptedException.class);
-    // If the pool thread that started the subtree computation hasn't returned from the interrupted
-    // build yet, it only cancels the computation after the call above. The next call could still
-    // join the computation, which never ends by itself, until then.
-    treeFileMetadataInterrupted.await();
+    // The cancellation only reaches the subtree computation once the spawn's own task on the build
+    // pool returns, which can be after buildForSpawn has thrown. A call made before then would join
+    // the subtree computation and wait forever, so wait until it can no longer be joined.
+    assertThat(subtreeComputationInterrupted.await(1, MINUTES)).isTrue();
 
     // Expected to succeed despite the subtree computation having been canceled.
     var unused =
@@ -611,7 +616,7 @@ public class MerkleTreeComputerTest {
         directoryTrees.add(executor.submit(() -> buildDiscarded(computer, spawn, metadata)));
       }
       // The number of source directories read at the same time is limited in tests.
-      digestUtil.awaitHeld(Math.min(4, Runtime.getRuntime().availableProcessors()));
+      digestUtil.awaitHeld(MerkleTreeComputer.MERKLE_TREE_POOL_SIZE);
 
       var fileTree = executor.submit(() -> buildDiscarded(computer, fileSpawn, metadata));
       assertThat(fileTree.get(60, SECONDS).inputFiles()).isEqualTo(1);
@@ -638,8 +643,8 @@ public class MerkleTreeComputerTest {
               .withInput(createSourceFile(metadata, "own_file" + i, "content " + i))
               .build());
     }
-    // Only the computer strongly references the metadata of the shared file. Every spawn looks it up
-    // before that of the directory.
+    // Only the computer strongly references the metadata of the shared file. Every spawn looks up
+    // the file before the directory.
     var fileMetadata = new ConcurrentLinkedQueue<WeakReference<FileArtifactValue>>();
     var directoryLookups = new CountDownLatch(spawnCount);
     var freshMetadata =
@@ -663,23 +668,19 @@ public class MerkleTreeComputerTest {
             metadata);
     var digestUtil = new BlockingDigestUtil();
     var computer = createMerkleTreeComputer(digestUtil, /* uploader= */ null);
-    var executor = Executors.newFixedThreadPool(spawnCount);
+    var executor = Executors.newVirtualThreadPerTaskExecutor();
     var trees = new ArrayList<Future<MerkleTree>>();
     try {
       for (var spawn : spawns) {
         trees.add(executor.submit(() -> buildDiscarded(computer, spawn, freshMetadata)));
       }
       digestUtil.awaitHeld(1);
-      directoryLookups.await();
-
-      // A build pool thread may still be returning from a spawn, so collect garbage until it has.
+      assertThat(directoryLookups.await(1, MINUTES)).isTrue();
       assertThat(fileMetadata).hasSize(spawnCount);
-      for (int attempt = 0;
-          attempt < 100 && fileMetadata.stream().anyMatch(ref -> ref.get() != null);
-          attempt++) {
-        System.gc();
-        Thread.sleep(10);
-      }
+
+      // The build pool may still be working on the spawns, whose metadata is reachable until then.
+      awaitRunningBuilds(computer, metadata, executor);
+      System.gc();
       assertThat(fileMetadata.stream().filter(ref -> ref.get() != null).count()).isEqualTo(0);
     } finally {
       digestUtil.release();
@@ -1191,6 +1192,41 @@ public class MerkleTreeComputerTest {
         FileArtifactValue.createForDirectoryWithHash(
             DigestHashFunction.SHA256.getHashFunction().hashString(path, UTF_8).asBytes()));
     return directory;
+  }
+
+  /**
+   * Waits until the threads of the build pool have returned from everything they are working on, by
+   * making all of them wait for each other in new builds.
+   */
+  private void awaitRunningBuilds(
+      MerkleTreeComputer computer, FakeActionInputFileCache metadata, ExecutorService executor)
+      throws Exception {
+    var allThreadsReached = new CyclicBarrier(MerkleTreeComputer.MERKLE_TREE_POOL_SIZE);
+    var waitingMetadata =
+        new DelegatingPairInputMetadataProvider(
+            new NullInputMetadataProvider() {
+              @Nullable
+              @Override
+              public FileArtifactValue getInputMetadataChecked(ActionInput input)
+                  throws InterruptedException {
+                try {
+                  allThreadsReached.await(1, MINUTES);
+                } catch (BrokenBarrierException | TimeoutException e) {
+                  throw new IllegalStateException(e);
+                }
+                return null;
+              }
+            },
+            metadata);
+    var spawn =
+        new SpawnBuilder().withInputs(createSourceFile(metadata, "barrier_file", "")).build();
+    var builds = new ArrayList<Future<MerkleTree>>();
+    for (int i = 0; i < MerkleTreeComputer.MERKLE_TREE_POOL_SIZE; i++) {
+      builds.add(executor.submit(() -> buildDiscarded(computer, spawn, waitingMetadata)));
+    }
+    for (var build : builds) {
+      var unused = build.get();
+    }
   }
 
   private MerkleTree buildDiscarded(

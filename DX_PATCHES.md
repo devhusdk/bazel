@@ -204,10 +204,13 @@ Not filed yet:
 - Don't queue remote cache checks behind source directories that are being read. Building the action
   of a cache check no longer takes one of the permits of
   `--experimental_throttle_remote_action_building`, of which there is one per CPU, and source
-  directories are read on a separate thread pool. Spawns that wait for a source directory don't keep
-  their sorted inputs in memory. Actions whose inputs may be uploaded are throttled as before. This
-  is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its effect on 10.0.0 is not
-  measured.
+  directories are read on a separate thread pool. That includes the first build of a remotely
+  executed action, unless `--noexperimental_remote_discard_merkle_trees` is set. The thread pools
+  bound these builds instead, also with a high `--jobs`: spawns that wait for a source directory
+  don't keep their sorted inputs in memory and sort them again afterwards. Builds that keep blobs
+  for an upload, and spawns with a tool signature (`--experimental_remote_mark_tool_inputs`), are
+  throttled as before. This is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its
+  effect on build time and memory in 10.0.0 is not measured.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

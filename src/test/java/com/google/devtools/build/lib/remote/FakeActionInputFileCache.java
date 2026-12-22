@@ -39,7 +39,7 @@ import java.util.Map;
 import javax.annotation.Nullable;
 
 /** A fake implementation of the {@link InputMetadataProvider} interface. */
-final class FakeActionInputFileCache implements InputMetadataProvider {
+class FakeActionInputFileCache implements InputMetadataProvider {
   private final Path execRoot;
   private final Map<PathFragment, FileArtifactValue> cas = new HashMap<>();
   private final Map<PathFragment, ActionInput> inputs = new HashMap<>();

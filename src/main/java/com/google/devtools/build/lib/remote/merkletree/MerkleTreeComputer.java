@@ -154,7 +154,8 @@ public final class MerkleTreeComputer {
   private static final ImmutableList<Map.Entry<PathFragment, ActionInput>> END_OF_INPUTS_SENTINEL =
       ImmutableList.of(entry(PathFragment.EMPTY_FRAGMENT, VirtualActionInput.EMPTY_MARKER));
 
-  private static final int MERKLE_TREE_POOL_SIZE =
+  @VisibleForTesting
+  static final int MERKLE_TREE_POOL_SIZE =
       // Run with reduced parallelism in tests to reproduce potential deadlocks more easily.
       Math.min(
           TestType.isInTest() ? 4 : Integer.MAX_VALUE, Runtime.getRuntime().availableProcessors());
@@ -710,7 +711,9 @@ public final class MerkleTreeComputer {
    * inputs and their metadata take memory proportional to the number of inputs, so they must only
    * be reachable while such a thread works on them. If a subtree isn't available yet, they are
    * dropped and the inputs are sorted again once it is. This makes it possible to wait for any
-   * number of trees at the same time, even though a source directory may take arbitrarily long.
+   * number of trees at the same time, even though a source directory may take arbitrarily long. The
+   * second sort takes a few milliseconds for 10,000 inputs and is only needed until the subtree is
+   * cached.
    */
   private ListenableFuture<MerkleTree> build(
       SortedInputsSupplier sortedInputsSupplier,
