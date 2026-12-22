@@ -3530,6 +3530,50 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_keepsAnEntryInsteadOfANewerIdenticalOneWithoutContents() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    letTimePass(entry, Duration.ofHours(1));
+    var incompleteEntry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    incompleteEntry.contentsDir().deleteTree();
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(incompleteEntry.recordedInputsFile().exists()).isFalse();
+    assertThat(entry.recordedInputsFile().exists()).isTrue();
+    assertThat(entry.contentsDir().getRelative("sub/file").exists()).isTrue();
+  }
+
+  @Test
+  public void gc_deletesAndMovesNothingThroughATrashThatIsASymlink() throws Exception {
+    // Creating symlinks to directories needs a privilege on Windows.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    var cachePath = newCachePath();
+    Path repo = addRepo(cachePath, "first", "repo");
+    Path oldRepo = cachePath.getChild(hash('a')).getChild(uuidOf("old"));
+    oldRepo.createDirectoryAndParents();
+    oldRepo.setLastModifiedTimeNanos(1);
+    var outside = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var files = ImmutableList.of(outside.getChild("file"), outside.getChild("gc-file"));
+    for (Path file : files) {
+      FileSystemUtils.writeContentAsLatin1(file, "data");
+      file.setLastModifiedTimeNanos(1);
+    }
+    for (Path parent : ImmutableList.of(cachePath, root(cachePath))) {
+      parent.getChild(LocalRepoContentsCache.TRASH_PATH).createSymbolicLink(outside);
+    }
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 0);
+
+    cache.createGcIdleTask(Duration.ofDays(14), 1, Duration.ZERO).run();
+    cache.createFreeSpaceIdleTask(1).run();
+
+    assertThat(outside.getDirectoryEntries()).containsExactlyElementsIn(files);
+    assertThat(repo.exists()).isTrue();
+    assertThat(oldRepo.exists()).isTrue();
+  }
+
+  @Test
   public void gc_deletesQueryOnlyFilesWithoutAnEntry() throws Exception {
     var cachePath = newCachePath();
     var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
@@ -4019,11 +4063,20 @@ public final class LocalRepoContentsCacheTest {
   public void gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsCannotBeCreated()
       throws Exception {
     assumeUnixPermissions();
-    Path outputBase = newCachePath();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createDirectoryAndParents(PathFragment path) throws IOException {
+            if (path.getBaseName().equals(LocalRepoContentsCache.SHARED_CONTENTS_DIR)) {
+              throw new IOException(path + " (Permission denied)");
+            }
+            super.createDirectoryAndParents(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
     var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
     var first = fetchIntoCache(cache, outputBase, "first");
     var second = fetchIntoCache(cache, outputBase, "second");
-    FileSystemUtils.writeContentAsLatin1(sharedContentsDir(outputBase), "not a directory");
 
     collectIdle(cache);
 
@@ -4218,6 +4271,32 @@ public final class LocalRepoContentsCacheTest {
     assertThat(recent.recordedInputsFile().exists()).isFalse();
     assertThat(sharedContentsDir(outputBase).getDirectoryEntries()).isEmpty();
     assertTrashIsEmpty(root(outputBase.getChild("cache")));
+  }
+
+  @Test
+  public void gc_deletesNothingInASharedContentsDirThatIsASymlink() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var a = fetchIntoCache(cache, outputBase, "a");
+    var b = fetchIntoCache(cache, outputBase, "b");
+    collectIdle(cache);
+    String name = sharedContents(outputBase).get(0).getBaseName();
+    // As if two caches had the same directory: the other one may use the contents.
+    Path outside = outputBase.getChild("outside");
+    sharedContentsDir(outputBase).renameTo(outside);
+    sharedContentsDir(outputBase).createSymbolicLink(outside);
+    for (var entry : ImmutableList.of(a, b)) {
+      entry.recordedInputsFile().setLastModifiedTimeNanos(1);
+    }
+    outside.getChild(name).setLastModifiedTimeNanos(1);
+    cache.setUsableSpace(path -> 0);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 1, Duration.ZERO).run();
+    cache.createFreeSpaceIdleTask(1).run();
+
+    assertThat(outside.getChild(name).exists()).isTrue();
+    assertIntact(a, b);
   }
 
   @Test
