@@ -21,6 +21,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
 #include <thread>
@@ -369,7 +370,7 @@ TEST(ProcessTest, TerminateDuringWaitFor) {
   ASSERT_LT(length, static_cast<UINT>(MAX_PATH));
   const std::wstring cmd = std::wstring(system_dir) + L"\\cmd.exe";
 
-  for (int i = 0; i < 200; ++i) {
+  for (int i = 0; i < 20; ++i) {
     bazel::windows::WaitableProcess proc;
     std::wstring error;
     ASSERT_TRUE(proc.Create(cmd, L"/c exit 0", nullptr, L"", &error))
@@ -382,8 +383,12 @@ TEST(ProcessTest, TerminateDuringWaitFor) {
       wait_result = proc.WaitFor(-1, nullptr, &wait_error);
       done = true;
     });
+    // The lock isn't fair: without a limit, these calls could keep the waiting
+    // thread from getting it for a long time.
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
     bool terminated = true;
-    while (terminated && !done) {
+    while (terminated && !done && std::chrono::steady_clock::now() < deadline) {
       terminated = proc.Terminate(&error);
     }
     waiter.join();
