@@ -17,22 +17,20 @@ HEADS = {
     133: "b79a5cce45ca508a4f4f896f172107e9996b4af8",
     139: "4e7f0e74391de57243606377fc2ebd12688edea5",
     124: "5eb1dba8799d1d4ccc96820f2e45ee951b625757",
-    129: "51e3b3414ec2e6e9ab56069b04b10e7c9b23a902",
+    129: "e9f58961f0e34ccfcb0ff33412df7ca799b75070",
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
     130: "2b87f05b0631c98be304ebdcffc4d9bbde88e626",
     132: "4000fae02ff6851acab65afc30930b89a9087711",
     # Run 50971607846 tests these two first: with a broken launcher, all Windows tests would fail.
-    137: "",
-    138: "",
+    137: "868af4d480cb2839557fbc61989a308eaac24de2",
+    138: "ac99bd58c4a624532e9ff68d555ec5c45f6ac320",
     # Their own runs have the must-fail checks of 140, 141, 144 and 123.
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
-    # Waits for a fix after its review.
-    141: "",
-    144: "3415c5e44dc21e9e79f0400ba5ea12279080b011",
-    # Waits for fixes after its review.
-    123: "",
+    141: "67b1e4ca1ec73d860b5b1b81d54af8db1c993147",
+    144: "5d30a362b107e7ab6915a248b5db0769f6b7b821",
+    123: "365364babfd9937fe2050065006fa4d611eeb7f1",
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
@@ -213,7 +211,7 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
 # PR, but not against others with the same test target.
 KNOWN = {
     # Bazel crashed because the key that 129 used for a file of the local repo contents cache wasn't
-    # part of its path. Its last commit should fix that, but no run has tested it yet.
+    # part of its path. Its second commit should fix that, but no run has tested it yet.
     "RemoteRepoContentsCacheTest#testFreshFetchIsMovedIntoLocalRepoContentsCache": (
         129,
         r"digest cache key .* does not identify",
@@ -389,7 +387,7 @@ CASES = [
         job="linux-cases",
         pr=129,
         name="without the change and 125",
-        revert=[(125, 5), (129, 1)],
+        revert=[(125, 5), 129],
         targets=_FETCH_REASON_TESTS,
         fails={
             **_FETCH_REASON_FAILURES_BEFORE_ALL,
