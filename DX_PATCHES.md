@@ -194,6 +194,8 @@ Filed upstream:
 
 Not filed yet:
 
+- Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
+  node is only compared with its old value; the package matches its globs itself.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
   records that they were requested together, so the marker file and the remote repo contents cache
   also check them in parallel. Before, both the fetch and those checks went through them one after
@@ -271,7 +273,7 @@ Carried on 9.4.0-dxN, not here:
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests,
+  links, hardlink-sandbox execroot reuse,
   download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.

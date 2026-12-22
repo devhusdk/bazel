@@ -64,6 +64,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:FilesystemValueCheckerTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsValueTest
               //src/test/java/com/google/devtools/build/lib/buildtool:QueryIntegrationTest
               //src/test/java/com/google/devtools/build/lib/server:ServerTests
               //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
