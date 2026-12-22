@@ -28,8 +28,10 @@ jobs:
   x86_64:
     runs-on: windows-2022
     timeout-minutes: 355
+    # These replace the defaults above, they don't add to them. Without the shell, Windows uses PowerShell.
     defaults:
       run:
+        shell: bash
         working-directory: bazel
     steps:
       - name: Keep line endings
