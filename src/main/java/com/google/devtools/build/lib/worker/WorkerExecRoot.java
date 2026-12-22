@@ -48,16 +48,15 @@ final class WorkerExecRoot {
   /**
    * Whether the files that a worker process runs from are staged in the way that Windows needs.
    *
-   * <p>Windows doesn't delete a file that a process has open. A staged regular file with the right
-   * contents therefore stays in place for the next request. Without {@code
-   * --windows_enable_symlinks}, that is every file, since symlinks are emulated with copies.
+   * <p>Windows doesn't delete the link through which a process has a file open, though it deletes
+   * other hard links to that file. A staged regular file with the right contents therefore stays in
+   * place for the next request. Without {@code --windows_enable_symlinks}, that is every file,
+   * since symlinks are emulated with copies.
    *
    * <p>The {@link #JVM_MODULES} are hard linked. On Windows Server 2025, {@code stat()} of the C
    * runtime returns a size of 0 for a symlink to that file, and the JVM doesn't start ("Unable to
-   * load ...lib/modules"). All other files stay symlinks. A new hard link changes the source file's
-   * change time, so the next build has to check that file's contents again. And while any process
-   * has a file open, Windows deletes none of its hard links, not even one in the sandbox of another
-   * worker.
+   * load ...lib/modules"). All other files stay symlinks: a new hard link changes the source file's
+   * change time, so the next build has to check that file's contents again.
    */
   private static final boolean STAGE_FOR_WINDOWS = OS.getCurrent() == OS.WINDOWS;
 
@@ -67,6 +66,7 @@ final class WorkerExecRoot {
 
   private final boolean useInMemoryTracking;
   private final boolean stageForWindows;
+  private boolean stagedByThisWorker = false;
   @Nullable private SandboxContents sandboxContents;
   private long sandboxContentsTimestamp;
 
@@ -116,10 +116,14 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
+    // Worker IDs restart with the server, so before the first request the sandbox can have files of
+    // another worker, if a server that was killed left them and they couldn't be deleted. Such a
+    // file can be an old version with the same size and modification time.
+    boolean keepWorkerFiles = stageForWindows && stagedByThisWorker;
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
-          return stageForWindows
+          return keepWorkerFiles
               && workerFiles.contains(file)
               && hasSameContents(path, inputs.getFiles().get(file));
         };
@@ -159,6 +163,7 @@ final class WorkerExecRoot {
         inputs,
         workDir,
         /* filesToHardLink= */ stageForWindows ? getJvmModules(workerFiles) : ImmutableSet.of());
+    stagedByThisWorker = true;
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
     if (useInMemoryTracking) {

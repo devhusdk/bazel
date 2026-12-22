@@ -80,13 +80,6 @@ public class WorkerFactory {
 
   public Worker create(WorkerKey key) throws IOException {
     int workerId = pidCounter.getAndIncrement();
-    if (key.isSandboxed() && !key.isMultiplex()) {
-      // IDs restart with the server, so an earlier server can have left the directory of another
-      // worker under this ID, for example because Windows refused to delete an open file in it.
-      while (getSandboxedWorkerPath(key, workerId).getParentDirectory().exists()) {
-        workerId = pidCounter.getAndIncrement();
-      }
-    }
     String workTypeName = key.getWorkerTypeName();
     if (!workerBaseDir.isDirectory()) {
       workerBaseDir.createDirectoryAndParents();
@@ -101,11 +94,7 @@ public class WorkerFactory {
     Worker worker;
     if (key.isSandboxed()) {
       if (key.isMultiplex()) {
-        WorkerMultiplexer workerMultiplexer =
-            WorkerMultiplexerManager.getInstance(
-                key,
-                logFile,
-                id -> !getMultiplexSandboxedWorkerPath(key, id).getParentDirectory().exists());
+        WorkerMultiplexer workerMultiplexer = WorkerMultiplexerManager.getInstance(key, logFile);
         int multiplexerId = workerMultiplexer.getMultiplexerId();
         Path workDir = getMultiplexSandboxedWorkerPath(key, multiplexerId);
         worker =

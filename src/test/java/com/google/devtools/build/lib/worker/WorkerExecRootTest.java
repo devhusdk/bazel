@@ -360,6 +360,22 @@ public class WorkerExecRootTest {
   }
 
   @Test
+  public void doesNotKeepTheFilesOfAnEarlierWorker() throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("lib/modules", "lib/modules", "new")
+            .addWorkerFile("lib/modules")
+            // Left behind by a worker of a killed server.
+            .createExecRootFile("lib/modules", "old");
+    execRoot.getRelative("lib/modules").setLastModifiedTimeNanos(1000);
+    workDir.getRelative("lib/modules").setLastModifiedTimeNanos(1000);
+
+    createFileSystem(newExecRootForWindows(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    assertIsHardLink("lib/modules", execRoot.getRelative("lib/modules"));
+  }
+
+  @Test
   public void copiesAWorkerFileWithoutFreeHardLinks() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)

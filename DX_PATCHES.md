@@ -206,11 +206,9 @@ Not filed yet:
   for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
   50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
   linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
-  link changes the ChangeTime of the source file, so the next build checks its contents again, and
-  Windows deletes no hard link to a file that a process has open, so the worker of one output base
-  can block the deletion of another one's sandbox. For that case, a new worker skips IDs whose
-  directory exists. On another drive or without a free hard link (NTFS allows 1024) the file is
-  copied, with a warning in the server log.
+  link changes the ChangeTime of the source file, so the next build checks its contents again. On
+  another drive or without a free hard link (NTFS allows 1024) the file is copied, with a warning
+  in the server log.
   With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
   that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
   A worker's own files now stay in place while their contents are the same.
