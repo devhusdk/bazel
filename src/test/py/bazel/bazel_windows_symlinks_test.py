@@ -133,13 +133,18 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     ])
     self.assertIn('2 worker', '\n'.join(stderr))
     # Some JVMs also start from a symlinked JDK, so check how it was staged.
-    modules = glob.glob(
+    # Only the JDK that the worker runs from has a java.exe. The sandbox also
+    # has the lib/modules of the JDK that Javac compiles against, which is an
+    # ordinary input and stays a symlink.
+    java_binaries = glob.glob(
         os.path.join(
-            stdout[0], 'bazel-workers/*Javac*/_main/external/*/lib/modules'
+            stdout[0], 'bazel-workers/*Javac*/_main/external/*/bin/java.exe'
         )
     )
-    self.assertNotEmpty(modules)
-    for path in modules:
+    self.assertLen(java_binaries, 1)
+    jdk = os.path.dirname(os.path.dirname(java_binaries[0]))
+    for path in [java_binaries[0], os.path.join(jdk, 'lib', 'modules')]:
+      self.assertTrue(os.path.isfile(path), path)
       self.assertFalse(self.IsReparsePoint(path), path)
 
 
