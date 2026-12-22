@@ -255,7 +255,8 @@ public class HttpDownloader implements Downloader {
   /**
    * Connects to each of {@code urls} in order and hands the first one that succeeds to {@code
    * processor}, returning its result. On failure it falls back to the next URL; if every URL fails,
-   * an unknown host can trigger a retry of the entire list. The final failure is built by {@code
+   * an unknown host can trigger a retry of the entire list, unless the last URL reports the file as
+   * missing. The final failure is built by {@code
    * onAllUrlsFailed} from the last pass's errors.
    *
    * <p>This is the shared engine behind {@link #download} (which streams the payload to a file) and
@@ -310,13 +311,21 @@ public class HttpDownloader implements Downloader {
         }
       }
 
+      // A URL that reports the file as missing after the other URLs failed settles the download, as
+      // it does for any other failure. A mirror that never resolves would otherwise delay the lookup
+      // of every module that a registry doesn't have.
+      if (Iterables.getLast(ioExceptions, null) instanceof FileNotFoundException
+          || ioExceptions.stream().noneMatch(HttpDownloader::failedToResolveHost)) {
+        throw onAllUrlsFailed.apply(ioExceptions);
+      }
+
       int delayMillis = FIRST_UNKNOWN_HOST_RETRY_DELAY_MS << retry;
       if (retry == MAX_UNKNOWN_HOST_RETRIES
           || (maxAttempts > 0 && retry + 1 >= maxAttempts)
           || (!maxRetryTimeout.isZero()
-              && maxRetryTimeout.compareTo(Duration.ofMillis(delayMillis)) < 0)
-          || ioExceptions.stream().noneMatch(HttpDownloader::failedToResolveHost)) {
-        throw onAllUrlsFailed.apply(ioExceptions);
+              && maxRetryTimeout.compareTo(Duration.ofMillis(delayMillis)) < 0)) {
+        IOException failure = onAllUrlsFailed.apply(ioExceptions);
+        throw retry == 0 ? failure : new UnknownHostRetriesExhaustedException(failure);
       }
       // Try every mirror and release its permit before waiting on DNS.
       eventHandler.handle(
