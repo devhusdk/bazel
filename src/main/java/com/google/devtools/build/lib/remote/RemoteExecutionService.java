@@ -1568,8 +1568,17 @@ public class RemoteExecutionService {
     return null;
   }
 
-  /** An ongoing local execution of a spawn. */
-  public static final class LocalExecution implements SilentCloseable {
+  /**
+   * A local execution of a spawn whose outputs can be reused by other spawns with the same action
+   * key, either while it is running or after it has completed.
+   *
+   * <p>Once completed successfully, it is registered with the {@link
+   * RemoteRewoundActionSynchronizer}, if there is one, so that rewinding its action doesn't delete
+   * outputs that are being reused and no spawn, including that of the rewound action itself, reuses
+   * them after they have been deleted.
+   */
+  public static final class LocalExecution
+      implements SilentCloseable, RemoteRewoundActionSynchronizer.Cancellable {
     // Only what output reuse reads is kept, not the RemoteAction with its command and Merkle tree,
     // since a completed execution can stay registered for the rest of the build.
     private final ActionKey actionKey;
@@ -1578,12 +1587,20 @@ public class RemoteExecutionService {
     @Nullable private final Artifact stdout;
     private final FileOutErr fileOutErr;
     private final SettableFuture<SpawnResult> spawnResultFuture;
+    private final ActionExecutionMetadata spawnOwner;
     private final Runnable onClose;
     private final AtomicBoolean closeManually = new AtomicBoolean(false);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    // Only set before the result is made available and thus before the phaser can advance.
+    private volatile Runnable unregisterHandle = () -> {};
+    // The initial party stands for the execution itself and arrives when it is closed.
     private final Phaser spawnResultConsumers =
         new Phaser(1) {
           @Override
           protected boolean onAdvance(int phase, int registeredParties) {
+            // The execution is closed and no spawn is reusing its outputs anymore, so rewinding
+            // doesn't have to wait for it. Don't retain it for the rest of the build.
+            unregisterHandle.run();
             // We only use a single phase.
             return true;
           }
@@ -1596,6 +1613,7 @@ public class RemoteExecutionService {
       this.stdout = action.getSpawn().getStdout();
       this.fileOutErr = action.getSpawnExecutionContext().getFileOutErr();
       this.spawnResultFuture = SettableFuture.create();
+      this.spawnOwner = action.getSpawn().getResourceOwner();
       this.onClose = onClose;
     }
 
@@ -1640,11 +1658,28 @@ public class RemoteExecutionService {
     }
 
     /**
-     * Waits for all potential consumers of the {@link #spawnResultFuture} to be done with their
-     * output reuse.
+     * Closes this execution if it isn't closed yet, then waits for all potential consumers of the
+     * {@link #spawnResultFuture} to be done with their output reuse.
      */
     public void awaitAllOutputReuse() {
-      spawnResultConsumers.arriveAndAwaitAdvance();
+      doClose();
+      spawnResultConsumers.awaitAdvance(0);
+    }
+
+    private void registerForRewinding(RemoteRewoundActionSynchronizer synchronizer) {
+      unregisterHandle = synchronizer.registerOutputUploadTask(spawnOwner, this);
+    }
+
+    /** Prevents new spawns from reusing the outputs of this execution. */
+    @Override
+    public void requestCancellation() {
+      doClose();
+    }
+
+    /** Waits for spawns that are already reusing the outputs of this execution. */
+    @Override
+    public void awaitCompletion() throws InterruptedException {
+      spawnResultConsumers.awaitAdvanceInterruptibly(0);
     }
 
     /**
@@ -1681,8 +1716,14 @@ public class RemoteExecutionService {
     }
 
     private void doClose() {
+      // Rewinding can close an execution whose upload closes it as well. By then, onClose could
+      // affect a newer execution with the same key.
+      if (!closed.compareAndSet(false, true)) {
+        return;
+      }
       spawnResultFuture.cancel(true);
       onClose.run();
+      spawnResultConsumers.arriveAndDeregister();
     }
   }
 
@@ -1696,6 +1737,10 @@ public class RemoteExecutionService {
       SpawnResult result, @Nullable LocalExecution execution) {
     if (result.status().equals(SpawnResult.Status.SUCCESS) && result.exitCode() == 0) {
       if (execution != null) {
+        var rewoundActionSynchronizer = getRewoundActionSynchronizer();
+        if (rewoundActionSynchronizer != null) {
+          execution.registerForRewinding(rewoundActionSynchronizer);
+        }
         execution.spawnResultFuture.set(result);
       }
       return true;
