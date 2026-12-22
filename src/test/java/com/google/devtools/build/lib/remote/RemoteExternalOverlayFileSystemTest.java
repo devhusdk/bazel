@@ -782,6 +782,77 @@ public final class RemoteExternalOverlayFileSystemTest {
   }
 
   @Test
+  public void injectRemoteRepo_sameContentsInNextCommand_deletesAddedFiles() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var file = FileNode.newBuilder().setDigest(digestUtil.compute("contents".getBytes(UTF_8)));
+    var lib =
+        Directory.newBuilder()
+            .addFiles(file.setName("a.py"))
+            .addFiles(file.setName("b.py"))
+            .build();
+    var tree =
+        Tree.newBuilder()
+            .setRoot(
+                Directory.newBuilder()
+                    .addDirectories(
+                        DirectoryNode.newBuilder()
+                            .setName("lib")
+                            .setDigest(digestUtil.compute(lib))))
+            .addChildren(lib)
+            .build();
+    var libDir = nativeFs.getPath(REPO_DIR.getChild("lib"));
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+      // An action downloads one file of the repo and adds others next to it.
+      libDir.getChild("__pycache__").createDirectoryAndParents();
+      FileSystemUtils.writeContent(libDir.getChild("a.py"), UTF_8, "contents");
+      FileSystemUtils.writeContent(libDir.getRelative("__pycache__/a.pyc"), UTF_8, "added");
+      // The repo has a file with this name.
+      libDir.getChild("b.py").createDirectory();
+    } finally {
+      overlay.afterCommand();
+    }
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+
+      assertThat(libDir.getDirectoryEntries()).containsExactly(libDir.getChild("a.py"));
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_sameContentsInNextCommand_keepsAddedFileInUse() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new FileInUseFileSystem();
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "data", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "data");
+    FileSystemUtils.writeContent(nativeFs.getPath(FILE_IN_USE), UTF_8, "added");
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+
+      assertThat(nativeFs.getPath(REPO_DIR.getChild("data")).exists()).isTrue();
+      assertThat(overlay.getPath(FILE_IN_USE).exists()).isFalse();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
   public void injectRemoteRepo_otherContentsInNextCommand_deletesDownloadedFiles()
       throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);

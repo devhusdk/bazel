@@ -30,6 +30,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Iterables;
+import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
@@ -100,6 +101,8 @@ import javax.annotation.Nullable;
  */
 public final class RemoteExternalOverlayFileSystem extends FileSystem
     implements LazyMaterializer, LostRepoFileRecorder {
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
   private final PathFragment externalDirectory;
   private final int externalDirectorySegmentCount;
   private final FileSystem nativeFs;
@@ -327,6 +330,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     var filesToPrefetch = new LinkedHashSet<PathFragment>();
     var symlinksToPrefetch = new ArrayList<PathFragment>();
     injectRepoContents(repo, remoteContents, filesToPrefetch::add, symlinksToPrefetch::add);
+    deleteExcludingMaterializations(repoDir, () -> deleteAddedFiles(repoDir));
     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
     try {
       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
@@ -349,6 +353,33 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // materialized. This doubles as a presence marker for the in-memory repo contents.
     markerFileContents.put(repo.getName(), markerFile);
     return true;
+  }
+
+  /**
+   * Deletes everything below the given native directory of a repo that isn't in the injected
+   * contents of the repo, e.g. a {@code __pycache__} directory written by an unsandboxed action. It
+   * would otherwise become part of the repo once that is materialized.
+   */
+  private void deleteAddedFiles(PathFragment dir) throws IOException {
+    if (!nativeFs.isDirectory(dir, /* followSymlinks= */ false)) {
+      return;
+    }
+    var repoEntries = ImmutableSet.copyOf(externalFs.readdir(dir, /* followSymlinks= */ false));
+    for (var dirent : nativeFs.readdir(dir, /* followSymlinks= */ false)) {
+      var child = dir.getChild(dirent.getName());
+      if (!repoEntries.contains(dirent)) {
+        try {
+          nativeFs.deleteTree(child);
+        } catch (IOException e) {
+          // On Windows, a file that is in use can't be deleted. Failing the fetch for a file that
+          // the repo doesn't need would be worse than leaving it behind.
+          logger.atWarning().withCause(e).log(
+              "Failed to delete a file that isn't in its repo: %s", child);
+        }
+      } else if (dirent.getType() == Dirent.Type.DIRECTORY) {
+        deleteAddedFiles(child);
+      }
+    }
   }
 
   private void injectRepoContents(
