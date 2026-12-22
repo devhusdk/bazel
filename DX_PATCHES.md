@@ -31,6 +31,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Take the hidden lockfile out of Skyframe (#33334).
 - Replace the tree artifact directory when reusing a deduplicated spawn's outputs (#33412).
 - Keep the real paths of files in cached repos stable (#32446), which reverts the base's #32391.
+- Download source directories in the runfiles of top-level targets from the remote repo contents
+  cache (#31473), so that `bazel run` finds them. 9.4.0 has it.
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
 - Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
 - Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
