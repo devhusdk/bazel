@@ -52,6 +52,7 @@ Cherry-picked as they are; drop each once a release carries it.
   (File exists)". #33753 is the open pick for 10.0.0.
 - Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
   file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
+- Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -206,6 +207,9 @@ Not filed yet:
   reset the new name.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
+  next command took a server for gone once its main thread was a zombie, although other threads
+  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
