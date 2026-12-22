@@ -212,6 +212,9 @@ Not filed yet:
   With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
   that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
   A worker's own files now stay in place while their contents are the same.
+  A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
+  server left and Windows didn't let Bazel delete (see below), and the first request would fail on
+  it too.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).

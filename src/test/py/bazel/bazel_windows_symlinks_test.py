@@ -97,7 +97,7 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     self.AssertPathIsSymlink(link)
     self.assertTrue(os.readlink(link).endswith('\\foo\\sample'))
 
-  def testJavacWorkerStartsInWorkerSandbox(self):
+  def createJavaProject(self):
     self.ScratchFile('MODULE.bazel')
     self.AddBazelDep('rules_java')
     self.ScratchFile(
@@ -117,23 +117,26 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     )
     self.ScratchFile('foo/A.java', ['package foo; class A {}'])
     self.ScratchFile('foo/B.java', ['package foo; class B extends A {}'])
-    # A server with other startup options would delete the worker sandbox.
-    _, stdout, _ = self.RunBazel(
-        ['--windows_enable_symlinks', 'info', 'output_base']
-    )
+
+  def runBazelWithSymlinks(self, args):
+    # A server with other startup options would delete the worker sandboxes.
+    return self.RunBazel(['--windows_enable_symlinks'] + args)
+
+  def buildInWorkerSandbox(self, target):
     # Path mapped actions always run in a worker sandbox. With one worker, the
     # second action reuses the sandbox while the JVM has files in it open.
-    _, _, stderr = self.RunBazel([
-        '--windows_enable_symlinks',
+    _, _, stderr = self.runBazelWithSymlinks([
         'build',
         '--experimental_output_paths=strip',
         '--strategy=Javac=worker',
         '--worker_max_instances=Javac=1',
-        '//foo:b',
+        target,
     ])
-    self.assertIn('2 worker', '\n'.join(stderr))
-    # On Windows Server 2022 the JVM also starts if lib/modules is a symlink, so
-    # check how it was staged.
+    return '\n'.join(stderr)
+
+  def getJdkOfWorker(self):
+    """Returns the directory that the only Javac worker's JDK is staged in."""
+    _, stdout, _ = self.runBazelWithSymlinks(['info', 'output_base'])
     # Only the JDK that the worker runs from has a java.exe. The sandbox also
     # has the lib/modules of the JDK that Javac compiles against, which is an
     # ordinary input and stays a symlink.
@@ -143,13 +146,39 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
         )
     )
     self.assertLen(java_binaries, 1)
-    jdk = os.path.dirname(os.path.dirname(java_binaries[0]))
+    return os.path.dirname(os.path.dirname(java_binaries[0]))
+
+  def testJavacWorkerStartsInWorkerSandbox(self):
+    self.createJavaProject()
+
+    self.assertIn('2 worker', self.buildInWorkerSandbox('//foo:b'))
+
+    # On Windows Server 2022 the JVM also starts if lib/modules is a symlink, so
+    # check how it was staged.
+    jdk = self.getJdkOfWorker()
     modules = os.path.join(jdk, 'lib', 'modules')
     self.assertTrue(os.path.isfile(modules), modules)
     self.assertFalse(self.IsReparsePoint(modules), modules)
     # A hard link changes the change time of the source file, so other files
     # stay symlinks.
-    self.AssertPathIsSymlink(java_binaries[0])
+    self.AssertPathIsSymlink(os.path.join(jdk, 'bin', 'java.exe'))
+
+  def testWorkerStartsIfSandboxOfEarlierServerCannotBeDeleted(self):
+    self.createJavaProject()
+    self.assertIn('1 worker', self.buildInWorkerSandbox('//foo:a'))
+    modules = os.path.join(self.getJdkOfWorker(), 'lib', 'modules')
+    # Python's open() doesn't let others delete the file, like a virus scanner
+    # or a process that outlived the server.
+    with open(modules, 'rb'):
+      self.runBazelWithSymlinks(['shutdown'])
+      self.assertTrue(os.path.exists(modules), modules)
+
+      # The first worker of the next server would have the same ID.
+      self.ScratchFile('foo/A.java', ['package foo; class A { int i; }'])
+      stderr = self.buildInWorkerSandbox('//foo:a')
+      self.assertIn('Could not delete old worker directories (1)', stderr)
+      self.assertIn('1 worker', stderr)
+      self.assertTrue(os.path.exists(modules), modules)
 
 
 if __name__ == '__main__':

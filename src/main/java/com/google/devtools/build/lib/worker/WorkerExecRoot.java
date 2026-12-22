@@ -116,9 +116,9 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // Worker IDs restart with the server, so before the first request the sandbox can have files of
-    // another worker, if a server that was killed left them and they couldn't be deleted. Such a
-    // file can be an old version with the same size and modification time.
+    // Only keep files that this worker staged. A file of another worker can be an old version with
+    // the same size and modification time. WorkerFactory gives each worker a new directory, so
+    // there should be none.
     boolean keepWorkerFiles = stageForWindows && stagedByThisWorker;
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
