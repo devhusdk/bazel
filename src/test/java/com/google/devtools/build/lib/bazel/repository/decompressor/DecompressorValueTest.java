@@ -25,14 +25,26 @@ import com.google.devtools.build.lib.bazel.repository.RepositoryFunctionExceptio
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.runfiles.Runfiles;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -164,5 +176,129 @@ public class DecompressorValueTest {
             RepositoryFunctionException.class, () -> DecompressorValue.getDecompressor("baz"));
     assertThat(expected).hasMessageThat().contains("No decompressor found for type baz");
     assertThat(expected).hasMessageThat().contains("Available types are: zip, jar");
+  }
+
+  /** Runs when an extraction opens its archive, on the thread that extracts. */
+  private interface ExtractionHook {
+    void run() throws IOException;
+  }
+
+  /** Returns a descriptor for an empty tar archive that runs the hook when it is extracted. */
+  private static DecompressorDescriptor archiveWithHook(ExtractionHook hook) throws IOException {
+    var fs =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            hook.run();
+            return super.getInputStream(path);
+          }
+        };
+    Path archive = fs.getPath("/archive.tar");
+    archive.getOutputStream().close();
+    return DecompressorDescriptor.builder()
+        .setArchivePath(archive)
+        .setDestinationPath(fs.getPath("/out"))
+        .build();
+  }
+
+  private static <T> FutureTask<T> start(Thread.Builder builder, Callable<T> callable) {
+    var task = new FutureTask<T>(callable);
+    builder.start(task);
+    return task;
+  }
+
+  @Test
+  public void decompress_calledOnVirtualThread_extractsOnPlatformThread() throws Exception {
+    var extractionThread = new AtomicReference<Thread>();
+    DecompressorDescriptor descriptor =
+        archiveWithHook(() -> extractionThread.set(Thread.currentThread()));
+
+    Path result =
+        start(Thread.ofVirtual(), () -> DecompressorValue.decompress(descriptor)).get();
+
+    assertThat(result).isEqualTo(descriptor.destinationPath());
+    // A virtual thread would keep its carrier thread for as long as it decompresses.
+    assertThat(extractionThread.get().isVirtual()).isFalse();
+  }
+
+  @Test
+  public void decompress_failure_isReportedToCaller() throws Exception {
+    DecompressorDescriptor descriptor =
+        archiveWithHook(
+            () -> {
+              throw new IOException("broken archive");
+            });
+
+    var e =
+        assertThrows(
+            RepositoryFunctionException.class, () -> DecompressorValue.decompress(descriptor));
+
+    assertThat(e).hasMessageThat().contains("Error extracting /archive.tar to /: broken archive");
+  }
+
+  @Test
+  public void decompress_interrupted_endsExtractionFirst() throws Exception {
+    var extracting = new CountDownLatch(1);
+    var extractionEnded = new AtomicBoolean();
+    DecompressorDescriptor descriptor =
+        archiveWithHook(
+            () -> {
+              extracting.countDown();
+              try {
+                new CountDownLatch(1).await();
+              } catch (InterruptedException e) {
+                extractionEnded.set(true);
+                throw new ClosedByInterruptException();
+              }
+            });
+    var endedBeforeReturn = new AtomicBoolean();
+    var task =
+        new FutureTask<Path>(
+            () -> {
+              try {
+                return DecompressorValue.decompress(descriptor);
+              } finally {
+                endedBeforeReturn.set(extractionEnded.get());
+              }
+            });
+    Thread caller = Thread.ofVirtual().start(task);
+
+    extracting.await();
+    caller.interrupt();
+
+    var e = assertThrows(ExecutionException.class, task::get);
+    assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
+    assertThat(endedBeforeReturn.get()).isTrue();
+  }
+
+  @Test
+  public void decompress_runsOneExtractionPerCpu() throws Exception {
+    int cpus = Runtime.getRuntime().availableProcessors();
+    // Only opens if that many extractions run at the same time.
+    var barrier = new CyclicBarrier(cpus);
+    var running = new AtomicInteger();
+    var maxRunning = new AtomicInteger();
+    DecompressorDescriptor descriptor =
+        archiveWithHook(
+            () -> {
+              maxRunning.accumulateAndGet(running.incrementAndGet(), Math::max);
+              try {
+                barrier.await();
+              } catch (Exception e) {
+                throw new IOException(e);
+              } finally {
+                running.decrementAndGet();
+              }
+            });
+
+    var tasks = new ArrayList<FutureTask<Path>>();
+    for (int i = 0; i < 2 * cpus; i++) {
+      tasks.add(start(Thread.ofVirtual(), () -> DecompressorValue.decompress(descriptor)));
+    }
+    for (var task : tasks) {
+      task.get();
+    }
+
+    assertThat(maxRunning.get()).isEqualTo(cpus);
   }
 }
