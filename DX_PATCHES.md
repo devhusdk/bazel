@@ -205,6 +205,8 @@ Filed upstream:
 
 Not filed yet:
 
+- Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
+  node is only compared with its old value; the package matches its globs itself.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
@@ -280,7 +282,7 @@ Carried on 9.4.0-dxN, not here:
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
+  links, hardlink-sandbox execroot reuse, parallel watched repo checks,
   download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.

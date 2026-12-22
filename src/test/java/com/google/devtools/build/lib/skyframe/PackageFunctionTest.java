@@ -65,6 +65,7 @@ import com.google.devtools.build.lib.server.FailureDetails.PackageLoading;
 import com.google.devtools.build.lib.skyframe.GlobsValue.GlobRequest;
 import com.google.devtools.build.lib.skyframe.util.SkyframeExecutorTestUtils;
 import com.google.devtools.build.lib.testutil.ManualClock;
+import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -851,6 +852,103 @@ public class PackageFunctionTest extends BuildViewTestCase {
             ModifiedFileSet.builder().modify(PathFragment.create("foo/irrelevant")).build(),
             Root.fromPath(rootDirectory));
     assertThat(validPackageoidWithoutErrors("foo")).isSameInstanceAs(pkg);
+  }
+
+  /** A change below foo/src and the files that the recursive glob of //foo matches after it. */
+  private enum GlobbedTreeChange {
+    FILE_ADDED(
+        scratch -> scratch.file("foo/src/dir/new.txt"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/dir/new.txt",
+        "src/kept.txt"),
+    FILE_ADDED_IN_NEW_DIRECTORY(
+        scratch -> scratch.file("foo/src/new/c.txt"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/kept.txt",
+        "src/new/c.txt"),
+    FILE_DELETED(
+        scratch -> scratch.deleteFile("foo/src/dir/a.txt"), "src/dir/b.txt", "src/kept.txt"),
+    FILE_REPLACED_BY_DIRECTORY(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.file("foo/src/dir/a.txt/inner.txt");
+        },
+        "src/dir/a.txt/inner.txt",
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    FILE_REPLACED_BY_SYMLINK_TO_DIRECTORY(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.symlink("foo/src/dir/a.txt", scratch.resolve("other").getPathString());
+        },
+        "src/dir/a.txt/linked.txt",
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    FILE_REPLACED_BY_DANGLING_SYMLINK(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.symlink("foo/src/dir/a.txt", scratch.resolve("missing").getPathString());
+        },
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    DIRECTORY_REPLACED_BY_SYMLINK(
+        scratch -> {
+          scratch.resolve("foo/src/dir").deleteTree();
+          scratch.symlink("foo/src/dir", scratch.resolve("other").getPathString());
+        },
+        "src/dir/linked.txt",
+        "src/kept.txt"),
+    SUBPACKAGE_ADDED(scratch -> scratch.file("foo/src/dir/BUILD"), "src/kept.txt"),
+    SUBPACKAGE_REMOVED(
+        scratch -> scratch.deleteFile("foo/src/sub/BUILD"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/kept.txt",
+        "src/sub/c.txt");
+
+    private interface Change {
+      void apply(Scratch scratch) throws IOException;
+    }
+
+    private final Change change;
+    private final ImmutableList<String> expectedMatches;
+
+    GlobbedTreeChange(Change change, String... expectedMatches) {
+      this.change = change;
+      this.expectedMatches = ImmutableList.copyOf(expectedMatches);
+    }
+  }
+
+  @Test
+  public void testGlobAfterIncrementalChange(
+      @TestParameter ComputationMode computationMode, @TestParameter GlobbedTreeChange treeChange)
+      throws Exception {
+    scratch.file("foo/BUILD", "filegroup(name = 'foo', srcs = glob(['src/**/*.txt']))");
+    scratch.file("foo/src/kept.txt");
+    scratch.file("foo/src/dir/a.txt");
+    scratch.file("foo/src/dir/b.txt");
+    scratch.file("foo/src/sub/BUILD");
+    scratch.file("foo/src/sub/c.txt");
+    scratch.file("other/linked.txt");
+    preparePackageLoading(computationMode, rootDirectory);
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"),
+        "foo",
+        "//foo:src/dir/a.txt",
+        "//foo:src/dir/b.txt",
+        "//foo:src/kept.txt");
+
+    treeChange.change.apply(scratch);
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter, ModifiedFileSet.EVERYTHING_MODIFIED, Root.fromPath(rootDirectory));
+
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"),
+        "foo",
+        treeChange.expectedMatches.stream().map(m -> "//foo:" + m).toArray(String[]::new));
   }
 
   @Test
@@ -1951,13 +2049,13 @@ public class PackageFunctionTest extends BuildViewTestCase {
       assertThat(packageNode.getDirectDeps()).contains(globsKey);
 
       InMemoryNodeEntry globsNode = graph.getIfPresent(globsKey);
-      SkyValue globsValue = globsNode.getValue();
-      assertThat(globsValue).isInstanceOf(GlobsValue.class);
-      assertThat(((GlobsValue) globsValue).getMatches())
-          .containsExactly(
-              PathFragment.create("subpkg"),
-              PathFragment.create("dir/bar.sh"),
-              PathFragment.create("dir/baz.sh"));
+      assertThat(globsNode.getValue())
+          .isEqualTo(
+              new GlobsValue(
+                  ImmutableSet.of(
+                      PathFragment.create("subpkg"),
+                      PathFragment.create("dir/bar.sh"),
+                      PathFragment.create("dir/baz.sh"))));
       ImmutableSet<SkyKey> globsDirectDeps = ImmutableSet.copyOf(globsNode.getDirectDeps());
       assertThat(globsDirectDeps)
           .containsAtLeast(
