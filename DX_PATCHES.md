@@ -202,6 +202,8 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
+  when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
