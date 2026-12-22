@@ -3213,6 +3213,27 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('hello from a source directory', '\n'.join(stdout))
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'dir/data.txt')))
 
+    if not self.IsWindows():
+      return
+    # Earlier Bazel versions made a file symlink to a directory that wasn't on
+    # disk yet. It has to be replaced, although its target is right.
+    # mklink takes a forward slash for the start of a flag.
+    runfiles_dir = os.path.normpath(
+        self.Path('bazel-bin/main/launcher.bat.runfiles')
+    )
+    link = os.path.join(runfiles_dir, 'data')
+    target = os.path.normpath(os.path.join(repo_dir, 'dir'))
+    for flags in ([], ['--nobuild_runfile_links']):
+      with self.subTest(flags=flags):
+        os.unlink(link)
+        # Unlike os.symlink, this makes a file symlink to any target.
+        self.RunProgram(['cmd.exe', '/c', 'mklink', link, target])
+        # Without its output, the action that makes the links runs again, as it
+        # does after an update from such a version.
+        os.unlink(os.path.join(runfiles_dir, 'MANIFEST'))
+        _, stdout, _ = self.RunBazel(['run'] + flags + ['//main:launcher'])
+        self.assertIn('hello from a source directory', '\n'.join(stdout))
+
   def testSourceDirectoryInRunfiles(self):
     # A source directory in a repo restored from the remote repo contents cache
     # isn't present on disk when the runfiles tree of a test is created and is
@@ -3311,6 +3332,21 @@ class RemoteRepoContentsCacheTest(
       self.assertTrue(
           os.path.exists(os.path.join(repo_dir, 'dir/data.txt'))
       )
+
+    if not self.IsWindows():
+      return
+    # A test that opts out of downloading its inputs creates the runfiles tree
+    # while the directory is still missing. The link has to work once another
+    # command has downloaded it.
+    self.RunBazel(['clean', '--expunge'])
+    args = ['test', '//main:dir_test', '--nobuild_runfile_links'] + flags
+    exit_code, stdout, stderr = self.RunBazel(
+        args + ['--modify_execution_info=TestRunner=+disable-local-prefetch'],
+        allow_failure=True,
+    )
+    self.AssertExitCode(exit_code, 3, stderr, stdout)
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'dir/data.txt')))
+    self.RunBazel(args)
 
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two

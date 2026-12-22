@@ -69,8 +69,7 @@ One commit per PR, its head adapted to the base where needed.
   file system (#31446), don't add repos whose root is a symlink (from #31452).
 - Create the parent directory of a prefetched output symlink (#33004, fixes #33003).
 - Link runfiles directories that aren't on disk yet with junctions on Windows (#31423, closed as
-  stale), only where the build creates the links: with `--nobuild_runfile_links` the runfiles are
-  downloaded first.
+  stale), and replace the links that earlier versions made with the wrong type.
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
 - Don't crash when rewinding is asked to recover a lost repo file (#33099).
 - Stop using the remote repo contents cache once the remote cache is unreachable (#33089, fixes
