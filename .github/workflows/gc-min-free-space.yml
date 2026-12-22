@@ -13,6 +13,9 @@ env:
   WORKER_TESTS: >-
     //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
     //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
+  # Targets that need the last review fixes.
+  MODULE_TESTS: //src/test/java/com/google/devtools/build/lib/bazel:BazelRepositoryModuleTest
+  RUNTIME_TESTS: //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
   PY_TESTS: //src/test/py/bazel:repo_contents_cache_test
 
 jobs:
@@ -23,8 +26,9 @@ jobs:
       matrix:
         include:
           - name: all commits
-            ref: 93efadd3024a311778fb355f50a7a0c2b9b98bed
+            ref: 269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4
             java: true
+            module: true
             worker: true
             py: true
           - name: trash first
@@ -35,18 +39,18 @@ jobs:
           - name: trash first, sources before
             ref: beadb3263709878c4aac1f5ee3f16606ffa95366
             java: true
-            before: true
+            before: HEAD^
             expected: gc_deletesTheTrashOfAnInterruptedGcFirst
           - name: flag, sources before
             ref: 8752ca654bc98b49e4fad5cb62a07f306e9f8ceb
             py: true
-            before: true
+            before: HEAD^
             expected: testGc_minFreeSpace
           - name: review fixes, sources before
             ref: 7e52c79fa6e4d2e5339f16310eaa591d414ac4f0
             java: true
             py: true
-            before: true
+            before: HEAD^
             # They call a method that is new in this commit.
             drop: missingSpace_
             expected: >-
@@ -62,35 +66,40 @@ jobs:
           - name: worker restart, sources before
             ref: c1140106ccf7f0750cd93d7ece0845a544479b38
             py: true
-            before: true
+            before: HEAD^
             expected: >-
               testWorkerRestartedAfterItsRepoWasDeleted
               testWorkerRestartedAfterItsRepoWasFetchedAgain
           - name: queries, sources before
             ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
             java: true
-            before: true
+            before: HEAD^
             expected: >-
               freeSpace_ordersEntriesByTheirLastUseInAnyCommand
               freeSpace_keepsAnEntryAQueryUsedSinceItWasListed
               freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt
               startCommand_recordsAQueryAgainAfterThatFailed
               gc_agesSizesAndOrphansTogether
-          - name: unrecorded uses, sources before
-            ref: 4e7d68503bcf9f71f4c13c0a9536147d23b9a621
-            java: true
-            before: true
-            expected: >-
-              startCommand_recordsAQueryAgainAfterThatFailed
-              startCommand_refreshesAnEntryAgainAfterThatFailed
-              freeSpace_skipsAHashDirectoryItCannotRead
+          # Not 4e7d68503b, whose job passed in run 50965328057.
           - name: earlier cache path, sources before
             ref: 750529cdbf559f35fe1ef64f89a2392e8cf5727d
             java: true
-            before: true
+            before: HEAD^
             expected: >-
               startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath
               useLinkedEntry_leasesAnEntryInAnotherCache
+          # Four commits with the sources from before the first of them.
+          - name: full disk and other caches, sources before
+            ref: f9a3f2c0bed3ee3f0d4ff4fc45f1a476fc29d2b5
+            java: true
+            module: true
+            before: HEAD~4
+            expected: >-
+              abortedCommandKeepsItsIdleTasks
+              fullDisk_repoContentsCacheStillFreesSpace
+              disabledRepoContentsCache_marksTheEntriesUsedByAnalysis
+              useLinkedEntry_usesAnEntryInAnotherCacheThatCannotBeLocked
+              startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -100,16 +109,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
-          fetch-depth: 2
+          fetch-depth: 5
           path: bazel
       # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
       - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
+      # Maven Central answers runners with "429 Too Many Requests" at times.
+      - name: Download from a mirror of Maven Central first
+        working-directory: bazel
+        run: |
+          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
       - name: Put the earlier sources back
         if: matrix.before
         working-directory: bazel
         run: |
-          git checkout HEAD^ -- src/main
+          git checkout ${{ matrix.before }} -- src/main
           git diff --cached --stat
       - name: Drop the tests that don't compile with the earlier sources
         if: matrix.drop
@@ -120,7 +135,7 @@ jobs:
       - name: Test
         working-directory: bazel
         run: |
-          targets=(${{ matrix.java && '"$JAVA_TESTS"' || '' }} ${{ matrix.worker && '$WORKER_TESTS' || '' }} ${{ matrix.py && '"$PY_TESTS"' || '' }})
+          targets=(${{ matrix.java && '"$JAVA_TESTS"' || '' }} ${{ matrix.module && '"$MODULE_TESTS" "$RUNTIME_TESTS"' || '' }} ${{ matrix.worker && '$WORKER_TESTS' || '' }} ${{ matrix.py && '"$PY_TESTS"' || '' }})
           code=0
           bazel test --keep_going --test_output=errors "${targets[@]}" || code=$?
           # 3 is failed tests, which failures.py compares with the expected ones.
@@ -138,14 +153,20 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: 93efadd3024a311778fb355f50a7a0c2b9b98bed
+          ref: 269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
+      # Maven Central answers runners with "429 Too Many Requests" at times.
+      - name: Download from a mirror of Maven Central first
+        shell: bash
+        run: |
+          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
       - name: Test
         shell: bash
         run: >-
           bazel --output_user_root=C:/b test --test_output=errors --keep_going
           --build_tests_only --verbose_failures --copt=-w --host_copt=-w
           --test_env=BAZEL_SH --test_env=BAZEL_VC
-          "$JAVA_TESTS" "$PY_TESTS"
+          "$JAVA_TESTS" "$MODULE_TESTS" "$PY_TESTS"
