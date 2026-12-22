@@ -68,6 +68,67 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
   }
 
   @Test
+  public void transitionsDifferOnlyByAttributesTheyRead() throws Exception {
+    scratch.file(
+        "read_attrs/defs.bzl",
+        """
+        def _reads_nothing_impl(settings, attr):
+            return {"//command_line_option:foo": "constant"}
+
+        def _reads_mode_impl(settings, attr):
+            return {"//command_line_option:foo": attr.mode}
+
+        def _passes_attr_on_impl(settings, attr):
+            return {"//command_line_option:foo": _mode(attr)}
+
+        def _mode(attr):
+            return attr.mode
+
+        def _rule(impl):
+            return rule(
+                implementation = lambda ctx: [],
+                attrs = {"mode": attr.string()},
+                cfg = transition(implementation = impl,
+                    inputs = [], outputs = ["//command_line_option:foo"]),
+            )
+
+        reads_nothing = _rule(_reads_nothing_impl)
+        reads_mode = _rule(_reads_mode_impl)
+        passes_attr_on = _rule(_passes_attr_on_impl)
+        """);
+    scratch.file(
+        "read_attrs/BUILD",
+        """
+        load(":defs.bzl", "passes_attr_on", "reads_mode", "reads_nothing")
+        _MODES = [("a", "x"), ("b", "x"), ("c", "y")]
+        [reads_nothing(name = "nothing_" + name, mode = mode) for name, mode in _MODES]
+        [reads_mode(name = "mode_" + name, mode = mode) for name, mode in _MODES]
+        [passes_attr_on(name = "all_" + name, mode = mode) for name, mode in _MODES]
+        """);
+
+    // Reads no attribute: one transition for all targets.
+    assertThat(createRuleTransition("//read_attrs:nothing_a"))
+        .isEqualTo(createRuleTransition("//read_attrs:nothing_c"));
+
+    // Reads one attribute: one transition per value of it.
+    assertThat(createRuleTransition("//read_attrs:mode_a"))
+        .isEqualTo(createRuleTransition("//read_attrs:mode_b"));
+    assertThat(createRuleTransition("//read_attrs:mode_a"))
+        .isNotEqualTo(createRuleTransition("//read_attrs:mode_c"));
+
+    // Passes attr to another function, which may read anything, such as the name.
+    assertThat(createRuleTransition("//read_attrs:all_a"))
+        .isNotEqualTo(createRuleTransition("//read_attrs:all_b"));
+  }
+
+  private ConfigurationTransition createRuleTransition(String target) throws Exception {
+    Rule rule = (Rule) getTarget(target);
+    return rule.getRuleClassObject()
+        .getTransitionFactory()
+        .create(RuleTransitionData.create(rule, null, ""));
+  }
+
+  @Test
   public void customExecScope_doesNotAddReferencedDefaultToTargetConfiguration() throws Exception {
     scratch.file(
         "test/defs.bzl",
