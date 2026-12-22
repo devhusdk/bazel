@@ -32,6 +32,7 @@ import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
 import com.google.common.hash.HashCode;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.actions.ActionInput;
@@ -53,13 +54,17 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -72,6 +77,12 @@ public final class RemoteExternalOverlayFileSystemTest {
   private static final PathFragment FILE_IN_USE = REPO_DIR.getChild("java.dll");
 
   private final SkyFunction.Environment env = mock(SkyFunction.Environment.class);
+
+  private static final PathFragment EXTERNAL_DIR = PathFragment.create("/output/external");
+  private static final RepositoryName SOURCE_REPO = RepositoryName.createUnvalidated("source_repo");
+  private static final PathFragment SOURCE_REPO_DIR = EXTERNAL_DIR.getChild("source_repo");
+  private static final PathFragment SOURCE_DIR = SOURCE_REPO_DIR.getChild("dir");
+  private static final PathFragment FILE_IN_SOURCE_DIR = SOURCE_DIR.getChild("file");
 
   @Test
   public void injectUploadedRepo_keepsNativeFilesWhenInstallingMetadata() throws Exception {
@@ -512,7 +523,7 @@ public final class RemoteExternalOverlayFileSystemTest {
   }
 
   @Test
-  public void ensureSubtreeMaterialized_reinjectedDuringMaterialization_materializesNewContents()
+  public void injectRemoteRepo_waitsForSubtreeMaterialization()
       throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
     var cache = new InMemoryCombinedCache(digestUtil);
@@ -559,36 +570,242 @@ public final class RemoteExternalOverlayFileSystemTest {
         "command",
         () -> mock(MemoizingEvaluator.class),
         Duration.ofMinutes(1));
-    var executor = Executors.newSingleThreadExecutor();
     try {
       assertThat(
               overlay.injectRemoteRepo(
                   repo, digestUtil.compute(oldTree), oldTree, "marker", env))
           .isTrue();
       var materialization =
-          executor.submit(
+          new FutureTask<Void>(
               () -> {
                 overlay.ensureSubtreeMaterialized(file.getParentDirectory());
                 return null;
               });
+      new Thread(materialization).start();
       firstFetchStarted.await();
 
       // The repo is replaced while the old contents are being downloaded.
-      assertThat(
-              overlay.injectRemoteRepo(
-                  repo, digestUtil.compute(newTree), newTree, "marker", env))
-          .isTrue();
+      var injection =
+          new FutureTask<Boolean>(
+              () ->
+                  overlay.injectRemoteRepo(
+                      repo, digestUtil.compute(newTree), newTree, "marker", env));
+      var injectionThread = new Thread(injection);
+      injectionThread.start();
+      awaitWaitingOrTerminated(injectionThread);
       finishFirstFetch.countDown();
       materialization.get();
+      assertThat(injection.get()).isTrue();
 
+      // The old contents have been deleted rather than written after the deletion.
+      assertThat(nativeFs.getPath(file).exists()).isFalse();
+      overlay.ensureSubtreeMaterialized(file.getParentDirectory());
       assertThat(FileSystemUtils.readContent(nativeFs.getPath(file), UTF_8)).isEqualTo("new");
       assertThat(fileFetches.get()).isEqualTo(2);
       // The new contents are recorded as materialized.
       overlay.ensureSubtreeMaterialized(file.getParentDirectory());
       assertThat(fileFetches.get()).isEqualTo(2);
     } finally {
-      executor.shutdownNow();
+      finishFirstFetch.countDown();
       overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_concurrentCallers_materializedOnce() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_DIR, nativeFs);
+    var download = SettableFuture.<Void>create();
+    var downloads = new LinkedBlockingQueue<PathFragment>();
+    startCommand(overlay, digestUtil, nativeFs, downloads, () -> download);
+    try {
+      var tree = treeWithDirectory(digestUtil, "contents", new ConcurrentHashMap<>());
+      assertThat(
+              overlay.injectRemoteRepo(
+                  SOURCE_REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+      Callable<Void> action =
+          () -> {
+            overlay.ensureSubtreeMaterialized(SOURCE_DIR);
+            return null;
+          };
+      var firstAction = new FutureTask<>(action);
+      new Thread(firstAction).start();
+      assertThat(downloads.take()).isEqualTo(FILE_IN_SOURCE_DIR);
+      var secondAction = new FutureTask<>(action);
+      var secondThread = new Thread(secondAction);
+      secondThread.start();
+      awaitWaitingOrTerminated(secondThread);
+      // The second action must not run before the directory is complete.
+      assertThat(secondAction.isDone()).isFalse();
+      download.set(null);
+      firstAction.get();
+      secondAction.get();
+
+      assertThat(downloads).isEmpty();
+    } finally {
+      download.set(null);
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_oneCallerInterrupted_finishedForTheOther()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_DIR, nativeFs);
+    var download = SettableFuture.<Void>create();
+    var downloads = new LinkedBlockingQueue<PathFragment>();
+    startCommand(overlay, digestUtil, nativeFs, downloads, () -> download);
+    try {
+      var tree = treeWithDirectory(digestUtil, "contents", new ConcurrentHashMap<>());
+      assertThat(
+              overlay.injectRemoteRepo(
+                  SOURCE_REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+      Callable<Void> action =
+          () -> {
+            overlay.ensureSubtreeMaterialized(SOURCE_DIR);
+            return null;
+          };
+      var firstAction = new FutureTask<>(action);
+      var firstThread = new Thread(firstAction);
+      firstThread.start();
+      assertThat(downloads.take()).isEqualTo(FILE_IN_SOURCE_DIR);
+      var secondAction = new FutureTask<>(action);
+      var secondThread = new Thread(secondAction);
+      secondThread.start();
+      awaitWaitingOrTerminated(secondThread);
+
+      firstThread.interrupt();
+      var e = assertThrows(ExecutionException.class, firstAction::get);
+      assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
+      assertThat(secondAction.isDone()).isFalse();
+      download.set(null);
+      secondAction.get();
+
+      assertThat(nativeFs.getPath(FILE_IN_SOURCE_DIR).exists()).isTrue();
+      // The second action didn't have to start over.
+      assertThat(downloads).isEmpty();
+    } finally {
+      download.set(null);
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_failed_startsOver() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_DIR, nativeFs);
+    var download =
+        new AtomicReference<ListenableFuture<Void>>(
+            Futures.immediateFailedFuture(new IOException("full")));
+    var downloads = new LinkedBlockingQueue<PathFragment>();
+    startCommand(overlay, digestUtil, nativeFs, downloads, download::get);
+    try {
+      var tree = treeWithDirectory(digestUtil, "contents", new ConcurrentHashMap<>());
+      assertThat(
+              overlay.injectRemoteRepo(
+                  SOURCE_REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+
+      var e =
+          assertThrows(IOException.class, () -> overlay.ensureSubtreeMaterialized(SOURCE_DIR));
+      assertThat(e).hasMessageThat().isEqualTo("full");
+
+      download.set(SettableFuture.create());
+      Thread.currentThread().interrupt();
+      assertThrows(
+          InterruptedException.class, () -> overlay.ensureSubtreeMaterialized(SOURCE_DIR));
+
+      downloads.clear();
+      download.set(immediateVoidFuture());
+      overlay.ensureSubtreeMaterialized(SOURCE_DIR);
+      assertThat(downloads).contains(FILE_IN_SOURCE_DIR);
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_fileDeletedAfterCommand_restored() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_DIR, nativeFs);
+    var file = nativeFs.getPath(FILE_IN_SOURCE_DIR);
+    var downloads = new LinkedBlockingQueue<PathFragment>();
+    startCommand(overlay, digestUtil, nativeFs, downloads, Futures::immediateVoidFuture);
+    try {
+      var tree = treeWithDirectory(digestUtil, "contents", new ConcurrentHashMap<>());
+      assertThat(
+              overlay.injectRemoteRepo(
+                  SOURCE_REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+      overlay.ensureSubtreeMaterialized(SOURCE_DIR);
+      assertThat(file.exists()).isTrue();
+    } finally {
+      overlay.afterCommand();
+    }
+
+    assertThat(file.delete()).isTrue();
+
+    startCommand(overlay, digestUtil, nativeFs, downloads, Futures::immediateVoidFuture);
+    try {
+      overlay.ensureSubtreeMaterialized(SOURCE_DIR);
+      assertThat(file.exists()).isTrue();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  /**
+   * Starts a command whose downloads are added to the given queue and take effect once the future
+   * given for them is done.
+   */
+  private static void startCommand(
+      RemoteExternalOverlayFileSystem overlay,
+      DigestUtil digestUtil,
+      InMemoryFileSystem nativeFs,
+      BlockingQueue<PathFragment> downloads,
+      Supplier<ListenableFuture<Void>> download)
+      throws Exception {
+    var prefetcher = mock(AbstractActionInputPrefetcher.class);
+    when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
+        .thenAnswer(
+            invocation -> {
+              Iterable<? extends ActionInput> inputs = invocation.getArgument(1);
+              var transfers = new ArrayList<ListenableFuture<Void>>();
+              for (var input : inputs) {
+                transfers.add(
+                    Futures.transformAsync(
+                        download.get(),
+                        unused -> {
+                          FileSystemUtils.writeContent(
+                              nativeFs.getPath(input.getExecPath()), UTF_8, "contents");
+                          return immediateVoidFuture();
+                        },
+                        directExecutor()));
+                downloads.add(input.getExecPath());
+              }
+              return Futures.whenAllSucceed(transfers).call(() -> null, directExecutor());
+            });
+    overlay.beforeCommand(
+        new InMemoryCombinedCache(digestUtil),
+        prefetcher,
+        new Reporter(),
+        "build-request",
+        "command",
+        () -> mock(MemoizingEvaluator.class),
+        Duration.ofMinutes(1));
+  }
+
+  private static void awaitWaitingOrTerminated(Thread thread) {
+    while (thread.getState() != Thread.State.WAITING
+        && thread.getState() != Thread.State.TERMINATED) {
+      Thread.onSpinWait();
     }
   }
 
@@ -1318,10 +1535,7 @@ public final class RemoteExternalOverlayFileSystemTest {
               });
       var deletionThread = new Thread(deletion);
       deletionThread.start();
-      while (deletionThread.getState() != Thread.State.WAITING
-          && deletionThread.getState() != Thread.State.TERMINATED) {
-        Thread.onSpinWait();
-      }
+      awaitWaitingOrTerminated(deletionThread);
       downloadMayFinish.countDown();
       deletion.get();
       for (var download : downloads) {
