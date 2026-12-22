@@ -123,6 +123,9 @@ py_test(
         "//src/conditions:windows": "bazel_windows_symlinks_test.py",
         "//conditions:default": "empty_test.py",
     }),
+    tags = [
+        "requires-network",
+    ],
     deps = select({
         "//src/conditions:windows": [":test_base"],
         "//conditions:default": [],

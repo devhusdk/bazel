@@ -230,6 +230,13 @@ Not filed yet:
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
+- Update copied runfiles when their contents change (Windows without `--windows_enable_symlinks`)
+  (devhusdk/bazel#146). With `--nobuild_runfile_links`, a tree was trusted if its manifest, which
+  only lists paths, hadn't changed. Copies are now compared with their targets by digest and only
+  those that differ are replaced, after releasing idle workers that hold one open. #29566 instead
+  copies the whole tree once per command, behind a flag that is off by default. A stamp file, which
+  is deleted by such an update, makes the action behind `--build_runfile_links` run again after it.
+  #33718 instead evaluates that action for every tree in every build, on all platforms.
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo

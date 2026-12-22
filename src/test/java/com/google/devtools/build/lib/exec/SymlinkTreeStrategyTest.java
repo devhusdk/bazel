@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.actions.ActionEnvironment;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ArtifactPathResolver;
+import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.analysis.Runfiles;
 import com.google.devtools.build.lib.analysis.actions.SymlinkTreeAction;
@@ -76,6 +77,7 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
 
     Artifact inputManifest = getBinArtifactWithNoOwner("dir/manifest.in");
     Artifact outputManifest = getBinArtifactWithNoOwner("dir.runfiles/MANIFEST");
+    Artifact treeStamp = getBinArtifactWithNoOwner("dir.runfiles_stamp");
     Artifact runfile = getBinArtifactWithNoOwner("dir/runfile");
     doAnswer(
             (i) -> {
@@ -106,12 +108,17 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
             inputManifest,
             runfiles,
             outputManifest,
+            treeStamp,
             /* repoMappingManifest= */ null,
             ActionEnvironment.EMPTY,
             RunfileSymlinksMode.CREATE,
-            "workspace");
+            "workspace",
+            /* preferTargetConfigurationRunfiles= */ false);
+    assertThat(action.getPrimaryOutput()).isEqualTo(outputManifest);
 
     action.execute(context);
+
+    assertThat(treeStamp.getPath().isFile(Symlinks.NOFOLLOW)).isTrue();
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<PathFragment, PathFragment>> capture = ArgumentCaptor.forClass(Map.class);
@@ -134,10 +141,13 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
         .thenReturn(new SymlinkTreeStrategy(outputService, TestConstants.WORKSPACE_NAME));
     when(context.getInputPath(any())).thenAnswer((i) -> ((Artifact) i.getArgument(0)).getPath());
     when(context.getEventHandler()).thenReturn(eventHandler);
+    // Only used on Windows, where the runfiles are inputs of the action.
+    when(context.getInputMetadataProvider()).thenReturn(StaticInputMetadataProvider.empty());
     when(outputService.canCreateSymlinkTree()).thenReturn(false);
 
     Artifact inputManifest = getBinArtifactWithNoOwner("dir/manifest.in");
     Artifact outputManifest = getBinArtifactWithNoOwner("dir.runfiles/MANIFEST");
+    Artifact treeStamp = getBinArtifactWithNoOwner("dir.runfiles_stamp");
     Artifact runfile = getBinArtifactWithNoOwner("dir/runfile");
 
     Runfiles runfiles =
@@ -161,12 +171,17 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
             inputManifest,
             runfiles,
             outputManifest,
+            treeStamp,
             /* repoMappingManifest= */ null,
             ActionEnvironment.EMPTY,
             RunfileSymlinksMode.CREATE,
-            "workspace");
+            "workspace",
+            /* preferTargetConfigurationRunfiles= */ false);
+    assertThat(action.getPrimaryOutput()).isEqualTo(outputManifest);
 
     action.execute(context);
+
+    assertThat(treeStamp.getPath().isFile(Symlinks.NOFOLLOW)).isTrue();
     // Check that the OutputService is not used.
     verify(outputService, never()).createSymlinkTree(any(), any());
 
