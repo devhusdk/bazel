@@ -46,6 +46,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.InvalidPathException;
 import java.util.Map;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.Param;
 import net.starlark.java.annot.ParamType;
@@ -92,6 +93,7 @@ public class StarlarkRepositoryContext extends StarlarkBaseExternalContext {
       DownloadManager downloadManager,
       double timeoutScaling,
       @Nullable ProcessWrapper processWrapper,
+      Semaphore executePermits,
       StarlarkSemantics starlarkSemantics,
       @Nullable RepositoryRemoteExecutor remoteExecutor,
       SyscallCache syscallCache,
@@ -106,6 +108,7 @@ public class StarlarkRepositoryContext extends StarlarkBaseExternalContext {
         downloadManager,
         timeoutScaling,
         processWrapper,
+        executePermits,
         starlarkSemantics,
         RepositoryFetchProgress.repositoryFetchContextString(
             RepositoryName.createUnvalidated(repoDefinition.name())),

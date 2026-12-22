@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.EvalException;
 import net.starlark.java.eval.Mutability;
@@ -74,6 +75,7 @@ final class RegularRunnableExtension implements RunnableExtension {
   private final ImmutableMap<String, String> nonstrictRepoEnv;
   private final double timeoutScaling;
   @Nullable private final ProcessWrapper processWrapper;
+  private final Semaphore executePermits;
   @Nullable private final RepositoryRemoteExecutor repositoryRemoteExecutor;
   @Nullable private final DownloadManager downloadManager;
 
@@ -86,6 +88,7 @@ final class RegularRunnableExtension implements RunnableExtension {
       ImmutableMap<String, String> nonstrictRepoEnv,
       double timeoutScaling,
       @Nullable ProcessWrapper processWrapper,
+      Semaphore executePermits,
       @Nullable RepositoryRemoteExecutor repositoryRemoteExecutor,
       @Nullable DownloadManager downloadManager) {
     this.bzlLoadValue = bzlLoadValue;
@@ -96,6 +99,7 @@ final class RegularRunnableExtension implements RunnableExtension {
     this.nonstrictRepoEnv = nonstrictRepoEnv;
     this.timeoutScaling = timeoutScaling;
     this.processWrapper = processWrapper;
+    this.executePermits = executePermits;
     this.repositoryRemoteExecutor = repositoryRemoteExecutor;
     this.downloadManager = downloadManager;
   }
@@ -145,6 +149,7 @@ final class RegularRunnableExtension implements RunnableExtension {
       ImmutableMap<String, String> nonstrictRepoEnv,
       double timeoutScaling,
       @Nullable ProcessWrapper processWrapper,
+      Semaphore executePermits,
       @Nullable RepositoryRemoteExecutor repositoryRemoteExecutor,
       @Nullable DownloadManager downloadManager)
       throws InterruptedException, ExternalDepsException {
@@ -192,6 +197,7 @@ final class RegularRunnableExtension implements RunnableExtension {
         nonstrictRepoEnv,
         timeoutScaling,
         processWrapper,
+        executePermits,
         repositoryRemoteExecutor,
         downloadManager);
   }
@@ -348,6 +354,7 @@ final class RegularRunnableExtension implements RunnableExtension {
         downloadManager,
         timeoutScaling,
         processWrapper,
+        executePermits,
         starlarkSemantics,
         repositoryRemoteExecutor,
         extensionId,

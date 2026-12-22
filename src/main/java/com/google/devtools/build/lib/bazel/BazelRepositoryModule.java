@@ -95,6 +95,7 @@ import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.InfoItem;
+import com.google.devtools.build.lib.runtime.LoadingPhaseThreadsOption;
 import com.google.devtools.build.lib.runtime.ProcessWrapper;
 import com.google.devtools.build.lib.runtime.RemoteRepoContentsCache;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
@@ -134,6 +135,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -331,6 +333,14 @@ public class BazelRepositoryModule extends BlazeModule {
     repositoryFetchFunction.setProcessWrapper(processWrapper);
     repositoryFetchFunction.setSyscallCache(env.getSyscallCache());
     singleExtensionEvalFunction.setProcessWrapper(processWrapper);
+    var threadsOption = env.getOptions().getOptions(LoadingPhaseThreadsOption.class);
+    var executePermits =
+        new Semaphore(
+            threadsOption != null
+                ? threadsOption.getThreads()
+                : Runtime.getRuntime().availableProcessors());
+    repositoryFetchFunction.setExecutePermits(executePermits);
+    singleExtensionEvalFunction.setExecutePermits(executePermits);
     singleExtensionEvalFunction.setDownloadManager(downloadManager);
 
     RepositoryOptions repoOptions = env.getOptions().getOptions(RepositoryOptions.class);

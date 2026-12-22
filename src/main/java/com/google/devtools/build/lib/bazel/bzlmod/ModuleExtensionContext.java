@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import java.util.Optional;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.Param;
 import net.starlark.java.annot.ParamType;
@@ -64,6 +65,7 @@ public class ModuleExtensionContext extends StarlarkBaseExternalContext {
       DownloadManager downloadManager,
       double timeoutScaling,
       @Nullable ProcessWrapper processWrapper,
+      Semaphore executePermits,
       StarlarkSemantics starlarkSemantics,
       @Nullable RepositoryRemoteExecutor remoteExecutor,
       ModuleExtensionId extensionId,
@@ -82,6 +84,7 @@ public class ModuleExtensionContext extends StarlarkBaseExternalContext {
         downloadManager,
         timeoutScaling,
         processWrapper,
+        executePermits,
         starlarkSemantics,
         ModuleExtensionEvaluationProgress.moduleExtensionEvaluationContextString(extensionId),
         remoteExecutor,

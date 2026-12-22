@@ -99,6 +99,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.Param;
 import net.starlark.java.annot.ParamType;
@@ -163,6 +164,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
   protected final DownloadManager downloadManager;
   protected final double timeoutScaling;
   @Nullable private final ProcessWrapper processWrapper;
+  private final Semaphore executePermits;
   protected final StarlarkSemantics starlarkSemantics;
   protected final String identifyingStringForLogging;
   protected final Label.RepoMappingRecorder repoMappingRecorder;
@@ -183,6 +185,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
       DownloadManager downloadManager,
       double timeoutScaling,
       @Nullable ProcessWrapper processWrapper,
+      Semaphore executePermits,
       StarlarkSemantics starlarkSemantics,
       String identifyingStringForLogging,
       @Nullable RepositoryRemoteExecutor remoteExecutor,
@@ -196,6 +199,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
     this.downloadManager = downloadManager;
     this.timeoutScaling = timeoutScaling;
     this.processWrapper = processWrapper;
+    this.executePermits = executePermits;
     this.starlarkSemantics = starlarkSemantics;
     this.identifyingStringForLogging = identifyingStringForLogging;
     this.remoteExecutor = remoteExecutor;
@@ -2358,6 +2362,9 @@ Strip the given number of leading components from file paths on extraction. Only
     createDirectory(workingDirectoryPath);
 
     final List<String> fargs = args;
+    // More repositories can be fetched at once than there are loading threads. Programs can need a
+    // lot of memory, so don't run more of them than --loading_phase_threads.
+    executePermits.acquire();
     try (SilentCloseable c =
         Profiler.instance()
             .profile(ProfilerTask.STARLARK_REPOSITORY_FN, () -> profileArgsDesc("local", fargs))) {
@@ -2369,6 +2376,8 @@ Strip the given number of leading components from file paths on extraction. Only
           .setTimeout(timeoutMillis)
           .setQuiet(quiet)
           .execute();
+    } finally {
+      executePermits.release();
     }
   }
 

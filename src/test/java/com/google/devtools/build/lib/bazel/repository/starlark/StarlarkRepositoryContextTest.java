@@ -89,6 +89,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Dict;
@@ -258,6 +259,7 @@ public final class StarlarkRepositoryContextTest {
         downloadManager,
         1.0,
         /* processWrapper= */ null,
+        /* executePermits= */ new Semaphore(1),
         starlarkSemantics,
         repoRemoteExecutor,
         SyscallCache.NO_CACHE,
