@@ -2023,7 +2023,13 @@ Strip the given number of leading components from file paths on extraction. Only
           that, use <a href="path.html#readdir"><code>path.readdir()</code></a> \
           instead.<p>The external repositories of all labels passed in one call are fetched in \
           parallel. If a repository rule makes the call, they are also checked in parallel when \
-          Bazel later determines whether its repository is up to date.\
+          Bazel later determines whether its repository is up to date.<p>A single label also \
+          makes all files of its external repository available on disk, as \
+          <a href="#path"><code>path</code></a> does. Several labels don't: if a repository \
+          comes from the remote cache, even the watched files may be missing on disk. \
+          <code>read</code> and <code>template</code> work with the labels of such files. \
+          Before using the files in any other way, such as with a program that finds them on \
+          its own, call <code>path</code> with a label in that repository.\
           <p>Note that attempting to watch paths inside the repo currently being \
           fetched, or inside the working directory of the current module extension, will \
           result in an error. A module extension attempting to watch a path outside the \
@@ -2048,8 +2054,8 @@ Strip the given number of leading components from file paths on extraction. Only
     requestReposOfLabels(paths);
     var inputs = LinkedHashMap.<RepoRecordedInput.File, SkyKey>newLinkedHashMap(paths.size());
     for (Object path : paths) {
-      // Only the watched files are needed. Materializing their repos would download them one after
-      // the other.
+      // Unlike with a single path, the repo isn't materialized: callers that watch one file in many
+      // repos usually only read that file, and would otherwise download all others as well.
       var starlarkPath =
           path instanceof Label label
               ? getPathFromLabel(label, /* materialize= */ false, thread)

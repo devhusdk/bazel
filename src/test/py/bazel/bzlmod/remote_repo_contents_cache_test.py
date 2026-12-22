@@ -3635,10 +3635,15 @@ class RemoteRepoContentsCacheTest(
         ],
     )
 
-    def build(fetch_round):
+    def build(fetch_round, *flags):
       os.mkdir(os.path.join(started_dir, fetch_round))
       _, _, stderr = self.RunBazel(
-          ['build', '@my_repo//:data.txt', '--repo_env=ROUND=' + fetch_round]
+          [
+              'build',
+              '@my_repo//:data.txt',
+              '--repo_env=ROUND=' + fetch_round,
+              *flags,
+          ]
       )
       # The dependencies are fetched in every round.
       self.assertCountEqual(
@@ -3649,13 +3654,16 @@ class RemoteRepoContentsCacheTest(
     # First fetch: not cached
     self.assertIn('JUST FETCHED', build('first'))
 
+    # After a restart: up to date, the marker file checks the dependencies.
+    # This has to follow the first fetch, since a repo from the remote cache has
+    # no marker file until it is materialized. Without the remote cache, the
+    # repo would be fetched again if the marker file weren't used.
+    self.RunBazel(['shutdown'])
+    self.assertNotIn('JUST FETCHED', build('restarted', '--remote_cache='))
+
     # After expunging: cached, the remote cache checks the dependencies
     self.RunBazel(['clean', '--expunge'])
     self.assertNotIn('JUST FETCHED', build('expunged'))
-
-    # After a restart: up to date, the marker file checks the dependencies
-    self.RunBazel(['shutdown'])
-    self.assertNotIn('JUST FETCHED', build('restarted'))
 
   def testReverseDependencyDirection_watchedTogether(self):
     # A repo may only be requested together with the others it was watched with
@@ -3745,6 +3753,8 @@ class RemoteRepoContentsCacheTest(
             '  return rctx.repo_metadata(reproducible=True)',
             'repo = repository_rule(_repo_impl)',
             'def _reader_impl(rctx):',
+            '  other = rctx.attr.data.same_package_label("other.txt")',
+            '  rctx.watch(rctx.attr.data, other)',
             '  rctx.file("BUILD", "exports_files([\'copy.txt\'])")',
             '  rctx.file("copy.txt", rctx.read(rctx.attr.data))',
             (
@@ -3765,7 +3775,8 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # After expunging: cached. Reading a file of the repo through its label,
-    # also as a template, doesn't require the other files of the repo.
+    # also as a template, doesn't require the other files of the repo. Neither
+    # does watching several labels, not even for the watched files.
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@reader//:copy.txt'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
