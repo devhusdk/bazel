@@ -255,6 +255,38 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         "owner(name = 'x', dep = '//dict_order:dep', defines = " + defines + ")");
   }
 
+  // The setting is the same string in both packages, but a different label.
+  @Test
+  public void analysisTestTransitionsDifferByPackageOfTheirSettings() throws Exception {
+    for (String pkg : ImmutableList.of("a", "b")) {
+      scratch.file(
+          pkg + "/defs.bzl",
+          """
+          my_transition = analysis_test_transition(settings = {":mode": "on"})
+          same_transition = analysis_test_transition(settings = {":mode": "on"})
+          my_test = rule(implementation = lambda ctx: [], analysis_test = True, attrs = {
+              "dep": attr.label(cfg = my_transition),
+              "same_dep": attr.label(cfg = same_transition),
+          })
+          """);
+      scratch.file(pkg + "/BUILD", "load(':defs.bzl', 'my_test')", "my_test(name = 'x_test')");
+    }
+
+    assertThat(getTransitionFactory("//a:x_test", "dep"))
+        .isEqualTo(getTransitionFactory("//a:x_test", "same_dep"));
+    assertThat(getTransitionFactory("//a:x_test", "dep"))
+        .isNotEqualTo(getTransitionFactory("//b:x_test", "dep"));
+  }
+
+  private Object getTransitionFactory(String target, String attribute) throws Exception {
+    return getTarget(target)
+        .getAssociatedRule()
+        .getRuleClassObject()
+        .getAttributeProvider()
+        .getAttributeByName(attribute)
+        .getTransitionFactory();
+  }
+
   private ConfigurationTransition createAttributeTransition(String target, String attribute)
       throws Exception {
     ConfiguredAttributeMapper mapper =
