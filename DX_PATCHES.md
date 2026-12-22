@@ -46,6 +46,10 @@ Cherry-picked as they are; drop each once a release carries it.
 - Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
 - Intern the sets of transitive packages (#32896). Adapted: the base's sets have no owner, so the
   method is called `internSet` and doesn't check for one.
+- Don't path map the workspace status files (#33156). Without it, a path mapped action that takes
+  only one of `ctx.version_file` and `ctx.info_file`, such as a stamped `Rustc`, gets
+  `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
+  (File exists)". #33753 is the open pick for 10.0.0.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
