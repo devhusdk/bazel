@@ -115,6 +115,9 @@ One commit per PR, its head adapted to the base where needed.
 - Download outputs of replayed completion events with the running command's prefetcher (#33621).
 - Exclude ignored directories from GlobCache directory and subpackage results (#31832, fixes
   #31831).
+- Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
+  checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
+  file was added to a fetched repo, and it fails on a subpackage that can't be listed.
 - Key persistent workers on the paths of their tool files (#33642, fixes #33641).
 - Reject Starlark flags from packages with errors in platform `flags` and platform mappings
   (#33661).
@@ -285,8 +288,7 @@ Carried on 9.4.0-dxN, not here:
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
+  links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
 
