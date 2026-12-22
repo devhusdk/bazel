@@ -233,6 +233,11 @@ Not filed yet:
   file without a free hard link (NTFS allows 1024) stays a symlink, one on another drive is copied.
   A new worker first deletes the sandbox that a killed server left under its ID, and a staged file
   stays if the next request has one with the same contents, since the JVM has it open.
+- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
+  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
+  every other fetch, downloads included.
+- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
+  threads through it, and with none left the fetch would hang and keep its place.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

@@ -19,6 +19,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.bazel.repository.RepositoryFunctionException;
+import com.google.devtools.build.lib.concurrent.TaskGroup;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -30,6 +31,8 @@ import java.nio.channels.ClosedByInterruptException;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.ThreadFactory;
 import net.starlark.java.eval.Starlark;
 
 /**
@@ -99,6 +102,15 @@ public class DecompressorValue implements SkyValue {
           .add(Pair.of(TAR_BR_FORMATS, TarBrFunction.INSTANCE))
           .add(Pair.of(BROTLI_FORMATS, BrFunction.INSTANCE))
           .build();
+
+  private static final ThreadFactory EXTRACTION_THREAD_FACTORY =
+      Thread.ofPlatform().daemon().name("extract-", 0).factory();
+
+  // Extraction is mostly CPU-bound, so running more of them than there are CPUs would only cost
+  // memory: formats such as xz need a dictionary of many megabytes per archive. The semaphore is
+  // fair so that no archive has to wait for ones that were requested later.
+  private static final Semaphore EXTRACTION_PERMITS =
+      new Semaphore(Runtime.getRuntime().availableProcessors(), /* fair= */ true);
 
   /**
    * Returns a human-readable string of supported decompressor extensions separated by commas.
@@ -248,6 +260,14 @@ public class DecompressorValue implements SkyValue {
   /**
    * Decompresses an archive according to {@link DecompressorDescriptor}.
    *
+   * <p>The archive is extracted on a platform thread while the calling thread waits. Repository
+   * rules run on virtual threads, which are not time-sliced: one that decompresses would keep its
+   * carrier thread until it is done, and by default there are only as many carriers as CPUs. A few
+   * large archives would then stop all other virtual threads, including those that download.
+   *
+   * <p>If the calling thread is interrupted, the extraction is interrupted too, and this method
+   * only throws once it has ended, so that nothing writes to the destination afterwards.
+   *
    * @param descriptor contains the information on the archive to decompress, where to decompress to
    *     and any post-decompression actions to take.
    * @param forceDecompressorType interpret the archive as this type (eg. "zip" to treat the archive
@@ -257,6 +277,22 @@ public class DecompressorValue implements SkyValue {
    */
   @CanIgnoreReturnValue
   public static Path decompress(
+      DecompressorDescriptor descriptor, Optional<String> forceDecompressorType)
+      throws RepositoryFunctionException, InterruptedException {
+    EXTRACTION_PERMITS.acquire();
+    try (var group =
+        TaskGroup.open(
+            EXTRACTION_THREAD_FACTORY,
+            TaskGroup.Policies.allCompleted(),
+            TaskGroup.Joiners.<Path>anySuccessfulOrThrow())) {
+      group.fork(() -> decompressOnCurrentThread(descriptor, forceDecompressorType));
+      return group.joinOrThrow(RepositoryFunctionException.class, InterruptedException.class);
+    } finally {
+      EXTRACTION_PERMITS.release();
+    }
+  }
+
+  private static Path decompressOnCurrentThread(
       DecompressorDescriptor descriptor, Optional<String> forceDecompressorType)
       throws RepositoryFunctionException, InterruptedException {
     try {
