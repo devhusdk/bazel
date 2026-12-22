@@ -684,6 +684,48 @@ public class IncrementalInMemoryNodeEntryTest extends InMemoryNodeEntryTest<IntV
   }
 
   @Test
+  public void dirtyNode_keepsDepsCompressedUntilEvaluated() throws InterruptedException {
+    var entry = (IncrementalInMemoryNodeEntry) createEntry();
+    entry.addReverseDepAndCheckIfDone(null); // Start evaluation.
+    entry.markRebuilding();
+    SkyKey dep1 = key("dep1");
+    SkyKey dep2 = key("dep2");
+    SkyKey dep3 = key("dep3");
+    entry.addTemporaryDirectDepGroup(ImmutableList.of(dep1, dep2));
+    entry.addSingletonTemporaryDirectDep(dep3);
+    entry.signalDep(initialVersion, dep1);
+    entry.signalDep(initialVersion, dep2);
+    entry.signalDep(initialVersion, dep3);
+    setValue(entry, new IntegerValue(1), /* errorInfo= */ null, initialVersion);
+    var compressed = (Object[]) entry.getCompressedDirectDepsForDoneEntry();
+
+    entry.markDirty(DirtyType.DIRTY);
+
+    // A write to the array of the done node shows whether the dirty node still uses it.
+    SkyKey dep4 = key("dep4");
+    compressed[compressed.length - 1] = dep4;
+    assertThat(entry.lastBuildDepsIfChangePrunable()).containsExactly(dep1, dep2, dep4).inOrder();
+    // Reading the deps must not unpack them either.
+    compressed[compressed.length - 1] = dep3;
+    assertThat(entry.lastBuildDepsIfChangePrunable()).containsExactly(dep1, dep2, dep3).inOrder();
+
+    entry.addReverseDepAndCheckIfDone(null); // Start evaluation.
+    assertThat(entry.getNextDirtyDirectDeps()).containsExactly(dep1, dep2).inOrder();
+    entry.addTemporaryDirectDepGroup(ImmutableList.of(dep1, dep2));
+    entry.signalDep(initialVersion, dep1);
+    entry.signalDep(initialVersion, dep2);
+    assertThat(entry.getLifecycleState()).isEqualTo(LifecycleState.CHECK_DEPENDENCIES);
+    assertThat(entry.lastBuildDepsIfChangePrunable()).containsExactly(dep1, dep2, dep3).inOrder();
+    assertThat(entry.getNextDirtyDirectDeps()).containsExactly(dep3);
+    entry.addSingletonTemporaryDirectDep(dep3);
+    entry.signalDep(initialVersion, dep3);
+    assertThat(entry.getLifecycleState()).isEqualTo(LifecycleState.VERIFIED_CLEAN);
+    entry.markClean();
+    assertThat(entry.getCompressedDirectDepsForDoneEntry())
+        .isEqualTo(new Object[] {2, dep1, dep2, dep3});
+  }
+
+  @Test
   public void hasAtLeastOneDep_true() throws Exception {
     SkyKey dep = key("dep");
     InMemoryNodeEntry entry = createEntry();
