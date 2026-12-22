@@ -18,7 +18,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.supplier.InterruptibleSupplier;
+import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -39,12 +41,15 @@ class WorkerSkyFunctionEnvironment
     implements SkyFunction.Environment, ExtendedEventHandler, SkyframeLookupResult {
   private SkyFunction.Environment delegate;
   private final InterruptibleSupplier<SkyFunction.Environment> newDelegateSupplier;
+  @Nullable private final Semaphore evaluationPermits;
 
   WorkerSkyFunctionEnvironment(
       SkyFunction.Environment initialDelegate,
-      InterruptibleSupplier<SkyFunction.Environment> newDelegateSupplier) {
+      InterruptibleSupplier<SkyFunction.Environment> newDelegateSupplier,
+      @Nullable Semaphore evaluationPermits) {
     this.delegate = initialDelegate;
     this.newDelegateSupplier = newDelegateSupplier;
+    this.evaluationPermits = evaluationPermits;
   }
 
   @Override
@@ -177,6 +182,15 @@ class WorkerSkyFunctionEnvironment
         throw e;
       }
     }
+  }
+
+  /** See {@link WorkerSkyKeyComputeState#acquireEvaluationPermit}. */
+  SilentCloseable acquireEvaluationPermit() throws InterruptedException {
+    if (evaluationPermits == null) {
+      return () -> {};
+    }
+    evaluationPermits.acquire();
+    return evaluationPermits::release;
   }
 
   @Override

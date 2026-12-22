@@ -52,6 +52,7 @@ Cherry-picked as they are; drop each once a release carries it.
   only one of `ctx.version_file` and `ctx.info_file`, such as a stamped `Rustc`, gets
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
+- Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -116,6 +117,9 @@ One commit per PR, its head adapted to the base where needed.
 - Download outputs of replayed completion events with the running command's prefetcher (#33621).
 - Exclude ignored directories from GlobCache directory and subpackage results (#31832, fixes
   #31831).
+- Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
+  checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
+  file was added to a fetched repo, and it fails on a subpackage that can't be listed.
 - Key persistent workers on the paths of their tool files (#33642, fixes #33641).
 - Reject Starlark flags from packages with errors in platform `flags` and platform mappings
   (#33661).
@@ -150,6 +154,16 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
+  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
+  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns. Query resolves its patterns with 200 threads whatever the flag says, so it
+  can now run up to 400 fetches at once. `execute` in repo rules and module extensions gets no
+  spares: as before, no more programs run at once than the evaluation has threads without them.
+  `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
+  now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
 
 ## Fork patches
 
@@ -197,10 +211,23 @@ Filed upstream:
 
 Not filed yet:
 
+- Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
+  node is only compared with its old value; the package matches its globs itself.
+- `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
+  records that they were requested together, so the marker file and the remote repo contents cache
+  also check them in parallel. Before, both the fetch and those checks went through them one after
+  the other, even if the remote cache had all of them. Unlike with a label passed as the only path,
+  the repos aren't materialized, since a rule that watches a file in each of many repos rarely needs
+  their other files. In a marker file, a `+` precedes each input requested together with the one
+  before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
+  cache leave out the `+`, so they don't change.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
+  next command took a server for gone once its main thread was a zombie, although other threads
+  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -263,8 +290,7 @@ Carried on 9.4.0-dxN, not here:
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
+  links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
 
