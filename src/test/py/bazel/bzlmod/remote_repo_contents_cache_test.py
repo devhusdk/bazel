@@ -467,8 +467,8 @@ class RemoteRepoContentsCacheTest(
         [
             miss
             + 'no usable entry for the current Bazel version, flags, host OS'
-            ' and architecture, repo rule definition, attributes, environment'
-            ' variables DECLARED',
+            ' and architecture, repo rule definition, repo mapping, attributes,'
+            ' environment variables DECLARED',
             not_fetched,
         ],
     )

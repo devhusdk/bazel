@@ -199,7 +199,8 @@ public class DigestWriter {
 
   private static String describePredeclaredInputs(Set<String> environ) {
     String inputs =
-        "Bazel version, flags, host OS and architecture, repo rule definition, attributes";
+        "Bazel version, flags, host OS and architecture, repo rule definition, repo mapping,"
+            + " attributes";
     return environ.isEmpty()
         ? inputs
         : inputs + ", environment variables " + String.join(", ", environ);

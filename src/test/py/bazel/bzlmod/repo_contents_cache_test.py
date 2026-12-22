@@ -441,7 +441,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     cache_prefix = prefix + 'local repo contents cache: '
     predeclared_inputs = (
         'Bazel version, flags, host OS and architecture, repo rule definition,'
-        ' attributes, environment variables DECLARED'
+        ' repo mapping, attributes, environment variables DECLARED'
     )
     self.assertEqual(
         build_and_get_events('secret_one'),
