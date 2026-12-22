@@ -200,6 +200,12 @@ One commit per PR, its head adapted to the base where needed.
   target, so its cached result was hardly ever reused. Now it holds only the attributes its function
   reads from `attr`; for a function that passes `attr` on, still all of them. An attribute
   transition also holds all of them if any value it reads isn't a string or a boolean.
+- Make source directory metadata independent of its location (#33792, fixes #33773). A source
+  directory and its only subdirectory had equal metadata, so two actions that were prepared at the
+  same time could swap their subtrees and store results under the wrong remote and disk cache keys.
+  A fork addition names empty directories below the symlink they were reached through. With the PR
+  alone, a source directory with a symlink to a directory that has an empty subdirectory crashes
+  Bazel.
 
 ## Fork patches
 
