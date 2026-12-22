@@ -1833,7 +1833,8 @@ class RepoContentsCacheTest(test_base.TestBase):
             files.append(os.path.join(l1_path, l2))
     return files
 
-  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+  def scratchToolRepos(self):
+    """Creates `//:tools`, whose select() branches each use another repo."""
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -1870,16 +1871,26 @@ class RepoContentsCacheTest(test_base.TestBase):
         ],
     )
 
+  def toolEntries(self):
+    """The recorded inputs files of `scratchToolRepos` by repo name."""
+    entries = {}
+    for recorded_inputs in self.recordedInputsFiles():
+      name_file = os.path.join(
+          recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+      )
+      if os.path.isfile(name_file):
+        with open(name_file) as f:
+          entries[f.read()] = recorded_inputs
+    return entries
+
+  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+    self.scratchToolRepos()
+
     def entry_mtimes():
-      mtimes = {}
-      for recorded_inputs in self.recordedInputsFiles():
-        name_file = os.path.join(
-            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
-        )
-        if os.path.isfile(name_file):
-          with open(name_file) as f:
-            mtimes[f.read()] = os.path.getmtime(recorded_inputs)
-      return mtimes
+      return {
+          name: os.path.getmtime(recorded_inputs)
+          for name, recorded_inputs in self.toolEntries().items()
+      }
 
     # The query fetches the repos of both select() branches.
     self.RunBazel(['query', 'deps(//:tools)'])
@@ -1899,6 +1910,41 @@ class RepoContentsCacheTest(test_base.TestBase):
     mtimes = entry_mtimes()
     self.assertGreater(mtimes['host_tool'], long_ago)
     self.assertEqual(mtimes['other_tool'], long_ago)
+
+  def queryOnlyEntries(self):
+    # LocalRepoContentsCacheTest checks that GC deletes these after a day.
+    names = []
+    for name, recorded_inputs in self.toolEntries().items():
+      marker = recorded_inputs[: -len('.recorded_inputs')] + '.query_only'
+      if (
+          os.path.exists(marker)
+          and os.stat(recorded_inputs).st_mtime_ns
+          <= os.stat(marker).st_mtime_ns
+      ):
+        names.append(name)
+    return names
+
+  def testQueryMarksTheEntriesThatNoBuildUses(self):
+    self.scratchToolRepos()
+
+    # The query fetches the repos of both select() branches.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The build uses only one of them.
+    self.RunBazel(['build', '//:tools'])
+    self.assertCountEqual(self.toolEntries(), ['host_tool', 'other_tool'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
+
+  def testBuildWithoutIncrementalStateUsesTheEntriesOfAQuery(self):
+    self.scratchToolRepos()
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The graph of this build has no reverse edges to tell what its targets depend
+    # on. But it starts empty, so the build sets up the repo it needs again.
+    self.RunBazel(['build', '--notrack_incremental_state', '//:tools'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
 
 
 if __name__ == '__main__':

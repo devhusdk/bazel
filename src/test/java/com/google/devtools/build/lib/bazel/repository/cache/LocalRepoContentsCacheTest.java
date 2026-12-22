@@ -56,7 +56,9 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -1897,10 +1899,16 @@ public final class LocalRepoContentsCacheTest {
     assertThat(recent.exists()).isTrue();
   }
 
+  /** Makes the files that record the use of an entry older. */
   private static void letTimePass(CandidateRepo entry, Duration duration) throws IOException {
-    entry
-        .recordedInputsFile()
-        .setLastModifiedTimeNanos(recordedInputsMtime(entry) - duration.toNanos());
+    for (Path file :
+        new Path[] {
+          entry.recordedInputsFile(), loadedFile(entry.contentsDir()), queryOnlyFile(entry)
+        }) {
+      if (file.exists()) {
+        file.setLastModifiedTimeNanos(file.getLastModifiedTimeNanos() - duration.toNanos());
+      }
+    }
   }
 
   @Test
@@ -2025,7 +2033,8 @@ public final class LocalRepoContentsCacheTest {
       public void setLastModifiedTimeNanos(PathFragment path, long newTime) throws IOException {
         if (failing.get()
             && newTime == Path.NOW_SENTINEL_TIME
-            && path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+            && (path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                || path.getBaseName().endsWith(".loaded"))) {
           throw new IOException(path + " (No space left on device)");
         }
         super.setLastModifiedTimeNanos(path, newTime);
@@ -2696,5 +2705,303 @@ public final class LocalRepoContentsCacheTest {
     cache.endCommand();
 
     assertThat(inputs.getLastModifiedTimeNanos()).isGreaterThan(OLD_MTIME_NANOS);
+  }
+
+  private static Path queryOnlyFile(CandidateRepo entry) {
+    return entry
+        .contentsDir()
+        .replaceName(entry.contentsDir().getBaseName() + LocalRepoContentsCache.QUERY_ONLY_SUFFIX);
+  }
+
+  /** Runs a command of a new server that fetches a repo, and returns its new cache entry. */
+  private static CandidateRepo fetchRepo(Path cachePath, boolean commandAnalyzes) throws Exception {
+    var fetched = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var repoRoot = addContents(fetched.getChild("repo"), /* readOnly= */ false);
+    var marker = fetched.getChild("@repo.marker");
+    FileSystemUtils.writeContentAsLatin1(marker, "inputs");
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(commandAnalyzes);
+    cache.startCommand();
+    var entry = cache.moveToCache("repo", repoRoot, marker, hashOf("hash"));
+    cache.recordHit("repo", entry);
+    cache.endCommand();
+    return entry;
+  }
+
+  /** Runs a command that gets an entry from the cache. */
+  private static void hitEntry(
+      LocalRepoContentsCache cache, CandidateRepo entry, boolean commandAnalyzes) throws Exception {
+    cache.setCommandAnalyzes(commandAnalyzes);
+    cache.startCommand();
+    assertThat(cache.useEntry(entry)).isTrue();
+    cache.recordHit("repo", entry);
+    cache.endCommand();
+  }
+
+  private static void runGcWithDefaultMaxAge(Path cachePath) throws Exception {
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+  }
+
+  @Test
+  public void gc_deletesEntriesOnlyQueriesUsedAfterADay() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+
+    letTimePass(entry, Duration.ofHours(23));
+    runGcWithDefaultMaxAge(cachePath);
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    letTimePass(entry, Duration.ofHours(2));
+    runGcWithDefaultMaxAge(cachePath);
+    // Nothing is left of it, not even the directory of its predeclared inputs hash.
+    assertThat(entry.contentsDir().getParentDirectory().exists()).isFalse();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void gc_withoutMaxAge_keepsEntriesOnlyQueriesUsed() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofDays(2));
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesABuildFetchedForMaxAge() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    // A query that uses the entry later doesn't change that.
+    hitEntry(newCache(cachePath), entry, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofDays(2));
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryThatABuildOfAnotherServerUsed() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofHours(1));
+    hitEntry(newCache(cachePath), entry, /* commandAnalyzes= */ true);
+    letTimePass(entry, Duration.ofDays(2));
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryThatABuildUsedIfNoFileCanBeDeleted() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public boolean delete(PathFragment path) throws IOException {
+                if (path.getBaseName().endsWith(LocalRepoContentsCache.QUERY_ONLY_SUFFIX)) {
+                  throw new IOException(path + " (Permission denied)");
+                }
+                return super.delete(path);
+              }
+            });
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofHours(1));
+    hitEntry(newCache(cachePath), entry, /* commandAnalyzes= */ true);
+    letTimePass(entry, Duration.ofDays(2));
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryThatABuildOfTheSameServerUsed() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    var cache = newCache(cachePath);
+    hitEntry(cache, entry, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofHours(1));
+    cache.setCommandAnalyzes(true);
+    cache.startCommand();
+    cache.refreshEntriesUsedBy("repo"::equals);
+    cache.endCommand();
+    letTimePass(entry, Duration.ofDays(2));
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesALaterQueryUsedWithinADay() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    var repoRoot = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("repo");
+    repoRoot.createSymbolicLink(entry.contentsDir());
+
+    // A cache hit.
+    letTimePass(entry, Duration.ofDays(2));
+    hitEntry(newCache(cachePath), entry, /* commandAnalyzes= */ false);
+    runGcWithDefaultMaxAge(cachePath);
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    // A repo that an earlier server already linked.
+    letTimePass(entry, Duration.ofDays(2));
+    var cache = newCache(cachePath);
+    cache.setCommandAnalyzes(false);
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+    runGcWithDefaultMaxAge(cachePath);
+    assertThat(entry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAServerThatAnswersDailyQueriesFromMemory() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    var clock = new ManualClock();
+    var cache = new LocalRepoContentsCache(clock);
+    cache.setPath(cachePath);
+    hitEntry(cache, entry, /* commandAnalyzes= */ false);
+
+    for (int i = 0; i < 3; i++) {
+      letTimePass(entry, Duration.ofHours(23));
+      clock.advance(Duration.ofHours(23));
+      // Skyframe reuses the repo without looking it up again.
+      cache.startCommand();
+      cache.endCommand();
+      runGcWithDefaultMaxAge(cachePath);
+      assertThat(entry.contentsDir().exists()).isTrue();
+    }
+
+    letTimePass(entry, Duration.ofHours(25));
+    runGcWithDefaultMaxAge(cachePath);
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryWhoseUseCouldNotBeRecorded() throws Exception {
+    var failing = new AtomicBoolean(false);
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemFailingToRecordUse(failing));
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofDays(2));
+    long lastRecordedUse = loadedFile(entry.contentsDir()).getLastModifiedTimeNanos();
+    var cache = newCache(cachePath);
+    failing.set(true);
+    hitEntry(cache, entry, /* commandAnalyzes= */ false);
+    assertThat(loadedFile(entry.contentsDir()).getLastModifiedTimeNanos())
+        .isEqualTo(lastRecordedUse);
+
+    // The entry looks old, but this server knows better.
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    // Once a use is recorded, the entry's age counts again.
+    failing.set(false);
+    cache.startCommand();
+    cache.endCommand();
+    letTimePass(entry, Duration.ofDays(2));
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryARunningCommandUses() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofDays(2));
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    assertThat(cache.useEntry(entry)).isTrue();
+
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+
+    assertThat(entry.contentsDir().exists()).isTrue();
+    cache.endCommand();
+  }
+
+  @Test
+  public void gc_keepsTheEntryABuildUsedInsteadOfANewerIdenticalOneOfAQuery() throws Exception {
+    var cachePath = newCachePath();
+    var builtEntry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    letTimePass(builtEntry, Duration.ofHours(1));
+    var queriedEntry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(queriedEntry.contentsDir().exists()).isFalse();
+    assertThat(builtEntry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsAnEntryInUseInsteadOfAnIdenticalOneItDeletes() throws Exception {
+    var cachePath = newCachePath();
+    var usedEntry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(usedEntry, Duration.ofDays(3));
+    var unusedEntry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(unusedEntry, Duration.ofDays(2));
+    hitEntry(newCache(cachePath), usedEntry, /* commandAnalyzes= */ false);
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(unusedEntry.contentsDir().exists()).isFalse();
+    assertThat(usedEntry.contentsDir().exists()).isTrue();
+  }
+
+  @Test
+  public void gc_sortsEntriesThatOtherServersTouchMeanwhile() throws Exception {
+    // With this seed, sorting by mtimes that are read for each comparison throws.
+    var random = new Random(12);
+    long now = TimeUnit.MILLISECONDS.toNanos(System.currentTimeMillis());
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public long getLastModifiedTimeNanos(PathFragment path, boolean followSymlinks)
+                  throws IOException {
+                return path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                    ? now - random.nextInt(1000)
+                    : super.getLastModifiedTimeNanos(path, followSymlinks);
+              }
+            });
+    var repos = new ArrayList<Path>();
+    for (int i = 0; i < 100; i++) {
+      repos.add(addRepo(cachePath, "hash", "repo" + i));
+    }
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    for (Path repo : repos) {
+      assertThat(repo.exists()).isTrue();
+    }
+  }
+
+  @Test
+  public void gc_deletesQueryOnlyFilesWithoutAnEntry() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    entry.recordedInputsFile().delete();
+    entry.contentsDir().deleteTree();
+    assertThat(queryOnlyFile(entry).exists()).isTrue();
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(entry.contentsDir().getParentDirectory().exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_leavesNothingOfAnEntryThatOnlyAQueryUsed() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofHours(4));
+
+    freeSpace(cachePath, 1000);
+
+    assertThat(entry.contentsDir().getParentDirectory().exists()).isFalse();
   }
 }

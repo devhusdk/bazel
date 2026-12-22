@@ -933,7 +933,9 @@ public class BazelRepositoryModule extends BlazeModule {
   /**
    * Returns a predicate for whether a configured target or aspect transitively depends on a given
    * repo, which a query that only loads its packages doesn't create. Without the reverse edges of
-   * {@code --notrack_incremental_state}, this can't be told and the answer is no.
+   * {@code --notrack_incremental_state}, this can't be told and the answer is no. A build with that
+   * flag starts with an empty graph though, so it sets up the repos it needs again, which already
+   * marks their entries.
    */
   private static Predicate<String> isUsedByAnalysis(InMemoryGraph graph) {
     // Every node a failed search visited has no configured target or aspect above it. Sharing them
