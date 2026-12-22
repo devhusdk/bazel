@@ -27,6 +27,7 @@ import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.AttributeTransitionData;
+import com.google.devtools.build.lib.rules.cpp.CppOptions;
 import com.google.devtools.build.lib.testutil.FakeAttributeMapper;
 import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
@@ -301,6 +302,7 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             // actually experimental.
             .filter(o -> !o.getKey().equals("experimental_deps_ok"))
             .filter(o -> !o.getKey().equals("allow_analysis_failures"))
+            .filter(o -> !o.getKey().equals("experimental_generate_llvm_lcov"))
             .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
 
     // Verify all "--experimental_*" options also have the EXPERIMENTAL metadata tag.
@@ -375,6 +377,31 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             new StoredEventHandler());
 
     assertThat(result.get(CoreOptions.class).getAllowAnalysisFailures()).isFalse();
+  }
+
+  /**
+   * Tools are not instrumented, so analysis tests that set --experimental_generate_llvm_lcov on
+   * the target under test share the regular exec configuration.
+   */
+  @Test
+  public void generateLlvmLcovResetInExec() throws Exception {
+    PatchTransition transition = getExecTransition(EXECUTION_PLATFORM);
+    BuildOptions options =
+        BuildOptions.of(
+            targetConfig.getOptions().getFragmentClasses(),
+            "--experimental_generate_llvm_lcov",
+            "--platforms=//platform:target");
+    options
+        .get(CoreOptions.class)
+        .setStarlarkExecConfig(
+            targetConfig.getOptions().get(CoreOptions.class).getStarlarkExecConfig());
+
+    BuildOptions result =
+        transition.patch(
+            new BuildOptionsView(options, transition.requiresOptionFragments()),
+            new StoredEventHandler());
+
+    assertThat(result.get(CppOptions.class).getGenerateLlvmLcov()).isFalse();
   }
 
   @Test
