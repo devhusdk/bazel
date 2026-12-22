@@ -17,18 +17,20 @@ HEADS = {
     133: "b79a5cce45ca508a4f4f896f172107e9996b4af8",
     139: "4e7f0e74391de57243606377fc2ebd12688edea5",
     124: "5eb1dba8799d1d4ccc96820f2e45ee951b625757",
-    129: "3bb47c4e00ab67fc6736552c0d9ef36eb8a29167",
+    129: "51e3b3414ec2e6e9ab56069b04b10e7c9b23a902",
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    130: "1f09b437ded56beb1691afb330802d10716d70d7",
+    130: "2b87f05b0631c98be304ebdcffc4d9bbde88e626",
     132: "4000fae02ff6851acab65afc30930b89a9087711",
     # Waiting for fixes after their reviews.
     137: "",
     138: "",
-    140: "",
-    141: "",
-    123: "",
+    # Their own runs have the must-fail checks of 140, 141, 144 and 123.
+    140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
+    141: "26961b8f116c9e4843214e62b53f201e628212a1",
+    144: "3415c5e44dc21e9e79f0400ba5ea12279080b011",
+    123: "269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4",
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
@@ -118,6 +120,7 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
             f"{_LIB}/bazel/repository/starlark:StarlarkTests",
+            f"{_LIB}/concurrent:ConcurrentTests",
             "//src/test/shell/bazel:starlark_repository_test",
             # Covers Ctrl-C.
             "//src/test/shell/bazel:repository_abort_test",
@@ -128,10 +131,18 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/runtime:RuntimeTests",
             f"{_LIB}/bazel/bzlmod:BzlmodTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
+            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
             "//src/test/shell/bazel:starlark_repository_test",
             "//src/test/shell/bazel:repository_abort_test",
         ),
+        144: (
+            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
+            f"{_LIB}/rules:rules_tests",
+            f"{_PY}:remote_repo_contents_cache_test",
+        ),
         123: (
+            f"{_LIB}/bazel:BazelRepositoryModuleTest",
+            f"{_LIB}/runtime:RuntimeTests",
             f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
             f"{_LIB}/worker:WorkerTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
@@ -172,9 +183,16 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/runtime:RuntimeTests",
             f"{_LIB}/bazel/bzlmod:BzlmodTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
+            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
             "//src/test/shell/bazel:starlark_repository_test",
         ),
+        144: (
+            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
+            f"{_LIB}/rules:rules_tests",
+            f"{_PY}:remote_repo_contents_cache_test",
+        ),
         123: (
+            f"{_LIB}/bazel:BazelRepositoryModuleTest",
             f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
             f"{_PY}:repo_contents_cache_test",
         ),
@@ -192,7 +210,8 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
 # Failures that one PR causes on the merged tree, as test -> (PR, regex). They count against that
 # PR, but not against others with the same test target.
 KNOWN = {
-    # The key that 129 uses for a file of the local repo contents cache isn't part of its path.
+    # Bazel crashed because the key that 129 used for a file of the local repo contents cache wasn't
+    # part of its path. Its last commit should fix that, but no run has tested it yet.
     "RemoteRepoContentsCacheTest#testFreshFetchIsMovedIntoLocalRepoContentsCache": (
         129,
         r"digest cache key .* does not identify",
@@ -321,29 +340,6 @@ CASES = [
     ),
     Case(
         job="linux-cases",
-        pr=140,
-        name="without the change",
-        revert=[140],
-        targets=[f"{_LIB}/bazel/repository/decompressor:DecompressorTests"],
-        fails={
-            "DecompressorValueTest#decompress_calledOnVirtualThread_extractsOnPlatformThread": r"expected to be false",
-        },
-        may_fail={"DecompressorValueTest#decompress_runsOneExtractionPerCpu": r"expected *: \d+ but was"},
-    ),
-    Case(
-        job="linux-cases",
-        pr=141,
-        name="without the managed wait",
-        revert=[141],
-        # The test needs the new pool, so the rest of the change stays.
-        paths=["src/main/java/com/google/devtools/build/skyframe/WorkerSkyKeyComputeState.java"],
-        targets=["//src/test/java/com/google/devtools/build/skyframe:SkyframeTests"],
-        fails={
-            "WorkerSkyKeyComputeStateTest#startOrContinueWork_whileHostThreadWaits_poolRunsOtherTasks": r"the only pool thread is waiting",
-        },
-    ),
-    Case(
-        job="linux-cases",
         pr=133,
         name="without the change",
         revert=[133],
@@ -431,7 +427,7 @@ CASES = [
         revert=[130],
         targets=[f"{_PY}:bazel_windows_symlinks_test"],
         fails={
-            "BazelWindowsSymlinksTest#testJavacWorkerStartsInWorkerSandbox": r"Unable to load|is not false",
+            "BazelWindowsSymlinksTest#testJavacWorkerStartsInWorkerSandbox": r"Unable to load|is not false : .*\Wbin\Wjava\.exe",
         },
     ),
     Case(

@@ -33,6 +33,23 @@ UNION_MERGED = (
     "src/test/java/com/google/devtools/build/lib/skyframe/GlobsFunctionTest.java",
 )
 
+# In these files two PRs add a test after the last one. Git's conflict leaves out the lines that both
+# additions share, so they go between the two sides.
+JOINED = {
+    # 139 and 144.
+    "src/test/java/com/google/devtools/build/lib/rules/repository/RepoRecordedInputTest.java": (
+        "  }\n\n  @Test\n"
+    ),
+}
+CONFLICT = re.compile(r"^<<<<<<< .*?\n(.*?)^=======\n(.*?)^>>>>>>> .*?\n", re.DOTALL | re.MULTILINE)
+
+# Maven Central often answers "429 Too Many Requests". The lines have to be in this order: Bazel
+# tries the mirror first, then the original.
+MAVEN_MIRROR = r"""
+rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1
+rewrite (repo1.maven.org)/(.*) https://$1/$2
+"""
+
 STARTUP_FLAGS = ["--output_user_root=C:/b"] if WINDOWS else []
 TEST_FLAGS = ["--test_output=errors", "--keep_going", "--build_tests_only", "--verbose_failures"]
 if WINDOWS:
@@ -43,6 +60,8 @@ if WINDOWS:
         "--test_env=BAZEL_SH",
         "--test_env=BAZEL_VC",
         "--test_env=JAVA_HOME",
+        # With four at a time, a shard of remote_repo_contents_cache_test took more than its 900 s.
+        "--local_test_jobs=2",
     ]
 
 
@@ -82,9 +101,27 @@ class Sources:
     def merge(self):
         self.git("checkout", "-q", "--detach", prs.BASE)
         for pr, head in active_heads().items():
-            self.git("merge", "-q", "--no-ff", "-m", f"Merge PR {pr}", head)
+            try:
+                self.git("merge", "-q", "--no-ff", "-m", f"Merge PR {pr}", head)
+            except RuntimeError as error:
+                self.join_conflicts(error)
         self.merged = self.git("rev-parse", "HEAD").decode().strip()
         return self.git("rev-parse", "HEAD^{tree}").decode().strip()
+
+    def join_conflicts(self, error):
+        files = self.git("diff", "--name-only", "--diff-filter=U").decode().split()
+        if not files or not JOINED.keys() >= set(files):
+            raise error
+        for name in files:
+            path = self.path / name
+            text, count = CONFLICT.subn(
+                lambda match: match[1] + JOINED[name] + match[2], path.read_bytes().decode()
+            )
+            if count != 1:
+                raise error
+            path.write_bytes(text.encode())
+            self.git("add", name)
+        self.git("commit", "-q", "--no-edit")
 
     def check_out(self, commit):
         self.git("reset", "-q", "--hard", commit)
@@ -201,18 +238,23 @@ class Bazel:
     def run(self, *args):
         return subprocess.run([self.executable, *STARTUP_FLAGS, *args], cwd=self.sources.path).returncode
 
-    def fetch(self, targets):
-        # Maven Central often answers "429 Too Many Requests". Without this, that is a failed test.
+    def fetch(self, targets, flags):
+        # The next checkout takes this back.
+        config = self.sources.path / "bazel_downloader.cfg"
+        if MAVEN_MIRROR not in config.read_text(encoding="utf-8"):
+            with open(config, "a", encoding="utf-8", newline="\n") as lines:
+                lines.write(MAVEN_MIRROR)
+        # A download that fails would count as a failed test.
         for attempt in range(6):
             if attempt:
                 time.sleep(60 * attempt)
-            # The flags of the test, so that it can use this analysis.
-            if self.run("build", "--nobuild", *TEST_FLAGS, *targets) == 0:
+            # With the flags of the build that follows, so that it can use this analysis.
+            if self.run("build", "--nobuild", *flags, *targets) == 0:
                 return
         raise RuntimeError("the external repositories of the tests can't be fetched")
 
     def test(self, targets, runs_per_test=1):
-        self.fetch(targets)
+        self.fetch(targets, TEST_FLAGS)
         self.count += 1
         event_file = self.logs / f"events{self.count}.json"
         exit_code = self.run(
@@ -228,6 +270,7 @@ class Bazel:
         return read_events(event_file, targets)
 
     def damaged_marker(self, expected):
+        self.fetch(["//src:bazel-dev"], [])
         if self.run("build", "//src:bazel-dev") != 0:
             raise RuntimeError("//src:bazel-dev doesn't build")
         binary = self.sources.path / "bazel-bin" / "src" / "bazel-dev"
