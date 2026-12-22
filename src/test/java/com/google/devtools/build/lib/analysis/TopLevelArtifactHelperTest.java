@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.analysis;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.analysis.OutputGroupInfo.HIDDEN_OUTPUT_GROUP_PREFIX;
+import static com.google.devtools.build.lib.analysis.TopLevelArtifactHelper.contextForTestedTarget;
 import static com.google.devtools.build.lib.analysis.TopLevelArtifactHelper.getAllArtifactsToBuild;
 import static java.util.Arrays.asList;
 
@@ -108,6 +109,36 @@ public class TopLevelArtifactHelperTest {
     ArtifactsToBuild allArtifacts = getAllArtifactsToBuild(groupProvider, null, ctx);
     assertThat(allArtifacts.getAllArtifacts().toList()).hasSize(3);
     assertThat(allArtifacts.getImportantArtifacts().toList()).hasSize(2);
+  }
+
+  @Test
+  public void contextForTestedTarget_addsDefaultOutputGroup() {
+    TopLevelArtifactContext context =
+        new TopLevelArtifactContext(
+            /* runTestsExclusively= */ true,
+            ImmutableSortedSet.of("foo"),
+            /* failOnUnknownOutputGroups= */ true,
+            /* forRunCommand= */ false);
+
+    assertThat(contextForTestedTarget(context))
+        .isEqualTo(
+            new TopLevelArtifactContext(
+                /* runTestsExclusively= */ true,
+                ImmutableSortedSet.of(OutputGroupInfo.DEFAULT, "foo"),
+                /* failOnUnknownOutputGroups= */ true,
+                /* forRunCommand= */ false));
+  }
+
+  @Test
+  public void contextForTestedTarget_defaultOutputGroupRequested_unchanged() {
+    TopLevelArtifactContext context =
+        new TopLevelArtifactContext(
+            /* runTestsExclusively= */ false,
+            ImmutableSortedSet.of(OutputGroupInfo.DEFAULT, "foo"),
+            /* failOnUnknownOutputGroups= */ false,
+            /* forRunCommand= */ false);
+
+    assertThat(contextForTestedTarget(context)).isEqualTo(context);
   }
 
   private NestedSetBuilder<Artifact> newArtifacts(int num) {

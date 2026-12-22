@@ -160,7 +160,7 @@ public final class FilesOutputFormatterCallbackTest extends ConfiguredTargetQuer
             // Based on BuildRequest#getTopLevelArtifactContext.
             new TopLevelArtifactContext(
                 false,
-                OutputGroupInfo.determineOutputGroups(outputGroups, ValidationMode.OFF, false),
+                OutputGroupInfo.determineOutputGroups(outputGroups, ValidationMode.OFF),
                 /* failOnUnknownOutputGroups= */ false,
                 /* forRunCommand= */ false));
     env.evaluateQuery(expression, callback);
