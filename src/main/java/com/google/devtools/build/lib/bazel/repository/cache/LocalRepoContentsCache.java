@@ -43,6 +43,7 @@ import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
+import com.google.devtools.build.lib.vfs.FileSystem.NotASymlinkException;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -1330,6 +1331,12 @@ public final class LocalRepoContentsCache {
               deleteIfUnused(entryDir, leases.leasedHashes());
             } catch (FileNotFoundException e) {
               // Another garbage collection deleted the empty entry directory.
+            } catch (IOException e) {
+              // For example, another user created it without read permission for others. That
+              // doesn't change, so ending here would leave all entries after it, the limit on the
+              // size and the sharing undone in every run.
+              logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+                  "Could not collect repo contents cache entries in %s", entryDir);
             }
             if (clock.nanoTime() - start >= gcLockHoldTime.toNanos()) {
               yielded = true;
@@ -1408,7 +1415,8 @@ public final class LocalRepoContentsCache {
 
   /**
    * Moves the old and duplicate entries of one predeclared inputs hash to the trash, except those
-   * in {@code leased}. The caller must hold the cache-wide lock exclusively.
+   * in {@code leased} and those that can't be read or deleted. The caller must hold the cache-wide
+   * lock exclusively.
    */
   private void collect(Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
       throws InterruptedException, IOException {
@@ -1429,21 +1437,26 @@ public final class LocalRepoContentsCache {
       // In addition to deleting old entries, also remove identical entries. These may be created
       // when multiple Bazel servers fetch the same repo at the same time. The servers that have
       // their referenced entry deleted will roll over to the next entry on the next build.
-      boolean duplicate;
       try {
-        duplicate = !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)));
+        boolean duplicate =
+            !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)));
+        if (leased.contains(candidate.id())) {
+          continue;
+        }
+        // An entry without contents is left by a garbage collection that died while it made the
+        // entry share its contents.
+        if (Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(recordedInputsFile)).isBefore(cutoff)
+            || duplicate
+            || !candidate.contentsDir().isDirectory()) {
+          deleteEntry(candidate, trashDir);
+        }
       } catch (FileNotFoundException e) {
-        continue;
-      }
-      if (leased.contains(candidate.id())) {
-        continue;
-      }
-      // An entry without contents is left by a garbage collection that died while it made the
-      // entry share its contents.
-      if (Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(recordedInputsFile)).isBefore(cutoff)
-          || duplicate
-          || !candidate.contentsDir().isDirectory()) {
-        deleteEntry(candidate, trashDir);
+        // Deleted by another garbage collection meanwhile.
+      } catch (IOException e) {
+        // For example, the directory belongs to another user, or a process has the file open on
+        // Windows. The entry is still whole, since its recorded inputs are deleted first.
+        logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+            "Could not collect the repo contents cache entry %s", candidate.contentsDir());
       }
     }
   }
@@ -1678,7 +1691,9 @@ public final class LocalRepoContentsCache {
    * cache-wide lock exclusively, which their commands hold shared from start to end.
    *
    * <p>Skips what it can't read or delete, such as a directory of another user: it would fail there
-   * each time, and the entries of the current layout would never be collected or shared.
+   * each time, and the entries of the current layout would never be shared.
+   *
+   * @throws IOException if the old cache-wide lock or trash can't be used, which all of it needs
    */
   private void collectOldLayout(Instant cutoff, Instant orphanCutoff)
       throws InterruptedException, IOException {
@@ -1703,19 +1718,21 @@ public final class LocalRepoContentsCache {
       Path entryDir = path.getChild(name);
       try (var lock = FileSystemLock.tryGet(oldLock, LockMode.EXCLUSIVE)) {
         oldTrash.createDirectoryAndParents();
-        if (!cutoff.equals(Instant.MIN)) {
-          collect(entryDir, cutoff, ImmutableSet.of(), oldTrash);
-        }
-        // Only look for orphans in directories that the old layout creates. Any other directory,
-        // such as one of a different layout sharing this root, is not ours to delete.
-        if (ENTRY_DIR_NAME.matcher(name).matches()) {
-          deleteOrphanedContents(entryDir, orphanCutoff, ImmutableSet.of(), oldTrash);
+        try {
+          if (!cutoff.equals(Instant.MIN)) {
+            collect(entryDir, cutoff, ImmutableSet.of(), oldTrash);
+          }
+          // Only look for orphans in directories that the old layout creates. Any other directory,
+          // such as one of a different layout sharing this root, is not ours to delete.
+          if (ENTRY_DIR_NAME.matcher(name).matches()) {
+            deleteOrphanedContents(entryDir, orphanCutoff, ImmutableSet.of(), oldTrash);
+          }
+        } catch (IOException e) {
+          logger.atInfo().withCause(e).log("Could not collect repo contents in %s", entryDir);
         }
       } catch (LockAlreadyHeldException e) {
         // An older server is running a command.
         return;
-      } catch (IOException e) {
-        logger.atInfo().withCause(e).log("Could not collect repo contents in %s", entryDir);
       }
     }
     if (!oldTrash.exists()) {
@@ -1928,14 +1945,19 @@ public final class LocalRepoContentsCache {
     return PathFragment.create("..").getRelative(SHARED_CONTENTS_DIR).getRelative(name);
   }
 
-  /** Returns the name of the shared contents that a contents directory links, or null. */
+  /**
+   * Returns the name of the shared contents that a contents directory links, or null if it links
+   * none or is gone.
+   *
+   * @throws IOException if that can't be told. Taking it for no link would delete shared contents
+   *     that are in use.
+   */
   @Nullable
-  private static String sharedContentsName(Path contentsDir) {
+  private static String sharedContentsName(Path contentsDir) throws IOException {
     PathFragment target;
     try {
       target = contentsDir.readSymbolicLink();
-    } catch (IOException e) {
-      // Not a symlink, or deleted meanwhile.
+    } catch (NotASymlinkException | FileNotFoundException e) {
       return null;
     }
     return target.equals(sharedContentsTarget(target.getBaseName())) ? target.getBaseName() : null;
@@ -1990,6 +2012,10 @@ public final class LocalRepoContentsCache {
         files = root.getChild(dirent.getName()).getDirectoryEntries();
       } catch (FileNotFoundException e) {
         continue;
+      } catch (IOException e) {
+        logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+            "Not sharing the contents of repo contents cache entries that can't be read");
+        continue;
       }
       for (Path file : files) {
         if (!file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX)) {
@@ -2008,7 +2034,7 @@ public final class LocalRepoContentsCache {
                 .add(candidate);
           }
         } catch (IOException e) {
-          // Deleted by another garbage collection meanwhile.
+          // Deleted by another garbage collection meanwhile, or not readable.
         }
       }
     }
@@ -2263,19 +2289,29 @@ public final class LocalRepoContentsCache {
    * Moves the shared contents that no entry links to the trash, with their {@link
    * #SIDE_FILE_SUFFIXES} files, and those files of shared contents that are gone. The links are
    * counted without the cache-wide lock, so shared contents that a garbage collection linked since
-   * the count started are kept: linking updates their mtime.
+   * the count started are kept: linking updates their mtime. If an entry can't be read, all shared
+   * contents are kept, since that one may link any of them.
    */
   private void deleteUnusedSharedContents(LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
-    if (!sharedContentsDir().isDirectory(Symlinks.NOFOLLOW)) {
+    Collection<Dirent> dirents;
+    Instant countStart;
+    Map<String, Integer> links;
+    try {
+      if (!sharedContentsDir().isDirectory(Symlinks.NOFOLLOW)) {
+        return;
+      }
+      dirents = sharedContentsDir().readdir(Symlinks.NOFOLLOW);
+      if (dirents.isEmpty()) {
+        return;
+      }
+      countStart = linkCountStart();
+      links = countSharedContentsLinks();
+    } catch (IOException e) {
+      logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+          "Not deleting unused shared repo contents, since their links can't be counted");
       return;
     }
-    Collection<Dirent> dirents = sharedContentsDir().readdir(Symlinks.NOFOLLOW);
-    if (dirents.isEmpty()) {
-      return;
-    }
-    Instant countStart = linkCountStart();
-    Map<String, Integer> links = countSharedContentsLinks();
     var unused = new LinkedHashSet<String>();
     for (Dirent dirent : dirents) {
       String name = dirent.getName();
@@ -2295,7 +2331,11 @@ public final class LocalRepoContentsCache {
         (name, leased) -> deleteSharedContents(name, countStart, trashDir));
   }
 
-  /** Counts the entries that link each shared contents, including those without recorded inputs. */
+  /**
+   * Counts the entries that link each shared contents, including those without recorded inputs.
+   *
+   * @throws IOException if one can't be read, so that no link is missed
+   */
   private Map<String, Integer> countSharedContentsLinks() throws InterruptedException, IOException {
     var links = new HashMap<String, Integer>();
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
@@ -2313,7 +2353,8 @@ public final class LocalRepoContentsCache {
         if (Thread.interrupted()) {
           throw new InterruptedException();
         }
-        if (entry.getType() == Dirent.Type.SYMLINK) {
+        // The type is unknown if the directory can be listed, but its entries can't be accessed.
+        if (entry.getType() == Dirent.Type.SYMLINK || entry.getType() == Dirent.Type.UNKNOWN) {
           String shared = sharedContentsName(entryDir.getChild(entry.getName()));
           if (shared != null) {
             links.merge(shared, 1, Integer::sum);
@@ -2677,8 +2718,17 @@ public final class LocalRepoContentsCache {
           continue;
         }
         var candidate = CandidateRepo.fromRecordedInputsFile(file);
+        String shared;
+        try {
+          shared = sharedContentsName(candidate.contentsDir());
+        } catch (IOException e) {
+          // For example, another user created the directory without search permission for others.
+          logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+              "Skipping a repo contents cache entry that can't be read");
+          allReadable = false;
+          continue;
+        }
         var entry = new UsedEntry(candidate, lastUse.applyAsLong(candidate));
-        String shared = sharedContentsName(candidate.contentsDir());
         if (shared == null) {
           contents.add(new CachedContents(ImmutableList.of(entry), null));
         } else {
@@ -2916,7 +2966,8 @@ public final class LocalRepoContentsCache {
           writeSideFile(file, content, trashDir);
         }
       } catch (IOException e) {
-        logger.atInfo().withCause(e).log("Could not write %s", file);
+        // On a full disk, hashing a large entry fails to save its progress after each chunk.
+        logger.atInfo().atMostEvery(1, HOURS).withCause(e).log("Could not write %s", file);
       }
     }
   }
@@ -2928,8 +2979,8 @@ public final class LocalRepoContentsCache {
    */
   private static void writeSideFile(Path file, String content, Path trashDir) throws IOException {
     Path staged = trashDir.getChild(UUID.randomUUID().toString());
-    FileSystemUtils.writeContentAsLatin1(staged, content);
     try {
+      FileSystemUtils.writeContentAsLatin1(staged, content);
       staged.renameTo(file);
     } catch (IOException e) {
       try {

@@ -55,6 +55,7 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FilterInputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -573,6 +574,34 @@ public final class LocalRepoContentsCacheTest {
     checkRetriesADirectoryItCannotMoveAndWarnsOnce(cachePath -> cachePath);
   }
 
+  /** Collects what the cache logs until it is closed, from {@link Level#INFO} on. */
+  private static final class LogCapture extends Handler implements AutoCloseable {
+    private static final Logger LOGGER = Logger.getLogger(LocalRepoContentsCache.class.getName());
+
+    final List<LogRecord> records = new ArrayList<>();
+    private final Level previousLevel = LOGGER.getLevel();
+
+    LogCapture() {
+      // The test suite turns off everything below warnings.
+      LOGGER.setLevel(Level.INFO);
+      LOGGER.addHandler(this);
+    }
+
+    @Override
+    public void publish(LogRecord record) {
+      records.add(record);
+    }
+
+    @Override
+    public void flush() {}
+
+    @Override
+    public void close() {
+      LOGGER.removeHandler(this);
+      LOGGER.setLevel(previousLevel);
+    }
+  }
+
   /**
    * Checks that an entry whose contents can't be moved is retried by the orphan pass of the same
    * run and logged as a warning only once, with the entries in the directory {@code entriesDir}
@@ -602,25 +631,7 @@ public final class LocalRepoContentsCacheTest {
     Path stuckInputs = entryDir.getChild(stuckName + ".recorded_inputs");
     FileSystemUtils.writeContentAsLatin1(stuckInputs, "stuck");
     stuckInputs.setLastModifiedTimeNanos(1);
-    var warnings = new AtomicInteger();
-    Logger logger = Logger.getLogger(LocalRepoContentsCache.class.getName());
-    Handler handler =
-        new Handler() {
-          @Override
-          public void publish(LogRecord record) {
-            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
-              warnings.incrementAndGet();
-            }
-          }
-
-          @Override
-          public void flush() {}
-
-          @Override
-          public void close() {}
-        };
-    logger.addHandler(handler);
-    try {
+    try (var log = new LogCapture()) {
       var cache = newCache(cachePath);
       cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
@@ -631,10 +642,11 @@ public final class LocalRepoContentsCacheTest {
       cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
       assertThat(renames.get()).isEqualTo(3);
-      assertThat(warnings.get()).isEqualTo(1);
+      assertThat(
+              log.records.stream()
+                  .filter(record -> record.getLevel().intValue() >= Level.WARNING.intValue()))
+          .hasSize(1);
       assertThat(stuck.exists()).isTrue();
-    } finally {
-      logger.removeHandler(handler);
     }
   }
 
@@ -1534,6 +1546,25 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_logsOnceThatTheOldLockCannotBeOpened() throws Exception {
+    var cachePath = newCachePath();
+    var first = addOldLayoutEntry(cachePath, "old-first", "repo", 1);
+    var second = addOldLayoutEntry(cachePath, "old-second", "repo", 1);
+    // Can't be opened, like the lock of another user.
+    cachePath.getChild(LocalRepoContentsCache.LOCK_PATH).createDirectoryAndParents();
+
+    try (var log = new LogCapture()) {
+      newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+      assertThat(log.records.stream().filter(record -> record.getThrown() != null)).hasSize(1);
+    }
+
+    // An older server may be using them.
+    assertThat(first.exists()).isTrue();
+    assertThat(second.exists()).isTrue();
+  }
+
+  @Test
   public void gc_deletesTheOldTrashExceptForWhatItCannotDelete() throws Exception {
     var oldTrash = new AtomicReference<PathFragment>();
     var stuck = new AtomicReference<PathFragment>();
@@ -1815,6 +1846,95 @@ public final class LocalRepoContentsCacheTest {
     assertThat(stuck.exists()).isTrue();
     assertThat(other.exists()).isFalse();
     assertThat(next.exists()).isFalse();
+  }
+
+  /** Returns the time {@code duration} ago as an mtime. */
+  private static long mtimeBefore(Duration duration) {
+    return Duration.ofMillis(System.currentTimeMillis()).minus(duration).toNanos();
+  }
+
+  @Test
+  public void gc_continuesPastAnEntryItCannotDelete() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              // As in a directory of another user, or on Windows while a process has it open.
+              private void failIfStuck(PathFragment path) throws IOException {
+                if (path.getBaseName().startsWith(uuidOf("stuck"))) {
+                  throw new IOException(path + " (Permission denied)");
+                }
+              }
+
+              @Override
+              public boolean delete(PathFragment path) throws IOException {
+                failIfStuck(path);
+                return super.delete(path);
+              }
+
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                failIfStuck(sourcePath);
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    var stuck = addRepo(cachePath, "first", "stuck");
+    // The newest entry of a directory is the first that garbage collection looks at.
+    recordedInputs(stuck).setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    var neighbor = addRepo(cachePath, "first", "neighbor");
+    var next = addRepo(cachePath, "second", "next");
+    var leastRecent = addSizedRepo(cachePath, "a", 1000, mtimeBefore(Duration.ofHours(2)));
+    var recent = addSizedRepo(cachePath, "b", 1000, mtimeBefore(Duration.ofHours(1)));
+    var cache = newCache(cachePath);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(neighbor.exists()).isFalse();
+    assertThat(next.exists()).isFalse();
+    assertThat(leastRecent.exists()).isTrue();
+
+    cache.createGcIdleTask(Duration.ofDays(1), 1500, Duration.ZERO).run();
+
+    assertThat(leastRecent.exists()).isFalse();
+    assertThat(recent.exists()).isTrue();
+    assertUsable(cachePath, "first", stuck);
+  }
+
+  /** Returns a file system on which the entries of {@code hashLabel} can't be listed. */
+  private static JavaIoFileSystem fileSystemWithUnreadableHash(String hashLabel) {
+    return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      @Override
+      public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+        // As if another user created it without read permission for others.
+        if (path.getBaseName().equals(hashOf(hashLabel))) {
+          throw new IOException(path + " (Permission denied)");
+        }
+        return super.getDirectoryEntries(path);
+      }
+    };
+  }
+
+  @Test
+  public void gc_continuesPastADirectoryItCannotRead() throws Exception {
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithUnreadableHash("unreadable"));
+    var unreadable = addRepo(cachePath, "unreadable", "repo");
+    var first = addRepo(cachePath, "first", "repo");
+    var second = addRepo(cachePath, "second", "repo");
+    var leastRecent = addSizedRepo(cachePath, "a", 1000, mtimeBefore(Duration.ofHours(2)));
+    var recent = addSizedRepo(cachePath, "b", 1000, mtimeBefore(Duration.ofHours(1)));
+    var cache = newCache(cachePath);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(unreadable.exists()).isTrue();
+    assertThat(first.exists()).isFalse();
+    assertThat(second.exists()).isFalse();
+    assertThat(leastRecent.exists()).isTrue();
+
+    cache.createGcIdleTask(Duration.ofDays(1), 1500, Duration.ZERO).run();
+
+    assertThat(leastRecent.exists()).isFalse();
+    assertThat(recent.exists()).isTrue();
   }
 
   private static Path addSizedRepo(Path cachePath, String hashLabel, int size, long mtimeNanos)
@@ -2415,17 +2535,7 @@ public final class LocalRepoContentsCacheTest {
 
   @Test
   public void freeSpace_skipsAHashDirectoryItCannotRead() throws Exception {
-    var cachePath =
-        TestUtils.createUniqueTmpDir(
-            new JavaIoFileSystem(DigestHashFunction.SHA256) {
-              @Override
-              public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
-                if (path.getBaseName().equals(hashOf("unreadable"))) {
-                  throw new IOException(path + " (Permission denied)");
-                }
-                return super.getDirectoryEntries(path);
-              }
-            });
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithUnreadableHash("unreadable"));
     var unreadable = addSizedRepo(cachePath, "unreadable", 1000, 100);
     var readable = addSizedRepo(cachePath, "readable", 1000, 200);
 
@@ -3820,6 +3930,43 @@ public final class LocalRepoContentsCacheTest {
     assertIntact(first, second);
   }
 
+  /**
+   * Modes of the directories of another user's entries. With the second one, their names can be
+   * listed, but nothing else about them is known.
+   */
+  private static final ImmutableList<Integer> UNREADABLE_MODES = ImmutableList.of(0, 0444);
+
+  @Test
+  public void gc_readOnly_sharesContentsDespiteADirectoryItCannotRead() throws Exception {
+    assumeUnixPermissions();
+    for (int mode : UNREADABLE_MODES) {
+      Path outputBase = newCachePath();
+      var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+      var old = fetchIntoCache(cache, outputBase, "old");
+      var unreadable = fetchIntoCache(cache, outputBase, "unreadable");
+      collectIdle(cache);
+      Path shared = linkedLongAgo(outputBase);
+      old.recordedInputsFile().setLastModifiedTimeNanos(1);
+      var first = fetchIntoCache(cache, outputBase, "first", withData("other"));
+      var second = fetchIntoCache(cache, outputBase, "second", withData("other"));
+      Path unreadableDir = unreadable.contentsDir().getParentDirectory();
+      unreadableDir.chmod(mode);
+
+      try {
+        cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+      } finally {
+        unreadableDir.chmod(0755);
+      }
+
+      assertThat(old.recordedInputsFile().exists()).isFalse();
+      assertThat(ownsContents(first)).isFalse();
+      assertThat(ownsContents(second)).isFalse();
+      // Only the entry that can't be read still links these.
+      assertThat(sharedContents(outputBase)).contains(shared);
+      assertIntact(unreadable);
+    }
+  }
+
   @Test
   public void gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing() throws Exception {
     assumeUnixPermissions();
@@ -4060,38 +4207,59 @@ public final class LocalRepoContentsCacheTest {
   @Test
   public void gc_readOnly_sharesContentsWhileTheirDigestCannotBeSaved() throws Exception {
     assumeUnixPermissions();
-    var failed = new AtomicBoolean();
+    var diskFull = new AtomicBoolean();
     var fileSystem =
         new JavaIoFileSystem(DigestHashFunction.SHA256) {
           @Override
-          public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+          public OutputStream getOutputStream(PathFragment path, boolean append, boolean internal)
               throws IOException {
-            if (targetPath.getBaseName().endsWith(".contents_digest")) {
-              failed.set(true);
-              throw new IOException(targetPath + " (No space left on device)");
+            OutputStream out = super.getOutputStream(path, append, internal);
+            if (!diskFull.get()
+                || !path.getParentDirectory()
+                    .getBaseName()
+                    .equals(LocalRepoContentsCache.TRASH_PATH)) {
+              return out;
             }
-            super.renameTo(sourcePath, targetPath);
+            // A full disk still has room for an empty file.
+            return new FilterOutputStream(out) {
+              @Override
+              public void write(int b) throws IOException {
+                throw new IOException(path + " (No space left on device)");
+              }
+
+              @Override
+              public void write(byte[] bytes, int offset, int length) throws IOException {
+                throw new IOException(path + " (No space left on device)");
+              }
+            };
           }
         };
     Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
-    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    Path cachePath = outputBase.getChild("cache");
+    var cache = newCache(cachePath, /* readOnly= */ true);
     var first = fetchIntoCache(cache, outputBase, "first");
     var second = fetchIntoCache(cache, outputBase, "second");
 
+    diskFull.set(true);
     collectIdle(cache);
 
-    assertThat(failed.get()).isTrue();
+    // Without a file for their digest.
+    assertThat(sharedContentsDir(outputBase).getDirectoryEntries()).hasSize(1);
     assertThat(sharedContents(outputBase)).hasSize(1);
     assertThat(ownsContents(first)).isFalse();
     assertThat(ownsContents(second)).isFalse();
+    // The files that couldn't be written don't stay behind.
+    assertTrashIsEmpty(root(cachePath));
 
-    // The digest of the shared contents isn't saved either.
+    diskFull.set(false);
     var third = fetchIntoCache(cache, outputBase, "third");
+    diskFull.set(true);
     collectIdle(cache);
 
-    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertThat(sharedContentsDir(outputBase).getDirectoryEntries()).hasSize(1);
     assertThat(ownsContents(third)).isFalse();
     assertIntact(first, second, third);
+    assertTrashIsEmpty(root(cachePath));
   }
 
   @Test
@@ -4325,25 +4493,26 @@ public final class LocalRepoContentsCacheTest {
   @Test
   public void freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink() throws Exception {
     assumeUnixPermissions();
-    Path outputBase = newCachePath();
-    Path cachePath = outputBase.getChild("cache");
-    var cache = newCache(cachePath, /* readOnly= */ true);
-    var readable = fetchIntoCache(cache, outputBase, "readable");
-    var unreadable = fetchIntoCache(cache, outputBase, "unreadable");
-    collectIdle(cache);
-    linkedLongAgo(outputBase);
-    readable.recordedInputsFile().setLastModifiedTimeNanos(100);
-    unreadable.recordedInputsFile().setLastModifiedTimeNanos(100);
-    // As created by another user.
-    Path unreadableDir = unreadable.contentsDir().getParentDirectory();
-    unreadableDir.chmod(0);
+    for (int mode : UNREADABLE_MODES) {
+      Path outputBase = newCachePath();
+      Path cachePath = outputBase.getChild("cache");
+      var cache = newCache(cachePath, /* readOnly= */ true);
+      var readable = fetchIntoCache(cache, outputBase, "readable");
+      var unreadable = fetchIntoCache(cache, outputBase, "unreadable");
+      collectIdle(cache);
+      linkedLongAgo(outputBase);
+      readable.recordedInputsFile().setLastModifiedTimeNanos(100);
+      unreadable.recordedInputsFile().setLastModifiedTimeNanos(100);
+      Path unreadableDir = unreadable.contentsDir().getParentDirectory();
+      unreadableDir.chmod(mode);
 
-    try {
-      freeSpace(cachePath, 1_000_000);
-    } finally {
-      unreadableDir.chmod(0755);
+      try {
+        freeSpace(cachePath, 1_000_000);
+      } finally {
+        unreadableDir.chmod(0755);
+      }
+
+      assertIntact(readable, unreadable);
     }
-
-    assertIntact(readable, unreadable);
   }
 }
