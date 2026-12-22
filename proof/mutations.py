@@ -1,6 +1,6 @@
 """Undoes one part of the change at a time and checks that its tests fail.
 
-    mutations.py BAZEL_CHECKOUT OUT_DIR
+    mutations.py BAZEL_CHECKOUT OUT_DIR [NAME...]
 
 The tests that something is NOT shared or made read-only also pass without the change, so running
 them with the sources from before it proves nothing. Here each fails once the check it is about is
@@ -456,14 +456,17 @@ def check(checkout, events_path, must_fail, target):
     return problems, sorted(failed - set(must_fail))
 
 
-def main(checkout, out_dir):
+def main(checkout, out_dir, *names):
     path = pathlib.Path(checkout, SOURCE)
     original = path.read_text(encoding="utf-8")
     # All of them first, so that a typo in the last one shows at once.
     mutated = [
         (name, mutate(original, edits), fail, target[0] if target else TARGET)
         for name, edits, fail, *target in MUTATIONS
+        if not names or name in names
     ]
+    if names and len(mutated) != len(names):
+        raise ValueError(f"unknown names in {names}")
     lines = []
     red = 0
     for number, (name, source, must_fail, target) in enumerate(mutated):

@@ -1,0 +1,139 @@
+# Tests of what changed in dx11-b1-stack and in the ports to master since run 51050438750. Not for
+# upstream.
+name: b1 stack 2
+
+on:
+  push:
+    branches: [test-b1-stack-2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  HEAD: b31e3dbe1a6fa12152489395a23e6f245c9de3e8
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+  TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
+  JAVA_TESTS: //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+  PY_TESTS: //src/test/py/bazel:repo_contents_cache_test
+
+defaults:
+  run:
+    shell: bash
+
+
+jobs:
+  stack:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/bazel
+          ref: ${{ env.HEAD }}
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      # Maven Central answers runners with "429 Too Many Requests" at times.
+      - &mirror
+        name: Download from a mirror of Maven Central first
+        working-directory: bazel
+        run: |
+          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - name: Test
+        working-directory: bazel
+        run: |
+          targets=("$JAVA_TESTS" "$PY_TESTS" //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests)
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      - name: Test without the second lookup in the cache
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          file=src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java
+          sed -i 's/^            if (ignoreCachedContentsReason.isEmpty()) {$/            if (System.nanoTime() == 0) {/' "$file"
+          git diff --stat --exit-code && exit 1
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/without.json" "$PY_TESTS" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/without.json" "$code" "$PY_TESTS" \
+            --must-fail "$PY_TESTS" RepoContentsCacheTest#testConcurrentFetchesInTwoServersAddOneEntry
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-stack
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  mutation:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/bazel
+          ref: ${{ env.HEAD }}
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - *mirror
+      - run: >-
+          python3 proof/proof/mutations.py bazel "$RUNNER_TEMP"
+          "a failure to set contents aside ends the garbage collection"
+
+  master:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: min-free-space, ref: 357f47f4f7}
+          - {name: keep-used-entries, ref: ef8b18d6a0}
+          - {name: query-only, ref: 5de6c4ccc3}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - name: Check out ${{ matrix.ref }}
+        run: |
+          git init -q bazel
+          cd bazel
+          git fetch -q https://github.com/TrapsterDK/bazel.git "+refs/heads/repo-*:refs/remotes/pr/repo-*"
+          git checkout -q ${{ matrix.ref }}
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - *mirror
+      - name: Test
+        working-directory: bazel
+        run: |
+          targets=(
+            "$JAVA_TESTS"
+            "$PY_TESTS"
+            //src/test/java/com/google/devtools/build/lib/bazel:BazelRepositoryModuleTest
+            //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
+          )
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-${{ matrix.name }}
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
