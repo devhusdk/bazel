@@ -220,8 +220,13 @@ Not filed yet:
   and more for those that are not built yet. In a benchmark of the class alone, 1,000 spawns that
   waited with 2,000 tree artifacts each held 21 to 23 MB. Builds that keep blobs for an upload, and
   spawns with a tool signature (`--experimental_remote_mark_tool_inputs`), are throttled as before.
-  This is a smaller version of the patch in 9.4.0-dx47 (0f42409529). Its effect on the time and
-  peak memory of a whole build in 10.0.0 is not measured.
+  With source directory tracking, the default, Bazel digests a source directory before its actions
+  start, and the Merkle tree digests it again. So the queue mostly matters where that second read is
+  slow: on Windows, or if the files have left the page cache. In the profiles of a full rules_dx CI
+  run with rc4dx6 (run 50948408906), the time that CPUs were idle while such builds held all permits
+  adds up to 34 to 70 s of 948 to 3,189 s in each of three Windows steps, and to nothing on Linux
+  and macOS. That is an upper bound on the gain. The effect on the time and peak memory of a whole
+  build is not measured. This is a smaller version of the patch in 9.4.0-dx47 (0f42409529).
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
