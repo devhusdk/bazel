@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import build.bazel.remote.execution.v2.Action;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
 import com.google.common.collect.Iterables;
@@ -51,6 +52,11 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -74,6 +80,9 @@ public final class RemoteRepoContentsCacheImplTest {
 
     /** Uploads the action result with the contents of a repo. */
     private volatile Supplier<ListenableFuture<Void>> contentsUpload = Futures::immediateVoidFuture;
+
+    /** Whether action results are rejected if a blob that they refer to isn't in the CAS yet. */
+    private volatile boolean rejectDanglingActionResults;
 
     @Override
     public ListenableFuture<ActionResult> downloadActionResult(
@@ -103,9 +112,30 @@ public final class RemoteRepoContentsCacheImplTest {
     @Override
     public ListenableFuture<Void> uploadActionResult(
         RemoteActionExecutionContext context, ActionKey actionKey, ActionResult actionResult) {
+      if (rejectDanglingActionResults) {
+        try {
+          var action = Action.parseFrom(readBlob(actionKey.digest()));
+          readBlob(action.getCommandDigest());
+          if (actionResult.hasStdoutDigest()) {
+            readBlob(actionResult.getStdoutDigest());
+          }
+        } catch (IOException e) {
+          return Futures.immediateFailedFuture(e);
+        }
+      }
       return actionResult.getOutputDirectoriesCount() == 0
           ? intermediateUpload
           : contentsUpload.get();
+    }
+
+    private byte[] readBlob(Digest digest) throws IOException {
+      var blob = new ByteArrayOutputStream();
+      try {
+        Futures.getDone(downloadBlob(/* context= */ null, digest, blob));
+      } catch (ExecutionException e) {
+        throw new IOException("action result uploaded before " + DigestUtil.toString(digest), e);
+      }
+      return blob.toByteArray();
     }
   }
 
@@ -113,6 +143,7 @@ public final class RemoteRepoContentsCacheImplTest {
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private final FailingCacheClient cacheClient = new FailingCacheClient();
   private final StoredEventHandler events = new StoredEventHandler();
+  private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
   private RemoteExternalOverlayFileSystem overlay;
   private RemoteRepoContentsCacheImpl repoContentsCache;
   private SkyFunction.Environment env;
@@ -152,6 +183,7 @@ public final class RemoteRepoContentsCacheImplTest {
   @After
   public void tearDown() {
     overlay.afterCommand();
+    timer.shutdownNow();
   }
 
   @Test
@@ -188,10 +220,10 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(events.getEvents()).hasSize(1);
   }
 
-  // Times out if the upload of the contents waits for the intermediate action result.
-  @Test(timeout = 60_000)
+  @Test
   public void addToCache_uploadsContentsWithIntermediateActionResults() throws Exception {
-    var intermediateUpload = SettableFuture.<Void>create();
+    // Fails if the upload of the contents waits for it.
+    var intermediateUpload = pendingUpload();
     cacheClient.intermediateUpload = intermediateUpload;
     cacheClient.contentsUpload =
         () -> {
@@ -209,18 +241,26 @@ public final class RemoteRepoContentsCacheImplTest {
   public void addToCache_intermediateActionResultFails_keepsLocalRepo() throws Exception {
     cacheClient.intermediateUpload =
         Futures.immediateFailedFuture(new IOException("intermediate failed"));
+    var contentsUploaded = new AtomicBoolean();
+    cacheClient.contentsUpload =
+        () -> {
+          contentsUploaded.set(true);
+          return Futures.immediateVoidFuture();
+        };
 
     upload("repo", "ENV:FOO bar");
 
     var warning = Iterables.getOnlyElement(events.getEvents());
     assertThat(warning.getKind()).isEqualTo(EventKind.WARNING);
     assertThat(warning.getMessage()).contains("intermediate failed");
+    // The failure is only noticed after the contents, which are uploaded at the same time.
+    assertThat(contentsUploaded.get()).isTrue();
     assertThat(isBackedByRemoteCache("repo")).isFalse();
   }
 
-  @Test(timeout = 60_000)
+  @Test
   public void addToCache_contentsFail_cancelsIntermediateActionResults() throws Exception {
-    cacheClient.intermediateUpload = SettableFuture.create();
+    cacheClient.intermediateUpload = pendingUpload();
     cacheClient.contentsUpload =
         () -> Futures.immediateFailedFuture(new IOException("contents failed"));
 
@@ -231,6 +271,33 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(warning.getMessage()).contains("contents failed");
     assertThat(cacheClient.intermediateUpload.isCancelled()).isTrue();
     assertThat(isBackedByRemoteCache("repo")).isFalse();
+  }
+
+  @Test
+  public void addToCache_interrupted_cancelsIntermediateActionResults() throws Exception {
+    cacheClient.intermediateUpload = pendingUpload();
+    var testThread = Thread.currentThread();
+    cacheClient.contentsUpload =
+        () -> {
+          testThread.interrupt();
+          return SettableFuture.create();
+        };
+
+    assertThrows(InterruptedException.class, () -> upload("repo", "ENV:FOO bar"));
+
+    assertThat(cacheClient.intermediateUpload.isCancelled()).isTrue();
+    assertThat(events.getEvents()).isEmpty();
+    assertThat(isBackedByRemoteCache("repo")).isFalse();
+  }
+
+  @Test
+  public void addToCache_uploadsReferencedBlobsBeforeActionResults() throws Exception {
+    cacheClient.rejectDanglingActionResults = true;
+
+    upload("repo", "ENV:FOO bar");
+
+    assertThat(events.getEvents()).isEmpty();
+    assertThat(isBackedByRemoteCache("repo")).isTrue();
   }
 
   @Test
@@ -272,6 +339,20 @@ public final class RemoteRepoContentsCacheImplTest {
         "predeclared-hash-" + name,
         /* predeclaredInputs= */ "Bazel version",
         env);
+  }
+
+  /**
+   * Returns an upload that is still running until it is completed or cancelled. If neither happens,
+   * it fails after a while, so that a test fails with this message instead of waiting forever.
+   */
+  private SettableFuture<Void> pendingUpload() {
+    var upload = SettableFuture.<Void>create();
+    var unused =
+        timer.schedule(
+            () -> upload.setException(new IOException("upload neither completed nor cancelled")),
+            10,
+            TimeUnit.SECONDS);
+    return upload;
   }
 
   private void upload(String name, String... recordedInputs) throws Exception {
