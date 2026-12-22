@@ -227,6 +227,12 @@ Not filed yet:
   collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
   a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
   running command uses.
+- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
+  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age`. One query
+  over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks. The day
+  starts again with every command of a server whose repos link the entry, also if the server answers
+  a query from memory. Goes on top of the free space limit above, which records that time. In
+  9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything again.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

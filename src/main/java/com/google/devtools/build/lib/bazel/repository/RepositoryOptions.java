@@ -135,7 +135,9 @@ public abstract class RepositoryOptions extends OptionsBase {
       help =
           """
           Specifies the amount of time an entry in the repo contents cache can stay unused before
-          it's garbage collected. If set to zero, only duplicate entries will be garbage collected.
+          it's garbage collected. An entry that was only used by commands that don't analyze, such as
+          query, is garbage collected after one day. If set to zero, only duplicate entries will be
+          garbage collected.
           """)
   public abstract Duration getRepoContentsCacheGcMaxAge();
 
