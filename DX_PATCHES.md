@@ -344,6 +344,9 @@ Not filed yet:
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
   outdated vendored and remotely cached repos.
+- Name the combined coverage reports in the build event protocol only if they were built. If a test
+  can't be built, the merged report is missing or left over from an earlier build. Until now, Bazel
+  tried to upload it anyway, with a "No such file or directory" warning or an old report.
 - Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
   They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
   every other fetch, downloads included.
