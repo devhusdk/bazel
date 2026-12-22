@@ -42,7 +42,7 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
-import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
@@ -50,6 +50,7 @@ import com.google.devtools.common.options.Options;
 import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -66,8 +67,7 @@ public class WorkerModuleTest {
   @Mock BuildRequest request;
   @Mock OptionsParsingResult startupOptionsProvider;
 
-  private final FileSystem fs =
-      new InMemoryFileSystem(BlazeClock.instance(), DigestHashFunction.SHA256);
+  private final LockableFileSystem fs = new LockableFileSystem();
   private StoredEventHandler storedEventHandler;
 
   @Test
@@ -294,6 +294,82 @@ public class WorkerModuleTest {
   }
 
   @Test
+  public void buildStarting_deletesWorkerDirsOfEarlierServerOnFirstBuild() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    Path workerDir = fs.getPath("/outputRoot/outputBase/bazel-workers");
+    Path singleplex = workerDir.getRelative("worker-1-Javac");
+    Path multiplex = workerDir.getRelative("Javac-multiplex-worker-1-workdir");
+    singleplex.getRelative("_main/external").createDirectoryAndParents();
+    multiplex.getRelative("_main/__sandbox/2/_main").createDirectoryAndParents();
+
+    module.buildStarting(buildStartingEvent(request));
+
+    assertThat(singleplex.exists()).isFalse();
+    assertThat(multiplex.exists()).isFalse();
+
+    // A worker of this server.
+    singleplex.getRelative("_main/external").createDirectoryAndParents();
+    module.buildStarting(buildStartingEvent(request));
+
+    assertThat(singleplex.getRelative("_main/external").exists()).isTrue();
+    module.treeDeleter.shutdown();
+    assertThat(workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR).getDirectoryEntries())
+        .isEmpty();
+    assertThat(storedEventHandler.getEvents()).isEmpty();
+  }
+
+  @Test
+  public void buildStarting_leftoverThatCannotBeDeletedDoesNotKeepOthers() throws Exception {
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    Path workerDir = fs.getPath("/outputRoot/outputBase/bazel-workers");
+    Path trashBase = workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR);
+    for (String dir : ImmutableList.of("worker-1-Javac", "worker-2-Javac", "worker-3-Javac")) {
+      workerDir.getRelative(dir).createDirectoryAndParents();
+    }
+    for (String dir : ImmutableList.of("0", "1", "2")) {
+      trashBase.getRelative(dir).createDirectoryAndParents();
+    }
+    FileSystemUtils.writeContentAsLatin1(workerDir.getRelative("worker-2-Javac/locked"), "");
+    FileSystemUtils.writeContentAsLatin1(trashBase.getRelative("1/locked"), "");
+    fs.lockedFile = "locked";
+
+    WorkerModule module = new WorkerModule();
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    module.treeDeleter.shutdown();
+
+    assertThat(storedEventHandler.getEvents()).isEmpty();
+    assertThat(getFilesAndEmptyDirs(workerDir)).hasSize(2);
+    for (Path leftover : getFilesAndEmptyDirs(workerDir)) {
+      assertThat(leftover.getBaseName()).isEqualTo("locked");
+    }
+
+    fs.lockedFile = null;
+    module = new WorkerModule();
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    module.treeDeleter.shutdown();
+
+    assertThat(getFilesAndEmptyDirs(workerDir)).containsExactly(trashBase);
+  }
+
+  private static ImmutableList<Path> getFilesAndEmptyDirs(Path dir) throws IOException {
+    ImmutableList.Builder<Path> result = ImmutableList.builder();
+    if (dir.isDirectory() && !dir.getDirectoryEntries().isEmpty()) {
+      for (Path entry : dir.getDirectoryEntries()) {
+        result.addAll(getFilesAndEmptyDirs(entry));
+      }
+    } else {
+      result.add(dir);
+    }
+    return result.build();
+  }
+
+  @Test
   public void actionOutputsInUse_destroysIdleWorkers() throws Exception {
     WorkerModule module = new WorkerModule();
     when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
@@ -353,5 +429,22 @@ public class WorkerModuleTest {
 
   private static BuildStartingEvent buildStartingEvent(BuildRequest request) {
     return BuildStartingEvent.create("", false, request, "/workspace", "/workspace");
+  }
+
+  /** Doesn't delete the files with a given name, like Windows if a process has them open. */
+  private static final class LockableFileSystem extends InMemoryFileSystem {
+    @Nullable private volatile String lockedFile;
+
+    LockableFileSystem() {
+      super(BlazeClock.instance(), DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public boolean delete(PathFragment path) throws IOException {
+      if (path.getBaseName().equals(lockedFile)) {
+        throw new IOException(path + " (Permission denied)");
+      }
+      return super.delete(path);
+    }
   }
 }
