@@ -98,9 +98,11 @@ One commit per PR, its head adapted to the base where needed.
   contents cache read-only. Off by default. Goes on top of #33172.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
-  links entries of one size at a time, largest first, so an interrupted run keeps its progress, and
-  both the size limit and the free space limit delete a shared copy only together with all entries
-  that link it. Shared copies are in `v3/_shared`, which releases before dx11 never delete.
+  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
+  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
+  copy only together with all entries that link it. Read-only entries are in `v3/_read_only_<hash>`
+  and shared copies in `v3/_shared`. Releases before dx11 skip both, so they never write to a shared
+  copy, but they don't delete them or count them for their limits either.
 - Fix query crashes on a failing module extension (#33494).
 - Wait for a server that is shutting down instead of killing it (#33495).
 - Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).

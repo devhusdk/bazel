@@ -154,7 +154,9 @@ public abstract class RepositoryOptions extends OptionsBase {
           entries, so files hard-linked into an entry, for example with
           --experimental_repository_cache_hardlinks, count in full even though they take no extra
           disk space. Entries left by Bazel versions that use the previous layout of the cache are
-          not counted. If set to zero, the size is not limited.
+          not counted. With --experimental_repo_contents_cache_read_only, entries with identical
+          contents count once, but only after garbage collection has made them share these, which
+          it does last. If set to zero, the size is not limited.
           """)
   public abstract long getRepoContentsCacheGcMaxSize();
 
@@ -211,7 +213,9 @@ public abstract class RepositoryOptions extends OptionsBase {
           File permissions don't restrict root, so processes running as root, as in many CI
           containers, can still write to them. Files with more than one hard link, such as those
           linked from the repository cache with `--experimental_repository_cache_hardlinks`, stay
-          writable. Repos from the remote repo contents cache aren't made read-only. Has no effect
+          writable. Repos from the remote repo contents cache aren't made read-only. Garbage
+          collection makes cached repos with identical contents share one read-only copy. Bazel
+          versions without this flag neither use nor delete read-only entries. Has no effect
           if the cache is on a filesystem without Unix file permissions, as on Windows, where repos
           then use the same cache entries as without this flag. Read-only and writable copies of a
           repo are separate cache entries, so workspaces that don't set this flag keep getting

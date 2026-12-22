@@ -1332,6 +1332,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     ]
     self.ScratchFile('repo.bzl', repo_bzl)
     self.RunBazel(['build', '@my_repo//:haha'])
+    repo_dir = self.repoDir('my_repo')
 
     # An edit to the .bzl file that doesn't change what the repo contains
     # fetches it again into a new entry, which the idle garbage collection
@@ -1341,27 +1342,25 @@ class RepoContentsCacheTest(test_base.TestBase):
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )
 
-    # The cache also holds entries of other repos, so count only those whose
-    # contents resolve to the same directory as my_repo.
-    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
-    shared_dir = os.path.realpath(os.path.join(entries_dir, '_shared'))
-    for _ in range(10):
-      contents_dir = os.path.realpath(self.repoDir('my_repo'))
+    shared_dir = os.path.realpath(
+        os.path.join(self.repo_contents_cache, 'v3', '_shared')
+    )
+
+    # Runs no Bazel command, which would interrupt the garbage collection.
+    def SharesContents():
+      contents_dir = os.path.realpath(repo_dir)
+      # The cache also holds entries of other repos.
       linked = [
-          entry
-          for l1 in os.listdir(entries_dir)
-          if not l1.startswith('_')
-          and os.path.isdir(os.path.join(entries_dir, l1))
-          for entry in os.listdir(os.path.join(entries_dir, l1))
-          if os.path.realpath(os.path.join(entries_dir, l1, entry))
+          recorded_inputs
+          for recorded_inputs in self.recordedInputsFiles()
+          if os.path.realpath(os.path.splitext(recorded_inputs)[0])
           == contents_dir
       ]
-      if len(linked) == 2 and os.path.dirname(contents_dir) == shared_dir:
-        with open(os.path.join(self.repoDir('my_repo'), 'sub/data')) as f:
-          self.assertEqual(f.read(), 'data')
-        return
-      time.sleep(0.5)
-    self.fail('the entries of my_repo do not share their contents')
+      return len(linked) == 2 and os.path.dirname(contents_dir) == shared_dir
+
+    self.waitUntil(SharesContents, 'the entries of my_repo share contents')
+    with open(os.path.join(repo_dir, 'sub/data')) as f:
+      self.assertEqual(f.read(), 'data')
 
   def testCachedRepoIsReadOnly(self):
     if self.IsWindows():
@@ -1410,13 +1409,13 @@ class RepoContentsCacheTest(test_base.TestBase):
         '--repo_contents_cache_gc_idle_delay=1ms',
         '@my_repo//:haha',
     ])
-    self.sleepUntilCacheEmpty()
     trash_dir = os.path.join(self.repo_contents_cache, 'v3', '_trash')
-    for _ in range(60):
-      if not os.path.exists(contents_dir) and not os.listdir(trash_dir):
-        return
-      time.sleep(0.5)
-    self.fail('read-only cache entry %s not deleted' % contents_dir)
+    self.waitUntil(
+        lambda: not self.hasCacheEntry()
+        and not os.path.exists(contents_dir)
+        and not os.listdir(trash_dir),
+        'the read-only cache entry %s is deleted' % contents_dir,
+    )
 
   def testReadOnlyAndWritableEntriesAreSeparate(self):
     if self.IsWindows():
@@ -1816,11 +1815,17 @@ class RepoContentsCacheTest(test_base.TestBase):
     if not os.path.isdir(entries_dir):
       return files
     for l1 in os.listdir(entries_dir):
+      if l1.startswith('_') and not l1.startswith('_read_only_'):
+        continue
       l1_path = os.path.join(entries_dir, l1)
-      if not l1.startswith('_') and os.path.isdir(l1_path):
-        for l2 in os.listdir(l1_path):
-          if l2.endswith('.recorded_inputs'):
-            files.append(os.path.join(l1_path, l2))
+      try:
+        l2_names = os.listdir(l1_path)
+      except (FileNotFoundError, NotADirectoryError):
+        # An entry directory that garbage collection just deleted, or a file.
+        continue
+      for l2 in l2_names:
+        if l2.endswith('.recorded_inputs'):
+          files.append(os.path.join(l1_path, l2))
     return files
 
   def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
