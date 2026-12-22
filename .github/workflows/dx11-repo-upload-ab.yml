@@ -1,0 +1,89 @@
+# Compares devhusdk/bazel#151 (dx11-repo-upload) with its base: the time of a build that fetches all
+# its repos and uploads them to an empty remote cache. Not for a release.
+name: dx11 repo upload A/B
+
+on:
+  push:
+    branches: [bench-dx11-repo-upload]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # dx-10.0.0-dx10 as merged into the change, and the head of the change.
+  BASE: 710f0d61ae14087884303f29e0b9e3762067d747
+  NEW: d6f64b99f37cc91a0b002339c7f2f82816fd149b
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Try the benchmark with a released Bazel before the long builds
+        env:
+          AB_SMOKE: 1
+          USE_BAZEL_VERSION: 9.3.1
+        run: |
+          mkdir "$RUNNER_TEMP/released"
+          for variant in base new; do ln -s "$(command -v bazel)" "$RUNNER_TEMP/released/bazel-$variant"; done
+          python3 bench/repo_upload_ab.py run inputs-20ms "$RUNNER_TEMP/released" "$RUNNER_TEMP/smoke"
+      - run: bash bench/build.sh "$BASE" "$NEW" "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [inputs-100ms, inputs-20ms, no-inputs-100ms, bazel-100ms, bazel-20ms]
+    name: ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+      - run: |
+          chmod +x "$RUNNER_TEMP"/bin/bazel-*
+          python3 bench/repo_upload_ab.py run ${{ matrix.scenario }} "$RUNNER_TEMP/bin" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results
+
+  # Fails if any run of any scenario is missing.
+  summarize:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: |
+          set -o pipefail
+          python3 bench/repo_upload_ab.py summarize results | tee -a "$GITHUB_STEP_SUMMARY"
