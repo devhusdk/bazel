@@ -242,6 +242,8 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
+  that the client's reaction to it is checked against.
 - On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
   (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
   `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
