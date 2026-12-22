@@ -1,11 +1,9 @@
-# Second proof run of batch B7. Not for a release: this branch is the PRs of batch B7, merged, plus
+# Third proof run of batch B7. Not for a release: this branch is the PRs of batch B7, merged, plus
 # dx11-uploader-test-order, which removes a race from a test, plus this file.
 #
-# dx11: what the first run (dx11-b7.yml) didn't cover or where it failed: dx11-read-complete, the last
-# commits of dx11-unknown-host-retry and dx11-coverage-report-log, and the test of
-# dx11-profile-upload-race, which didn't build there.
-# master: the ports coverage-report-log, profile-upload-race and download-without-call-end.
-name: dx11 b7 2
+# Only what run 51071129886 couldn't prove, because RemoteTests didn't build there: dx11-read-complete
+# and its port to master, download-without-call-end. That run covers the other branches.
+name: dx11 b7 3
 
 on:
   push:
@@ -21,7 +19,6 @@ concurrency:
 
 env:
   JAVA_TESTS: >-
-    //src/test/java/com/google/devtools/build/lib/buildeventservice:BazelBuildEventServiceModuleTest
     //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
     //src/test/java/com/google/devtools/build/lib/remote/zstd:zstd
   LIB: src/main/java/com/google/devtools/build/lib
@@ -37,20 +34,11 @@ jobs:
         include:
           - name: dx11
             ref: ${{ github.sha }}
-            more_tests: //src/test/java/com/google/devtools/build/lib/bazel/repository/downloader:DownloaderTestSuite
-            # 806be8059b has the PRs that the first run covers. Their changes stay.
-            revert: |
-              git checkout -q 806be8059b -- $LIB/remote $LIB/bazel/repository/downloader
-              git checkout -q 710f0d61ae -- $LIB/buildeventservice $LIB/runtime/BlazeCommandDispatcher.java
-            more_failures: download_unknownMirrorOfMissingFile_retriesMirror
+            # 806be8059b has the other PRs that change this directory.
+            revert: git checkout -q 806be8059b -- $LIB/remote
           - name: master
-            ref: 9c7b8059702b8d1bbd16b6d2df4ce3202861e741
-            more_tests: //src/test/java/com/google/devtools/build/lib/bazel:BazelCoverageReportModuleTest
-            # The test wrapper of the runtime calls the new hook, so its declaration stays.
-            revert: |
-              git checkout -q b011f937ab -- src/main
-              git checkout -q 9c7b8059702b8d1bbd16b6d2df4ce3202861e741 -- $LIB/runtime/BlazeModule.java
-            more_failures: buildComplete_reportNotBuilt_addsNoLocalFile
+            ref: 355f67c86b953a3bc40d0ad0668a84c3db65be33
+            revert: git checkout -q b011f937ab -- $LIB/remote
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,19 +52,14 @@ jobs:
       - name: Java tests with the changes
         run: >-
           bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors
-          $JAVA_TESTS ${{ matrix.more_tests }}
-      - name: Coverage reports in the BEP with the changes
-        if: success() || failure()
-        run: >-
-          bazel --output_user_root="$HOME/b" test --test_output=errors --test_timeout=1800
-          //src/test/shell/bazel:bazel_coverage_sh_test
+          $JAVA_TESTS
       - name: Java tests without the changes, exactly the listed ones must fail
         if: success() || failure()
         run: |
           ${{ matrix.revert }}
           git diff --cached --stat
           if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all \
-              $JAVA_TESTS ${{ matrix.more_tests }} > "$HOME/log" 2>&1; then
+              $JAVA_TESTS > "$HOME/log" 2>&1; then
             echo "all tests passed"; exit 1
           fi
           grep -A6 -E '^[0-9]+\) \w+' "$HOME/log" || tail -50 "$HOME/log"
@@ -86,17 +69,4 @@ jobs:
           downloadBlob_compressedFrameNotEnded_waits
           downloadBlob_serverDoesNotEndCall_cancelsCallAndSucceeds
           downloadBlob_serverDoesNotEndCalls_freesConnection
-          testBeforeSecondCommand_profileUploadedBeforeItIsOverwritten
-          ${{ matrix.more_failures }}
           NAMES
-      # The first run does this for dx11.
-      - name: Coverage reports without the changes, only the new test must fail
-        if: (success() || failure()) && matrix.name == 'master'
-        run: |
-          ${{ matrix.revert }}
-          if bazel --output_user_root="$HOME/b" test --test_output=all --test_timeout=1800 \
-              //src/test/shell/bazel:bazel_coverage_sh_test > "$HOME/log" 2>&1; then
-            echo "all tests passed"; exit 1
-          fi
-          grep -A60 '^test_bep_has_combined_report_only_if_it_was_built FAILED' "$HOME/log" || tail -50 "$HOME/log"
-          sed 's/\x1b\[[0-9;]*m//g' "$HOME/log" | grep -oE '^FAILED: test_\w+' | sort -u | diff <(echo 'FAILED: test_bep_has_combined_report_only_if_it_was_built') -
