@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import os
 
 from absl.testing import absltest
@@ -116,6 +117,10 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     )
     self.ScratchFile('foo/A.java', ['package foo; class A {}'])
     self.ScratchFile('foo/B.java', ['package foo; class B extends A {}'])
+    # A server with other startup options would delete the worker sandbox.
+    _, stdout, _ = self.RunBazel(
+        ['--windows_enable_symlinks', 'info', 'output_base']
+    )
     # Path mapped actions always run in a worker sandbox. With one worker, the
     # second action reuses the sandbox while the JVM has files in it open.
     _, _, stderr = self.RunBazel([
@@ -127,6 +132,15 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
         '//foo:b',
     ])
     self.assertIn('2 worker', '\n'.join(stderr))
+    # Some JVMs also start from a symlinked JDK, so check how it was staged.
+    modules = glob.glob(
+        os.path.join(
+            stdout[0], 'bazel-workers/*Javac*/_main/external/*/lib/modules'
+        )
+    )
+    self.assertNotEmpty(modules)
+    for path in modules:
+      self.assertFalse(self.IsReparsePoint(path), path)
 
 
 if __name__ == '__main__':

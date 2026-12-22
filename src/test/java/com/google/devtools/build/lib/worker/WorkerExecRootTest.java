@@ -277,12 +277,54 @@ public class WorkerExecRootTest {
             .addWorkerFile("jdk/modules");
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
     createFileSystem(workerExecRoot, sandboxHelper);
-    workDir.getRelative("jdk/modules").delete();
-    sandboxHelper.createExecRootFile("jdk/modules", "something else");
+    Path staged = workDir.getRelative("jdk/modules");
+    staged.delete();
+    sandboxHelper.createExecRootFile("jdk/modules", "changed");
+    staged.setLastModifiedTimeNanos(1);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
     assertIsHardLink("jdk/modules", execRoot.getRelative("jdk/modules"));
+  }
+
+  @Test
+  public void keepsHardLinksForTheSameToolOfAnotherExecConfig(
+      @TestParameter boolean useInMemoryTracking) throws Exception {
+    // Path mapping stages the tools of both configurations at the same path.
+    SandboxHelper first =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("cfg/tool.jar", "k8-opt-exec/tool.jar", "tool")
+            .addWorkerFile("cfg/tool.jar");
+    SandboxHelper second =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("cfg/tool.jar", "k8-opt-exec-ST-1/tool.jar", "tool")
+            .addWorkerFile("cfg/tool.jar");
+    execRoot.getRelative("k8-opt-exec/tool.jar").setLastModifiedTimeNanos(1000);
+    execRoot.getRelative("k8-opt-exec-ST-1/tool.jar").setLastModifiedTimeNanos(2000);
+    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+
+    for (SandboxHelper request : ImmutableList.of(first, second, second, first)) {
+      createFileSystem(workerExecRoot, request);
+
+      // The worker process has this file open, so it can't be replaced on Windows.
+      assertIsHardLink("cfg/tool.jar", execRoot.getRelative("k8-opt-exec/tool.jar"));
+    }
+  }
+
+  @Test
+  public void doesNotReuseTheDirectoryOfAnEarlierWorker() throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("tool.jar", "tool.jar", "new")
+            .addWorkerFile("tool.jar")
+            // Left behind by a worker of a killed server.
+            .createExecRootFile("tool.jar", "old");
+    execRoot.getRelative("tool.jar").setLastModifiedTimeNanos(1000);
+    workDir.getRelative("tool.jar").setLastModifiedTimeNanos(1000);
+
+    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    assertIsHardLink("tool.jar", execRoot.getRelative("tool.jar"));
   }
 
   @Test

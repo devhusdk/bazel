@@ -22,12 +22,14 @@ import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxContents;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -50,6 +52,7 @@ final class WorkerExecRoot {
 
   private final boolean useInMemoryTracking;
   private final boolean hardLinkWorkerFiles;
+  private boolean deletedLeftovers = false;
   @Nullable private SandboxContents sandboxContents;
   private long sandboxContentsTimestamp;
 
@@ -86,6 +89,13 @@ final class WorkerExecRoot {
       SandboxOutputs outputs,
       TreeDeleter treeDeleter)
       throws IOException, InterruptedException {
+    if (hardLinkWorkerFiles && !deletedLeftovers) {
+      // Worker IDs restart with the server, so a killed server can leave the directory of another
+      // worker here. Unlike a symlink, a hard link in it can be to an old version of a file, and
+      // its size and modification time don't always tell (many archives have fixed timestamps).
+      workDir.getParentDirectory().deleteTree();
+      deletedLeftovers = true;
+    }
     workDir.createDirectoryAndParents();
 
     // First compute all the inputs and directories that we need. This is based only on
@@ -99,16 +109,14 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // The worker key contains the digests of the worker files, so one that was hard linked for an
-    // earlier request is still right. Comparing the size and modification time only catches a file
-    // that a request has replaced. The files must stay in place while the worker runs, since
-    // Windows doesn't delete a file that a process has open.
+    // The files must stay in place while the worker runs, since Windows doesn't delete a file that
+    // a process has open.
     Set<PathFragment> filesToHardLink = hardLinkWorkerFiles ? workerFiles : ImmutableSet.of();
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
           return filesToHardLink.contains(file)
-              && hasSameSizeAndModificationTime(path, inputs.getFiles().get(file));
+              && hasSameContents(path, inputs.getFiles().get(file));
         };
 
     // If we have information about the previous contents of the sandbox, update it to reflect
@@ -214,15 +222,29 @@ final class WorkerExecRoot {
     }
   }
 
-  private static boolean hasSameSizeAndModificationTime(Path path, @Nullable Path target)
-      throws IOException {
+  /**
+   * Returns whether the worker file {@code path}, which this worker staged for an earlier request,
+   * can stay in the place of {@code target}.
+   *
+   * <p>All requests to a worker have worker files with the same digests, so the size and
+   * modification time are enough to tell whether a request has replaced the file. They differ
+   * without that if path mapping sends requests with tools from two exec configurations to the same
+   * worker, since these are different files with the same contents.
+   */
+  private static boolean hasSameContents(Path path, @Nullable Path target) throws IOException {
+    FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
     FileStatus targetStat = target == null ? null : target.statIfFound();
-    if (targetStat == null || !targetStat.isFile()) {
+    if (stat == null
+        || !stat.isFile()
+        || targetStat == null
+        || !targetStat.isFile()
+        || stat.getSize() != targetStat.getSize()) {
       return false;
     }
-    FileStatus stat = path.stat(Symlinks.NOFOLLOW);
-    return stat.getSize() == targetStat.getSize()
-        && stat.getLastModifiedTimeNanos() == targetStat.getLastModifiedTimeNanos();
+    return stat.getLastModifiedTimeNanos() == targetStat.getLastModifiedTimeNanos()
+        || Arrays.equals(
+            DigestUtils.manuallyComputeDigest(path, stat),
+            DigestUtils.manuallyComputeDigest(target, targetStat));
   }
 
   public void copyOutputs(Path execRoot, SandboxOutputs outputs)

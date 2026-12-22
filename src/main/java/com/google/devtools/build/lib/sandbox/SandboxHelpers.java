@@ -263,6 +263,7 @@ public final class SandboxHelpers {
     /** The checker for sandboxes whose input files are staged as symlinks only. */
     StagedFileChecker SYMLINKS_ONLY = path -> false;
 
+    /** Returns false if {@code path} isn't a regular file. */
     boolean isUpToDate(Path path) throws IOException;
   }
 
@@ -376,7 +377,8 @@ public final class SandboxHelpers {
           checkNotNull(execRoot),
           prefixDirs,
           treeDeleter,
-          sandboxContents);
+          sandboxContents,
+          stagedFileChecker);
     }
   }
 
@@ -393,7 +395,8 @@ public final class SandboxHelpers {
       Path execRoot,
       Set<PathFragment> prefixDirs,
       TreeDeleter treeDeleter,
-      SandboxContents stashContents)
+      SandboxContents stashContents,
+      StagedFileChecker stagedFileChecker)
       throws IOException, InterruptedException {
     Preconditions.checkNotNull(stashContents);
     for (var dirent : stashContents.fileMap().entrySet()) {
@@ -412,9 +415,10 @@ public final class SandboxHelpers {
           stashedTarget == null
               ? expectedTarget == null && inputs.getFiles().containsKey(pathRelativeToWorkDir)
               : expectedTarget != null
-                  && (stashedTarget.isAbsolute()
-                      ? stashedTarget.equals(expectedTarget.asFragment())
-                      : isRelativeTo(expectedTarget, execRoot, stashedTarget));
+                  && ((stashedTarget.isAbsolute()
+                          ? stashedTarget.equals(expectedTarget.asFragment())
+                          : isRelativeTo(expectedTarget, execRoot, stashedTarget))
+                      || stagedFileChecker.isUpToDate(absPath));
       if (shouldKeep) {
         Preconditions.checkState(inputsToCreate.remove(pathRelativeToWorkDir));
       } else {
@@ -458,7 +462,8 @@ public final class SandboxHelpers {
             execRoot,
             prefixDirs,
             treeDeleter,
-            dirent.getValue());
+            dirent.getValue(),
+            stagedFileChecker);
         dirsToCreate.remove(pathRelativeToWorkDir);
       } else {
         treeDeleter.deleteTree(absPath);

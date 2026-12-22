@@ -201,6 +201,8 @@ Not filed yet:
   and dx6 to dx9 had nothing. Only the worker's own files are hard links now, because every new
   link changes the ChangeTime of the source file, so the next build checks its contents again. A
   file without a free hard link (NTFS allows 1024) stays a symlink, one on another drive is copied.
+  A new worker first deletes the sandbox that a killed server left under its ID, and a staged file
+  stays if the next request has one with the same contents, since the JVM has it open.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
