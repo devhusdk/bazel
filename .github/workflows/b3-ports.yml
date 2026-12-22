@@ -136,6 +136,9 @@ jobs:
           path: bazel
       - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
+      # The script was never run before. If it is broken, this shows it before the long builds.
+      - name: Try the script with a released Bazel
+        run: python3 proof/proof/bench.py "$RUNNER_TEMP/trial" 0 released="$(command -v bazel)"
       - name: Build the three versions of Bazel
         working-directory: bazel
         run: |

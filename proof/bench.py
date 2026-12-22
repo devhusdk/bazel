@@ -1,6 +1,8 @@
 """Measures no-op builds with 1,000 runfiles trees of 20 copied files each.
 
 bench.py WORK_DIR ROUNDS NAME=BAZEL...
+
+0 rounds only try the script with any Bazel: one round, and the trees may have symlinks.
 """
 import os
 import pathlib
@@ -73,7 +75,8 @@ def generate(ws):
 
 def main():
     work = pathlib.Path(sys.argv[1]).resolve()
-    rounds = int(sys.argv[2])
+    trial = sys.argv[2] == "0"
+    rounds = int(sys.argv[2]) or 1
     arms = dict(a.split("=", 1) for a in sys.argv[3:])
     ws = work / "ws"
     generate(ws)
@@ -103,7 +106,7 @@ def main():
         measure("first build", arm, EAGER)
         tree = work / f"ob-{arm}/execroot/_main/bazel-out"
         copies = [f for f in tree.glob("*/bin/p0/b0.exe.runfiles/_main/p0/f0.txt")]
-        if len(copies) != 1 or copies[0].is_symlink():
+        if len(copies) != 1 or (copies[0].is_symlink() and not trial):
             sys.exit(f"{arm}: the runfiles tree has no copies: {copies}")
         bazel(arm, "shutdown")
     for r in range(rounds):
