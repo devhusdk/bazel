@@ -178,6 +178,12 @@ One commit per PR, its head adapted to the base where needed.
   (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
   move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
   as used (#33448) after the move and before the upload.
+- Write the source directories of repos kept in memory to disk once per command instead of once per
+  local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
+  in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization
+  locks, so that a repo isn't deleted or injected again while its files are being written. A file
+  that something other than Bazel deletes or modifies during a command, such as an unsandboxed
+  action, is restored by the next command, not by the next action.
 
 ## Fork patches
 
