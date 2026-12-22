@@ -746,8 +746,8 @@ int GetResultFromErrorCode(const wchar_t* function_name, const wstring& path,
 //   belongs to the file, not to the name, so clearing it would also make the
 //   file writable through its other hard links.
 // - A hard link to a file that a process has mapped, such as the lib/modules of
-//   a running JVM. On Windows Server 2022, DeleteFileW deletes no link to such a
-//   file, even if the process opened another one.
+//   a running JVM. On Windows Server 2022, DeleteFileW deletes no link to such
+//   a file, even if the process opened another one.
 //
 // Returns false if the OS or the file system can't delete the file this way
 // (FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE needs Windows 10 1809, and
