@@ -458,7 +458,7 @@ class BazelVendorTest(test_base.TestBase):
     self.assertIn(
         "WARNING: Vendored repository '+ext+justRepo' is out-of-date"
         ' (one of these changed: Bazel version, flags, host OS and'
-        ' architecture, repo rule definition, attributes).'
+        ' architecture, repo rule definition, repo mapping, attributes).'
         ' The up-to-date version will be fetched into the external cache and'
         ' used. To update the repo in the vendor directory, run the bazel'
         ' vendor command',
@@ -594,7 +594,7 @@ class BazelVendorTest(test_base.TestBase):
     self.assertIn(
         "WARNING: Vendored repository '+ext+venRepo' is out-of-date"
         ' (one of these changed: Bazel version, flags, host OS and'
-        ' architecture, repo rule definition, attributes)'
+        ' architecture, repo rule definition, repo mapping, attributes)'
         " and fetching is disabled. Run build without the '--nofetch' option or"
         ' run the bazel vendor command to update it',
         stderr,

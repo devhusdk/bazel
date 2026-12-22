@@ -611,6 +611,9 @@ public final class TraceProfilerServiceImpl implements TraceProfilerService {
 
   @Override
   public void logEvent(ProfilerTask type, String description) {
+    if (!isActive()) {
+      return;
+    }
     logEventAtTime(clock.nanoTime(), type, description);
   }
 
