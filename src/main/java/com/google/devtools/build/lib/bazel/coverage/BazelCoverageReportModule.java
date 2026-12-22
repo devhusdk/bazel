@@ -21,6 +21,7 @@ import com.google.common.eventbus.Subscribe;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.ArtifactFactory;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
@@ -29,6 +30,8 @@ import com.google.devtools.build.lib.analysis.test.CoverageReportActionFactory.C
 import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.runtime.BlazeModule;
+import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
@@ -69,6 +72,13 @@ public class BazelCoverageReportModule extends BlazeModule {
     public ReportTypeConverter() {
       super(ReportType.class, "combined coverage report type");
     }
+  }
+
+  private MemoizingEvaluator evaluator;
+
+  @Override
+  public void beforeCommand(CommandEnvironment env) {
+    evaluator = env.getSkyframeExecutor().getEvaluator();
   }
 
   @Override
@@ -113,7 +123,7 @@ public class BazelCoverageReportModule extends BlazeModule {
         if (wrapper == null) {
           return null;
         }
-        eventBus.register(new CoverageReportCollector(wrapper));
+        eventBus.register(new CoverageReportCollector(wrapper, evaluator));
         return wrapper;
       }
     };
@@ -141,14 +151,24 @@ public class BazelCoverageReportModule extends BlazeModule {
     }
   }
 
-  private record CoverageReportCollector(CoverageReportActionsWrapper wrapper) {
+  private record CoverageReportCollector(
+      CoverageReportActionsWrapper wrapper, MemoizingEvaluator evaluator) {
     @Subscribe
-    public void buildComplete(BuildCompleteEvent event) {
-      event
-          .getResult()
-          .getBuildToolLogCollection()
-          .addLocalFile("coverage_report.lcov", wrapper.getCoverageReportArtifact().getPath())
-          .addLocalFile("baseline_report.lcov", wrapper.getBaselineReportArtifact().getPath());
+    public void buildComplete(BuildCompleteEvent event) throws InterruptedException {
+      addReport(event, "coverage_report.lcov", wrapper.getCoverageReportArtifact());
+      addReport(event, "baseline_report.lcov", wrapper.getBaselineReportArtifact());
+    }
+
+    private void addReport(BuildCompleteEvent event, String name, Artifact report)
+        throws InterruptedException {
+      // If a test or its coverage couldn't be built, the action that merges them doesn't run. Its
+      // output is then missing or left over from an earlier build. The artifact has no generating
+      // action key if the build ended before Skyframe got to the coverage actions.
+      if (report instanceof DerivedArtifact derivedReport
+          && derivedReport.hasGeneratingActionKey()
+          && evaluator.getExistingValue(derivedReport.getGeneratingActionKey()) != null) {
+        event.getResult().getBuildToolLogCollection().addLocalFile(name, report.getPath());
+      }
     }
   }
 }
