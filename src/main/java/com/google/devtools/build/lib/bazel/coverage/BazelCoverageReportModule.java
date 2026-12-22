@@ -31,7 +31,7 @@ import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
-import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
@@ -74,11 +74,16 @@ public class BazelCoverageReportModule extends BlazeModule {
     }
   }
 
-  private MemoizingEvaluator evaluator;
+  @Nullable private SkyframeExecutor skyframeExecutor;
 
   @Override
   public void beforeCommand(CommandEnvironment env) {
-    evaluator = env.getSkyframeExecutor().getEvaluator();
+    skyframeExecutor = env.getSkyframeExecutor();
+  }
+
+  @Override
+  public void afterCommand() {
+    skyframeExecutor = null;
   }
 
   @Override
@@ -123,7 +128,7 @@ public class BazelCoverageReportModule extends BlazeModule {
         if (wrapper == null) {
           return null;
         }
-        eventBus.register(new CoverageReportCollector(wrapper, evaluator));
+        eventBus.register(new CoverageReportCollector(wrapper, skyframeExecutor));
         return wrapper;
       }
     };
@@ -152,7 +157,7 @@ public class BazelCoverageReportModule extends BlazeModule {
   }
 
   private record CoverageReportCollector(
-      CoverageReportActionsWrapper wrapper, MemoizingEvaluator evaluator) {
+      CoverageReportActionsWrapper wrapper, SkyframeExecutor skyframeExecutor) {
     @Subscribe
     public void buildComplete(BuildCompleteEvent event) throws InterruptedException {
       addReport(event, "coverage_report.lcov", wrapper.getCoverageReportArtifact());
@@ -163,10 +168,14 @@ public class BazelCoverageReportModule extends BlazeModule {
         throws InterruptedException {
       // If a test or its coverage couldn't be built, the action that merges them doesn't run. Its
       // output is then missing or left over from an earlier build. The artifact has no generating
-      // action key if the build ended before Skyframe got to the coverage actions.
+      // action key if the build ended before Skyframe got to the coverage actions. The evaluator is
+      // fetched only now because a command can replace it before it starts to build.
       if (report instanceof DerivedArtifact derivedReport
           && derivedReport.hasGeneratingActionKey()
-          && evaluator.getExistingValue(derivedReport.getGeneratingActionKey()) != null) {
+          && skyframeExecutor
+                  .getEvaluator()
+                  .getExistingValue(derivedReport.getGeneratingActionKey())
+              != null) {
         event.getResult().getBuildToolLogCollection().addLocalFile(name, report.getPath());
       }
     }

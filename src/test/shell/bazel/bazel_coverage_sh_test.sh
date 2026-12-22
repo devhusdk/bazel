@@ -652,7 +652,7 @@ EOF
 
   function run_coverage() {
     bazel coverage --combined_report=lcov --keep_going --build_event_text_file=bep.txt \
-      //tests/... &>$TEST_log
+      "$@" //tests/... &>$TEST_log
   }
 
   echo bad > tests/in.txt
@@ -674,6 +674,16 @@ EOF
   run_coverage && fail "Coverage succeeded without a new report"
   assert_contains 'last_message: true' bep.txt
   assert_not_contains '"coverage_report.lcov"' bep.txt
+
+  # These commands start with a new graph.
+  run_coverage --notrack_incremental_state && fail "Coverage succeeded without a new report"
+  assert_contains 'last_message: true' bep.txt
+  assert_not_contains '"coverage_report.lcov"' bep.txt
+
+  echo good > tests/in.txt
+  run_coverage --notrack_incremental_state || fail "Coverage failed with a new graph"
+  assert_contains '"coverage_report.lcov"' bep.txt
+  assert_contains '"baseline_report.lcov"' bep.txt
 }
 
 run_suite "test tests"
