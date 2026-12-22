@@ -23,14 +23,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Every PR's tests on the merged tree.
-          - job: linux
-            os: ubuntu-24.04
+          # Only what run 51083154194 left open: 178 on Windows. The other jobs were green there.
           - job: windows
             os: windows-2022
-          # All Java and C++ tests build on the merged tree, and the must-fail cases.
-          - job: linux-build
-            os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:

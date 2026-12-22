@@ -12,8 +12,8 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 # dx-10.0.0-dx10 before 150. With 150 its tree is 014fe0d4685ed53eac6d680d50d5f4520aa3a883.
 BASE = "6ee9013a8a3664c5e4f8d3752c146f7ad98c3782"
 
-# The tested commit: test-dx11-integration.
-LANDING = "023f5660ff4a30bcf02a92e6a210c103ec590802"
+# The tested commit: test-dx11-integration with the new last commit of 178.
+LANDING = "6a3e711f6e6a4b235495dab43296a8f209a9b4e5"
 
 # In merge order. Review and proof of each: see bazel-10.0.0-dx11.md in the plans.
 HEADS = {
@@ -31,7 +31,7 @@ HEADS = {
     176: "a6f67470330c35c4116d1105553a5c8eb162ea40",
     177: "ebfeb037f055af36f43e336ad10126e404db364d",
     126: "66dfb9fd12bed50616777946ba603d06250da7c9",
-    178: "52d5b335802fac7db52353fb42da267f060dfe76",
+    178: "e83dad8d703582680faf786f77a6a43a83d7109c",
     171: "ff13caf18d7f0e50e73c10790a5fc74279af93a1",
     179: "444ba614d9b7f4833b49d4c3086fd5c7f8851e9b",
     184: "e59c86511c8d4b746b68ad3663f64c291cc087a7",
@@ -47,7 +47,7 @@ HEADS = {
 }
 
 # PRs to test, for example (146, 155) after only their heads changed. Empty: all of them.
-ONLY: Tuple[int, ...] = ()
+ONLY: Tuple[int, ...] = (178,)
 
 # PRs whose cases below already ran at the heads above.
 CASES_DONE: Tuple[int, ...] = ()
