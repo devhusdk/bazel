@@ -1,0 +1,136 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+index b8095f951a..67ec99132d 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+@@ -1582,33 +1582,16 @@ public class RemoteExecutionService {
+     return null;
+   }
+ 
+-  /**
+-   * An ongoing local execution of a spawn whose outputs can be reused by other spawns with the same
+-   * action key until they have been uploaded.
+-   *
+-   * <p>Once completed successfully, it is registered with the {@link
+-   * RemoteRewoundActionSynchronizer}, if there is one, so that rewinding its action doesn't delete
+-   * outputs that another spawn is still copying.
+-   */
+-  public static final class LocalExecution
+-      implements SilentCloseable, RemoteRewoundActionSynchronizer.Cancellable {
++  /** An ongoing local execution of a spawn. */
++  public static final class LocalExecution implements SilentCloseable {
+     private final RemoteAction action;
+     private final SettableFuture<SpawnResult> spawnResultFuture;
+     private final Runnable onClose;
+     private final AtomicBoolean closeManually = new AtomicBoolean(false);
+-    private final AtomicBoolean closed = new AtomicBoolean(false);
+-    private volatile Runnable unregisterHandle = () -> {};
+-    // Set once this execution is closed and no spawn is reusing its outputs anymore.
+-    private volatile boolean reuseFinished = false;
+-    // The initial party stands for the execution itself and arrives when it is closed.
+     private final Phaser spawnResultConsumers =
+         new Phaser(1) {
+           @Override
+           protected boolean onAdvance(int phase, int registeredParties) {
+-            // Rewinding no longer has to wait for this execution, so don't retain it for the rest
+-            // of the build. The order matters, see registerForRewinding.
+-            reuseFinished = true;
+-            unregisterHandle.run();
+             // We only use a single phase.
+             return true;
+           }
+@@ -1644,8 +1627,8 @@ public class RemoteExecutionService {
+      * <p>Every call to this method must be matched by a call to {@link #unregister()} via
+      * try-finally.
+      *
+-     * <p>Returns false if this execution has been closed and no other thread is reusing its
+-     * outputs.
++     * <p>This always returns true for actions that do not modify their spawns' outputs after
++     * execution.
+      */
+     public boolean registerForOutputReuse() {
+       // We only use a single phase.
+@@ -1661,35 +1644,11 @@ public class RemoteExecutionService {
+     }
+ 
+     /**
+-     * Closes this execution if it isn't closed yet, then waits for all potential consumers of the
+-     * {@link #spawnResultFuture} to be done with their output reuse.
++     * Waits for all potential consumers of the {@link #spawnResultFuture} to be done with their
++     * output reuse.
+      */
+     public void awaitAllOutputReuse() {
+-      doClose();
+-      spawnResultConsumers.awaitAdvance(0);
+-    }
+-
+-    private void registerForRewinding(RemoteRewoundActionSynchronizer synchronizer) {
+-      unregisterHandle =
+-          synchronizer.registerOutputUploadTask(action.getSpawn().getResourceOwner(), this);
+-      // An execution is already closed at this point if its spawn had a cache hit that couldn't be
+-      // downloaded. Checking this only after setting the handle ensures that either this check or a
+-      // concurrent close unregisters the execution. Doing so twice is harmless.
+-      if (reuseFinished) {
+-        unregisterHandle.run();
+-      }
+-    }
+-
+-    /** Prevents new spawns from reusing the outputs of this execution. */
+-    @Override
+-    public void requestCancellation() {
+-      doClose();
+-    }
+-
+-    /** Waits for spawns that are already reusing the outputs of this execution. */
+-    @Override
+-    public void awaitCompletion() throws InterruptedException {
+-      spawnResultConsumers.awaitAdvanceInterruptibly(0);
++      spawnResultConsumers.arriveAndAwaitAdvance();
+     }
+ 
+     /**
+@@ -1716,14 +1675,8 @@ public class RemoteExecutionService {
+     }
+ 
+     private void doClose() {
+-      // Rewinding can close an execution whose upload closes it as well. By then, onClose could
+-      // affect a newer execution with the same key.
+-      if (!closed.compareAndSet(false, true)) {
+-        return;
+-      }
+       spawnResultFuture.cancel(true);
+       onClose.run();
+-      spawnResultConsumers.arriveAndDeregister();
+     }
+   }
+ 
+@@ -1737,10 +1690,6 @@ public class RemoteExecutionService {
+       SpawnResult result, @Nullable LocalExecution execution) {
+     if (result.status().equals(SpawnResult.Status.SUCCESS) && result.exitCode() == 0) {
+       if (execution != null) {
+-        var rewoundActionSynchronizer = getRewoundActionSynchronizer();
+-        if (rewoundActionSynchronizer != null) {
+-          execution.registerForRewinding(rewoundActionSynchronizer);
+-        }
+         execution.spawnResultFuture.set(result);
+       }
+       return true;
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
+index e34d9c15bb..d282d1e42e 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizer.java
+@@ -323,11 +323,11 @@ public final class RemoteRewoundActionSynchronizer implements RewoundActionSynch
+   }
+ 
+   /**
+-   * Registers a cancellation callback for a task that may still read action outputs after the action
+-   * has completed, such as their upload or their reuse by other spawns.
++   * Registers a cancellation callback for an upload of action outputs that may still be running
++   * after the action has completed.
+    *
+-   * <p>The returned callback must be run once the task has completed so that it doesn't remain
+-   * registered (and thus retained) for the rest of the build.
++   * <p>The returned callback must be run once the upload has completed so that the task doesn't
++   * remain registered (and thus retained) for the rest of the build.
+    *
+    * @return a callback that unregisters this exact task
+    */
