@@ -1308,7 +1308,8 @@ class RepoContentsCacheTest(test_base.TestBase):
             files.append(os.path.join(l1_path, l2))
     return files
 
-  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+  def scratchToolRepos(self):
+    """Creates `//:tools`, whose select() branches each use another repo."""
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -1345,16 +1346,29 @@ class RepoContentsCacheTest(test_base.TestBase):
         ],
     )
 
+  def toolEntries(self):
+    """The recorded inputs files of `scratchToolRepos` by repo name."""
+    entries = {}
+    for recorded_inputs in self.recordedInputsFiles():
+      name_file = os.path.join(
+          recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+      )
+      try:
+        with open(name_file) as f:
+          entries[f.read()] = recorded_inputs
+      except FileNotFoundError:
+        # The entry of another repo, or one that GC just deleted.
+        pass
+    return entries
+
+  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+    self.scratchToolRepos()
+
     def entry_mtimes():
-      mtimes = {}
-      for recorded_inputs in self.recordedInputsFiles():
-        name_file = os.path.join(
-            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
-        )
-        if os.path.isfile(name_file):
-          with open(name_file) as f:
-            mtimes[f.read()] = os.path.getmtime(recorded_inputs)
-      return mtimes
+      return {
+          name: os.path.getmtime(recorded_inputs)
+          for name, recorded_inputs in self.toolEntries().items()
+      }
 
     # The query fetches the repos of both select() branches.
     self.RunBazel(['query', 'deps(//:tools)'])
@@ -1374,6 +1388,34 @@ class RepoContentsCacheTest(test_base.TestBase):
     mtimes = entry_mtimes()
     self.assertGreater(mtimes['host_tool'], long_ago)
     self.assertEqual(mtimes['other_tool'], long_ago)
+
+  def testGc_collectsTheEntriesThatOnlyAQueryUsedAfterADay(self):
+    self.scratchToolRepos()
+    # The query fetches the repos of both select() branches, the build uses one.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.RunBazel(['build', '//:tools'])
+    self.RunBazel(['shutdown'])
+    self.assertCountEqual(self.toolEntries(), ['host_tool', 'other_tool'])
+    two_days_ago = time.time() - 2 * 24 * 60 * 60
+    for recorded_inputs in self.toolEntries().values():
+      entry = recorded_inputs[: -len('.recorded_inputs')]
+      for file in (recorded_inputs, entry + '.query_only'):
+        if os.path.exists(file):
+          os.utime(file, (two_days_ago, two_days_ago))
+
+    # GC runs in the idle server of another workspace.
+    self.ScratchFile('gc/MODULE.bazel')
+    self.ScratchFile('gc/BUILD.bazel', ['filegroup(name = "nothing")'])
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '//:nothing'],
+        cwd=self.Path('gc'),
+    )
+
+    for _ in range(20):
+      if 'other_tool' not in self.toolEntries():
+        break
+      time.sleep(0.5)
+    self.assertCountEqual(self.toolEntries(), ['host_tool'])
 
 
 if __name__ == '__main__':

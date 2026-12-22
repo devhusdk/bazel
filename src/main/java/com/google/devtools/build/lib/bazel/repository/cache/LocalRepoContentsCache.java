@@ -79,9 +79,10 @@ import javax.annotation.concurrent.GuardedBy;
  * that only load packages, such as queries, load those of every {@code select()} branch, so their
  * hits are updated only once a later command of the same server analyzes a target that depends on
  * the repo (see {@link #refreshEntriesUsedBy}). Cached repos whose recorded inputs file is older
- * than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the least
- * recently used ones while the cache is larger than {@code --repo_contents_cache_gc_max_size}, and
- * contents directories that have no recorded inputs file.
+ * than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are those that no
+ * command that analyzes ever used, once no other command used them for {@link #QUERY_ONLY_MAX_AGE},
+ * the least recently used ones while the cache is larger than {@code
+ * --repo_contents_cache_gc_max_size}, and contents directories that have no recorded inputs file.
  *
  * <p>While a command runs, its server lists the entries it uses in a lease file in {@link
  * #LEASES_PATH} and holds an exclusive lock on the lease's lock file. Garbage collection skips the
@@ -102,6 +103,21 @@ public final class LocalRepoContentsCache {
    * reads their size from this file instead of walking their contents every time.
    */
   public static final String SIZE_SUFFIX = ".size";
+
+  /**
+   * The suffix of the empty file next to a cache entry that a command without analysis created and
+   * that no command that analyzes has used since. Its mtime is when a command without analysis last
+   * got the entry from the cache.
+   */
+  public static final String QUERY_ONLY_SUFFIX = ".query_only";
+
+  /**
+   * How long an entry that no command that analyzes ever used can stay unused before it is garbage
+   * collected. A query over all dependencies fetches the repos of every host and every {@code
+   * select()} branch, which no build on this machine may need. A day is long enough for daily
+   * queries to share them.
+   */
+  private static final Duration QUERY_ONLY_MAX_AGE = Duration.ofDays(1);
 
   /**
    * The path to a "lock" file, relative to {@link #LAYOUT_DIR}. Commands hold it shared while they
@@ -294,12 +310,22 @@ public final class LocalRepoContentsCache {
       return contentsDir.getParentDirectory().getBaseName() + "/" + contentsDir.getBaseName();
     }
 
-    /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
+    /** Records that a command that analyzes uses this entry, to delay GC for it. */
     private void touch() {
       try {
         recordedInputsFile.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+        queryOnlyFile(this).delete();
       } catch (IOException e) {
         // swallow the exception. it's not a huge deal.
+      }
+    }
+
+    /** Records that a command without analysis uses this entry, if only such commands ever did. */
+    private void touchQueryOnlyFile() {
+      try {
+        queryOnlyFile(this).setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+      } catch (IOException e) {
+        // Most likely, the file doesn't exist since a command that analyzes used the entry.
       }
     }
   }
@@ -470,6 +496,7 @@ public final class LocalRepoContentsCache {
       lastTouchNanos.put(candidate.contentsDir(), clock.nanoTime());
     } else {
       notRefreshedEntryOfRepo.put(repoName, candidate);
+      candidate.touchQueryOnlyFile();
     }
   }
 
@@ -585,6 +612,9 @@ public final class LocalRepoContentsCache {
         return LinkedEntry.UNUSABLE;
       }
     }
+    if (!commandAnalyzes) {
+      candidate.touchQueryOnlyFile();
+    }
     Path previous = entryOfRepo.put(repoName, contentsDir);
     if (notRefreshedEntryOfRepo.containsKey(repoName)) {
       // Left to refreshEntriesUsedBy.
@@ -676,6 +706,15 @@ public final class LocalRepoContentsCache {
           logger.atInfo().withCause(e).log("Could not write %s", sizeFile(newEntry));
         }
       }
+      if (!commandAnalyzes) {
+        try {
+          // Before another server can find the entry and delete this file.
+          FileSystemUtils.createEmptyFile(queryOnlyFile(newEntry));
+        } catch (IOException e) {
+          // The entry is kept as if a command that analyzes had created it.
+          logger.atInfo().withCause(e).log("Could not write %s", queryOnlyFile(newEntry));
+        }
+      }
       temporaryMarker.renameTo(cacheRecordedInputsFile);
     } catch (IOException e) {
       // Don't keep contents without recorded inputs. If this fails too, garbage collection collects
@@ -685,6 +724,7 @@ public final class LocalRepoContentsCache {
           moveToTrash(cacheRepoDir, trashDir);
         }
         sizeFile(newEntry).delete();
+        queryOnlyFile(newEntry).delete();
       } catch (IOException suppressed) {
         e.addSuppressed(suppressed);
       }
@@ -699,8 +739,9 @@ public final class LocalRepoContentsCache {
 
   /**
    * Creates a garbage collection {@link IdleTask} that deletes cached repos who are last accessed
-   * more than {@code maxAge} ago as well as duplicated repos, with an idle delay of {@code
-   * idleDelay}. Repos leased by running commands are kept.
+   * more than {@code maxAge} ago, or more than {@link #QUERY_ONLY_MAX_AGE} ago if no command that
+   * analyzes ever used them, as well as duplicated repos, with an idle delay of {@code idleDelay}.
+   * Repos leased by running commands are kept.
    *
    * @param maxAge the maximum age of cached repos to keep in the cache. If zero, no repo will be
    *     garbage collected due to age.
@@ -737,6 +778,7 @@ public final class LocalRepoContentsCache {
     root.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
     Instant now = Instant.ofEpochSecond(0, root.getLastModifiedTimeNanos());
     Instant cutoff = maxAge.isZero() ? Instant.MIN : now.minus(maxAge);
+    Instant queryOnlyCutoff = maxAge.isZero() ? Instant.MIN : now.minus(QUERY_ONLY_MAX_AGE);
     Path trashDir = ensureTrashDir();
     var leases = new LeaseReader(root.getChild(LEASES_PATH));
     Instant orphanCutoff = now.minus(ORPHAN_MIN_AGE);
@@ -769,7 +811,7 @@ public final class LocalRepoContentsCache {
             }
             Path entryDir = root.getChild(entryDirName);
             try {
-              collect(entryDir, cutoff, leased, trashDir);
+              collect(entryDir, cutoff, queryOnlyCutoff, leased, trashDir);
               deleteOrphanedContents(entryDir, orphanCutoff, leased, trashDir);
               deleteIfUnused(entryDir, leases.leasedHashes());
             } catch (FileNotFoundException e) {
@@ -810,7 +852,8 @@ public final class LocalRepoContentsCache {
    * Moves the old and duplicate entries of one predeclared inputs hash to the trash, except those
    * in {@code leased}. The caller must hold the cache-wide lock exclusively.
    */
-  private void collect(Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
+  private void collect(
+      Path entryDir, Instant cutoff, Instant queryOnlyCutoff, Set<String> leased, Path trashDir)
       throws InterruptedException, IOException {
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
     // Sort all recorded input files by descending mtime, so that deduplication keeps around the
@@ -826,6 +869,12 @@ public final class LocalRepoContentsCache {
         throw new InterruptedException();
       }
       var candidate = CandidateRepo.fromRecordedInputsFile(recordedInputsFile);
+      if (!leased.contains(candidate.id()) && isQueryOnlyAndOlder(candidate, queryOnlyCutoff)) {
+        // Before the check for identical entries, so that it doesn't delete one that a build used
+        // in favor of this one.
+        deleteEntry(candidate, trashDir);
+        continue;
+      }
       // In addition to deleting old entries, also remove identical entries. These may be created
       // when multiple Bazel servers fetch the same repo at the same time. The servers that have
       // their referenced entry deleted will roll over to the next entry on the next build.
@@ -838,22 +887,34 @@ public final class LocalRepoContentsCache {
       if (leased.contains(candidate.id())) {
         continue;
       }
-      if (Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(recordedInputsFile)).isBefore(cutoff)
-          || duplicate) {
+      if (isOlder(recordedInputsFile, cutoff) || duplicate) {
         deleteEntry(candidate, trashDir);
       }
     }
   }
 
+  /**
+   * Whether no command that analyzes ever used the entry, and no other command has used it since
+   * {@code cutoff}. A recent mtime of the recorded inputs file also counts as use: Bazel versions
+   * that share this layout but don't know query-only files only update that one.
+   */
+  private static boolean isQueryOnlyAndOlder(CandidateRepo candidate, Instant cutoff)
+      throws IOException {
+    Path queryOnlyFile = queryOnlyFile(candidate);
+    return queryOnlyFile.exists()
+        && isOlder(queryOnlyFile, cutoff)
+        && isOlder(candidate.recordedInputsFile(), cutoff);
+  }
+
+  private static boolean isOlder(Path file, Instant cutoff) {
+    return Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(file)).isBefore(cutoff);
+  }
+
   /** Deletes an entry. The caller must hold the cache-wide lock exclusively. */
   private void deleteEntry(CandidateRepo candidate, Path trashDir) throws IOException {
     candidate.recordedInputsFile().delete();
-    try {
-      sizeFile(candidate).delete();
-    } catch (IOException e) {
-      // The orphan pass deletes it later.
-      logger.atInfo().withCause(e).log("Could not delete %s", sizeFile(candidate));
-    }
+    deleteOrLog(sizeFile(candidate));
+    deleteOrLog(queryOnlyFile(candidate));
     try {
       moveToTrash(candidate.contentsDir(), trashDir);
     } catch (FileNotFoundException e) {
@@ -864,22 +925,33 @@ public final class LocalRepoContentsCache {
     }
   }
 
+  /** Deletes a size or query-only file. If that fails, the orphan pass deletes it later. */
+  private static void deleteOrLog(Path file) {
+    try {
+      file.delete();
+    } catch (IOException e) {
+      logger.atInfo().withCause(e).log("Could not delete %s", file);
+    }
+  }
+
   /**
    * Moves the contents directories of one predeclared inputs hash that have no recorded inputs
    * file, aren't in {@code leased} and haven't changed since {@code cutoff} to the trash. Only
-   * directories named like the UUIDs {@link #moveToCache} creates are considered. Their size files
-   * go with them, and so do size files of such entries that have neither recorded inputs nor
-   * contents, so that a size file never keeps the directory of a predeclared inputs hash from being
-   * deleted. The caller must hold the cache-wide lock exclusively.
+   * directories named like the UUIDs {@link #moveToCache} creates are considered. Their size and
+   * query-only files go with them, and so do those of such entries that have neither recorded
+   * inputs nor contents, so that they never keep the directory of a predeclared inputs hash from
+   * being deleted. The caller must hold the cache-wide lock exclusively.
    */
   private void deleteOrphanedContents(
       Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
       throws InterruptedException, IOException {
     for (Dirent dirent : entryDir.readdir(Symlinks.NOFOLLOW)) {
       String name = dirent.getName();
-      boolean sizeFile = dirent.getType() == Dirent.Type.FILE && name.endsWith(SIZE_SUFFIX);
-      if (sizeFile) {
+      boolean isFile = dirent.getType() == Dirent.Type.FILE;
+      if (isFile && name.endsWith(SIZE_SUFFIX)) {
         name = name.substring(0, name.length() - SIZE_SUFFIX.length());
+      } else if (isFile && name.endsWith(QUERY_ONLY_SUFFIX)) {
+        name = name.substring(0, name.length() - QUERY_ONLY_SUFFIX.length());
       } else if (dirent.getType() != Dirent.Type.DIRECTORY) {
         continue;
       }
@@ -888,14 +960,9 @@ public final class LocalRepoContentsCache {
           || entryDir.getChild(name + RECORDED_INPUTS_SUFFIX).exists()) {
         continue;
       }
-      if (sizeFile) {
-        Path file = entryDir.getChild(dirent.getName());
+      if (isFile) {
         if (!entryDir.getChild(name).exists(Symlinks.NOFOLLOW)) {
-          try {
-            file.delete();
-          } catch (IOException e) {
-            logger.atInfo().withCause(e).log("Could not delete %s", file);
-          }
+          deleteOrLog(entryDir.getChild(dirent.getName()));
         }
         continue;
       }
@@ -914,6 +981,7 @@ public final class LocalRepoContentsCache {
             || Instant.ofEpochSecond(0, lastChangedNanos).isBefore(cutoff)) {
           moveToTrash(contentsDir, trashDir);
           entryDir.getChild(name + SIZE_SUFFIX).delete();
+          entryDir.getChild(name + QUERY_ONLY_SUFFIX).delete();
         }
       } catch (FileNotFoundException e) {
         // Already deleted.
@@ -1029,7 +1097,8 @@ public final class LocalRepoContentsCache {
         oldTrash.createDirectoryAndParents();
         Path entryDir = path.getChild(name);
         if (!cutoff.equals(Instant.MIN)) {
-          collect(entryDir, cutoff, ImmutableSet.of(), oldTrash);
+          // The old layout has no query-only files.
+          collect(entryDir, cutoff, /* queryOnlyCutoff= */ cutoff, ImmutableSet.of(), oldTrash);
         }
         // Only look for orphans in directories that the old layout creates. Any other directory,
         // such as one of a different layout sharing this root, is not ours to delete.
@@ -1343,6 +1412,12 @@ public final class LocalRepoContentsCache {
 
   private static Path sizeFile(CandidateRepo candidate) {
     return candidate.contentsDir().replaceName(candidate.contentsDir().getBaseName() + SIZE_SUFFIX);
+  }
+
+  private static Path queryOnlyFile(CandidateRepo candidate) {
+    return candidate
+        .contentsDir()
+        .replaceName(candidate.contentsDir().getBaseName() + QUERY_ONLY_SUFFIX);
   }
 
   /**
