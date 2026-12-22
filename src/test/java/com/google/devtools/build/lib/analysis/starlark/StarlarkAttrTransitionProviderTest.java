@@ -255,15 +255,16 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         "owner(name = 'x', dep = '//dict_order:dep', defines = " + defines + ")");
   }
 
-  // The setting is the same string in both packages, but a different label.
+  // The value is the same string in both packages, but a different label.
   @Test
   public void analysisTestTransitionsDifferByPackageOfTheirSettings() throws Exception {
     for (String pkg : ImmutableList.of("a", "b")) {
       scratch.file(
           pkg + "/defs.bzl",
           """
-          my_transition = analysis_test_transition(settings = {":mode": "on"})
-          same_transition = analysis_test_transition(settings = {":mode": "on"})
+          settings = {"//command_line_option:platforms": ":platform"}
+          my_transition = analysis_test_transition(settings = settings)
+          same_transition = analysis_test_transition(settings = settings)
           my_test = rule(implementation = lambda ctx: [], analysis_test = True, attrs = {
               "dep": attr.label(cfg = my_transition),
               "same_dep": attr.label(cfg = same_transition),
