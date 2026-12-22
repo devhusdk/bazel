@@ -76,6 +76,7 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
 
     Artifact inputManifest = getBinArtifactWithNoOwner("dir/manifest.in");
     Artifact outputManifest = getBinArtifactWithNoOwner("dir.runfiles/MANIFEST");
+    Artifact treeStamp = getBinArtifactWithNoOwner("dir.runfiles_stamp");
     Artifact runfile = getBinArtifactWithNoOwner("dir/runfile");
     doAnswer(
             (i) -> {
@@ -106,12 +107,17 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
             inputManifest,
             runfiles,
             outputManifest,
+            treeStamp,
             /* repoMappingManifest= */ null,
             ActionEnvironment.EMPTY,
             RunfileSymlinksMode.CREATE,
-            "workspace");
+            "workspace",
+            /* preferTargetConfigurationRunfiles= */ false);
+    assertThat(action.getPrimaryOutput()).isEqualTo(outputManifest);
 
     action.execute(context);
+
+    assertThat(treeStamp.getPath().isFile(Symlinks.NOFOLLOW)).isTrue();
 
     @SuppressWarnings("unchecked")
     ArgumentCaptor<Map<PathFragment, PathFragment>> capture = ArgumentCaptor.forClass(Map.class);
@@ -138,6 +144,7 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
 
     Artifact inputManifest = getBinArtifactWithNoOwner("dir/manifest.in");
     Artifact outputManifest = getBinArtifactWithNoOwner("dir.runfiles/MANIFEST");
+    Artifact treeStamp = getBinArtifactWithNoOwner("dir.runfiles_stamp");
     Artifact runfile = getBinArtifactWithNoOwner("dir/runfile");
 
     Runfiles runfiles =
@@ -161,12 +168,17 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
             inputManifest,
             runfiles,
             outputManifest,
+            treeStamp,
             /* repoMappingManifest= */ null,
             ActionEnvironment.EMPTY,
             RunfileSymlinksMode.CREATE,
-            "workspace");
+            "workspace",
+            /* preferTargetConfigurationRunfiles= */ false);
+    assertThat(action.getPrimaryOutput()).isEqualTo(outputManifest);
 
     action.execute(context);
+
+    assertThat(treeStamp.getPath().isFile(Symlinks.NOFOLLOW)).isTrue();
     // Check that the OutputService is not used.
     verify(outputService, never()).createSymlinkTree(any(), any());
 

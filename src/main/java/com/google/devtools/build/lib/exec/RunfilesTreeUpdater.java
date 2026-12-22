@@ -136,6 +136,11 @@ public class RunfilesTreeUpdater {
     if (!inputManifest.exists()) {
       return true;
     }
+    // If SymlinkTreeAction created the tree in an earlier build with --build_runfile_links, it has
+    // to run again in the next one. This comes first so that it also applies if the update is
+    // interrupted.
+    execRoot.getRelative(RunfilesSupport.treeStampPath(tree.getExecPath())).delete();
+
     Path outputManifest =
         execRoot.getRelative(RunfilesSupport.outputManifestExecPath(tree.getExecPath()));
 

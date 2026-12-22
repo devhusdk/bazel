@@ -160,6 +160,23 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
               contents, enable_symlinks=False, links_flag=links_flag
           )
 
+  def testCopiedRunfileAfterChangeOfBuildRunfileLinks(self):
+    self.createProjectWithRunfiles()
+    # With --nobuild_runfile_links, the tree is updated outside of the action
+    # that creates it with --build_runfile_links. The latter must not be an
+    # action cache hit after that, even though its inputs are the same as when
+    # it last ran.
+    for contents, enable_symlinks, links_flag in [
+        ('one', False, '--build_runfile_links'),
+        ('two', False, '--nobuild_runfile_links'),
+        ('one', False, '--build_runfile_links'),
+        ('two', False, '--nobuild_runfile_links'),
+        ('one', True, '--build_runfile_links'),
+    ]:
+      self.assertRunfileContents(
+          contents, enable_symlinks=enable_symlinks, links_flag=links_flag
+      )
+
   def testRunfilesAfterChangeOfWindowsEnableSymlinks(self):
     for links_flag in ['--build_runfile_links', '--nobuild_runfile_links']:
       with self.subTest(links_flag):

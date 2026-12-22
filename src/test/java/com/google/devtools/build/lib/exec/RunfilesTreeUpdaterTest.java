@@ -15,6 +15,7 @@
 package com.google.devtools.build.lib.exec;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.joining;
 import static org.junit.Assert.assertThrows;
@@ -70,6 +71,8 @@ public final class RunfilesTreeUpdaterTest {
   /** Whether files can't be copied because the disk is full. */
   private boolean diskFull;
 
+  private RunfileSymlinksMode symlinksMode = RunfileSymlinksMode.CREATE;
+
   private final EmulatedSymlinksFileSystem fs =
       new EmulatedSymlinksFileSystem() {
         @Override
@@ -97,6 +100,10 @@ public final class RunfilesTreeUpdaterTest {
       ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "out");
   private final Path runfilesDir = execRoot.getRelative("out/tool.runfiles");
   private final Path manifest = runfilesDir.getChild("MANIFEST");
+
+  /** Shows that the tree is as SymlinkTreeAction left it. */
+  private final Path treeStamp = execRoot.getRelative("out/tool.runfiles_stamp");
+
   private final TreeMap<PathFragment, Artifact> mapping = new TreeMap<>();
   private final StoredEventHandler eventHandler =
       new StoredEventHandler() {
@@ -472,6 +479,33 @@ public final class RunfilesTreeUpdaterTest {
   }
 
   @Test
+  public void treeStamp_isDeletedByUpdate() throws Exception {
+    addFile("file", "content");
+    for (RunfileSymlinksMode mode : RunfileSymlinksMode.values()) {
+      symlinksMode = mode;
+      FileSystemUtils.createEmptyFile(treeStamp);
+
+      updateRunfiles();
+
+      assertWithMessage("%s", mode).that(treeStamp.exists()).isFalse();
+    }
+  }
+
+  @Test
+  public void treeStamp_isDeletedByFailedUpdate() throws Exception {
+    fs.setEmulateSymlinks(true);
+    Artifact file = addFile("file", "old");
+    updateRunfiles();
+    FileSystemUtils.createEmptyFile(treeStamp);
+    writeFile(file, "new");
+    diskFull = true;
+
+    assertThrows(ExecException.class, this::updateRunfiles);
+
+    assertThat(treeStamp.exists()).isFalse();
+  }
+
+  @Test
   public void symlinks_unchangedTree_keepsSymlinks() throws Exception {
     Artifact file = addFile("file", "content");
     addEmptyFile("empty");
@@ -533,7 +567,7 @@ public final class RunfilesTreeUpdaterTest {
     RunfilesTree tree = mock(RunfilesTree.class);
     when(tree.getExecPath()).thenReturn(runfilesDir.relativeTo(execRoot));
     when(tree.getMapping()).thenReturn(mapping);
-    when(tree.getSymlinksMode()).thenReturn(RunfileSymlinksMode.CREATE);
+    when(tree.getSymlinksMode()).thenReturn(symlinksMode);
     when(tree.getWorkspaceName()).thenReturn("_main");
     return tree;
   }
