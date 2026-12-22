@@ -225,6 +225,11 @@ Filed upstream:
 
 Not filed yet:
 
+- Remote repo contents cache: keep the files that were downloaded for a repo if a later command
+  looks the repo up again and gets the same contents. After `--nokeep_state_after_build`, every
+  repo served from memory was looked up again and its directory deleted. On Windows, that fails if
+  a process uses a file in it, and so did the fetch that followed (rules_dx run 50992966862:
+  `java.dll (Permission denied)` in the JDK's repo).
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
