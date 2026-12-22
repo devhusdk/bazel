@@ -63,6 +63,7 @@ java_library(
         "//src/test/java/com/google/devtools/build/lib/vfs/util",
         "//third_party/java/apache_commons_lang3",
         "//third_party/java/guava:collect",
+        "//third_party/java/guava:concurrent",
         "//third_party/java/guava:io",
         "//third_party/java/jsr305_annotations",
         "//third_party/java/junit",
