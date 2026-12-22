@@ -307,6 +307,15 @@ public final class RepositoryFetchFunction implements SkyFunction {
     } else {
       // Make sure marker file is up-to-date; correctly describes the current repository state
       Optional<String> outdatedReason = digestWriter.areRepositoryAndMarkerFileConsistent(env);
+      // An up-to-date repo from the repo contents cache that may not be read-only as requested, or
+      // vice versa, is set up again: a matching entry is looked up or fetched instead.
+      if (outdatedReason.isEmpty()
+          && repoContentsCache.isEnabled()
+          && repoContentsCache.isLinkedToEntryWithOtherReadOnlySetting(
+              repoRoot, digestWriter.predeclaredInputHash)) {
+        outdatedReason =
+            Optional.of("--experimental_repo_contents_cache_read_only changed since it was set up");
+      }
       // A repo that links to a cache entry that is gone, or that is in the layout of older Bazel
       // versions, is set up again.
       if (outdatedReason.isEmpty()
@@ -461,7 +470,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     repositoryName.getName(),
                     repoRoot,
                     digestWriter.markerPath,
-                    digestWriter.predeclaredInputHash);
+                    digestWriter.predeclaredInputHash,
+                    env.getListener());
           } catch (IOException e) {
             throw new RepositoryFunctionException(
                 new IOException(
