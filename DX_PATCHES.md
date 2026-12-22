@@ -225,6 +225,9 @@ Filed upstream:
 
 Not filed yet:
 
+- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
+  event protocol names the dependency chain and the constraint that the target platform lacks, as
+  the error for an explicitly requested target does.
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo

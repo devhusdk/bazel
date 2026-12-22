@@ -89,6 +89,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleContextTest
               //src/test/shell/integration:build_event_stream_test
               //src/test/shell/integration:sandboxing_test
+              //src/test/shell/integration:target_compatible_with_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
           - name: repo-contents-cache
