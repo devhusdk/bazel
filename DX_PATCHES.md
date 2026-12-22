@@ -425,6 +425,10 @@ Not filed yet:
 - Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
   tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
   both run the tests and build only group `x` of the other targets.
+- Limit glibc's malloc arenas of the server on Linux: the client sets `MALLOC_ARENA_MAX` for it
+  unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
+  there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
+  `bazel run` don't see the variable, and batch mode doesn't set it.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
