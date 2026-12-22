@@ -36,6 +36,20 @@ public interface TreeDeleter {
    */
   void deleteTree(Path path) throws IOException;
 
+  /**
+   * Like {@link #deleteTree}, but an asynchronous deleter never deletes the tree on the calling
+   * thread, no matter how many deletions are pending.
+   *
+   * <p>Meant for trees that were kept on purpose until now. There can be many of them at once, but
+   * they don't take up more disk space while they wait.
+   *
+   * @throws IOException if an error occurs while deleting the tree, or if an asynchronous deleter
+   *     can't move the tree away, in which case it stays where it is
+   */
+  default void deleteTreeLater(Path path) throws IOException {
+    deleteTree(path);
+  }
+
   /** Shuts down the tree deleter and cleans up pending operations, if any. */
   void shutdown();
 }

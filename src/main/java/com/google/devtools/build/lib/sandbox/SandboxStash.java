@@ -517,13 +517,13 @@ public class SandboxStash {
    * <p>Meant to be called between commands. Deletion may be asynchronous, but a stash that is about
    * to be deleted can't be taken anymore once this method returns.
    */
-  static void trim(int maxPerMnemonic, @Nullable TreeDeleter treeDeleter) {
+  static void trim(int maxPerMnemonic, TreeDeleter treeDeleter) {
     if (instance != null) {
       instance.trimInternal(maxPerMnemonic, treeDeleter);
     }
   }
 
-  private void trimInternal(int maxPerMnemonic, @Nullable TreeDeleter treeDeleter) {
+  private void trimInternal(int maxPerMnemonic, TreeDeleter treeDeleter) {
     try (SilentCloseable c = Profiler.instance().profile("SandboxStash.trim")) {
       mnemonicStashDirs.forEach(
           (mnemonic, stashDir) -> {
@@ -552,7 +552,14 @@ public class SandboxStash {
                 ready.remove(stash);
               }
               forgetStash(stash);
-              cleanDir(stash, treeDeleter);
+              try {
+                // The client is still waiting for the command to end, so don't delete anything here
+                // even if there are a lot of stashes.
+                treeDeleter.deleteTreeLater(stash);
+              } catch (IOException e) {
+                // It is still on disk, so the next call tries again.
+                logger.atWarning().withCause(e).log("Failed to delete sandbox stash %s", stash);
+              }
             }
           });
     }
