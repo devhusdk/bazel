@@ -67,6 +67,31 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('repo contents cache still not empty after 5 seconds')
 
+  def waitUntil(self, condition, description):
+    """Waits for what a Bazel server does once the command has ended."""
+    deadline = time.monotonic() + 60
+    while not condition():
+      if time.monotonic() > deadline:
+        self.fail('still waiting after a minute until ' + description)
+      time.sleep(0.1)
+
+  def isLocked(self, path):
+    """Returns whether a Bazel server holds a lock on a file."""
+    with open(path, 'r+b') as f:
+      try:
+        if self.IsWindows():
+          import msvcrt  # pylint: disable=g-import-not-at-top
+
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+          msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+          import fcntl  # pylint: disable=g-import-not-at-top
+
+          fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except OSError:
+        return True
+    return False
+
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
     self.assertLen(stdout, 1)
@@ -533,14 +558,34 @@ class RepoContentsCacheTest(test_base.TestBase):
             'repo = repository_rule(_repo_impl)',
         ],
     )
+    # The check holds a lock from before it deletes the trash until it ends.
+    cache_root = os.path.join(self.repo_contents_cache, 'v3')
+    trash = os.path.join(cache_root, '_trash', 'gc-interrupted')
+    os.makedirs(trash)
+
     # No disk has this much free space. The check doesn't wait for the default
     # idle delay.
-    _, _, stderr = self.RunBazel([
+    args = [
         'build',
         '--repo_contents_cache_gc_min_free_space=1000000T',
         '@my_repo//:haha',
-    ])
+    ]
+    _, _, stderr = self.RunBazel(args)
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    # Entries that were just used stay, for example for `bazel run`.
+    self.waitUntil(lambda: not os.path.exists(trash), 'the check has started')
+    self.waitUntil(
+        lambda: not self.isLocked(os.path.join(cache_root, 'free_space_lock')),
+        'the check has ended',
+    )
+    self.assertTrue(self.hasCacheEntry())
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+    self.RunBazel(args)
 
     # GC'd while server is alive: not cached, but also no crash
     self.sleepUntilCacheEmpty()

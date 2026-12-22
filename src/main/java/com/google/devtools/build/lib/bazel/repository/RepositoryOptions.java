@@ -169,10 +169,11 @@ public abstract class RepositoryOptions extends OptionsBase {
           Specifies how much disk space garbage collection of the repo contents cache keeps free.
           Whenever a command ends and the disk that holds the cache has less free space, the least
           recently used entries are garbage collected right away until that much is free, no matter
-          how recently they were used or how small the cache is. This doesn't wait for
-          `--repo_contents_cache_gc_idle_delay`, but a new command interrupts it. Entries a running
-          command uses are kept, so less space can stay free. If other files take up the space, this
-          can delete all other entries. If set to zero, the free space is not checked.
+          how small the cache is. This doesn't wait for `--repo_contents_cache_gc_idle_delay`, but a
+          new command interrupts it. Entries a running command uses and entries used in the last two
+          hours are kept, so less space can stay free. If other files take up the space, or while
+          the file system hasn't freed the space of deleted files yet, each command can delete more
+          entries until only those are left. If set to zero, the free space is not checked.
           """)
   public abstract long getRepoContentsCacheGcMinFreeSpace();
 

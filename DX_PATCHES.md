@@ -172,9 +172,10 @@ To be filed upstream:
   cache has less free space, delete the least recently used entries that no running command uses,
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
   can fill it before one of them is idle for long enough, and a size limit doesn't know what else
-  takes up space. Goes on top of #33173. Replaces the flag of the same name on 9.4.0-dxN, which
-  read the free space again after each entry and so could empty the cache on file systems that
-  free space late.
+  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
+  use their files after the command ends. Goes on top of #33173. Replaces the flag of the same name
+  on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache on
+  file systems that free space late.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
