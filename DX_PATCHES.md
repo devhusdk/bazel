@@ -201,6 +201,11 @@ Not filed yet:
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Restore outputs declared with `ctx.actions.declare_symlink` as links on Windows when symlinks are
+  emulated, instead of copying a target that is an existing file, which failed the action with
+  "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
+  identical one, its links are created at their final path, as Windows resolves a relative target
+  when the link is created. Stacked on #33613.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
