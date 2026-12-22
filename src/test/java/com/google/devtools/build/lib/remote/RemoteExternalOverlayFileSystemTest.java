@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -30,6 +31,7 @@ import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.SymlinkNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
@@ -60,6 +62,11 @@ import org.junit.runners.JUnit4;
 
 @RunWith(JUnit4.class)
 public final class RemoteExternalOverlayFileSystemTest {
+  private static final PathFragment EXTERNAL_ROOT = PathFragment.create("/output/external");
+  private static final RepositoryName REPO = RepositoryName.createUnvalidated("repo");
+  private static final PathFragment REPO_DIR = EXTERNAL_ROOT.getChild("repo");
+  private static final PathFragment FILE_IN_USE = REPO_DIR.getChild("java.dll");
+
   private final SkyFunction.Environment env = mock(SkyFunction.Environment.class);
 
   @Test
@@ -634,42 +641,96 @@ public final class RemoteExternalOverlayFileSystemTest {
   public void injectRemoteRepo_sameContentsInNextCommand_keepsDownloadedFilesInUse()
       throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
-    var externalRoot = PathFragment.create("/output/external");
-    var repo = RepositoryName.create("repo");
-    var repoDir = externalRoot.getChild(repo.getName());
-    var library = repoDir.getChild("java.dll");
-    // Like Windows, refuse to delete a file that a process has loaded.
-    var nativeFs =
-        new InMemoryFileSystem(DigestHashFunction.SHA256) {
-          @Override
-          public boolean delete(PathFragment path) throws IOException {
-            if (path.equals(library)) {
-              throw new IOException(path + " (Permission denied)");
-            }
-            return super.delete(path);
-          }
-        };
-    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
+    var nativeFs = new FileInUseFileSystem();
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
     var tree = treeWithFile(digestUtil, "java.dll", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "java.dll");
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(repo, tree, "marker", env)).isTrue();
-      // Only this file has been downloaded, as the input of an action. The repo is still served
-      // from memory.
-      FileSystemUtils.writeContent(nativeFs.getPath(library), UTF_8, "contents");
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+
+      assertThat(FileSystemUtils.readContent(nativeFs.getPath(FILE_IN_USE), UTF_8))
+          .isEqualTo("contents");
+      assertThat(overlay.getPath(FILE_IN_USE).getFastDigest())
+          .isEqualTo(DigestUtil.toBinaryDigest(digestUtil.compute("contents".getBytes(UTF_8))));
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_afterInterruptedPrefetch_keepsDownloadedFilesInUse()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new FileInUseFileSystem();
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "java.dll", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "java.dll");
+
+    startCommand(overlay, digestUtil, SettableFuture.create());
+    try {
+      Thread.currentThread().interrupt();
+      assertThrows(
+          InterruptedException.class, () -> overlay.injectRemoteRepo(REPO, tree, "marker", env));
     } finally {
       overlay.afterCommand();
     }
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(repo, tree, "marker", env)).isTrue();
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
 
-      assertThat(FileSystemUtils.readContent(nativeFs.getPath(library), UTF_8))
-          .isEqualTo("contents");
-      assertThat(overlay.getPath(library).getFastDigest())
-          .isEqualTo(DigestUtil.toBinaryDigest(digestUtil.compute("contents".getBytes(UTF_8))));
+      assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_afterFailedPrefetchAndFetch_keepsDownloadedFilesInUse()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new FileInUseFileSystem();
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "java.dll", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "java.dll");
+
+    startCommand(overlay, digestUtil, immediateFailedFuture(new IOException("unavailable")));
+    try {
+      assertThrows(IOException.class, () -> overlay.injectRemoteRepo(REPO, tree, "marker", env));
+      // The repo is fetched instead, which starts with deleting its directory.
+      assertThrows(IOException.class, () -> overlay.deleteTree(REPO_DIR));
+    } finally {
+      overlay.afterCommand();
+    }
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+
+      assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_afterCommandWithoutCache_keepsDownloadedFilesInUse()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new FileInUseFileSystem();
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "java.dll", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "java.dll");
+
+    overlay.notifyNoCacheAvailable(mock(MemoizingEvaluator.class));
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+
+      assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
     } finally {
       overlay.afterCommand();
     }
@@ -680,27 +741,130 @@ public final class RemoteExternalOverlayFileSystemTest {
       throws Exception {
     var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
     var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
-    var externalRoot = PathFragment.create("/output/external");
-    var overlay = new RemoteExternalOverlayFileSystem(externalRoot, nativeFs);
-    var repo = RepositoryName.create("repo");
-    var oldFile = externalRoot.getChild(repo.getName()).getChild("old");
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    injectAndDownload(
+        overlay, nativeFs, digestUtil, treeWithFile(digestUtil, "old", "contents"), "old");
 
     startCommand(overlay, digestUtil);
     try {
-      var tree = treeWithFile(digestUtil, "old", "contents");
-      assertThat(overlay.injectRemoteRepo(repo, tree, "marker", env)).isTrue();
-      FileSystemUtils.writeContent(nativeFs.getPath(oldFile), UTF_8, "contents");
+      var tree = treeWithFile(digestUtil, "new", "contents");
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "new_marker", env)).isTrue();
+
+      assertThat(nativeFs.getPath(REPO_DIR.getChild("old")).exists()).isFalse();
+      assertThat(overlay.getPath(REPO_DIR.getChild("old")).exists()).isFalse();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_sameContentsAfterFetch_deletesFetchedFiles() throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "data", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "data");
+
+    overlay.notifyNoCacheAvailable(mock(MemoizingEvaluator.class));
+    overlay.deleteTree(REPO_DIR);
+    var fetchedFile = nativeFs.getPath(REPO_DIR.getChild("fetched"));
+    fetchedFile.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(fetchedFile, UTF_8, "contents");
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+
+      assertThat(fetchedFile.exists()).isFalse();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_sameContentsAfterMaterialization_deletesAddedFiles()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "data", "contents");
+    var addedFile = nativeFs.getPath(REPO_DIR.getChild("added"));
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      overlay.ensureMaterialized(REPO, /* requester= */ null);
+      FileSystemUtils.writeContent(addedFile, UTF_8, "contents");
     } finally {
       overlay.afterCommand();
     }
 
     startCommand(overlay, digestUtil);
     try {
-      var tree = treeWithFile(digestUtil, "new", "contents");
-      assertThat(overlay.injectRemoteRepo(repo, tree, "new_marker", env)).isTrue();
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
 
-      assertThat(nativeFs.getPath(oldFile).exists()).isFalse();
-      assertThat(overlay.getPath(oldFile).exists()).isFalse();
+      assertThat(addedFile.exists()).isFalse();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void injectRemoteRepo_sameContentsAfterReplacementWithSymlink_deletesSymlink()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_ROOT, nativeFs);
+    var tree = treeWithFile(digestUtil, "data", "contents");
+    injectAndDownload(overlay, nativeFs, digestUtil, tree, "data");
+
+    // Vendoring replaces the directory on the host file system.
+    overlay.notifyNoCacheAvailable(mock(MemoizingEvaluator.class));
+    var vendoredDir = nativeFs.getPath("/vendor/repo");
+    vendoredDir.getParentDirectory().createDirectoryAndParents();
+    nativeFs.getPath(REPO_DIR).renameTo(vendoredDir);
+    nativeFs.getPath(REPO_DIR).createSymbolicLink(vendoredDir);
+
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+
+      assertThat(nativeFs.getPath(REPO_DIR).isSymbolicLink()).isFalse();
+      assertThat(vendoredDir.getChild("data").exists()).isTrue();
+    } finally {
+      overlay.afterCommand();
+    }
+  }
+
+  /** Like Windows, refuses to delete a file that a process has loaded. */
+  private static final class FileInUseFileSystem extends InMemoryFileSystem {
+    FileInUseFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public boolean delete(PathFragment path) throws IOException {
+      if (path.equals(FILE_IN_USE)) {
+        throw new IOException(path + " (Permission denied)");
+      }
+      return super.delete(path);
+    }
+  }
+
+  /**
+   * Runs a command that serves the repo from memory and downloads only the given file, e.g. as the
+   * input of an action.
+   */
+  private void injectAndDownload(
+      RemoteExternalOverlayFileSystem overlay,
+      InMemoryFileSystem nativeFs,
+      DigestUtil digestUtil,
+      Tree tree,
+      String file)
+      throws Exception {
+    startCommand(overlay, digestUtil);
+    try {
+      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      FileSystemUtils.writeContent(nativeFs.getPath(REPO_DIR.getChild(file)), UTF_8, "contents");
     } finally {
       overlay.afterCommand();
     }
@@ -729,9 +893,17 @@ public final class RemoteExternalOverlayFileSystemTest {
 
   private static void startCommand(RemoteExternalOverlayFileSystem overlay, DigestUtil digestUtil)
       throws Exception {
+    startCommand(overlay, digestUtil, immediateVoidFuture());
+  }
+
+  private static void startCommand(
+      RemoteExternalOverlayFileSystem overlay,
+      DigestUtil digestUtil,
+      ListenableFuture<Void> prefetch)
+      throws Exception {
     var prefetcher = mock(AbstractActionInputPrefetcher.class);
     when(prefetcher.prefetchFilesInterruptibly(isNull(), any(), any(), any(), any()))
-        .thenReturn(immediateVoidFuture());
+        .thenReturn(prefetch);
     overlay.beforeCommand(
         new InMemoryCombinedCache(digestUtil),
         prefetcher,

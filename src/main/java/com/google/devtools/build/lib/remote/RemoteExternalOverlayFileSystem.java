@@ -109,7 +109,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private final Set<String> materializedRepos = ConcurrentHashMap.newKeySet();
   // As long as a repo name appears as a key in this map, the repo contents are available in
   // externalFs.
-  private final ConcurrentHashMap<String, InMemoryRepo> inMemoryRepos = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, String> markerFileContents = new ConcurrentHashMap<>();
+  // The digest of the Tree that all files in the native directory of a repo were downloaded from.
+  // There may be any number of them, from none to all. This outlives the in-memory contents of the
+  // repo, but not a deletion of its native directory or a full materialization: from then on, a
+  // repo rule or a user may have put other files there.
+  private final ConcurrentHashMap<String, Digest> downloadedTrees = new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
   // A materialization writes to the native directory of its repo until its task ends, which may be
   // after the future of the task has been cancelled. It holds the read locks of both
@@ -129,14 +134,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Nullable private Supplier<MemoizingEvaluator> evaluator;
   @Nullable private Duration remoteCacheTtl;
   @Nullable private ListeningExecutorService materializationExecutor;
-
-  /**
-   * A repo served from {@link #externalFs}.
-   *
-   * @param markerFile the contents of the marker file to write once the repo is materialized
-   * @param treeDigest the digest of the {@link Tree} the repo was injected from
-   */
-  private record InMemoryRepo(String markerFile, Digest treeDigest) {}
 
   public RemoteExternalOverlayFileSystem(PathFragment externalDirectory, FileSystem nativeFs) {
     super(nativeFs.getDigestFunction());
@@ -225,8 +222,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     try {
       // Match cache-hit metadata so unchanged files can prune invalidation after a fresh fetch.
       injectRepoContents(repo, contents, unused -> {}, unused -> {});
-      inMemoryRepos.put(
-          repo.getName(), new InMemoryRepo(markerFile, cache.digestUtil().compute(contents)));
+      markerFileContents.put(repo.getName(), markerFile);
     } catch (IOException e) {
       evictInMemoryRepo(repo.getName());
       throw e;
@@ -241,7 +237,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     String repoName = path.getSegment(externalDirectorySegmentCount);
     // Only repos injected from the remote cache can lose files. The repo is evicted and its fetch
     // invalidated in afterCommand.
-    if (!inMemoryRepos.containsKey(repoName)) {
+    if (!markerFileContents.containsKey(repoName)) {
       return false;
     }
     reposWithLostFiles.add(repoName);
@@ -277,7 +273,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       throw new IllegalStateException("In-memory file system is not expected to throw", e);
     }
     materializedRepos.remove(repoName);
-    inMemoryRepos.remove(repoName);
+    markerFileContents.remove(repoName);
   }
 
   /** Invalidates the {@link SkyFunctions#REPOSITORY_DIRECTORY} nodes of the given repos. */
@@ -307,19 +303,20 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     deleteExcludingMaterializations(
         repoDir,
         () -> {
-          // A repo that is still in memory is looked up again if its Skyframe node is gone, e.g.
-          // after a command with --nokeep_state_after_build. The files that have been downloaded
-          // for it may be in use, e.g. by a persistent worker that runs from a JDK in the repo, and
-          // can't be deleted on Windows then. Keep them if the contents are still the same: each
-          // of them is verified before it is used again.
-          var previous = inMemoryRepos.get(repo.getName());
-          if (previous == null
-              || !previous.treeDigest().equals(treeDigest)
-              || !externalFs.exists(repoDir)) {
+          // A repo is looked up again if its Skyframe node is gone, e.g. after a command with
+          // --nokeep_state_after_build. The files that have been downloaded for it may be in use,
+          // e.g. by a persistent worker that runs from a JDK in the repo, and can't be deleted on
+          // Windows then. Keep them if they come from the same contents: each of them is verified
+          // before it is used again. The directory may have been replaced with a symlink, e.g. to a
+          // vendored repo, which must not be written through.
+          if (!treeDigest.equals(downloadedTrees.get(repo.getName()))
+              || !nativeFs.isDirectory(repoDir, /* followSymlinks= */ false)) {
             nativeFs.deleteTree(repoDir);
           }
           externalFs.deleteTree(repoDir);
-          inMemoryRepos.remove(repo.getName());
+          markerFileContents.remove(repo.getName());
+          // Set this before the first download, so that it also holds if the prefetch fails.
+          downloadedTrees.put(repo.getName(), treeDigest);
         });
     materializedRepos.remove(repo.getName());
     var unused = delete(externalDirectory.getChild(repo.getMarkerFileName()));
@@ -346,7 +343,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     nativeFs.createDirectoryAndParents(repoDir);
     // Keep the marker file contents in memory so that it can be written out when the repo is
     // materialized. This doubles as a presence marker for the in-memory repo contents.
-    inMemoryRepos.put(repo.getName(), new InMemoryRepo(markerFile, treeDigest));
+    markerFileContents.put(repo.getName(), markerFile);
     return true;
   }
 
@@ -517,7 +514,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   @Override
   public void ensureMaterialized(RepositoryName repo, @Nullable String requester)
       throws IOException, InterruptedException {
-    if (!inMemoryRepos.containsKey(repo.getName())) {
+    if (!markerFileContents.containsKey(repo.getName())) {
       // The repo has not been injected into the in-memory file system, or has already been
       // materialized. If it is a native repo, it may still contain symlinks into repos that are
       // served from memory, which must be materialized before the native repo is accessed
@@ -537,7 +534,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
                 /* canJoin= */ unusedAttributes -> true,
                 () -> {
                   // Another caller may have finished since the presence check above.
-                  if (!inMemoryRepos.containsKey(repo.getName())) {
+                  if (!markerFileContents.containsKey(repo.getName())) {
                     return immediateVoidFuture();
                   }
                   return materializationExecutor.submit(() -> {
@@ -553,11 +550,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   private void materializeSymlinkTargetReposBelow(Path nativeDir, @Nullable String requester)
       throws IOException, InterruptedException {
-    if (inMemoryRepos.isEmpty() || !nativeDir.isDirectory(Symlinks.NOFOLLOW)) {
+    if (markerFileContents.isEmpty() || !nativeDir.isDirectory(Symlinks.NOFOLLOW)) {
       return;
     }
     for (Dirent dirent : nativeDir.readdir(Symlinks.NOFOLLOW)) {
-      if (inMemoryRepos.isEmpty()) {
+      if (markerFileContents.isEmpty()) {
         return;
       }
       Path child = nativeDir.getChild(dirent.getName());
@@ -629,6 +626,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
       reporter.post(new MaterializationProgress(repo, requester, /* finished= */ true));
     }
     materializedRepos.add(repo.getName());
+    downloadedTrees.remove(repo.getName());
 
     // After the repo has been copied, atomically materialize the marker file. This ensures that the
     // repo doesn't have to be refetched after the next server restart.
@@ -636,7 +634,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     var markerFileSibling =
         nativeFs.getPath(externalDirectory.getChild(repo.getMarkerFileName() + ".tmp"));
     FileSystemUtils.writeContentAsLatin1(
-        markerFileSibling, inMemoryRepos.remove(repo.getName()).markerFile());
+        markerFileSibling, markerFileContents.remove(repo.getName()));
     markerFileSibling.renameTo(markerFile);
   }
 
@@ -685,7 +683,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   public void notifyNoCacheAvailable(MemoizingEvaluator evaluator) {
     checkState(materializationExecutor == null, "must not be called when active");
-    var reposToDiscard = ImmutableSet.copyOf(inMemoryRepos.keySet());
+    var reposToDiscard = ImmutableSet.copyOf(markerFileContents.keySet());
     reposToDiscard.forEach(this::evictInMemoryRepo);
     invalidateRepoDirectories(evaluator, reposToDiscard);
   }
@@ -694,7 +692,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   public int getMaterializationPermissions(PathFragment path, int defaultPermissions)
       throws IOException {
     if (path.startsWith(externalDirectory)) {
-      // injectRemoteRepo prefetches before setting inMemoryRepos, so fsForPath would select
+      // injectRemoteRepo prefetches before setting markerFileContents, so fsForPath would select
       // nativeFs. Read externalFs directly so prefetched files preserve the cached executable bit.
       var stat = externalFs.statIfFound(path, /* followSymlinks= */ true);
       if (stat != null && stat.isFile()) {
@@ -854,6 +852,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         path,
         () -> {
           nativeFs.deleteTree(path);
+          forgetDownloadedTrees(path);
           externalFs.deleteTree(path);
         });
   }
@@ -864,8 +863,21 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
         dir,
         () -> {
           nativeFs.deleteTreesBelow(dir);
+          forgetDownloadedTrees(dir);
           externalFs.deleteTreesBelow(dir);
         });
+  }
+
+  /**
+   * Forgets where the files below the given native path came from. Must only be called after they
+   * have been deleted: if that fails, those that are left are still the downloaded ones.
+   */
+  private void forgetDownloadedTrees(PathFragment path) {
+    if (externalDirectory.startsWith(path)) {
+      downloadedTrees.clear();
+    } else if (path.startsWith(externalDirectory)) {
+      downloadedTrees.remove(path.getSegment(externalDirectorySegmentCount));
+    }
   }
 
   private interface Deletion {
@@ -932,7 +944,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    */
   private <T> T read(PathFragment path, boolean followLast, Read<T> read) throws IOException {
     FileSystem fs = fsForPath(path);
-    if (fs == externalFs || inMemoryRepos.isEmpty() || !path.startsWith(externalDirectory)) {
+    if (fs == externalFs || markerFileContents.isEmpty() || !path.startsWith(externalDirectory)) {
       return read.apply(fs, path);
     }
     PathFragment resolved = resolveIntoMemory(path, followLast);
@@ -999,7 +1011,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   private FileSystem fsForPath(PathFragment path) {
     if (path.startsWith(externalDirectory) && !path.equals(externalDirectory)) {
       String repoName = path.getSegment(externalDirectorySegmentCount);
-      var hasBeenInjected = inMemoryRepos.containsKey(repoName);
+      var hasBeenInjected = markerFileContents.containsKey(repoName);
       var hasBeenMaterialized = materializedRepos.contains(repoName);
       if (hasBeenInjected && !hasBeenMaterialized) {
         // The repo may have been deleted due to refetching. Clean up in-memory state if that is the
@@ -1015,7 +1027,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
           return externalFs;
         }
         materializedRepos.remove(repoName);
-        inMemoryRepos.remove(repoName);
+        markerFileContents.remove(repoName);
       }
       // Fall back to the native file system if the repo has been materialized, deleted, or never
       // injected.
