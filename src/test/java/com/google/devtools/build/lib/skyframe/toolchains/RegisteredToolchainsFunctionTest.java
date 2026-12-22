@@ -107,6 +107,83 @@ public class RegisteredToolchainsFunctionTest extends ToolchainTestCase {
   }
 
   @Test
+  public void onlyRequestedTypeIsConfigured_typeAlias() throws Exception {
+    scratch.file(
+        "types/BUILD",
+        """
+        package(default_visibility = ["//visibility:public"])
+        toolchain_type(name = "other_type")
+        alias(name = "inner_alias", actual = ":other_type")
+        """);
+    scratch.file(
+        "extra/BUILD",
+        """
+        alias(name = "outer_alias", actual = "//types:inner_alias")
+        alias(name = "requested_alias", actual = "//toolchain:test_toolchain")
+        toolchain(
+            name = "other_toolchain",
+            toolchain_type = ":outer_alias",
+            toolchain = ":other_impl",
+        )
+        toolchain(
+            name = "requested_toolchain",
+            toolchain_type = ":requested_alias",
+            toolchain = ":requested_impl",
+        )
+        """);
+    useConfiguration("--extra_toolchains=//extra:other_toolchain,//extra:requested_toolchain");
+    SkyKey key =
+        RegisteredToolchainsValue.key(
+            targetConfigKey,
+            testToolchainTypeLabel,
+            /* debug= */ false,
+            /* restrictToModule= */ null);
+    EvaluationResult<RegisteredToolchainsValue> result = requestToolchainsFromSkyframe(key);
+    assertThatEvaluationResult(result).hasNoError();
+    assertToolchainLabels(result.get(key))
+        .contains(Label.parseCanonicalUnchecked("//extra:requested_impl"));
+    assertThat(getKnownConfigurations("//extra:other_toolchain")).isEmpty();
+
+    SkyKey otherKey =
+        RegisteredToolchainsValue.key(
+            targetConfigKey,
+            Label.parseCanonicalUnchecked("//types:other_type"),
+            /* debug= */ false,
+            /* restrictToModule= */ null);
+    result = requestToolchainsFromSkyframe(otherKey);
+    assertThatEvaluationResult(result).hasNoError();
+    assertToolchainLabels(result.get(otherKey))
+        .containsExactly(Label.parseCanonicalUnchecked("//extra:other_impl"));
+  }
+
+  @Test
+  public void typeAliasCycleReportsError() throws Exception {
+    scratch.file(
+        "extra/BUILD",
+        """
+        alias(name = "first", actual = ":second")
+        alias(name = "second", actual = ":first")
+        toolchain(
+            name = "extra_toolchain",
+            toolchain_type = ":first",
+            toolchain = ":impl",
+        )
+        """);
+    reporter.removeHandler(failFastHandler);
+    useConfiguration("--extra_toolchains=//extra:extra_toolchain");
+    SkyKey key =
+        RegisteredToolchainsValue.key(
+            targetConfigKey,
+            testToolchainTypeLabel,
+            /* debug= */ false,
+            /* restrictToModule= */ null);
+
+    EvaluationResult<RegisteredToolchainsValue> result = requestToolchainsFromSkyframe(key);
+
+    assertThat(result.hasError()).isTrue();
+  }
+
+  @Test
   public void configurableTypeAliasIsPreserved() throws Exception {
     scratch.file(
         "extra/BUILD",
