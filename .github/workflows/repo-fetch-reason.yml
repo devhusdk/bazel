@@ -53,7 +53,8 @@ jobs:
           ref: ${{ matrix.ref }}
           fetch-depth: 2
           path: bazel
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Put the earlier sources back
         if: matrix.before
@@ -81,6 +82,8 @@ jobs:
           exit "${PIPESTATUS[0]}"
 
   windows:
+    # Run 50947489318 has this job for the same commit.
+    if: false
     name: windows (dx10)
     runs-on: windows-2022
     timeout-minutes: 240
