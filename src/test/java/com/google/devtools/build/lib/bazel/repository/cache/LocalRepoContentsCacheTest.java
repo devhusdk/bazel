@@ -1453,9 +1453,14 @@ public final class LocalRepoContentsCacheTest {
   /** An entry of a Bazel without {@link LocalRepoContentsCache#LAYOUT_DIR}, next to the layout. */
   private static Path addOldLayoutEntry(Path cachePath, String name, long mtimeNanos)
       throws IOException {
-    var repo = cachePath.getRelative("first/" + name);
+    return addOldLayoutEntry(cachePath, "first", name, mtimeNanos);
+  }
+
+  private static Path addOldLayoutEntry(
+      Path cachePath, String entryDir, String name, long mtimeNanos) throws IOException {
+    var repo = cachePath.getChild(entryDir).getChild(name);
     repo.createDirectoryAndParents();
-    var inputs = cachePath.getRelative("first/" + name + ".recorded_inputs");
+    var inputs = repo.replaceName(name + ".recorded_inputs");
     FileSystemUtils.writeContentAsLatin1(inputs, "inputs " + name);
     inputs.setLastModifiedTimeNanos(mtimeNanos);
     return repo;
@@ -1499,6 +1504,61 @@ public final class LocalRepoContentsCacheTest {
     newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
 
     assertThat(old.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_collectsTheOldLayoutExceptForADirectoryItCannotRead() throws Exception {
+    var unreadable = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+            // The first of the two that garbage collection reads, so that it has to go on.
+            if (path.getBaseName().startsWith("old-")
+                && (unreadable.compareAndSet(null, path) || path.equals(unreadable.get()))) {
+              throw new IOException(path + " (Permission denied)");
+            }
+            return super.getDirectoryEntries(path);
+          }
+        };
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    var first = addOldLayoutEntry(cachePath, "old-first", "repo", 1);
+    var second = addOldLayoutEntry(cachePath, "old-second", "repo", 1);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(unreadable.get()).isNotNull();
+    var firstIsUnreadable = first.getParentDirectory().asFragment().equals(unreadable.get());
+    assertThat(first.exists()).isEqualTo(firstIsUnreadable);
+    assertThat(second.exists()).isEqualTo(!firstIsUnreadable);
+  }
+
+  @Test
+  public void gc_deletesTheOldTrashExceptForWhatItCannotDelete() throws Exception {
+    var oldTrash = new AtomicReference<PathFragment>();
+    var stuck = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void deleteTree(PathFragment path) throws IOException {
+            // The first of the two that garbage collection deletes, so that it has to go on.
+            if (path.getParentDirectory().equals(oldTrash.get())
+                && (stuck.compareAndSet(null, path) || path.equals(stuck.get()))) {
+              throw new IOException(path + " (Permission denied)");
+            }
+            super.deleteTree(path);
+          }
+        };
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystem);
+    var trash = cachePath.getChild(LocalRepoContentsCache.TRASH_PATH);
+    trash.getChild("first").createDirectoryAndParents();
+    trash.getChild("second").createDirectoryAndParents();
+    oldTrash.set(trash.asFragment());
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(stuck.get()).isNotNull();
+    assertThat(trash.getDirectoryEntries()).containsExactly(fileSystem.getPath(stuck.get()));
   }
 
   @Test
@@ -3732,6 +3792,35 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_readOnly_sharesContentsEvenIfItCannotListTheOldLayout() throws Exception {
+    assumeUnixPermissions();
+    var unlistable = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public Collection<Dirent> readdir(PathFragment path, boolean followSymlinks)
+              throws IOException {
+            if (path.equals(unlistable.get())) {
+              throw new IOException(path + " (Permission denied)");
+            }
+            return super.readdir(path, followSymlinks);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    Path cachePath = outputBase.getChild("cache");
+    var cache = newCache(cachePath, /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+    unlistable.set(cachePath.asFragment());
+
+    collectIdle(cache);
+
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(ownsContents(second)).isFalse();
+    assertIntact(first, second);
+  }
+
+  @Test
   public void gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing() throws Exception {
     assumeUnixPermissions();
     Path outputBase = TestUtils.createUniqueTmpDir(interruptingHashing());
@@ -3935,6 +4024,74 @@ public final class LocalRepoContentsCacheTest {
     assertThat(toChange.get()).isNull();
     assertThat(ownsContents(third)).isTrue();
     assertIntact(third);
+  }
+
+  @Test
+  public void gc_readOnly_neverLinksSharedContentsThatChangedAfterItCreatedThem()
+      throws Exception {
+    assumeUnixPermissions();
+    var creator = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createSymbolicLink(
+              PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
+              throws IOException {
+            super.createSymbolicLink(linkPath, targetFragment, type);
+            if (isInSharedContentsDir(targetFragment) && creator.compareAndSet(null, linkPath)) {
+              // As a user could before the garbage collection links the next entry.
+              overwriteData(getPath(linkPath));
+            }
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(creator.get()).isNotNull();
+    var other = creator.get().equals(first.contentsDir().asFragment()) ? second : first;
+    assertThat(ownsContents(other)).isTrue();
+    assertIntact(other);
+  }
+
+  @Test
+  public void gc_readOnly_sharesContentsWhileTheirDigestCannotBeSaved() throws Exception {
+    assumeUnixPermissions();
+    var failed = new AtomicBoolean();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+              throws IOException {
+            if (targetPath.getBaseName().endsWith(".contents_digest")) {
+              failed.set(true);
+              throw new IOException(targetPath + " (No space left on device)");
+            }
+            super.renameTo(sourcePath, targetPath);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(failed.get()).isTrue();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(ownsContents(second)).isFalse();
+
+    // The digest of the shared contents isn't saved either.
+    var third = fetchIntoCache(cache, outputBase, "third");
+    collectIdle(cache);
+
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertThat(ownsContents(third)).isFalse();
+    assertIntact(first, second, third);
   }
 
   @Test
