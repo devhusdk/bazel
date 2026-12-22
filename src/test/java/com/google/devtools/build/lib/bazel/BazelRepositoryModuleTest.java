@@ -72,6 +72,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.common.options.OptionsParser;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.UUID;
 import org.junit.Before;
@@ -83,6 +84,9 @@ import org.junit.runners.JUnit4;
 @RunWith(JUnit4.class)
 public final class BazelRepositoryModuleTest {
   private static final String ENTRY_HASH = "a".repeat(64);
+
+  // Not 1: NTFS stores timestamps in 100ns ticks, so 1ns would read back as 0.
+  private static final long OLD_MTIME_NANOS = Duration.ofSeconds(1).toNanos();
 
   private final BazelRepositoryModule module = new BazelRepositoryModule(ImmutableMap.of());
   private boolean diskIsFull;
@@ -184,7 +188,7 @@ public final class BazelRepositoryModuleTest {
     Path recordedInputs =
         entryDir.getChild(name + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
     FileSystemUtils.writeContentAsLatin1(recordedInputs, "inputs");
-    recordedInputs.setLastModifiedTimeNanos(1);
+    recordedInputs.setLastModifiedTimeNanos(OLD_MTIME_NANOS);
     return new CandidateRepo(recordedInputs, contentsDir);
   }
 
@@ -258,14 +262,15 @@ public final class BazelRepositoryModuleTest {
     var entry = addEntry();
     // A query leaves this to the next command whose analysis uses the repo.
     runCommandThatLinks(entry, QueryCommand.class);
-    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isEqualTo(1);
+    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isEqualTo(OLD_MTIME_NANOS);
 
     var env = spy(initCommand(BuildCommand.class, "--repo_contents_cache="));
     doReturn(skyframeExecutorWithTargetIn("repo")).when(env).getSkyframeExecutor();
     module.beforeCommand(env);
     module.afterCommand();
 
-    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isGreaterThan(1);
+    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos())
+        .isGreaterThan(OLD_MTIME_NANOS);
   }
 
   /** Returns a Skyframe executor with a configured target that depends on the given repo. */
