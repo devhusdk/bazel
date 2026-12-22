@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.bazel.repository.downloader;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 
 import com.google.auth.Credentials;
 import com.google.common.annotations.VisibleForTesting;
@@ -64,16 +65,6 @@ import javax.annotation.Nullable;
  * to disk.
  */
 public class DownloadManager {
-  /**
-   * How many fetches may wait for a download without holding a Skyframe thread.
-   *
-   * <p>Each of them keeps its Starlark evaluation in memory and may have a request in flight. The
-   * HTTP downloader limits the connections per host, but the remote downloader sends every request
-   * right away, so without this limit both would grow with the number of repos.
-   */
-  @VisibleForTesting public static final int MAX_YIELDED_DOWNLOADS = 256;
-
-  private final Semaphore yieldPermits = new Semaphore(MAX_YIELDED_DOWNLOADS);
   private final DownloadCache downloadCache;
   private ImmutableList<Path> distdir = ImmutableList.of();
   private UrlRewriter rewriter;
@@ -82,6 +73,10 @@ public class DownloadManager {
   private final ExtendedEventHandler eventHandler;
   private boolean disableDownload = false;
   private int retries = 0;
+
+  /** One permit for each running download that a fetch waits for without a Skyframe thread. */
+  private Semaphore yieldPermits = new Semaphore(0);
+
   @Nullable private Credentials netrcCreds;
   private CredentialFactory credentialFactory = StaticCredentials::new;
 
@@ -126,6 +121,17 @@ public class DownloadManager {
     this.retries = retries;
   }
 
+  /**
+   * Sets how many downloads may run while the fetches that wait for them hold no Skyframe thread.
+   *
+   * <p>The HTTP downloader limits the connections per host, but the remote downloader sends every
+   * request right away, so without this limit the requests would grow with the number of repos.
+   */
+  public void setMaxBackgroundDownloads(int maxBackgroundDownloads) {
+    checkArgument(maxBackgroundDownloads >= 0, "Invalid maximum of background downloads");
+    this.yieldPermits = new Semaphore(maxBackgroundDownloads);
+  }
+
   public void setNetrcCreds(Credentials netrcCreds) {
     this.netrcCreds = netrcCreds;
   }
@@ -166,15 +172,18 @@ public class DownloadManager {
   }
 
   /**
-   * Returns whether the caller may wait for a download without holding a Skyframe thread. If so, it
-   * has to call {@link #releaseYieldPermit} afterwards. If not, it keeps its thread while it waits.
+   * Returns whether the caller may wait for the given download without holding a Skyframe thread.
+   * If not, it has to keep its thread while it waits.
    */
-  public boolean tryAcquireYieldPermit() {
-    return yieldPermits.tryAcquire();
-  }
-
-  public void releaseYieldPermit() {
-    yieldPermits.release();
+  public boolean tryAcquireYieldPermit(ListenableFuture<?> download) {
+    Semaphore permits = yieldPermits;
+    if (!permits.tryAcquire()) {
+      return false;
+    }
+    // Not when the caller gets a thread back: that can take long if many fetches wait for one, and
+    // new fetches would hold their threads in the meantime although few downloads are running.
+    download.addListener(permits::release, directExecutor());
+    return true;
   }
 
   public Path finalizeDownload(Future<Path> download) throws IOException, InterruptedException {

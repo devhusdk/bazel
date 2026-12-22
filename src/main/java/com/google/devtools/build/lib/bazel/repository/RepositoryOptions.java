@@ -336,6 +336,20 @@ public abstract class RepositoryOptions extends OptionsBase {
   public abstract int getRepositoryDownloaderRetries();
 
   @Option(
+      name = "experimental_max_background_repo_downloads",
+      defaultValue = "256",
+      converter = Converters.NonNegativeIntegerConverter.class,
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          "The maximum number of downloads that repo rules and module extensions can wait for"
+              + " without using one of the --loading_phase_threads. Once it is reached, each"
+              + " further one uses a thread while it waits. If set to 0, all of them do, so that"
+              + " --loading_phase_threads limits how many repos are fetched at the same time.")
+  public abstract int getMaxBackgroundRepoDownloads();
+
+  @Option(
       name = "distdir",
       oldName = "experimental_distdir",
       defaultValue = "null",

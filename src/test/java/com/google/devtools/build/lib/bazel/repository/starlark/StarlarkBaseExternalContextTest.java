@@ -508,7 +508,7 @@ public class StarlarkBaseExternalContextTest {
       o.write(getEmptyTarGzBytes());
     }
     SettableFuture<Path> download = SettableFuture.create();
-    when(downloadManager.tryAcquireYieldPermit()).thenReturn(true);
+    when(downloadManager.tryAcquireYieldPermit(download)).thenReturn(true);
     when(downloadManager.startDownload(
             /* executorService= */ any(),
             /* originalUrls= */ any(),
@@ -555,7 +555,6 @@ public class StarlarkBaseExternalContextTest {
       download.set(downloadedFile);
       Object result = state.startOrContinueWork(restartedEnv, "worker", worker);
       assertThat(((StructImpl) result).getValue("success", Boolean.class)).isTrue();
-      verify(downloadManager).releaseYieldPermit();
     }
   }
 
