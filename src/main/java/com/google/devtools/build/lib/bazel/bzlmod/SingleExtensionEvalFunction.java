@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -72,6 +73,7 @@ public class SingleExtensionEvalFunction implements SkyFunction {
 
   private double timeoutScaling = 1.0;
   @Nullable private ProcessWrapper processWrapper = null;
+  private Semaphore executePermits = new Semaphore(Integer.MAX_VALUE);
   @Nullable private RepositoryRemoteExecutor repositoryRemoteExecutor = null;
   @Nullable private DownloadManager downloadManager = null;
 
@@ -96,6 +98,11 @@ public class SingleExtensionEvalFunction implements SkyFunction {
 
   public void setProcessWrapper(ProcessWrapper processWrapper) {
     this.processWrapper = processWrapper;
+  }
+
+  /** Limits how many programs {@code execute} runs at once. */
+  public void setExecutePermits(Semaphore executePermits) {
+    this.executePermits = executePermits;
   }
 
   public void setRepositoryRemoteExecutor(RepositoryRemoteExecutor repositoryRemoteExecutor) {
@@ -172,6 +179,7 @@ public class SingleExtensionEvalFunction implements SkyFunction {
                 nonstrictRepoEnvSupplier.get(),
                 timeoutScaling,
                 processWrapper,
+                executePermits,
                 repositoryRemoteExecutor,
                 downloadManager);
       }

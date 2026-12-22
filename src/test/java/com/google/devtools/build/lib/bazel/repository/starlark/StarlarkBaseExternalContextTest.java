@@ -43,6 +43,8 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map.Entry;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.StarlarkMethod;
 import net.starlark.java.eval.Dict;
@@ -51,6 +53,7 @@ import net.starlark.java.eval.Mutability;
 import net.starlark.java.eval.Printer;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
+import net.starlark.java.eval.StarlarkList;
 import net.starlark.java.eval.StarlarkSemantics;
 import net.starlark.java.eval.StarlarkThread;
 import net.starlark.java.eval.StarlarkValue;
@@ -121,6 +124,7 @@ public class StarlarkBaseExternalContextTest {
         DownloadManager downloadManager,
         double timeoutScaling,
         @Nullable ProcessWrapper processWrapper,
+        Semaphore executePermits,
         StarlarkSemantics starlarkSemantics,
         String identifyingStringForLogging,
         @Nullable RepositoryRemoteExecutor remoteExecutor,
@@ -134,6 +138,7 @@ public class StarlarkBaseExternalContextTest {
           downloadManager,
           timeoutScaling,
           processWrapper,
+          executePermits,
           starlarkSemantics,
           identifyingStringForLogging,
           remoteExecutor,
@@ -175,15 +180,21 @@ public class StarlarkBaseExternalContextTest {
 
   /** Creates a StarlarkContext with the given path. */
   private TestStarlarkBaseExternalContext setupStarlarkContext(Path testPath) {
+    return setupStarlarkContext(testPath, /* executePermits= */ new Semaphore(1));
+  }
+
+  private TestStarlarkBaseExternalContext setupStarlarkContext(
+      Path testPath, Semaphore executePermits) {
     return new TestStarlarkBaseExternalContext(
         /* workingDirectory= */ testPath,
         /* directories= */ blazeDirectories,
         /* env= */ environment,
-        /* repoEnv= */ null,
+        /* repoEnv= */ ImmutableMap.of(),
         /* nonstrictRepoEnv= */ null,
         /* downloadManager= */ downloadManager,
         /* timeoutScaling= */ 1.0,
         /* processWrapper= */ processWrapper,
+        /* executePermits= */ executePermits,
         /* starlarkSemantics= */ starlarkSemantics,
         /* identifyingStringForLogging= */ "test",
         /* remoteExecutor= */ remoteExecutor,
@@ -584,5 +595,36 @@ public class StarlarkBaseExternalContextTest {
                 /* workspace= */ null,
                 outputBase))
         .isEqualTo("/workspace/defs.bzl:1:2");
+  }
+
+  /** Tests that <code>repository_ctx.execute()</code> runs a program only when it has a permit. */
+  @Test
+  public void execute_noFreePermit_waitsForOne() throws Exception {
+    FileSystem fs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    Path testPath = fs.getPath("/test");
+    var executePermits = new Semaphore(0);
+    try (StarlarkBaseExternalContext sbec = setupStarlarkContext(testPath, executePermits)) {
+      when(environment.getListener()).thenReturn(extendedEventHandler);
+      // The program doesn't have to exist, since failing to start one also needs a permit.
+      var execution =
+          new FutureTask<>(
+              () ->
+                  sbec.execute(
+                      /* arguments= */ StarlarkList.immutableOf("/does/not/exist"),
+                      /* timeoutI= */ StarlarkInt.of(600),
+                      /* uncheckedEnvironment= */ Dict.empty(),
+                      /* quiet= */ true,
+                      /* overrideWorkingDirectory= */ "",
+                      /* thread= */ starlarkThread));
+      new Thread(execution).start();
+      while (!execution.isDone() && !executePermits.hasQueuedThreads()) {
+        Thread.onSpinWait();
+      }
+      assertThat(execution.isDone()).isFalse();
+
+      executePermits.release();
+      assertThat(execution.get().getReturnCode()).isNotEqualTo(0);
+      assertThat(executePermits.availablePermits()).isEqualTo(1);
+    }
   }
 }

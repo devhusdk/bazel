@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.Dict;
@@ -100,6 +101,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
   private double timeoutScaling = 1.0;
   @Nullable private DownloadManager downloadManager;
   @Nullable private ProcessWrapper processWrapper = null;
+  private Semaphore executePermits = new Semaphore(Integer.MAX_VALUE);
   @Nullable private RepositoryRemoteExecutor repositoryRemoteExecutor;
   @Nullable private RemoteRepoContentsCache remoteRepoContentsCache;
   @Nullable private SyscallCache syscallCache;
@@ -125,6 +127,11 @@ public final class RepositoryFetchFunction implements SkyFunction {
 
   public void setProcessWrapper(@Nullable ProcessWrapper processWrapper) {
     this.processWrapper = processWrapper;
+  }
+
+  /** Limits how many programs {@code execute} runs at once. */
+  public void setExecutePermits(Semaphore executePermits) {
+    this.executePermits = executePermits;
   }
 
   public void setSyscallCache(SyscallCache syscallCache) {
@@ -752,6 +759,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
                 downloadManager,
                 timeoutScaling,
                 processWrapper,
+                executePermits,
                 starlarkSemantics,
                 repositoryRemoteExecutor,
                 syscallCache,

@@ -161,6 +161,13 @@ One commit per PR, its head adapted to the base where needed.
   (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
   move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
   as used (#33448) after the move and before the upload.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
+  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
+  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns, and keeps `execute` in repo rules and module extensions at
+  `--loading_phase_threads` programs at once, as before.
 
 ## Fork patches
 
