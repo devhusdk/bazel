@@ -78,6 +78,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetSummaryEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
+              //src/test/java/com/google/devtools/build/lib/dynamic:DynamicSpawnStrategyTest
               //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest
               //src/test/java/com/google/devtools/build/lib/skyframe:RewoundActionOutputsTest
               //src/test/java/com/google/devtools/build/skyframe:SkyframeTests
