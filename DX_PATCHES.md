@@ -239,6 +239,11 @@ Not filed yet:
   #33718 instead evaluates that action for every tree in every build, on all platforms.
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
+- Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later
+  ones from reusing them. Before, such a copy could miss files that rewinding deleted meanwhile.
+  With the patch for #33652 above, which keeps executions for reuse until the end of the build if
+  later spawns can't read their results from a cache, a rewound action could also copy its own
+  deleted outputs and succeed with an empty directory output.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
   records that they were requested together, so the marker file and the remote repo contents cache
   also check them in parallel. Before, both the fetch and those checks went through them one after
