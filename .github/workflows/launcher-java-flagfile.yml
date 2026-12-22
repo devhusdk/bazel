@@ -13,7 +13,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 env:
-  FIX: be45e492482467ea259f759c3ff5130222ad0047
+  FIX: 8350ca7165335e2723779f4572d4a7912f3ee873
   # The upstream master that the branch is on.
   MASTER: ceccd7c3304b8b86ea4050b50a9ff344024e8129
 
@@ -37,8 +37,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.FIX }}
-          # The three commits of the branch and master.
-          fetch-depth: 4
+          # The two commits of the branch and master.
+          fetch-depth: 3
           path: bazel
       - name: Install MSYS2 tools
         shell: pwsh
@@ -59,7 +59,7 @@ jobs:
         run: |
           cp ../proof/proof/user.bazelrc .
           mkdir -p C:/proof
-          git log -4 --format='%h %s'
+          git log -3 --format='%h %s'
           git diff --stat "$MASTER" HEAD
       # rules_python builds a py_test on Windows with --enable_runfiles. Without this flag in user.bazelrc, the
       # Python test and the //src:bazel it runs would be in another output directory, which nothing below reads.
@@ -87,6 +87,8 @@ jobs:
           echo "### With the change" >> "$GITHUB_STEP_SUMMARY"
           python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" change \
             | tee -a "$GITHUB_STEP_SUMMARY"
+          # Also red if a test failed without a failed case in its test.xml.
+          [[ $code == 0 ]]
       # Exactly the unit tests for the parts of the encoding must fail. What Windows does with a manifest
       # in another language isn't known, so its test is left out.
       - name: Test without the parts of the flagfile encoding
