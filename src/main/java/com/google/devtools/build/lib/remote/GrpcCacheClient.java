@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.base.Strings.isNullOrEmpty;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.devtools.build.lib.remote.util.DigestUtil.isOldStyleDigestFunction;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import build.bazel.remote.execution.v2.ActionCacheGrpc;
 import build.bazel.remote.execution.v2.ActionCacheGrpc.ActionCacheFutureStub;
@@ -42,6 +43,7 @@ import com.google.bytestream.ByteStreamProto.ReadResponse;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ascii;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.flogger.GoogleLogger;
@@ -76,9 +78,11 @@ import io.grpc.stub.ClientCallStreamObserver;
 import io.grpc.stub.ClientResponseObserver;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -87,6 +91,9 @@ import javax.annotation.Nullable;
 @ThreadSafe
 public class GrpcCacheClient extends RemoteCacheClient implements MissingDigestsFinder {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  /** How long the server may take to end a download call after it has sent the whole blob. */
+  private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(1);
 
   private static final class SizeLimitingOutputStream extends OutputStream {
     private final CountingOutputStream out;
@@ -480,7 +487,8 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
     @Nullable Supplier<Digest> digestSupplier = null;
     if (options.getRemoteVerifyDownloads()) {
       DigestOutputStream digestOut = digestUtil.newDigestOutputStream(out);
-      digestSupplier = digestOut::digest;
+      // The digest can only be computed once, but may be needed again when the call ends.
+      digestSupplier = Suppliers.memoize(digestOut::digest);
       out = digestOut;
     }
 
@@ -554,6 +562,7 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
                 .build(),
             new ClientResponseObserver<ReadRequest, ReadResponse>() {
               private volatile ClientCallStreamObserver<ReadRequest> requestStream;
+              @Nullable private Future<?> closeTimeout;
 
               @Override
               public void beforeStart(ClientCallStreamObserver<ReadRequest> requestStream) {
@@ -584,6 +593,33 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
                 }
                 // reset the stall backoff because we've made progress or been kept alive
                 progressiveBackoff.reset();
+                if (closeTimeout == null && isCompleteAndVerified()) {
+                  // The end of the call can't change the result anymore, so don't wait for it until
+                  // the idle timeout. Don't cancel right away either: the end usually follows
+                  // directly, and servers may drop connections on which many streams are reset.
+                  // The cancellation arrives in onError, which completes the download.
+                  closeTimeout =
+                      retrier
+                          .getScheduler()
+                          .schedule(
+                              () ->
+                                  requestStream.cancel(
+                                      "server did not end the call after sending the blob", null),
+                              CLOSE_TIMEOUT.toNanos(),
+                              NANOSECONDS);
+                }
+              }
+
+              /**
+               * Whether the blob is known to be correct before the call has ended. Without digest
+               * verification, only the end of the call shows that no more data follows.
+               */
+              private boolean isCompleteAndVerified() {
+                return digestSupplier != null
+                    && rawOut.getCount() == digest.getSizeBytes()
+                    && (!(out instanceof ZstdDecompressingOutputStream zstdOut)
+                        || zstdOut.isAtFrameEnd())
+                    && digest.equals(digestSupplier.get());
               }
 
               @Override
@@ -608,6 +644,9 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
 
               @Override
               public void onCompleted() {
+                if (closeTimeout != null) {
+                  closeTimeout.cancel(false);
+                }
                 try {
                   try {
                     out.flush();
