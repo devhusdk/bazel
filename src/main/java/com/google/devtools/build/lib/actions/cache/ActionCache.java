@@ -83,7 +83,8 @@ public interface ActionCache {
   final class Entry {
     /** Unique instance standing for a corrupted cache entry. */
     public static final ActionCache.Entry CORRUPTED =
-        new Entry(null, null, false, ImmutableMap.of(), ImmutableMap.of(), ImmutableList.of());
+        new Entry(
+            null, null, null, false, ImmutableMap.of(), ImmutableMap.of(), ImmutableList.of());
 
     private static final byte[] EMPTY_DIGEST = new byte[1];
 
@@ -91,9 +92,13 @@ public interface ActionCache {
     // Null if the entry is corrupted.
     @Nullable private final byte[] digest;
 
-    // List of input paths discovered by the action.
+    // List of direct (non-scheduling-dependency) input paths discovered by the action.
     // Null if the action does not discover inputs.
-    @Nullable private final ImmutableList<String> discoveredInputPaths;
+    @Nullable private final ImmutableList<String> directDiscoveredInputPaths;
+
+    // List of discovered input paths that are beneath the action's scheduling dependencies.
+    // Null if the action does not discover inputs.
+    @Nullable private final ImmutableList<String> schedulingDepDiscoveredInputPaths;
 
     private final boolean prunedInputs;
 
@@ -105,16 +110,22 @@ public interface ActionCache {
 
     Entry(
         @Nullable byte[] digest,
-        @Nullable ImmutableList<String> discoveredInputPaths,
+        @Nullable ImmutableList<String> directDiscoveredInputPaths,
+        @Nullable ImmutableList<String> schedulingDepDiscoveredInputPaths,
         boolean prunedInputs,
         ImmutableMap<String, FileArtifactValue> outputFileMetadata,
         ImmutableMap<String, SerializableTreeArtifactValue> outputTreeMetadata,
         ImmutableList<String> proxyOutputs) {
       checkArgument(
-          !prunedInputs || discoveredInputPaths != null,
+          !prunedInputs || directDiscoveredInputPaths != null,
           "Action had unused inputs but no discovered inputs");
+      checkArgument(
+          (directDiscoveredInputPaths == null) == (schedulingDepDiscoveredInputPaths == null),
+          "directDiscoveredInputPaths and schedulingDepDiscoveredInputPaths must both be null or"
+              + " both non-null");
       this.digest = digest;
-      this.discoveredInputPaths = discoveredInputPaths;
+      this.directDiscoveredInputPaths = directDiscoveredInputPaths;
+      this.schedulingDepDiscoveredInputPaths = schedulingDepDiscoveredInputPaths;
       this.prunedInputs = prunedInputs;
       this.outputFileMetadata = outputFileMetadata;
       this.outputTreeMetadata = outputTreeMetadata;
@@ -138,14 +149,14 @@ public interface ActionCache {
     /** Returns whether the action discovers inputs. */
     public boolean discoversInputs() {
       checkState(!isCorrupted());
-      return discoveredInputPaths != null;
+      return directDiscoveredInputPaths != null;
     }
 
     /**
      * Whether the action detected unused inputs.
      *
-     * <p>If true, implies {@link #discoversInputs()}, and {@link #getDiscoveredInputPaths()}
-     * returns the used inputs.
+     * <p>If true, implies {@link #discoversInputs()}, and {@link #getDirectDiscoveredInputPaths()}
+     * / {@link #getSchedulingDepDiscoveredInputPaths()} return the used inputs.
      */
     public boolean prunedInputs() {
       checkState(!isCorrupted());
@@ -153,12 +164,23 @@ public interface ActionCache {
     }
 
     /**
-     * Returns the list of discovered input paths, or null if the action does not discover inputs.
+     * Returns the list of discovered input paths that are not tagged as scheduling dependencies, or
+     * null if the action does not discover inputs.
      */
     @Nullable
-    public ImmutableList<String> getDiscoveredInputPaths() {
+    public ImmutableList<String> getDirectDiscoveredInputPaths() {
       checkState(!isCorrupted());
-      return discoveredInputPaths;
+      return directDiscoveredInputPaths;
+    }
+
+    /**
+     * Returns the list of discovered input paths tagged as beneath the action's scheduling
+     * dependencies, or null if the action does not discover inputs.
+     */
+    @Nullable
+    public ImmutableList<String> getSchedulingDepDiscoveredInputPaths() {
+      checkState(!isCorrupted());
+      return schedulingDepDiscoveredInputPaths;
     }
 
     /** Gets the metadata of an output file. */
@@ -207,7 +229,8 @@ public interface ActionCache {
     public String toString() {
       return MoreObjects.toStringHelper(this)
           .add("digest", digest)
-          .add("discoveredInputPaths", discoveredInputPaths)
+          .add("directDiscoveredInputPaths", directDiscoveredInputPaths)
+          .add("schedulingDepDiscoveredInputPaths", schedulingDepDiscoveredInputPaths)
           .add("outputFileMetadata", outputFileMetadata)
           .add("outputTreeMetadata", outputTreeMetadata)
           .add("proxyOutputs", proxyOutputs)
@@ -220,9 +243,16 @@ public interface ActionCache {
         return;
       }
       out.format("  digest = %s\n", formatDigest(digest));
-      if (discoveredInputPaths != null) {
-        out.println("  discoveredInputPaths =");
-        for (String path : ImmutableList.sortedCopyOf(discoveredInputPaths)) {
+      if (directDiscoveredInputPaths != null) {
+        out.println("  directDiscoveredInputPaths =");
+        for (String path : ImmutableList.sortedCopyOf(directDiscoveredInputPaths)) {
+          out.format("    %s\n", path);
+        }
+      }
+      if (schedulingDepDiscoveredInputPaths != null
+          && !schedulingDepDiscoveredInputPaths.isEmpty()) {
+        out.println("  schedulingDepDiscoveredInputPaths =");
+        for (String path : ImmutableList.sortedCopyOf(schedulingDepDiscoveredInputPaths)) {
           out.format("    %s\n", path);
         }
       }
@@ -305,7 +335,8 @@ public interface ActionCache {
 
       // Discovered inputs.
       // Null if the action does not discover inputs.
-      @Nullable private final ImmutableList.Builder<String> discoveredInputPaths;
+      @Nullable private final ImmutableList.Builder<String> directDiscoveredInputPaths;
+      @Nullable private final ImmutableList.Builder<String> schedulingDepDiscoveredInputPaths;
       private boolean prunedInputs = false;
 
       private final ImmutableMap.Builder<String, FileArtifactValue> outputFileMetadata =
@@ -336,33 +367,42 @@ public interface ActionCache {
         this.actionKey = actionKey;
         this.clientEnv = clientEnv;
         this.actionExecutionSalt = actionExecutionSalt;
-        this.discoveredInputPaths = discoversInputs ? ImmutableList.builder() : null;
+        this.directDiscoveredInputPaths = discoversInputs ? ImmutableList.builder() : null;
+        this.schedulingDepDiscoveredInputPaths = discoversInputs ? ImmutableList.builder() : null;
         this.outputPermissions = outputPermissions;
         this.useArchivedTreeArtifacts = useArchivedTreeArtifacts;
       }
 
-      /** Adds metadata of an input file. */
+      /** Adds metadata of an input file without recording its exec path as discovered. */
       @CanIgnoreReturnValue
       public Builder addInputFile(Artifact artifact, FileArtifactValue metadata) {
-        addInputFile(artifact, metadata, /* saveExecPath= */ false);
-        return this;
-      }
-
-      /** Adds metadata of an input file. */
-      @CanIgnoreReturnValue
-      public Builder addInputFile(
-          Artifact artifact, FileArtifactValue metadata, boolean saveExecPath) {
         checkState(
             inputDigest == null,
             "Cannot add input files when input digest is already set or computed");
         if (inputMetadataMap == null) {
           inputMetadataMap = new HashMap<>();
         }
+        inputMetadataMap.put(artifact.getExecPathString(), metadata);
+        return this;
+      }
+
+      /**
+       * Adds metadata of a discovered input file and records its exec path, optionally tagging it
+       * as beneath the action's scheduling dependencies.
+       */
+      @CanIgnoreReturnValue
+      public Builder addDiscoveredInputFile(
+          Artifact artifact, FileArtifactValue metadata, boolean isSchedulingDep) {
+        checkState(
+            directDiscoveredInputPaths != null,
+            "Cannot add discovered input files for an action that does not discover inputs");
+        addInputFile(artifact, metadata);
         String execPath = artifact.getExecPathString();
-        if (discoveredInputPaths != null && saveExecPath) {
-          discoveredInputPaths.add(execPath);
+        if (isSchedulingDep) {
+          schedulingDepDiscoveredInputPaths.add(execPath);
+        } else {
+          directDiscoveredInputPaths.add(execPath);
         }
-        inputMetadataMap.put(execPath, metadata);
         return this;
       }
 
@@ -376,7 +416,7 @@ public interface ActionCache {
       public Builder setInputDigest(byte[] inputDigest) {
         requireNonNull(inputDigest, "inputDigest");
         checkState(
-            discoveredInputPaths == null,
+            directDiscoveredInputPaths == null,
             "Cannot set input digest for an action that discovers inputs");
         checkState(
             this.inputDigest == null && (inputMetadataMap == null || inputMetadataMap.isEmpty()),
@@ -485,13 +525,16 @@ public interface ActionCache {
         return new Entry(
             computeDigest(
                 actionKey,
-                discoveredInputPaths != null,
+                directDiscoveredInputPaths != null,
                 combinedMetadataDigest,
                 clientEnv,
                 actionExecutionSalt,
                 outputPermissions,
                 useArchivedTreeArtifacts),
-            discoveredInputPaths != null ? discoveredInputPaths.build() : null,
+            directDiscoveredInputPaths != null ? directDiscoveredInputPaths.build() : null,
+            schedulingDepDiscoveredInputPaths != null
+                ? schedulingDepDiscoveredInputPaths.build()
+                : null,
             prunedInputs,
             outputFileMetadata.buildOrThrow(),
             outputTreeMetadata.buildOrThrow(),

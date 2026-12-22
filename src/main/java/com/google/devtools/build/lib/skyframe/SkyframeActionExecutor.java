@@ -26,6 +26,7 @@ import static java.lang.Math.min;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.Action;
@@ -131,7 +132,6 @@ import com.google.devtools.common.options.OptionsProvider;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -854,7 +854,7 @@ public final class SkyframeActionExecutor {
       OutputMetadataStore outputMetadataStore,
       ArtifactPathResolver artifactPathResolver,
       long actionStartTime,
-      List<Artifact> resolvedCacheArtifacts,
+      @Nullable ActionCacheChecker.CachedInputs resolvedCacheArtifacts,
       Map<String, String> clientEnv,
       @Nullable ActionExecutionValue previousOutputs)
       throws ActionExecutionException, InterruptedException {
@@ -1001,7 +1001,8 @@ public final class SkyframeActionExecutor {
       InputMetadataProvider inputMetadataProvider,
       OutputMetadataStore outputMetadataStore,
       Token token,
-      Map<String, String> clientEnv)
+      Map<String, String> clientEnv,
+      ImmutableSet<Artifact> discoveredSchedulingDependencies)
       throws ActionExecutionException, InterruptedException {
     if (!actionCacheChecker.enabled()) {
       return;
@@ -1016,7 +1017,8 @@ public final class SkyframeActionExecutor {
           clientEnv,
           getOutputPermissions(),
           actionExecutionSalt,
-          useArchivedTreeArtifacts(action));
+          useArchivedTreeArtifacts(action),
+          discoveredSchedulingDependencies);
     } catch (IOException e) {
       // Skyframe has already done all the filesystem access needed for outputs and swallows
       // IOExceptions for inputs. So an IOException is impossible here.
@@ -1029,7 +1031,7 @@ public final class SkyframeActionExecutor {
   }
 
   @Nullable
-  List<Artifact> getActionCachedInputs(Action action, PackageRootResolver resolver)
+  ActionCacheChecker.CachedInputs getActionCachedInputs(Action action, PackageRootResolver resolver)
       throws AlreadyReportedActionExecutionException, InterruptedException {
     try {
       return actionCacheChecker.getCachedInputs(action, resolver);
@@ -1191,7 +1193,8 @@ public final class SkyframeActionExecutor {
         Action action,
         InputMetadataProvider inputMetadataProvider,
         OutputMetadataStore outputMetadataStore,
-        Map<String, String> clientEnv)
+        Map<String, String> clientEnv,
+        ImmutableSet<Artifact> discoveredSchedulingDependencies)
         throws InterruptedException, ActionExecutionException;
   }
 
@@ -1458,7 +1461,8 @@ public final class SkyframeActionExecutor {
           actionExecutionValue = actuallyCompleteAction(eventHandler, result);
         }
         eventHandler.post(new ActionSuccessEvent(actionExecutionValue));
-        return new ActionPostprocessingStep(actionExecutionValue);
+        return new ActionPostprocessingStep(
+            actionExecutionValue, result.discoveredSchedulingDependencies());
       } catch (LostInputsActionExecutionException e) {
         throw e;
       } catch (ActionExecutionException e) {
@@ -1588,9 +1592,12 @@ public final class SkyframeActionExecutor {
      */
     private class ActionPostprocessingStep extends ActionStep {
       private final ActionExecutionValue value;
+      private final ImmutableSet<Artifact> discoveredSchedulingDependencies;
 
-      ActionPostprocessingStep(ActionExecutionValue value) {
+      ActionPostprocessingStep(
+          ActionExecutionValue value, ImmutableSet<Artifact> discoveredSchedulingDependencies) {
         this.value = value;
+        this.discoveredSchedulingDependencies = discoveredSchedulingDependencies;
       }
 
       @Override
@@ -1602,7 +1609,8 @@ public final class SkyframeActionExecutor {
               action,
               inputMetadataProvider,
               outputMetadataStore,
-              actionExecutionContext.getClientEnv());
+              actionExecutionContext.getClientEnv(),
+              discoveredSchedulingDependencies);
           if (env.valuesMissing()) {
             return this;
           }
