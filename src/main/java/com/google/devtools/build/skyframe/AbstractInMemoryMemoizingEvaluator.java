@@ -27,6 +27,8 @@ import com.google.common.collect.Multiset;
 import com.google.common.collect.Multisets;
 import com.google.common.collect.Sets;
 import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor;
+import com.google.devtools.build.lib.concurrent.AbstractQueueVisitor.ExceptionHandlingMode;
+import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.profiler.AutoProfiler;
 import com.google.devtools.build.lib.profiler.GoogleAutoProfilerUtils;
@@ -185,9 +187,11 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
                     .getExecutor()
                     .orElseGet(
                         () ->
-                            AbstractQueueVisitor.create(
-                                "skyframe-evaluator-memoizing",
-                                evaluationContext.getParallelism(),
+                            AbstractQueueVisitor.createWithExecutorService(
+                                NamedForkJoinPool.newBlockingPool(
+                                    "skyframe-evaluator-memoizing",
+                                    evaluationContext.getParallelism()),
+                                ExceptionHandlingMode.KEEP_GOING, // Not actually used.
                                 ParallelEvaluatorErrorClassifier.instance())),
                 evaluationContext.detectCycles()
                     ? new SimpleCycleDetector(evaluationContext.storeExactCycles())

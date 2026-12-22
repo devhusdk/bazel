@@ -49,7 +49,12 @@ public class NamedForkJoinPool extends ForkJoinPool {
     return new NamedForkJoinPool(name, numThreads, uncaughtExceptionHandler);
   }
 
-  /** A named pool with one spare per worker for managed waits during analysis. */
+  /**
+   * A named pool with one spare per worker for managed waits during analysis.
+   *
+   * <p>A spare that was added for a wait keeps running tasks after the wait ends, until it finds
+   * none. So up to {@code 2 * parallelism} threads can be busy.
+   */
   public static ForkJoinPool newBlockingPool(String name, int parallelism) {
     return new BlockingPool(name, parallelism);
   }
