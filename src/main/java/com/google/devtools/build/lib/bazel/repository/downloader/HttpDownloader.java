@@ -143,6 +143,7 @@ public class HttpDownloader implements Downloader {
             clientEnv,
             downloadLimiter,
             /* reportProgressEvents= */ true,
+            /* missingFileIsFinal= */ false,
             payload -> {
               stageAndRename(
                   destination,
@@ -216,6 +217,7 @@ public class HttpDownloader implements Downloader {
         clientEnv,
         registryLimiter,
         /* reportProgressEvents= */ false, // TODO(wyv): Do we need to report any event here?
+        /* missingFileIsFinal= */ true,
         payload -> {
           ByteArrayOutputStream out = new ByteArrayOutputStream();
           payload.transferTo(out);
@@ -261,8 +263,9 @@ public class HttpDownloader implements Downloader {
    * <p>This is the shared engine behind {@link #download} (which streams the payload to a file) and
    * {@link #downloadAndRead} (which reads it into memory). They differ only in how the payload is
    * consumed ({@code processor}), what is thrown when every URL fails ({@code onAllUrlsFailed}),
-   * how many of them may run in parallel per host ({@code limiter}), and whether per-URL progress
-   * is reported ({@code reportProgressEvents}).
+   * how many of them may run in parallel per host ({@code limiter}), whether per-URL progress is
+   * reported ({@code reportProgressEvents}), and whether there is no retry for an unknown host if the
+   * last URL reports the file as missing ({@code missingFileIsFinal}).
    */
   private <T> T downloadFromUrls(
       List<URI> urls,
@@ -274,6 +277,7 @@ public class HttpDownloader implements Downloader {
       Map<String, String> clientEnv,
       HostLimiter limiter,
       boolean reportProgressEvents,
+      boolean missingFileIsFinal,
       StreamProcessor<T> processor,
       Function<List<IOException>, IOException> onAllUrlsFailed)
       throws IOException, InterruptedException {
@@ -310,13 +314,22 @@ public class HttpDownloader implements Downloader {
         }
       }
 
+      // Bazel asks registries for modules that they may not have. A mirror that never resolves would
+      // otherwise delay each of these lookups. An archive should exist, so if its last URL doesn't
+      // have it, the mirror may be the only one that does.
+      if ((missingFileIsFinal
+              && Iterables.getLast(ioExceptions, null) instanceof FileNotFoundException)
+          || ioExceptions.stream().noneMatch(HttpDownloader::failedToResolveHost)) {
+        throw onAllUrlsFailed.apply(ioExceptions);
+      }
+
       int delayMillis = FIRST_UNKNOWN_HOST_RETRY_DELAY_MS << retry;
       if (retry == MAX_UNKNOWN_HOST_RETRIES
           || (maxAttempts > 0 && retry + 1 >= maxAttempts)
           || (!maxRetryTimeout.isZero()
-              && maxRetryTimeout.compareTo(Duration.ofMillis(delayMillis)) < 0)
-          || ioExceptions.stream().noneMatch(HttpDownloader::failedToResolveHost)) {
-        throw onAllUrlsFailed.apply(ioExceptions);
+              && maxRetryTimeout.compareTo(Duration.ofMillis(delayMillis)) < 0)) {
+        IOException failure = onAllUrlsFailed.apply(ioExceptions);
+        throw retry == 0 ? failure : new UnknownHostRetriesExhaustedException(failure);
       }
       // Try every mirror and release its permit before waiting on DNS.
       eventHandler.handle(
