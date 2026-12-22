@@ -186,12 +186,12 @@ TEST(LauncherManifestTest, ResolvesNonAsciiAndEscapedKeys) {
 void CreateExecutable(const wstring& path, const string& manifest) {
   ASSERT_TRUE(::CopyFileW(GetSelfExePath().c_str(), path.c_str(), FALSE))
       << ::GetLastError();
-  if (manifest.empty()) {
-    return;
-  }
   // Bazel makes its outputs read-only, and CopyFileW keeps that.
   ASSERT_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL))
       << ::GetLastError();
+  if (manifest.empty()) {
+    return;
+  }
   HANDLE update = ::BeginUpdateResourceW(path.c_str(), FALSE);
   ASSERT_NE(update, nullptr) << ::GetLastError();
   ASSERT_TRUE(::UpdateResourceW(update, MAKEINTRESOURCEW(24) /* RT_MANIFEST */,
