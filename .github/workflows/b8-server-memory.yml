@@ -1,0 +1,148 @@
+# Tests and measures dx11-malloc-arenas and dx11-compressed-dirty-deps, and tests their ports to
+# upstream master. Not for a release: this branch is the dx10 base plus this file and bench/.
+name: b8 server memory
+
+on:
+  push:
+    branches: [bench-dx11-server-memory]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  DIRTY: 0c8a342f59a861b064b3d2d58297805ad905b6f7
+  NODE_ENTRY: src/main/java/com/google/devtools/build/skyframe/IncrementalInMemoryNodeEntry.java
+  RELEASE: https://github.com/devhusdk/bazel/releases/download/10.0.0-dx9/bazel-10.0.0-dx9-linux-x86_64
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The measurements need no build of Bazel: the limit is an environment variable, and the class
+  # that the other change touches is the same in dx9 and dx10, so it is replaced in the dx9 binary.
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [arenas, sources, dirty]
+        scenario: [synthetic, bazel]
+    name: ${{ matrix.what }} ${{ matrix.scenario }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Set up
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /mnt/b8 && sudo chown "$USER" /mnt/b8
+          mkdir /mnt/b8/bin
+          cd /mnt/b8
+          curl -fsSL "$RELEASE" -o dx9
+          curl -fsSL https://github.com/buchgr/bazel-remote/releases/download/v2.4.4/bazel-remote-2.4.4-linux-x86_64 -o bazel-remote
+          curl -fsSL https://github.com/async-profiler/async-profiler/releases/download/v4.1/async-profiler-4.1-linux-x64.tar.gz | tar xz
+          chmod +x dx9 bazel-remote
+          git -C "$GITHUB_WORKSPACE" show "$DIRTY:$NODE_ENTRY" > IncrementalInMemoryNodeEntry.java
+          python3 "$GITHUB_WORKSPACE/bench/make_variant.py" dx9 bin/bazel-base "$JAVA_HOME"
+          python3 "$GITHUB_WORKSPACE/bench/make_variant.py" dx9 bin/bazel-new "$JAVA_HOME" IncrementalInMemoryNodeEntry.java
+          git -C "$GITHUB_WORKSPACE" worktree add -q --detach /mnt/b8/source 6ee9013a8a3664c5e4f8d3752c146f7ad98c3782
+          {
+            printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME
+            echo "JDK=$JAVA_HOME"
+            echo "BAZEL_SOURCE=/mnt/b8/source"
+            echo "BAZEL_REMOTE=/mnt/b8/bazel-remote"
+            echo "ASYNC_PROFILER=/mnt/b8/async-profiler-4.1-linux-x64"
+          } >> "$GITHUB_ENV"
+          free -m; df -h /mnt /; nproc
+      - name: Measure
+        run: |
+          set -o pipefail
+          export PYTHONUNBUFFERED=1
+          if [[ ${{ matrix.what }} == dirty ]]; then
+            python3 bench/dirty_deps.py /mnt/b8/bin ${{ matrix.scenario }} /mnt/b8/work results
+          else
+            [[ ${{ matrix.what }} == arenas ]] || export SOURCE=1
+            python3 bench/arenas.py /mnt/b8/dx9 ${{ matrix.scenario }} /mnt/b8/work results
+          fi | tee out.txt
+          sed -n '/^| ${{ matrix.scenario }}/,$p' out.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Sources of native memory
+        if: matrix.what == 'sources'
+        run: |
+          for kind in total leak; do
+            /mnt/b8/async-profiler-4.1-linux-x64/bin/jfrconv --nativemem $([[ $kind == total ]] || echo --leak) --total -o collapsed results/native.jfr results/$kind.txt
+            python3 bench/native_sources.py results/$kind.txt "$kind"
+          done | cut -c1-200
+          sed '/<malloc/,$d' results/nmt.txt | grep -E 'Total|^-|malloc|arena'
+          tail -9 results/nmt.txt
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.what }}-${{ matrix.scenario }}
+          path: results
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {branch: dx11, base: 6ee9013a8a3664c5e4f8d3752c146f7ad98c3782, arenas: 7b3dae5ce9397be835757fa86381081a9775e1c2, dirty: 0c8a342f59a861b064b3d2d58297805ad905b6f7, launcher: src/main/cpp/blaze.cc}
+          - {branch: master, base: daf8e3c668fb8535044c3d21a6f9b99b62f82f99, arenas: 84913d66cdd50434781d1a255a3f26988c884277, dirty: 5ab941d8d5e8e8f3a634452dfc02095d1a0526cc, launcher: src/main/cpp/server_launcher.cc}
+    name: test ${{ matrix.branch }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      SKYFRAME: //src/test/java/com/google/devtools/build/skyframe/...
+      CLIENT: //src/test/shell/integration:client_test
+      ARENA_TESTS: test_limits_malloc_arenas_of_server:test_malloc_arena_limit_is_only_for_server
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.arenas }}
+          fetch-depth: 0
+          filter: blob:none
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Set up
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+          git diff "${{ matrix.dirty }}~1" "${{ matrix.dirty }}" -- src | git apply --index
+          git diff --cached --stat
+          # must_fail.sh PATTERN COMMAND...: the failed tests in the output must be those on stdin.
+          cat > ../must_fail.sh <<'EOF'
+          sort > ../expected
+          pattern=$1; shift
+          if "$@" > ../log 2>&1; then echo "all tests passed"; exit 1; fi
+          grep -oE "$pattern" ../log | grep -oE '\w+$' | sort -u > ../failed
+          diff ../expected ../failed || { tail -80 ../log; exit 1; }
+          EOF
+      - name: With the changes
+        run: bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors $SKYFRAME $CLIENT
+      - name: With the limit also in batch mode, "bazel run" must see it
+        if: success() || failure()
+        run: |
+          sed -i 's/if (!batch && /if (/' "${{ matrix.launcher }}"
+          if git diff --quiet; then exit 1; fi
+          bash ../must_fail.sh '^FAILED: test_\w+' bazel --output_user_root="$HOME/b" test --test_output=all --test_filter="$ARENA_TESTS" $CLIENT <<'EOF'
+          test_malloc_arena_limit_is_only_for_server
+          EOF
+      - name: Without the changes, both new tests of them must fail
+        if: success() || failure()
+        run: |
+          git checkout -q "${{ matrix.base }}" -- src/main
+          bash ../must_fail.sh '^FAILED: test_\w+' bazel --output_user_root="$HOME/b" test --test_output=all --test_filter="$ARENA_TESTS" $CLIENT <<'EOF'
+          test_limits_malloc_arenas_of_server
+          EOF
+          bash ../must_fail.sh '^[0-9]+\) \w+' bazel --output_user_root="$HOME/b" test --keep_going --test_output=all //src/test/java/com/google/devtools/build/skyframe:SkyframeTests <<'EOF'
+          dirtyNode_keepsDepsCompressedUntilEvaluated
+          EOF
