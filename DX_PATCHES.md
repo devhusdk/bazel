@@ -18,6 +18,8 @@ Cherry-picked as they are; drop each once a release carries it.
 
 - Intern flag alias maps in CoreOptions (5d8de659ad).
 - Add ObjectToIntMap (2269710673).
+- Reuse the instance of a Starlark attribute transition for all dependencies of a target
+  (e06a3e0ccf).
 - Compute compact execution log entries outside the global lock (#32637).
 - Set JACOCO_MAIN_CLASS in the Windows Java launcher (#32480).
 - Deduplicate resolved execution platforms after alias expansion (62b93b56d1).
