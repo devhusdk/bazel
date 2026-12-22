@@ -238,6 +238,9 @@ Not filed yet:
   the error for an explicitly requested target does.
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
+- Finish the previous command's build event upload before a command opens its `--profile`. With
+  `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the same
+  profile path emptied the file while it was being uploaded, so the upload failed or had 10 bytes.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
   records that they were requested together, so the marker file and the remote repo contents cache
   also check them in parallel. Before, both the fetch and those checks went through them one after
