@@ -202,6 +202,9 @@ Not filed yet:
   their other files. In a marker file, a `+` precedes each input requested together with the one
   before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
   cache leave out the `+`, so they don't change.
+- Don't keep the transitions that `cquery --transitions=lite` or `full` applies. They stayed in the
+  cache of the analysis phase, so if a transition's .bzl file was edited after the query, the next
+  build could still use the result of its old version.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
