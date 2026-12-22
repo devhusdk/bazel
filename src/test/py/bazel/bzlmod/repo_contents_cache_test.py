@@ -75,6 +75,31 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('repo contents cache still not empty after 5 seconds')
 
+  def waitUntil(self, condition, description):
+    """Waits for what a Bazel server does once the command has ended."""
+    deadline = time.monotonic() + 60
+    while not condition():
+      if time.monotonic() > deadline:
+        self.fail('still waiting after a minute until ' + description)
+      time.sleep(0.1)
+
+  def isLocked(self, path):
+    """Returns whether a Bazel server holds a lock on a file."""
+    with open(path, 'r+b') as f:
+      try:
+        if self.IsWindows():
+          import msvcrt  # pylint: disable=g-import-not-at-top
+
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+          msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+          import fcntl  # pylint: disable=g-import-not-at-top
+
+          fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except OSError:
+        return True
+    return False
+
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
     self.assertLen(stdout, 1)
@@ -785,6 +810,107 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', stderr)
     self.assertNoUnexpectedWarning(stderr)
 
+  def testGc_minFreeSpace(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    # The check holds a lock from before it deletes the trash until it ends.
+    cache_root = os.path.join(self.repo_contents_cache, 'v3')
+    trash = os.path.join(cache_root, '_trash', 'gc-interrupted')
+    os.makedirs(trash)
+
+    # No disk has this much free space. The check doesn't wait for the default
+    # idle delay.
+    args = [
+        'build',
+        '--repo_contents_cache_gc_min_free_space=1000000T',
+        '@my_repo//:haha',
+    ]
+    _, _, stderr = self.RunBazel(args)
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertRegex(stderr, 'its disk has only .* in total')
+
+    # Entries that were just used stay, for example for `bazel run`.
+    self.waitUntil(lambda: not os.path.exists(trash), 'the check has started')
+    self.waitUntil(
+        lambda: not self.isLocked(os.path.join(cache_root, 'free_space_lock')),
+        'the check has ended',
+    )
+    self.assertTrue(self.hasCacheEntry())
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+    self.RunBazel(args)
+
+    # GC'd while server is alive: not cached, but also no crash
+    self.sleepUntilCacheEmpty()
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertNoUnexpectedWarning(stderr)
+
+  def testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "flags", error = "No space left on device")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  if rctx.attr.error:',
+            '    fail(rctx.attr.error)',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '  _repo_impl,',
+            '  attrs = {"error": attr.string()},',
+            ')',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertTrue(self.hasCacheEntry())
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+
+    # The command fails while it parses its options. If the check didn't run
+    # then, the disk would stay full and every other attempt fail as well.
+    exit_code, _, stderr = self.RunBazel(
+        [
+            'build',
+            '--repo_contents_cache_gc_min_free_space=1000000T',
+            '--@flags//:flag=1',
+            '@my_repo//:haha',
+        ],
+        allow_failure=True,
+    )
+    self.assertNotEqual(exit_code, 0)
+    self.assertIn('No space left on device', '\n'.join(stderr))
+    self.sleepUntilCacheEmpty()
+
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -880,6 +1006,134 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.doTestGcWithRunningServer(
         ['--noexperimental_check_external_other_files']
     )
+
+  def startWorkerThatUsesRepo(self):
+    """Builds //:out with a worker that keeps using a file in @my_repo.
+
+    Returns:
+      The arguments that build it, and the cache entry of @my_repo.
+    """
+    self.AddBazelDep('rules_java')
+    with open(self.Path('MODULE.bazel'), 'a') as f:
+      f.write('repo = use_repo_rule("//:repo.bzl", "repo")\n')
+      f.write('repo(name = "my_repo")\n')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", "contents")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'defs.bzl',
+        [
+            'def _impl(ctx):',
+            '    out = ctx.actions.declare_file(ctx.label.name)',
+            "    flags = ctx.actions.declare_file(ctx.label.name + '.flags')",
+            "    ctx.actions.write(flags, '')",
+            '    ctx.actions.run(',
+            '        executable = ctx.executable._tool,',
+            '        arguments = [',
+            '            ctx.file.data.path,',
+            '            out.path,',
+            "            '@' + flags.path,",
+            '        ],',
+            '        inputs = [ctx.file.src, ctx.file.data, flags],',
+            '        outputs = [out],',
+            "        mnemonic = 'ReadData',",
+            '        execution_requirements = {',
+            "            'supports-workers': '1',",
+            "            'requires-worker-protocol': 'json',",
+            '        },',
+            '    )',
+            '    return DefaultInfo(files = depset([out]))',
+            'read_data = rule(',
+            '    implementation = _impl,',
+            '    attrs = {',
+            "        'src': attr.label(allow_single_file = True),",
+            "        'data': attr.label(allow_single_file = True),",
+            "        '_tool': attr.label(",
+            "            default = '//:tool',",
+            "            cfg = 'exec',",
+            '            executable = True,',
+            '        ),',
+            '    },',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'load("@rules_java//java:java_binary.bzl", "java_binary")',
+            'load(":defs.bzl", "read_data")',
+            'java_binary(',
+            '    name = "tool",',
+            '    srcs = ["Tool.java"],',
+            '    main_class = "Tool",',
+            ')',
+            'read_data(',
+            '    name = "out",',
+            '    src = "src.txt",',
+            '    data = "@my_repo//:data.txt",',
+            ')',
+        ],
+    )
+    # Resolves the path once, as a JVM does with its java.home.
+    self.ScratchFile(
+        'Tool.java',
+        [
+            'import java.nio.file.*;',
+            'import java.util.Scanner;',
+            'public class Tool {',
+            '  public static void main(String[] args) throws Exception {',
+            '    Path data = Path.of(args[0]).toRealPath();',
+            '    Scanner requests = new Scanner(System.in);',
+            '    while (requests.hasNextLine()) {',
+            '      requests.nextLine();',
+            '      Files.copy(data, Path.of(args[1]));',
+            '      System.out.println("{\\"exitCode\\": 0}");',
+            '    }',
+            '  }',
+            '}',
+        ],
+    )
+    args = ['build', '--strategy=ReadData=worker', '//:out']
+    self.ScratchFile('src.txt', ['1'])
+    _, _, stderr = self.RunBazel(args)
+    self.assertRegex('\n'.join(stderr), r'processes: .*\bworker\b')
+    return args, os.readlink(self.repoDir('my_repo'))
+
+  def deleteEntry(self, contents_dir):
+    os.remove(contents_dir + '.recorded_inputs')
+    shutil.rmtree(contents_dir)
+
+  def assertWorkerUsesNewRepo(self, args):
+    self.ScratchFile('src.txt', ['2'])
+    _, _, stderr = self.RunBazel(args)
+    self.assertRegex('\n'.join(stderr), r'processes: .*\bworker\b')
+    self.AssertFileContentContains(self.Path('bazel-bin/out'), 'contents')
+
+  def testWorkerRestartedAfterItsRepoWasDeleted(self):
+    args, old_entry = self.startWorkerThatUsesRepo()
+
+    # As garbage collection does.
+    self.deleteEntry(old_entry)
+
+    self.assertWorkerUsesNewRepo(args)
+
+  def testWorkerRestartedAfterItsRepoWasFetchedAgain(self):
+    args, old_entry = self.startWorkerThatUsesRepo()
+
+    # The repo now links to a new entry with the same contents, and garbage
+    # collection can delete the old one, which no repo links to.
+    self.RunBazel(['fetch', '--repo=@my_repo', '--force'])
+    self.assertNotEqual(os.readlink(self.repoDir('my_repo')), old_entry)
+    self.deleteEntry(old_entry)
+
+    self.assertWorkerUsesNewRepo(args)
 
   def testGcOfLinkedDuplicateRollsOverToRemainingEntry(self):
     self.setUpRepoUsedByAction()

@@ -296,6 +296,32 @@ Not filed yet:
   the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
   otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
   stops with an error that names the path.
+- Delete what an interrupted garbage collection of the repo contents cache left in the trash
+  before looking at the entries. Without it, a server that is never idle for long enough to finish
+  a run moves entries to the trash without freeing disk space. Goes on top of
+  `--repo_contents_cache_gc_max_size`.
+- `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
+  cache has less free space, delete the least recently used entries that no running command uses,
+  without waiting for the idle delay. The other limits don't look at the disk: many busy servers
+  can fill it before one of them is idle for long enough, and a size limit doesn't know what else
+  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
+  use their files after the command ends. Goes on top of `--repo_contents_cache_gc_max_size` and
+  the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
+  name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
+  on file systems that free space late.
+- Run the idle tasks of a command that fails between the setup of the modules and its own start,
+  unless its options failed to parse. On a full disk, no command can write its lease in the repo
+  contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
+  never runs. Needs none of the patches above.
+- Restart idle persistent workers when a repo links to another directory than before, because its
+  entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
+  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
+  directory, also after garbage collection deleted it. Needs none of the patches above.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
+  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
+  running command uses.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -353,8 +379,8 @@ Carried on 9.4.0-dxN, not here:
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
   (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
-  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent` and
-  `--repo_contents_cache_gc_min_free_space`, holding entry locks only during commands, the
+  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
+  during commands, the
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands

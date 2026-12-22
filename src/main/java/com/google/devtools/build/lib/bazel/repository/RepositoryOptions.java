@@ -159,6 +159,32 @@ public abstract class RepositoryOptions extends OptionsBase {
   public abstract long getRepoContentsCacheGcMaxSize();
 
   @Option(
+      name = "repo_contents_cache_gc_min_free_space",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = ByteSizeConverter.class,
+      help =
+          """
+          Specifies how much disk space garbage collection of the repo contents cache keeps free.
+          Whenever a command ends and the disk that holds the cache has less free space, the least
+          recently used entries are garbage collected right away until that much is free, no matter
+          how small the cache is. This doesn't wait for `--repo_contents_cache_gc_idle_delay`, but a
+          new command interrupts it. Entries a running command uses and entries used in the last two
+          hours are kept, so less space can stay free. Programs that keep running after their
+          command don't keep entries: a dev server started with `bazel run` or from `bazel-bin` can
+          lose its interpreter's repo two to three hours after the last command that used it.
+          Servers see which entries a running command of another server uses only if they see each
+          other's file locks. If they don't, for example because a container mounts the cache of its
+          host through a file system that doesn't pass locks on, a command that runs for more than
+          two hours can lose its entries. If other files take up the space, or while the file system
+          hasn't freed the space of deleted files yet, each command can delete more entries until
+          only those are left. Bazel prints a warning if the disk is smaller than this or stays too
+          full after that. If set to zero, the free space is not checked.
+          """)
+  public abstract long getRepoContentsCacheGcMinFreeSpace();
+
+  @Option(
       name = "repo_contents_cache_gc_idle_delay",
       defaultValue = "5m",
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
