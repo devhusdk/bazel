@@ -10,10 +10,11 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}
-  cancel-in-progress: true
+  # Lets the run for the previous head finish first.
+  cancel-in-progress: false
 
 env:
-  FIX: 2584224512448ee6eba3e0c45420732e65cfea66
+  FIX: b4b6fe75e00be3dbaf1accb0d4db80d8145197a9
   BASE: bcc8be0b38981910bba98283462d37a27572cb10
 
 jobs:
@@ -31,6 +32,8 @@ jobs:
       TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
       REMOTE: //src/test/java/com/google/devtools/build/lib/remote
       SKYFRAME: //src/test/java/com/google/devtools/build/lib/skyframe
+      ACTIONS: //src/test/java/com/google/devtools/build/lib/actions
+      DYNAMIC: //src/test/java/com/google/devtools/build/lib/dynamic
       E2E: actionRewinding_rewoundActionFailsWithPartialOutput
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +57,9 @@ jobs:
             $SKYFRAME:ParallelBuilderTest \
             $SKYFRAME:TimestampBuilderTest \
             $SKYFRAME/rewinding:RewindingTest \
+            $ACTIONS:ActionsTests \
+            $DYNAMIC:DynamicSpawnStrategyTest \
+            $DYNAMIC:DynamicSpawnStrategyUnitTest \
             //src/test/shell/bazel/remote:build_without_the_bytes_test \
             //src/test/py/bazel:remote_repo_contents_cache_rewinding_test || code=$?
           echo "### With the fix: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -80,7 +86,9 @@ jobs:
         working-directory: bazel
         run: |
           git fetch --depth=1 origin "$BASE"
-          git restore --source="$BASE" -- src/main
+          # The new test in this class calls a method that the fix adds.
+          git restore --source="$BASE" -- src/main \
+            src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java
           git status --short
           testlogs="$(bazel info bazel-testlogs)"
           rm -rf "$testlogs"
@@ -88,7 +96,9 @@ jobs:
           bazel test $TEST_FLAGS \
             $REMOTE:RemoteTests \
             $REMOTE:BuildWithoutTheBytesIntegrationTest \
-            $SKYFRAME:RewoundActionOutputsTest || code=$?
+            $SKYFRAME:RewoundActionOutputsTest \
+            $ACTIONS:ActionsTests \
+            $DYNAMIC:DynamicSpawnStrategyTest || code=$?
           echo "### Without the fix: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
           # The end-to-end test must fail on the wrong output of the local consumer and on the failed
           # upload of the remote one, not on a timeout.
@@ -96,7 +106,12 @@ jobs:
             "$E2E=but was : fofoo" \
             "$E2E=Executing genrule //a:qux failed" \
             rewoundActionOutput_localDeletedAndConsumedThroughSymlinkArtifact_redownloaded \
+            rewoundActionOutput_deletedTreeWithSubdirectory_redownloaded \
+            invalidateTreeArtifactDirectoryCreation_invalidatesSubdirectories \
+            localBranchFails_remoteBranchIsDoneBeforeFailureIsReported \
+            remoteBranchFails_localBranchIsDoneBeforeFailureIsReported \
             rewoundActionFails_partialOutputDeleted \
+            rewoundActionFails_partialOutputDeletedAfterUploadHasEnded \
             rewoundActionFails_partialTreeDeleted \
             rewoundActionLosesInput_partialOutputDeletedBeforeInputIsRecreated \
             rewoundActionFails_partialOutputCannotBeDeleted_stopsBuildWithKeepGoing |
