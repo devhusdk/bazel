@@ -17,9 +17,14 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.mock;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
+import com.google.devtools.build.lib.events.NullEventHandler;
+import com.google.devtools.build.skyframe.GraphTester.StringValue;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -103,5 +108,53 @@ public final class WorkerSkyKeyComputeStateTest {
       // Closing the state stops the worker and waits for it.
       assertThat(workerInterrupted.get()).isTrue();
     }
+  }
+
+  /** Evaluations without an executor of their own, such as the ones of {@code bazel fetch}. */
+  @Test
+  public void evaluate_whileHostThreadWaits_evaluatesOtherKeys() throws Exception {
+    // Each worker ends only when both keys are being evaluated, so their order doesn't matter.
+    var notEvaluatedYet = new CountDownLatch(2);
+    SkyFunction function =
+        (key, functionEnv) -> {
+          Thread hostThread = Thread.currentThread();
+          ForkJoinPool pool = ForkJoinTask.getPool();
+          notEvaluatedYet.countDown();
+          try {
+            return functionEnv
+                .getState(WorkerSkyKeyComputeState<SkyValue>::new)
+                .startOrContinueWork(
+                    functionEnv,
+                    "worker",
+                    workerEnv -> {
+                      while (notEvaluatedYet.getCount() > 0) {
+                        // As above, fail instead of hanging.
+                        if (hostThread.getState() == Thread.State.WAITING
+                            && pool.getPoolSize() == 1) {
+                          throw new IllegalStateException("the only pool thread is waiting");
+                        }
+                        Thread.onSpinWait();
+                      }
+                      return new StringValue("done");
+                    });
+          } catch (ExecutionException e) {
+            throw new IllegalStateException(e);
+          }
+        };
+    var evaluator =
+        new InMemoryMemoizingEvaluator(
+            ImmutableMap.of(GraphTester.NODE_TYPE, function), new SequencedRecordingDifferencer());
+
+    EvaluationResult<StringValue> result =
+        evaluator.evaluate(
+            ImmutableList.of(GraphTester.skyKey("a"), GraphTester.skyKey("b")),
+            EvaluationContext.newBuilder()
+                .setKeepGoing(false)
+                .setParallelism(1)
+                .setEventHandler(NullEventHandler.INSTANCE)
+                .build());
+
+    assertThat(result.hasError()).isFalse();
+    assertThat(result.values()).hasSize(2);
   }
 }
