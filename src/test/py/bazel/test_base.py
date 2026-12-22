@@ -534,7 +534,10 @@ class TestBase(absltest.TestCase):
     )
 
     self.addCleanup(self.StopRemoteWorker)
-    deadline = time.monotonic() + 120
+    # Shorter than the 60 seconds that a small test may take, so that a worker
+    # that hangs fails the test with its output and not with a bare timeout.
+    # start_worker in remote_utils.sh waits equally long.
+    deadline = time.monotonic() + 30
     while self._worker_proc.poll() is None:
       if os.path.isfile(port_file):
         with open(port_file) as f:
@@ -542,7 +545,7 @@ class TestBase(absltest.TestCase):
         if port.endswith('\n'):
           return int(port)
       if time.monotonic() >= deadline:
-        self.fail('Worker did not publish its port within 120 seconds')
+        self.fail('Worker did not publish its port within 30 seconds')
       time.sleep(0.05)
     self.fail(f'Worker exited during startup ({self._worker_proc.returncode})')
 

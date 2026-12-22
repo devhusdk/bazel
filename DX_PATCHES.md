@@ -142,6 +142,11 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Let the remote worker of the integration tests pick its own ports and report them (#33708). The
+  tests looked for a free port first, which a Bazel server of a parallel test could take or already
+  hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
+  fork's test for it. The Python helper waits 30 s for the worker instead of the PR's 120 s, so
+  that a worker that hangs fails this test with its output before the test's limit of 60 s.
 
 ## Fork patches
 
