@@ -30,6 +30,23 @@
 namespace bazel {
 namespace windows {
 
+namespace {
+
+class AutoLock {
+ public:
+  explicit AutoLock(SRWLOCK* lock) : lock_(lock) {
+    AcquireSRWLockExclusive(lock_);
+  }
+  ~AutoLock() { ReleaseSRWLockExclusive(lock_); }
+  AutoLock(const AutoLock&) = delete;
+  AutoLock& operator=(const AutoLock&) = delete;
+
+ private:
+  SRWLOCK* lock_;
+};
+
+}  // namespace
+
 template <typename T>
 static std::wstring ToString(const T& e) {
   std::wstringstream s;
@@ -293,14 +310,15 @@ int WaitableProcess::WaitFor(int64_t timeout_msec,
              CompletionCode == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO)) {
       // Still waiting...
     }
-
-    job_ = INVALID_HANDLE_VALUE;
-    ioport_ = INVALID_HANDLE_VALUE;
   }
+
+  AutoLock lock(&lock_);
+  job_ = INVALID_HANDLE_VALUE;
+  ioport_ = INVALID_HANDLE_VALUE;
 
   // Fetch and store the exit code in case Bazel asks us for it later,
   // because we cannot do this anymore after we closed the handle.
-  GetExitCode(error);
+  GetExitCodeLocked(error);
 
   if (process_.IsValid()) {
     process_ = INVALID_HANDLE_VALUE;
@@ -310,6 +328,11 @@ int WaitableProcess::WaitFor(int64_t timeout_msec,
 }
 
 int WaitableProcess::GetExitCode(std::wstring* error) {
+  AutoLock lock(&lock_);
+  return GetExitCodeLocked(error);
+}
+
+int WaitableProcess::GetExitCodeLocked(std::wstring* error) {
   if (exit_code_ == STILL_ACTIVE) {
     if (!GetExitCodeProcess(process_, &exit_code_)) {
       DWORD err_code = GetLastError();
@@ -324,6 +347,11 @@ int WaitableProcess::GetExitCode(std::wstring* error) {
 }
 
 bool WaitableProcess::Terminate(std::wstring* error) {
+  AutoLock lock(&lock_);
+  return TerminateLocked(error);
+}
+
+bool WaitableProcess::TerminateLocked(std::wstring* error) {
   static constexpr UINT exit_code = 130;  // 128 + SIGINT, like on Linux
 
   if (job_.IsValid()) {
@@ -347,7 +375,7 @@ bool WaitableProcess::Terminate(std::wstring* error) {
       // However, if the process is *still* running at this point (evidenced
       // by its exit code still being STILL_ACTIVE) then something went
       // really unexpectedly wrong and we should report that error.
-      if (GetExitCode(error) == STILL_ACTIVE) {
+      if (GetExitCodeLocked(error) == STILL_ACTIVE) {
         // Restore the error message from TerminateProcess - it will be much
         // more helpful for debugging in case something goes wrong here.
         *error = our_error;
