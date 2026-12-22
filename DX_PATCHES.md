@@ -195,6 +195,11 @@ One commit per PR, its head adapted to the base where needed.
   (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
   move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
   as used (#33448) after the move and before the upload.
+- Build only the attributes a Starlark transition can read (#33295, adapted), with tests. A rule or
+  attribute transition was a different one for each target, because it held all attributes of its
+  target, so its cached result was hardly ever reused. Now it holds only the attributes its function
+  reads from `attr`; for a function that passes `attr` on, still all of them. An attribute
+  transition also holds all of them if any value it reads isn't a string or a boolean.
 
 ## Fork patches
 
@@ -350,6 +355,10 @@ Not filed yet:
   the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
   the `local` strategy. The strategy flags needn't be at fault: with the default strategies, a
   `no-sandbox` spawn also fails unless a worker or remote execution can run it.
+- Tell Starlark transitions apart by the order of the dicts they read, and by the package they are
+  defined in (devhusdk/bazel#149). Two transitions with equal dicts in another order, or with the
+  same function and setting strings in two modules, could get each other's cached result: flags in
+  the wrong order, or the setting of the other module.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

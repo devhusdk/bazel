@@ -18,6 +18,7 @@ import static com.google.devtools.build.lib.analysis.starlark.FunctionTransition
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.BuildOptionsView;
@@ -29,12 +30,14 @@ import com.google.devtools.build.lib.packages.Attribute;
 import com.google.devtools.build.lib.packages.AttributeMap;
 import com.google.devtools.build.lib.packages.AttributeTransitionData;
 import com.google.devtools.build.lib.packages.ConfiguredAttributeMapper;
-import com.google.devtools.build.lib.packages.StructImpl;
+import com.google.devtools.build.lib.packages.StarlarkInfo;
 import com.google.devtools.build.lib.packages.StructProvider;
 import com.google.devtools.build.lib.starlarkbuildapi.SplitTransitionProviderApi;
 import com.google.devtools.build.lib.util.HashCodes;
+import java.lang.ref.WeakReference;
 import java.util.LinkedHashMap;
-import java.util.Objects;
+import java.util.Map;
+import javax.annotation.Nullable;
 import net.starlark.java.eval.Printer;
 import net.starlark.java.eval.Starlark.InvalidStarlarkValueException;
 import net.starlark.java.eval.StarlarkSemantics;
@@ -58,9 +61,20 @@ public class StarlarkAttributeTransitionProvider
 
   private final StarlarkDefinedConfigTransition starlarkDefinedConfigTransition;
 
+  // Only the declaration and whether this is an exec transition affect the set
+  // of referenced settings. Avoid retaining or comparing configured attributes.
+  @Nullable private transient volatile Object settingsKey;
+  @Nullable private final ImmutableList<String> attributeFields;
+
   public StarlarkAttributeTransitionProvider(
       StarlarkDefinedConfigTransition starlarkDefinedConfigTransition) {
     this.starlarkDefinedConfigTransition = starlarkDefinedConfigTransition;
+    this.attributeFields =
+        starlarkDefinedConfigTransition
+                    instanceof StarlarkDefinedConfigTransition.RegularTransition t
+                && !t.isExecTransition()
+            ? t.getAttributeFields()
+            : null;
   }
 
   @VisibleForTesting
@@ -102,6 +116,49 @@ public class StarlarkAttributeTransitionProvider
         starlarkDefinedConfigTransition, (ConfiguredAttributeMapper) attributeMap, scopeDetails);
   }
 
+  private Map<String, Object> attributesForTransition(@Nullable ConfiguredAttributeMapper mapper) {
+    if (mapper == null) {
+      return ImmutableMap.of();
+    }
+    if (attributeFields == null) {
+      return allAttributes(mapper);
+    }
+    if (attributeFields.isEmpty()) {
+      return ImmutableMap.of();
+    }
+    // Private names may refer to several different native spellings. Restrict the
+    // projection to public scalars that have the same representation in Starlark.
+    ImmutableMap.Builder<String, Object> values = ImmutableMap.builder();
+    for (String name : attributeFields) {
+      if (name.isEmpty() || name.startsWith("_")) {
+        return allAttributes(mapper);
+      }
+      var attribute = mapper.getAttributeDefinition(name);
+      if (attribute == null || !attribute.getPublicName().equals(name)) {
+        return allAttributes(mapper);
+      }
+      Object value = mapper.get(name, attribute.getType());
+      if (!(value instanceof String || value instanceof Boolean)) {
+        return allAttributes(mapper);
+      }
+      values.put(name, value);
+    }
+    return values.buildOrThrow();
+  }
+
+  private static Map<String, Object> allAttributes(ConfiguredAttributeMapper mapper) {
+    Map<String, Object> attributes = new LinkedHashMap<>();
+    for (String name : mapper.getAttributeNames()) {
+      Object value = mapper.get(name, mapper.getAttributeType(name));
+      try {
+        attributes.put(Attribute.getStarlarkName(name), Attribute.valueToStarlark(value));
+      } catch (InvalidStarlarkValueException e) {
+        // Some native rule attributes cannot be represented in Starlark.
+      }
+    }
+    return attributes;
+  }
+
   public boolean allowImmutableFlagChanges() {
     return false;
   }
@@ -126,9 +183,10 @@ public class StarlarkAttributeTransitionProvider
   }
 
   final class FunctionSplitTransition extends StarlarkTransition implements SplitTransition {
-    private final StructImpl attrObject;
+    private final StarlarkInfo attrObject;
     private final StarlarkBuildSettingsDetailsValue scopeDetails;
     private final int hashCode;
+    private transient volatile WeakReference<StarlarkInfo> equalAttributes;
 
     private FunctionSplitTransition(
         StarlarkDefinedConfigTransition starlarkDefinedConfigTransition,
@@ -137,26 +195,23 @@ public class StarlarkAttributeTransitionProvider
       super(starlarkDefinedConfigTransition);
       this.scopeDetails = scopeDetails;
 
-      LinkedHashMap<String, Object> attributes = new LinkedHashMap<>();
-      if (attributeMap != null) {
-        for (String attribute : attributeMap.getAttributeNames()) {
-          Object val = attributeMap.get(attribute, attributeMap.getAttributeType(attribute));
-          try {
-            Object starlarkVal = Attribute.valueToStarlark(val);
-            attributes.put(Attribute.getStarlarkName(attribute), starlarkVal);
-          } catch (InvalidStarlarkValueException e) {
-            // This is only possible for native targets, since Starlark targets by definition have
-            // Starlark-readable attributes. The only Starlark transition that can apply to native
-            // targets is the exec transition (ExecutionTransitionFactory). Since that's
-            // experimental
-            // we don't need to do anything further.
-            // TODO(b/288258583): encode this more cleanly than a universally swallowed exception.
-          }
-        }
-      }
-      attrObject = StructProvider.STRUCT.create(attributes, ERROR_MESSAGE_FOR_NO_ATTR);
+      attrObject =
+          StructProvider.STRUCT.create(
+              attributesForTransition(attributeMap), ERROR_MESSAGE_FOR_NO_ATTR);
       int hash = HashCodes.MULTIPLIER * attrObject.hashCode() + super.hashCode();
       this.hashCode = HashCodes.MULTIPLIER * hash + System.identityHashCode(scopeDetails);
+    }
+
+    @Override
+    public Object settingsCacheKey() {
+      Object key = settingsKey;
+      if (key == null) {
+        // DynamicCodec also takes this path after restoring a provider. Concurrent misses can
+        // compute the same set of declared settings under different keys.
+        key = new Object();
+        settingsKey = key;
+      }
+      return key;
     }
 
     /**
@@ -199,8 +254,24 @@ public class StarlarkAttributeTransitionProvider
         return false;
       }
       return scopeDetails == other.scopeDetails
-          && Objects.equals(attrObject, other.attrObject)
-          && super.equals(other);
+          && super.equals(other)
+          && hasSameAttributes(other.attrObject);
+    }
+
+    // A mapper can produce hundreds of edges that all probe the same cache entry.
+    // Only memoize success for immutable structs, without retaining another target.
+    private boolean hasSameAttributes(StarlarkInfo other) {
+      WeakReference<StarlarkInfo> previous = equalAttributes;
+      if (attrObject == other || (previous != null && previous.refersTo(other))) {
+        return true;
+      }
+      if (!lookTheSame(attrObject, other)) {
+        return false;
+      }
+      if (attrObject.isImmutable() && other.isImmutable()) {
+        equalAttributes = new WeakReference<>(other);
+      }
+      return true;
     }
 
     @Override

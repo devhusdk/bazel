@@ -34,6 +34,8 @@ import com.google.devtools.build.lib.analysis.RequiredConfigFragmentsProvider;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue;
 import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.analysis.config.OutputPathMnemonicComputer;
+import com.google.devtools.build.lib.analysis.config.StarlarkDefinedConfigTransition;
+import com.google.devtools.build.lib.analysis.config.StarlarkTransitionCache;
 import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTransition;
 import com.google.devtools.build.lib.analysis.util.BuildViewTestCase;
 import com.google.devtools.build.lib.analysis.util.DummyTestFragment;
@@ -47,6 +49,7 @@ import com.google.devtools.build.lib.packages.StructImpl;
 import com.google.devtools.build.lib.packages.util.BazelMockAndroidSupport;
 import com.google.devtools.build.lib.rules.cpp.CppOptions;
 import com.google.devtools.build.lib.skyframe.ConfiguredTargetAndData;
+import com.google.devtools.build.lib.skyframe.serialization.testutils.SerializationTester;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.util.EnvVar;
@@ -147,6 +150,208 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
             srcs = ["main2.c"],
         )
         """);
+  }
+
+  @Test
+  public void transitionsDifferOnlyByAttributesTheyRead() throws Exception {
+    scratch.file(
+        "read_attrs/defs.bzl",
+        """
+        def _reads_nothing_impl(settings, attr):
+            return {"//command_line_option:foo": "constant"}
+
+        def _reads_mode_impl(settings, attr):
+            return {"//command_line_option:foo": attr.mode}
+
+        def _passes_attr_on_impl(settings, attr):
+            return {"//command_line_option:foo": _mode(attr)}
+
+        def _mode(attr):
+            return attr.mode
+
+        def _change(impl):
+            return transition(implementation = impl,
+                inputs = [], outputs = ["//command_line_option:foo"])
+
+        reads_nothing = _change(_reads_nothing_impl)
+        reads_mode = _change(_reads_mode_impl)
+        passes_attr_on = _change(_passes_attr_on_impl)
+
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "reads_nothing": attr.label(cfg = reads_nothing),
+            "reads_mode": attr.label(cfg = reads_mode),
+            "passes_attr_on": attr.label(cfg = passes_attr_on),
+            "mode": attr.string(),
+        })
+        """);
+    scratch.file(
+        "read_attrs/BUILD",
+        """
+        load(":defs.bzl", "leaf", "owner")
+        leaf(name = "dep")
+        [owner(
+            name = name,
+            mode = mode,
+            reads_nothing = ":dep",
+            reads_mode = ":dep",
+            passes_attr_on = ":dep",
+        ) for name, mode in [("a", "x"), ("b", "x"), ("c", "y")]]
+        """);
+
+    // Reads no attribute: one transition for all targets.
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_nothing"))
+        .isEqualTo(createAttributeTransition("//read_attrs:c", "reads_nothing"));
+
+    // Reads one attribute: one transition per value of it.
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_mode"))
+        .isEqualTo(createAttributeTransition("//read_attrs:b", "reads_mode"));
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_mode"))
+        .isNotEqualTo(createAttributeTransition("//read_attrs:c", "reads_mode"));
+
+    // Passes attr to another function, which may read anything, such as the name.
+    assertThat(createAttributeTransition("//read_attrs:a", "passes_attr_on"))
+        .isNotEqualTo(createAttributeTransition("//read_attrs:b", "passes_attr_on"));
+  }
+
+  @Test
+  public void transitionsDifferByOrderOfDictTheyRead() throws Exception {
+    scratch.file(
+        "dict_order/defs.bzl",
+        """
+        def _impl(settings, attr):
+            return {
+                "//command_line_option:copt": ["-D%s=%s" % item for item in attr.defines.items()],
+            }
+
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "defines": attr.string_dict(),
+            "dep": attr.label(cfg = transition(implementation = _impl,
+                inputs = [], outputs = ["//command_line_option:copt"])),
+        })
+        """);
+    scratch.file(
+        "dict_order/BUILD",
+        """
+        load(":defs.bzl", "leaf")
+        leaf(name = "dep", visibility = ["//visibility:public"])
+        """);
+    // A transition that reads a dict holds all attributes, so only the dicts may differ here.
+    writeDictOwner("dict_order/ab", "{'A': '1', 'B': '2'}");
+    writeDictOwner("dict_order/ab_too", "{'A': '1', 'B': '2'}");
+    writeDictOwner("dict_order/ba", "{'B': '2', 'A': '1'}");
+
+    assertThat(createAttributeTransition("//dict_order/ab:x", "dep"))
+        .isEqualTo(createAttributeTransition("//dict_order/ab_too:x", "dep"));
+    assertThat(createAttributeTransition("//dict_order/ab:x", "dep"))
+        .isNotEqualTo(createAttributeTransition("//dict_order/ba:x", "dep"));
+  }
+
+  private void writeDictOwner(String pkg, String defines) throws Exception {
+    scratch.file(
+        pkg + "/BUILD",
+        "load('//dict_order:defs.bzl', 'owner')",
+        "owner(name = 'x', dep = '//dict_order:dep', defines = " + defines + ")");
+  }
+
+  // The value is the same string in both packages, but a different label.
+  @Test
+  public void analysisTestTransitionsDifferByPackageOfTheirSettings() throws Exception {
+    for (String pkg : ImmutableList.of("a", "b")) {
+      scratch.file(
+          pkg + "/defs.bzl",
+          """
+          settings = {"//command_line_option:platforms": ":platform"}
+          my_transition = analysis_test_transition(settings = settings)
+          same_transition = analysis_test_transition(settings = settings)
+          my_test = rule(implementation = lambda ctx: [], analysis_test = True, attrs = {
+              "dep": attr.label(cfg = my_transition),
+              "same_dep": attr.label(cfg = same_transition),
+          })
+          """);
+      scratch.file(pkg + "/BUILD", "load(':defs.bzl', 'my_test')", "my_test(name = 'x_test')");
+    }
+
+    assertThat(getTransitionFactory("//a:x_test", "dep"))
+        .isEqualTo(getTransitionFactory("//a:x_test", "same_dep"));
+    assertThat(getTransitionFactory("//a:x_test", "dep"))
+        .isNotEqualTo(getTransitionFactory("//b:x_test", "dep"));
+  }
+
+  private Object getTransitionFactory(String target, String attribute) throws Exception {
+    return getTarget(target)
+        .getAssociatedRule()
+        .getRuleClassObject()
+        .getAttributeProvider()
+        .getAttributeByName(attribute)
+        .getTransitionFactory();
+  }
+
+  private ConfigurationTransition createAttributeTransition(String target, String attribute)
+      throws Exception {
+    ConfiguredAttributeMapper mapper =
+        getConfiguredTargetAndData(target).getAttributeMapperForTesting();
+    return mapper
+        .getAttributeDefinition(attribute)
+        .getTransitionFactory()
+        .create(AttributeTransitionData.builder().attributes(mapper).build());
+  }
+
+  @Test
+  public void transitionCannotReadPrivateAttributeByNativeName() throws Exception {
+    scratch.file(
+        "private_attr/defs.bzl",
+        """
+        def _impl(settings, attr):
+            if hasattr(attr, "$hidden") or getattr(attr, "$hidden", None) != None:
+                fail("private attribute exposed under its native name")
+            return {"//command_line_option:foo": "ok"}
+
+        change = transition(implementation = _impl,
+            inputs = [], outputs = ["//command_line_option:foo"])
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "dep": attr.label(cfg = change),
+            "_hidden": attr.string(default = "secret"),
+        })
+        """);
+    scratch.file(
+        "private_attr/BUILD",
+        """
+        load(":defs.bzl", "leaf", "owner")
+        leaf(name = "dep")
+        owner(name = "test", dep = ":dep")
+        """);
+
+    assertThat(getConfiguredTarget("//private_attr:test")).isNotNull();
+  }
+
+  @Test
+  public void deserializedAttributeTransitionCanLookUpItsSettings() throws Exception {
+    writeBasicTestFiles();
+    ConfiguredAttributeMapper mapper =
+        getConfiguredTargetAndData("//test/starlark:test").getAttributeMapperForTesting();
+    var provider =
+        (StarlarkAttributeTransitionProvider)
+            mapper.getAttributeDefinition("dep").getTransitionFactory();
+    new SerializationTester(provider)
+        .addDependency(
+            StarlarkDefinedConfigTransition.class,
+            provider.getStarlarkDefinedConfigTransitionForTesting())
+        .makeMemoizing()
+        .setVerificationFunction(
+            (StarlarkAttributeTransitionProvider original,
+                StarlarkAttributeTransitionProvider restored) -> {
+              var data = AttributeTransitionData.builder().attributes(mapper).build();
+              var transition = restored.create(data);
+              assertThat(transition).isEqualTo(original.create(data));
+              assertThat(
+                      new StarlarkTransitionCache()
+                          .getAllStarlarkBuildSettings(transition, ImmutableMap.of()))
+                  .isEmpty();
+            })
+        .runTests();
   }
 
   @Test

@@ -62,6 +62,38 @@ public final class FunctionTest {
         .inOrder();
   }
 
+  @Test
+  public void getParameterFields_onlyDirectReads() throws Exception {
+    assertThat(getFieldsOfSecondParameter("return a")).isEmpty();
+    assertThat(getFieldsOfSecondParameter("return b.x + b.y.z + b.x")).containsExactly("x", "y");
+    assertThat(
+            getFieldsOfSecondParameter("return b.x if hasattr(b, 'y') else getattr(b, 'z', b.w)"))
+        .containsExactly("x", "y", "z", "w");
+    // Another variable with the same name.
+    assertThat(getFieldsOfSecondParameter("return [b.x for b in a]")).isEmpty();
+  }
+
+  @Test
+  public void getParameterFields_nullIfParameterEscapes() throws Exception {
+    assertThat(getFieldsOfSecondParameter("return b")).isNull();
+    assertThat(getFieldsOfSecondParameter("return dir(b)")).isNull();
+    assertThat(getFieldsOfSecondParameter("return b == a")).isNull();
+    assertThat(getFieldsOfSecondParameter("return getattr(b, a)")).isNull();
+    assertThat(getFieldsOfSecondParameter("return getattr(b, 'x', b)")).isNull();
+    assertThat(getFieldsOfSecondParameter("return getattr(*[b, 'x'])")).isNull();
+    assertThat(getFieldsOfSecondParameter("return lambda: b.x")).isNull();
+    assertThat(getFieldsOfSecondParameter("return [b.x for c in b]")).isNull();
+    assertThat(getFieldsOfSecondParameter("b = a; return b.x")).isNull();
+    // Not the builtin.
+    ev.exec("def getattr(x, name): return x");
+    assertThat(getFieldsOfSecondParameter("return getattr(b, 'x')")).isNull();
+  }
+
+  private List<String> getFieldsOfSecondParameter(String body) throws Exception {
+    ev.exec("def f(a, b): " + body);
+    return ((StarlarkFunction) ev.lookup("f")).getParameterFields(1);
+  }
+
   private static List<Object> getDefaults(StarlarkFunction fn) {
     List<Object> defaults = new ArrayList<>();
     for (int i = 0; i < fn.getParameterNames().size(); i++) {

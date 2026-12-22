@@ -17,6 +17,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.bazel.bzlmod.BzlmodTestUtil.createModuleKey;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.eventbus.Subscribe;
@@ -61,6 +62,205 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
     TestRuleClassProvider.addStandardRules(builder);
     builder.addConfigurationFragment(DummyTestFragment.class);
     return builder.build();
+  }
+
+  @Test
+  public void transitionsDifferOnlyByAttributesTheyRead() throws Exception {
+    scratch.file(
+        "read_attrs/defs.bzl",
+        """
+        def _reads_nothing_impl(settings, attr):
+            return {"//command_line_option:foo": "constant"}
+
+        def _reads_mode_impl(settings, attr):
+            return {"//command_line_option:foo": attr.mode}
+
+        def _passes_attr_on_impl(settings, attr):
+            return {"//command_line_option:foo": _mode(attr)}
+
+        def _mode(attr):
+            return attr.mode
+
+        def _rule(impl):
+            return rule(
+                implementation = lambda ctx: [],
+                attrs = {"mode": attr.string()},
+                cfg = transition(implementation = impl,
+                    inputs = [], outputs = ["//command_line_option:foo"]),
+            )
+
+        reads_nothing = _rule(_reads_nothing_impl)
+        reads_mode = _rule(_reads_mode_impl)
+        passes_attr_on = _rule(_passes_attr_on_impl)
+        """);
+    scratch.file(
+        "read_attrs/BUILD",
+        """
+        load(":defs.bzl", "passes_attr_on", "reads_mode", "reads_nothing")
+        _MODES = [("a", "x"), ("b", "x"), ("c", "y")]
+        [reads_nothing(name = "nothing_" + name, mode = mode) for name, mode in _MODES]
+        [reads_mode(name = "mode_" + name, mode = mode) for name, mode in _MODES]
+        [passes_attr_on(name = "all_" + name, mode = mode) for name, mode in _MODES]
+        """);
+
+    // Reads no attribute: one transition for all targets.
+    assertThat(createRuleTransition("//read_attrs:nothing_a"))
+        .isEqualTo(createRuleTransition("//read_attrs:nothing_c"));
+
+    // Reads one attribute: one transition per value of it.
+    assertThat(createRuleTransition("//read_attrs:mode_a"))
+        .isEqualTo(createRuleTransition("//read_attrs:mode_b"));
+    assertThat(createRuleTransition("//read_attrs:mode_a"))
+        .isNotEqualTo(createRuleTransition("//read_attrs:mode_c"));
+
+    // Passes attr to another function, which may read anything, such as the name.
+    assertThat(createRuleTransition("//read_attrs:all_a"))
+        .isNotEqualTo(createRuleTransition("//read_attrs:all_b"));
+  }
+
+  @Test
+  public void transitionsDifferByOrderOfDictTheyRead() throws Exception {
+    scratch.file(
+        "dict_order/defs.bzl",
+        """
+        def _impl(settings, attr):
+            return {
+                "//command_line_option:copt": ["-D%s=%s" % item for item in attr.defines.items()],
+            }
+
+        sets_copts = rule(
+            implementation = lambda ctx: [],
+            attrs = {"defines": attr.string_dict()},
+            cfg = transition(implementation = _impl,
+                inputs = [], outputs = ["//command_line_option:copt"]),
+        )
+        """);
+    scratch.file(
+        "dict_order/BUILD",
+        """
+        load(":defs.bzl", "sets_copts")
+        sets_copts(name = "ab", defines = {"A": "1", "B": "2"})
+        sets_copts(name = "ab_too", defines = {"A": "1", "B": "2"})
+        sets_copts(name = "ba", defines = {"B": "2", "A": "1"})
+        """);
+
+    assertThat(createRuleTransition("//dict_order:ab"))
+        .isEqualTo(createRuleTransition("//dict_order:ab_too"));
+    assertThat(createRuleTransition("//dict_order:ab"))
+        .isNotEqualTo(createRuleTransition("//dict_order:ba"));
+
+    // The second target must not get the cached result of the first.
+    assertThat(getCopts("//dict_order:ab")).containsExactly("-DA=1", "-DB=2").inOrder();
+    assertThat(getCopts("//dict_order:ba")).containsExactly("-DB=2", "-DA=1").inOrder();
+  }
+
+  private List<String> getCopts(String target) throws Exception {
+    return getConfiguration(getConfiguredTarget(target))
+        .getOptions()
+        .get(CppOptions.class)
+        .getCoptList();
+  }
+
+  @Test
+  public void modulesSharingTransitionFunction_setTheirOwnSetting() throws Exception {
+    writeModulesSharingTransitionFunction("//:mode", "on");
+
+    assertThat(createRuleTransition("@@a+//:target"))
+        .isNotEqualTo(createRuleTransition("@@b+//:target"));
+    for (String module : ImmutableList.of("a", "b")) {
+      assertThat(
+              getConfiguration(getConfiguredTarget("@@" + module + "+//:target"))
+                  .getOptions()
+                  .getStarlarkOptions())
+          .containsExactly(Label.parseCanonical("@@" + module + "+//:mode"), "on");
+    }
+  }
+
+  // Both modules set the same option to the same string, which is a different label in each.
+  @Test
+  public void modulesSharingTransitionFunction_setOptionToTheirOwnLabel() throws Exception {
+    writeModulesSharingTransitionFunction("//command_line_option:platforms", "//:platform");
+
+    assertThat(createRuleTransition("@@a+//:target"))
+        .isNotEqualTo(createRuleTransition("@@b+//:target"));
+    for (String module : ImmutableList.of("a", "b")) {
+      assertThat(
+              getConfiguration(getConfiguredTarget("@@" + module + "+//:target"))
+                  .getOptions()
+                  .get(PlatformOptions.class)
+                  .getPlatforms())
+          .containsExactly(Label.parseCanonical("@@" + module + "+//:platform"));
+    }
+  }
+
+  /**
+   * Writes the modules {@code a} and {@code b}, which each have a rule with their own transition
+   * around the same function. The function reads no attributes and sets {@code setting} to {@code
+   * value}.
+   */
+  private void writeModulesSharingTransitionFunction(String setting, String value)
+      throws Exception {
+    scratch.overwriteFile(
+        "MODULE.bazel", "bazel_dep(name='a',version='1.0')", "bazel_dep(name='b',version='1.0')");
+    registry.addModule(createModuleKey("shared", "1.0"), "module(name='shared', version='1.0')");
+    scratch.file("modules/shared+1.0/REPO.bazel");
+    scratch.file("modules/shared+1.0/BUILD");
+    scratch.file(
+        "modules/shared+1.0/defs.bzl",
+        String.format(
+            """
+            def set_value(settings, attr):
+                return {"%s": "%s"}
+
+            string_flag = rule(
+                implementation = lambda ctx: [],
+                build_setting = config.string(flag = True),
+            )
+            """,
+            setting, value));
+    for (String module : ImmutableList.of("a", "b")) {
+      registry.addModule(
+          createModuleKey(module, "1.0"),
+          String.format("module(name='%s', version='1.0')", module),
+          "bazel_dep(name='shared',version='1.0')");
+      String root = "modules/" + module + "+1.0/";
+      scratch.file(root + "REPO.bazel");
+      scratch.file(
+          root + "defs.bzl",
+          String.format(
+              """
+              load("@shared//:defs.bzl", "set_value")
+
+              my_rule = rule(
+                  implementation = lambda ctx: [],
+                  cfg = transition(implementation = set_value, inputs = [], outputs = ["%s"]),
+              )
+              """,
+              setting));
+      scratch.file(
+          root + "BUILD",
+          """
+          load("@shared//:defs.bzl", "string_flag")
+          load(":defs.bzl", "my_rule")
+
+          my_rule(name = "target")
+
+          string_flag(
+              name = "mode",
+              build_setting_default = "off",
+          )
+
+          platform(name = "platform")
+          """);
+    }
+    invalidatePackages();
+  }
+
+  private ConfigurationTransition createRuleTransition(String target) throws Exception {
+    Rule rule = (Rule) getTarget(target);
+    return rule.getRuleClassObject()
+        .getTransitionFactory()
+        .create(RuleTransitionData.create(rule, null, ""));
   }
 
   @Test
@@ -389,6 +589,7 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
             cfg = my_transition,
             attrs = {
                 "my_configurable_attr": attr.bool(default = False),
+                "unread_for_diagnostic": attr.string(),
             },
         )
         """);
@@ -418,6 +619,7 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
             + "Either this attribute does not exist for this rule or the attribute "
             + "was not resolved because it is set by a select that reads flags the transition "
             + "may set.");
+    assertContainsEvent("unread_for_diagnostic");
   }
 
   @Test
