@@ -2265,9 +2265,7 @@ public final class SequencedSkyframeExecutorTest extends BuildViewTestCase {
                       new TopLevelArtifactContext(
                           /* runTestsExclusively= */ false,
                           OutputGroupInfo.determineOutputGroups(
-                              ImmutableList.of(),
-                              OutputGroupInfo.ValidationMode.OUTPUT_GROUP,
-                              /* shouldRunTests= */ false),
+                              ImmutableList.of(), OutputGroupInfo.ValidationMode.OUTPUT_GROUP),
                           /* failOnUnknownOutputGroups= */ false,
                           /* forRunCommand= */ false),
                       OutputChecker.TRUST_LOCAL_ONLY));

@@ -631,4 +631,95 @@ EOF
       || fail "expected build to succeed"
 }
 
+function run_default_output_group_built_for_tested_targets_only() {
+  # Whatever --output_groups says, a target whose tests run also builds its
+  # default outputs. Other targets of the same command don't.
+  add_platforms "MODULE.bazel"
+  local -r pkg=$1
+  local -r skymeld=$2
+  mkdir -p $pkg || fail "mkdir -p $pkg failed"
+  cat > $pkg/defs.bzl <<'EOF'
+def _outputs(ctx):
+    default = ctx.actions.declare_file(ctx.label.name + ".default")
+    if ctx.attr.broken:
+        ctx.actions.run_shell(outputs = [default], command = "exit 1")
+    else:
+        ctx.actions.write(default, "")
+    other = ctx.actions.declare_file(ctx.label.name + ".other")
+    ctx.actions.write(other, "")
+    return depset([default]), OutputGroupInfo(other = depset([other]))
+
+def _my_rule_impl(ctx):
+    files, output_groups = _outputs(ctx)
+    return [DefaultInfo(files = files), output_groups]
+
+def _my_test_impl(ctx):
+    if ctx.target_platform_has_constraint(ctx.attr._windows_constraint[platform_common.ConstraintValueInfo]):
+        bin = ctx.actions.declare_file(ctx.label.name + ".bat")
+        ctx.actions.write(bin, "@REM hi", is_executable = True)
+    else:
+        bin = ctx.actions.declare_file(ctx.label.name + ".sh")
+        ctx.actions.write(bin, "", is_executable = True)
+    files, output_groups = _outputs(ctx)
+    return [DefaultInfo(executable = bin, files = files), output_groups]
+
+my_rule = rule(
+    implementation = _my_rule_impl,
+    attrs = {"broken": attr.bool()},
+)
+
+my_test = rule(
+    implementation = _my_test_impl,
+    test = True,
+    attrs = {
+        "broken": attr.bool(),
+        "_windows_constraint": attr.label(
+            default = "@platforms//os:windows",
+        ),
+    },
+)
+EOF
+  cat > $pkg/BUILD <<'EOF'
+load(":defs.bzl", "my_rule", "my_test")
+
+my_rule(
+    name = "not_a_test",
+    broken = True,
+)
+
+my_test(name = "tested")
+
+my_test(
+    name = "filtered_out",
+    broken = True,
+    tags = ["filtered_out"],
+)
+EOF
+
+  bazel test \
+      --experimental_merged_skyframe_analysis_execution=$skymeld \
+      --output_groups=other \
+      --test_tag_filters=-filtered_out \
+      //$pkg:all &> $TEST_log || fail "expected test to pass"
+  expect_log "^Executed 1 out of 1 test: 1 test passes."
+  assert_exists "${PRODUCT_NAME}-bin/$pkg/not_a_test.other"
+  assert_exists "${PRODUCT_NAME}-bin/$pkg/filtered_out.other"
+  assert_exists "${PRODUCT_NAME}-bin/$pkg/tested.other"
+  assert_exists "${PRODUCT_NAME}-bin/$pkg/tested.default"
+
+  bazel test \
+      --experimental_merged_skyframe_analysis_execution=$skymeld \
+      --output_groups=other \
+      //$pkg:filtered_out &> $TEST_log && fail "expected build to fail"
+  expect_log "//$pkg:filtered_out[[:space:]]\+FAILED TO BUILD"
+}
+
+function test_default_output_group_built_for_tested_targets_only_skymeld() {
+  run_default_output_group_built_for_tested_targets_only "$FUNCNAME" true
+}
+
+function test_default_output_group_built_for_tested_targets_only_no_skymeld() {
+  run_default_output_group_built_for_tested_targets_only "$FUNCNAME" false
+}
+
 run_suite "test tests"

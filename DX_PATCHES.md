@@ -265,6 +265,9 @@ Not filed yet:
   the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
   otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
   stops with an error that names the path.
+- Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
+  tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
+  both run the tests and build only group `x` of the other targets.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
