@@ -609,6 +609,11 @@ function test_build_event_protocol() {
   expect_log_n 'reason: SKIPPED\>' 3
   expect_log 'Target //target_skipping:fail_on_foo2 build was skipped\.'
   expect_log 'Target //target_skipping:pass_on_foo1_bar2 build was skipped\.'
+
+  # Validate that the event says why each target was skipped.
+  local -r not_satisfied='<-- target platform (//target_skipping:foo1_bar1_platform) didn.*t satisfy constraint'
+  expect_log "//target_skipping:fail_on_foo2 (.*)   ${not_satisfied} //target_skipping:foo2"
+  expect_log "//target_skipping:pass_on_foo1_bar2 (.*)   ${not_satisfied} //target_skipping:bar2"
 }
 
 # Validates that incompatibilities are transitive. I.e. targets that depend on

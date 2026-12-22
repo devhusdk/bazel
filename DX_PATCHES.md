@@ -189,6 +189,9 @@ Filed upstream:
 
 Not filed yet:
 
+- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
+  event protocol names the dependency chain and the constraint that the target platform lacks, as
+  the error for an explicitly requested target does.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
