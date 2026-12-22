@@ -28,13 +28,18 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
+import com.google.devtools.build.lib.analysis.config.CoreOptions;
 import com.google.devtools.build.lib.bugreport.BugReport;
 import com.google.devtools.build.lib.bugreport.BugReporter;
+import com.google.devtools.build.lib.buildtool.buildevent.MainRepoMappingComputationStartingEvent;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.Reporter;
+import com.google.devtools.build.lib.packages.semantics.BuildLanguageOptions;
+import com.google.devtools.build.lib.pkgcache.PackageOptions;
 import com.google.devtools.build.lib.profiler.MemoryProfiler;
 import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.runtime.CommandDispatcher.UiVerbosity;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
 import com.google.devtools.build.lib.server.FailureDetails;
@@ -43,6 +48,8 @@ import com.google.devtools.build.lib.server.FailureDetails.BuildProgress.Code;
 import com.google.devtools.build.lib.server.FailureDetails.Crash;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn;
+import com.google.devtools.build.lib.server.IdleTask;
+import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.testutil.MoreAsserts;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestConstants;
@@ -869,6 +876,154 @@ public final class BlazeCommandDispatcherTest {
     assertThat(result.getDetailedExitCode()).isEqualTo(optionsParseFailure);
     assertThat(outErr.errAsLatin1())
         .contains("Config value 'UNDEFINED_CONFIG_VALUE' is not defined in any .rc file");
+  }
+
+  private static final DetailedExitCode BEFORE_COMMAND_FAILURE =
+      DetailedExitCode.of(
+          FailureDetail.newBuilder()
+              .setMessage("beforeCommandError")
+              .setCommand(
+                  FailureDetails.Command.newBuilder()
+                      // Arbitrarily chosen error code.
+                      .setCode(FailureDetails.Command.Code.INVOCATION_POLICY_INVALID))
+              .build());
+
+  private static final IdleTask IDLE_TASK =
+      new IdleTask() {
+        @Override
+        public String displayName() {
+          return "idle task";
+        }
+
+        @Override
+        public void run() {}
+      };
+
+  /** Adds {@link #IDLE_TASK} to every command. */
+  private static class IdleTaskModule extends BlazeModule {
+    @Override
+    public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+      env.addIdleTask(IDLE_TASK);
+    }
+  }
+
+  @Test
+  public void idleTasks_keptIfAModuleAbortsTheCommand() throws Exception {
+    initializeRuntimeInternal(
+        new IdleTaskModule() {
+          @Override
+          public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+            super.beforeCommand(env);
+            throw new AbruptExitException(BEFORE_COMMAND_FAILURE);
+          }
+        });
+    runtime.overrideCommands(ImmutableList.of(foo));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result = dispatch.exec(ImmutableList.of("foo"), "test", outErr);
+    assertThat(result.getDetailedExitCode()).isEqualTo(BEFORE_COMMAND_FAILURE);
+    assertThat(result.getIdleTasks()).containsExactly(IDLE_TASK);
+  }
+
+  @Test
+  public void idleTasks_keptIfTheCommandFailsOnceTheModulesAreSetUp() throws Exception {
+    initializeRuntimeInternal(
+        new IdleTaskModule() {
+          @Override
+          public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+            super.beforeCommand(env);
+            env.getBlazeModuleEnvironment().exit(new AbruptExitException(BEFORE_COMMAND_FAILURE));
+          }
+        });
+    runtime.overrideCommands(ImmutableList.of(foo));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result = dispatch.exec(ImmutableList.of("foo"), "test", outErr);
+    assertThat(result.getDetailedExitCode()).isEqualTo(BEFORE_COMMAND_FAILURE);
+    assertThat(result.getIdleTasks()).containsExactly(IDLE_TASK);
+  }
+
+  @Command(
+      name = "mapping",
+      options = {BuildLanguageOptions.class, CoreOptions.class, PackageOptions.class},
+      shortDescription = "",
+      help = "")
+  private static class MainRepoMappingCommand implements BlazeCommand {
+    private final boolean interruptPackageLoading;
+
+    private MainRepoMappingCommand(boolean interruptPackageLoading) {
+      this.interruptPackageLoading = interruptPackageLoading;
+    }
+
+    @Override
+    public boolean needsMainRepoMapping(CommandEnvironment env, OptionsParsingResult options) {
+      if (interruptPackageLoading) {
+        Thread.currentThread().interrupt();
+      }
+      return true;
+    }
+
+    @Override
+    public BlazeCommandResult exec(CommandEnvironment env, OptionsParsingResult options) {
+      throw new AssertionError("should have been interrupted");
+    }
+  }
+
+  private void assertInterruptedCommandKeepsItsIdleTasks(
+      MainRepoMappingCommand command, String message) throws Exception {
+    initializeRuntimeInternal(
+        new IdleTaskModule() {
+          @Override
+          public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+            super.beforeCommand(env);
+            env.getEventBus()
+                .register(
+                    new Object() {
+                      @Subscribe
+                      public void interrupt(MainRepoMappingComputationStartingEvent event) {
+                        Thread.currentThread().interrupt();
+                      }
+                    });
+          }
+
+          @Override
+          public ImmutableList<PrecomputedValue.Injected> getPrecomputedValues() {
+            // Package loading needs it.
+            return ImmutableList.of(
+                PrecomputedValue.injected(
+                    RepositoryDirectoryValue.VENDOR_DIRECTORY, Optional.empty()));
+          }
+        });
+    runtime.overrideCommands(ImmutableList.of(command));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result = dispatch.exec(ImmutableList.of("mapping"), "test", outErr);
+    assertThat(Thread.interrupted()).isTrue();
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.INTERRUPTED);
+    assertThat(outErr.errAsLatin1()).contains(message);
+    assertThat(result.getIdleTasks()).contains(IDLE_TASK);
+  }
+
+  @Test
+  public void idleTasks_keptIfPackageLoadingIsInterrupted() throws Exception {
+    assertInterruptedCommandKeepsItsIdleTasks(
+        new MainRepoMappingCommand(/* interruptPackageLoading= */ true),
+        "command interrupted while syncing package loading");
+  }
+
+  @Test
+  public void idleTasks_keptIfTheMainRepoMappingIsInterrupted() throws Exception {
+    assertInterruptedCommandKeepsItsIdleTasks(
+        new MainRepoMappingCommand(/* interruptPackageLoading= */ false),
+        "command interrupted while computing main repo mapping");
+  }
+
+  @Test
+  public void idleTasks_droppedIfTheOptionsAreInvalid() throws Exception {
+    // The modules got only a part of the options, so a task may do what another option forbids.
+    initializeRuntimeInternal(new IdleTaskModule());
+    runtime.overrideCommands(ImmutableList.of(foo));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result = dispatch.exec(ImmutableList.of("foo", "--invalid"), "test", outErr);
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.COMMAND_LINE_ERROR);
+    assertThat(result.getIdleTasks()).isEmpty();
   }
 
   @Command(
