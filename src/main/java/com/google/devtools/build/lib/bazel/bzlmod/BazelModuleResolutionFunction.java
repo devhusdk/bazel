@@ -21,6 +21,7 @@ import static com.google.devtools.build.lib.bazel.bzlmod.YankedVersionsUtil.BZLM
 import com.google.common.base.Joiner;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableCollection;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -95,9 +96,22 @@ public class BazelModuleResolutionFunction implements SkyFunction {
       throw new BazelModuleResolutionFunctionException(e, Transience.PERSISTENT);
     }
 
+    // Discovery needs the registries, which need the lockfile. Request them together with the root
+    // module file so that a large lockfile is parsed while the root module file is evaluated.
+    // Errors in registries are reported by the module files that are read from them.
+    ImmutableList<SkyKey> rootAndRegistryKeys =
+        ImmutableList.<SkyKey>builder()
+            .add(ModuleFileValue.KEY_FOR_ROOT_MODULE)
+            .addAll(
+                Objects.requireNonNull(ModuleFileFunction.REGISTRIES.get(env)).stream()
+                    .map(RegistryKey::create)
+                    .iterator())
+            .build();
     RootModuleFileValue root =
-        (RootModuleFileValue) env.getValue(ModuleFileValue.KEY_FOR_ROOT_MODULE);
-    if (root == null) {
+        (RootModuleFileValue)
+            env.getValuesAndExceptions(rootAndRegistryKeys)
+                .get(ModuleFileValue.KEY_FOR_ROOT_MODULE);
+    if (root == null || env.valuesMissing()) {
       return null;
     }
 

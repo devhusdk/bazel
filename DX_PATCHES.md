@@ -192,6 +192,9 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Request the registries, which wait for the lockfile, together with the root module file instead of
+  after it, so that the lockfile is parsed while the root module file is evaluated. In rules_dx's CI
+  both take 1 to 3 s on a cold server.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
