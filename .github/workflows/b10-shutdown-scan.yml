@@ -1,0 +1,99 @@
+# Proves dx11-shutdown-no-graph-scan. Not for a release: this branch is that PR plus this file and
+# proof/.
+name: b10 shutdown scan
+
+on:
+  push:
+    branches: [test-b10-shutdown-scan]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {base: dx10, ref: 97c411a5dd1eca04f1d04e1fa0771461f0d003ee}
+          - {base: master, ref: 9753e8d2bf85be8f1254e6a2ae1d0ef26920b831}
+    name: unit tests on ${{ matrix.base }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 2
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+      - uses: bazelbuild/setup-bazelisk@v3
+      # The output root must not be below /tmp: the sandboxes mount a tmpfs there.
+      - name: With the fix
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors
+          --test_filter='RemoteModuleTest|RemoteExternalOverlayFileSystemTest'
+          //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+      - name: Without the fix, only the new test must fail
+        run: |
+          git checkout -q HEAD~1 -- src/main
+          if bazel --output_user_root="$HOME/b" test --test_output=all \
+              --test_filter='RemoteModuleTest|RemoteExternalOverlayFileSystemTest' \
+              //src/test/java/com/google/devtools/build/lib/remote:RemoteTests > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -A6 -E '^[0-9]+\) \w+' "$HOME/log" || tail -50 "$HOME/log"
+          grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //' | sort -u |
+            diff <(echo shutdownCommand_doesNotDiscardInMemoryRepos) -
+
+  shutdown:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15-intel, platform: darwin-x86_64}
+          - {os: ubuntu-24.04, platform: linux-x86_64}
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE: https://github.com/devhusdk/bazel/releases/download/10.0.0-dx9/bazel-10.0.0-dx9-${{ matrix.platform }}
+      SOURCE: https://raw.githubusercontent.com/devhusdk/bazel/10.0.0-dx9/src/main/java/com/google/devtools/build/lib/remote/RemoteModule.java
+      PYTHONUNBUFFERED: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: proof
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Make the two Bazels, which differ only in RemoteModule
+        run: |
+          mkdir -p "$HOME/b10/src"
+          curl -fsSL --retry 3 "$RELEASE" -o "$HOME/b10/release"
+          curl -fsSL --retry 3 "$SOURCE" -o "$HOME/b10/src/RemoteModule.java"
+          python3 proof/make_variant.py "$HOME/b10/release" "$HOME/b10/before" "$JAVA_HOME" "$HOME/b10/src/RemoteModule.java"
+          patch "$HOME/b10/src/RemoteModule.java" proof/fix.patch
+          python3 proof/make_variant.py "$HOME/b10/release" "$HOME/b10/after" "$JAVA_HOME" "$HOME/b10/src/RemoteModule.java"
+      - name: Time the shutdowns
+        run: |
+          set -o pipefail
+          export BAZEL_AFTER="$HOME/b10/after"
+          python3 proof/shutdown.py "$HOME/b10/before" "$HOME/b10/work" results before after after before before after after before before after | tee out.txt
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: sed -n '/^| step/,$p' out.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shutdown-${{ matrix.platform }}
+          path: results
