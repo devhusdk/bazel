@@ -499,6 +499,17 @@ class RepoContentsCacheTest(test_base.TestBase):
         build_and_get_events('secret_two', no_cache, declared='secret_b'),
         [prefix + 'malformed marker file entry encountered'],
     )
+    self.RunBazel(['shutdown'])
+    with open(marker, 'w'):
+      pass
+    self.assertEqual(
+        build_and_get_events('secret_two', no_cache, declared='secret_b'),
+        [
+            prefix
+            + 'malformed marker file, for example empty or with CRLF line'
+            ' endings'
+        ],
+    )
 
   def testProfileExplainsFetchAfterRepoMappingChange(self):
     for module in ('foo', 'bar'):

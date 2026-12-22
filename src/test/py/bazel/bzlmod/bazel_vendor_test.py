@@ -517,6 +517,45 @@ class BazelVendorTest(test_base.TestBase):
         read_fetch_events(profile),
     )
 
+  def testBuildingVendoredRepoWithCrlfMarkerFile(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['vendor', '--vendor_dir=vendor', '--repo=@my_repo'])
+
+    # Git does this on checkout if core.autocrlf is true.
+    marker = self.Path('vendor/@+repo+my_repo.marker')
+    with open(marker, 'rb') as f:
+      content = f.read()
+    with open(marker, 'wb') as f:
+      f.write(content.replace(b'\n', b'\r\n'))
+
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(
+        ['build', '@my_repo//:haha', '--vendor_dir=vendor']
+    )
+    self.assertIn(
+        "WARNING: Vendored repository '+repo+my_repo' is out-of-date"
+        ' (malformed marker file, for example empty or with CRLF line endings).'
+        ' The up-to-date version will be fetched into the external cache and'
+        ' used. To update the repo in the vendor directory, run the bazel'
+        ' vendor command',
+        stderr,
+    )
+
   def testBuildingVendoredRepoWithNoFetch(self):
     self.ScratchFile(
         'MODULE.bazel',

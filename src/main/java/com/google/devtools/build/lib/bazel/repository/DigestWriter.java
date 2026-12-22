@@ -21,6 +21,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSortedMap;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
@@ -142,10 +143,7 @@ public class DigestWriter {
       Optional<ImmutableList<RepoRecordedInput.WithValue>> recordedInputValues =
           readMarkerFile(content, Preconditions.checkNotNull(predeclaredInputHash));
       if (recordedInputValues.isEmpty()) {
-        return Optional.of(
-            content.startsWith(predeclaredInputHash + "\n")
-                ? "malformed marker file entry encountered"
-                : "one of these changed: " + predeclaredInputs);
+        return Optional.of(describeUnusableMarkerFile(content));
       }
       // Check inputs in batches to prevent Skyframe cycles caused by outdated dependencies.
       for (ImmutableList<RepoRecordedInput.WithValue> batch :
@@ -198,6 +196,22 @@ public class DigestWriter {
       return Optional.empty();
     }
     return Optional.of(recordedInputValues.build());
+  }
+
+  /** Describes why {@link #readMarkerFile} returned nothing for the given content. */
+  private String describeUnusableMarkerFile(String content) {
+    String hash = Iterables.getFirst(Splitter.on('\n').omitEmptyStrings().split(content), "");
+    if (hash.equals(predeclaredInputHash)) {
+      return "malformed marker file entry encountered";
+    }
+    // The hash is the SHA-256 returned by Fingerprint.
+    if (hash.matches("[0-9a-f]{64}")) {
+      return "one of these changed: " + predeclaredInputs;
+    }
+    // CRLF line endings are not accepted on purpose: with core.autocrlf, Git converts not only the
+    // marker file of a vendored repo but also its text files, which then differ from the fetched
+    // ones.
+    return "malformed marker file, for example empty or with CRLF line endings";
   }
 
   private static String describePredeclaredInputs(Set<String> environ) {
