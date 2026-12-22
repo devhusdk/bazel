@@ -198,17 +198,19 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
-- On Windows, stage the files that a worker runs from as hard links in its sandbox. Path mapped
-  Javac actions always run in a worker sandbox, and with `--windows_enable_symlinks` their JVM
-  couldn't start from a JDK staged through symlinks (rules_dx run 50936305232): `Error occurred
-  during initialization of VM / Unable to load ...\lib\modules`. The JVM finds that file but can't
-  open it through the symlink; why isn't known. That was on Windows Server 2025, and on Server 2022
-  the same JVM starts. 9.4.0-dx24 to dx51 hard linked all inputs for this, and dx6 to dx9 had
-  nothing. Only the worker's own files are hard links now, because every new link changes the
-  ChangeTime of the source file, so the next build checks its contents again. A file on another
-  drive or without a free hard link (NTFS allows 1024) is copied. A new worker first deletes the
-  sandbox that a killed server left under its ID, and a staged file stays if the next request has
-  one with the same contents, since the JVM has it open.
+- On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
+  (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
+  `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
+  (rules_dx run 50936305232): `Error occurred during initialization of VM / Unable to load
+  ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime returns a size of 0
+  for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
+  50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
+  linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
+  link changes the ChangeTime of the source file, so the next build checks its contents again, and
+  Windows deletes no hard link to a file that a process has open, so the worker of one output base
+  can block the deletion of another one's sandbox. For that case, a new worker skips IDs whose
+  directory exists. On another drive or without a free hard link (NTFS allows 1024) the file is
+  copied, with a warning in the server log.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
@@ -251,7 +253,7 @@ Dropped in dx6, with what replaces them:
   2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
   no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
   ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
-  which this list missed; hard links for the worker's own files (above) replace it.
+  which this list missed; a hard link for `lib/modules` (above) replaces it.
 
 ## Dropped on 10.0
 

@@ -214,22 +214,38 @@ public class WorkerExecRootTest {
   }
 
   @Test
-  public void hardLinksOnlyExistingWorkerFiles() throws Exception {
-    execRoot.getRelative("jdk/dir").createDirectoryAndParents();
+  public void hardLinksOnlyTheJvmModulesOfTheWorker() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("jdk/java.exe", "jdk/java.exe", "java")
-            .addWorkerFile("jdk/java.exe")
-            .addInputFile("jdk/dir", "jdk/dir")
-            .addWorkerFile("jdk/dir")
-            .addInputFile("jdk/missing", "jdk/missing")
-            .addWorkerFile("jdk/missing")
-            .addAndCreateInputFile("Lib.java", "Lib.java", "class Lib {}");
+            .addAndCreateInputFile("jdk/lib/modules", "jdk/lib/modules", "modules")
+            .addWorkerFile("jdk/lib/modules")
+            .addAndCreateInputFile("jdk/bin/java.exe", "jdk/bin/java.exe", "java")
+            .addWorkerFile("jdk/bin/java.exe")
+            // The JDK that is compiled against, an input of the request.
+            .addAndCreateInputFile("target_jdk/lib/modules", "target_jdk/lib/modules", "modules");
 
     createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
 
-    assertIsHardLink("jdk/java.exe", execRoot.getRelative("jdk/java.exe"));
-    for (String symlink : ImmutableList.of("jdk/dir", "jdk/missing", "Lib.java")) {
+    assertIsHardLink("jdk/lib/modules", execRoot.getRelative("jdk/lib/modules"));
+    for (String symlink : ImmutableList.of("jdk/bin/java.exe", "target_jdk/lib/modules")) {
+      assertThat(workDir.getRelative(symlink).readSymbolicLink())
+          .isEqualTo(execRoot.getRelative(symlink).asFragment());
+    }
+  }
+
+  @Test
+  public void symlinksJvmModulesThatAreNotAFile() throws Exception {
+    execRoot.getRelative("dir/lib/modules").createDirectoryAndParents();
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addInputFile("dir/lib/modules", "dir/lib/modules")
+            .addWorkerFile("dir/lib/modules")
+            .addInputFile("missing/lib/modules", "missing/lib/modules")
+            .addWorkerFile("missing/lib/modules");
+
+    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    for (String symlink : ImmutableList.of("dir/lib/modules", "missing/lib/modules")) {
       assertThat(workDir.getRelative(symlink).readSymbolicLink())
           .isEqualTo(execRoot.getRelative(symlink).asFragment());
     }
@@ -240,13 +256,14 @@ public class WorkerExecRootTest {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
             .createWorkspaceDirFile("cache/modules", "modules")
-            .addInputFile("modules", "modules")
-            .addWorkerFile("modules");
-    execRoot.getRelative("modules").createSymbolicLink(execRoot.getRelative("cache/modules"));
+            .addInputFile("lib/modules", "lib/modules")
+            .addWorkerFile("lib/modules");
+    execRoot.getRelative("lib").createDirectory();
+    execRoot.getRelative("lib/modules").createSymbolicLink(execRoot.getRelative("cache/modules"));
 
     createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
 
-    assertIsHardLink("modules", execRoot.getRelative("cache/modules"));
+    assertIsHardLink("lib/modules", execRoot.getRelative("cache/modules"));
   }
 
   @Test
@@ -254,17 +271,17 @@ public class WorkerExecRootTest {
       throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
-            .addWorkerFile("jdk/modules");
+            .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
+            .addWorkerFile("lib/modules");
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
     createFileSystem(workerExecRoot, sandboxHelper);
     // In-memory tracking only looks at the files of a directory that has changed.
-    sandboxHelper.createExecRootFile("jdk/hsperfdata", "leftover");
+    sandboxHelper.createExecRootFile("lib/hsperfdata", "leftover");
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
-    assertThat(workDir.getRelative("jdk/hsperfdata").exists()).isFalse();
-    assertIsHardLink("jdk/modules", execRoot.getRelative("jdk/modules"));
+    assertThat(workDir.getRelative("lib/hsperfdata").exists()).isFalse();
+    assertIsHardLink("lib/modules", execRoot.getRelative("lib/modules"));
     assertThat(fileSystem.hardLinksCreated).isEqualTo(1);
   }
 
@@ -273,73 +290,58 @@ public class WorkerExecRootTest {
       throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
-            .addWorkerFile("jdk/modules");
+            .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
+            .addWorkerFile("lib/modules");
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
     createFileSystem(workerExecRoot, sandboxHelper);
-    Path staged = workDir.getRelative("jdk/modules");
+    Path staged = workDir.getRelative("lib/modules");
     staged.delete();
-    sandboxHelper.createExecRootFile("jdk/modules", "changed");
+    sandboxHelper.createExecRootFile("lib/modules", "changed");
     staged.setLastModifiedTimeNanos(1);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
-    assertIsHardLink("jdk/modules", execRoot.getRelative("jdk/modules"));
+    assertIsHardLink("lib/modules", execRoot.getRelative("lib/modules"));
   }
 
   @Test
   public void keepsHardLinksForTheSameToolOfAnotherExecConfig(
       @TestParameter boolean useInMemoryTracking) throws Exception {
-    // Path mapping stages the tools of both configurations at the same path.
+    // Path mapping stages the tools of both configurations, here a JDK that was built, at the same
+    // path.
     SandboxHelper first =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("cfg/tool.jar", "k8-opt-exec/tool.jar", "tool")
-            .addWorkerFile("cfg/tool.jar");
+            .addAndCreateInputFile("cfg/lib/modules", "k8-opt-exec/lib/modules", "modules")
+            .addWorkerFile("cfg/lib/modules");
     SandboxHelper second =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("cfg/tool.jar", "k8-opt-exec-ST-1/tool.jar", "tool")
-            .addWorkerFile("cfg/tool.jar");
-    execRoot.getRelative("k8-opt-exec/tool.jar").setLastModifiedTimeNanos(1000);
-    execRoot.getRelative("k8-opt-exec-ST-1/tool.jar").setLastModifiedTimeNanos(2000);
+            .addAndCreateInputFile("cfg/lib/modules", "k8-opt-exec-ST-1/lib/modules", "modules")
+            .addWorkerFile("cfg/lib/modules");
+    execRoot.getRelative("k8-opt-exec/lib/modules").setLastModifiedTimeNanos(1000);
+    execRoot.getRelative("k8-opt-exec-ST-1/lib/modules").setLastModifiedTimeNanos(2000);
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
 
     for (SandboxHelper request : ImmutableList.of(first, second, second, first)) {
       createFileSystem(workerExecRoot, request);
 
       // The worker process has this file open, so it can't be replaced on Windows.
-      assertIsHardLink("cfg/tool.jar", execRoot.getRelative("k8-opt-exec/tool.jar"));
+      assertIsHardLink("cfg/lib/modules", execRoot.getRelative("k8-opt-exec/lib/modules"));
     }
-  }
-
-  @Test
-  public void doesNotReuseTheDirectoryOfAnEarlierWorker() throws Exception {
-    SandboxHelper sandboxHelper =
-        new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("tool.jar", "tool.jar", "new")
-            .addWorkerFile("tool.jar")
-            // Left behind by a worker of a killed server.
-            .createExecRootFile("tool.jar", "old");
-    execRoot.getRelative("tool.jar").setLastModifiedTimeNanos(1000);
-    workDir.getRelative("tool.jar").setLastModifiedTimeNanos(1000);
-
-    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
-
-    assertIsHardLink("tool.jar", execRoot.getRelative("tool.jar"));
   }
 
   @Test
   public void copiesAWorkerFileWithoutFreeHardLinks() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
-            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
-            .addWorkerFile("jdk/modules");
+            .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
+            .addWorkerFile("lib/modules");
     fileSystem.hardLinksFail = true;
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
     // Not a symlink, since a JVM can fail to start from one.
-    Path staged = workDir.getRelative("jdk/modules");
+    Path staged = workDir.getRelative("lib/modules");
     assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
     assertThat(FileSystemUtils.readContent(staged, Charset.defaultCharset())).isEqualTo("modules");
     long nodeId = staged.stat().getNodeId();
@@ -355,16 +357,17 @@ public class WorkerExecRootTest {
     Path modules = fileSystem.getPath("Z:/cache/modules");
     modules.getParentDirectory().createDirectoryAndParents();
     FileSystemUtils.writeContentAsLatin1(modules, "modules");
-    execRoot.getRelative("modules").createSymbolicLink(modules);
+    execRoot.getRelative("lib").createDirectory();
+    execRoot.getRelative("lib/modules").createSymbolicLink(modules);
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
-            .addInputFile("modules", "modules")
-            .addWorkerFile("modules");
+            .addInputFile("lib/modules", "lib/modules")
+            .addWorkerFile("lib/modules");
     WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
-    Path staged = workDir.getRelative("modules");
+    Path staged = workDir.getRelative("lib/modules");
     assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
     assertThat(FileSystemUtils.readContent(staged, Charset.defaultCharset())).isEqualTo("modules");
     long nodeId = staged.stat().getNodeId();
@@ -381,7 +384,7 @@ public class WorkerExecRootTest {
         execRoot,
         ImmutableList.of(),
         useInMemoryTracking,
-        /* hardLinkWorkerFiles= */ true);
+        /* hardLinkJvmModules= */ true);
   }
 
   private static void createFileSystem(WorkerExecRoot workerExecRoot, SandboxHelper sandboxHelper)

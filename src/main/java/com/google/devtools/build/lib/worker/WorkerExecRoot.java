@@ -13,9 +13,12 @@
 // limitations under the License.
 package com.google.devtools.build.lib.worker;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxContents;
@@ -37,22 +40,28 @@ import javax.annotation.Nullable;
 
 /** Creates and manages the contents of a working directory of a persistent worker. */
 final class WorkerExecRoot {
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  /** The file of a JDK that its JVM loads the JDK's classes from. */
+  private static final PathFragment JVM_MODULES = PathFragment.create("lib/modules");
+
   /**
-   * Whether the files that a worker process runs from are hard linked into its sandbox. On Windows,
-   * a JVM can fail to start from a JDK whose files are symlinks ("Unable to load .../lib/modules").
+   * Whether the {@link #JVM_MODULES} that a worker process runs from are hard linked into its
+   * sandbox. On Windows Server 2025, {@code stat()} of the C runtime returns a size of 0 for a
+   * symlink to that file, and the JVM doesn't start ("Unable to load ...lib/modules").
    *
-   * <p>The other inputs stay symlinks: a new hard link changes the source file's change time, so
-   * the next build has to check that file's contents again.
+   * <p>All other files stay symlinks. A new hard link changes the source file's change time, so the
+   * next build has to check that file's contents again. And while any process has a file open,
+   * Windows deletes none of its hard links, not even one in the sandbox of another worker.
    */
-  private static final boolean HARD_LINK_WORKER_FILES = OS.getCurrent() == OS.WINDOWS;
+  private static final boolean HARD_LINK_JVM_MODULES = OS.getCurrent() == OS.WINDOWS;
 
   private final Path workDir;
   private final Path execRoot;
   private final List<PathFragment> extraDirs;
 
   private final boolean useInMemoryTracking;
-  private final boolean hardLinkWorkerFiles;
-  private boolean deletedLeftovers = false;
+  private final boolean hardLinkJvmModules;
   @Nullable private SandboxContents sandboxContents;
   private long sandboxContentsTimestamp;
 
@@ -66,7 +75,7 @@ final class WorkerExecRoot {
    */
   public WorkerExecRoot(
       Path workDir, Path execRoot, List<PathFragment> extraDirs, boolean useInMemoryTracking) {
-    this(workDir, execRoot, extraDirs, useInMemoryTracking, HARD_LINK_WORKER_FILES);
+    this(workDir, execRoot, extraDirs, useInMemoryTracking, HARD_LINK_JVM_MODULES);
   }
 
   @VisibleForTesting
@@ -75,12 +84,12 @@ final class WorkerExecRoot {
       Path execRoot,
       List<PathFragment> extraDirs,
       boolean useInMemoryTracking,
-      boolean hardLinkWorkerFiles) {
+      boolean hardLinkJvmModules) {
     this.workDir = workDir;
     this.execRoot = execRoot;
     this.extraDirs = extraDirs;
     this.useInMemoryTracking = useInMemoryTracking;
-    this.hardLinkWorkerFiles = hardLinkWorkerFiles;
+    this.hardLinkJvmModules = hardLinkJvmModules;
   }
 
   public void createFileSystem(
@@ -89,13 +98,6 @@ final class WorkerExecRoot {
       SandboxOutputs outputs,
       TreeDeleter treeDeleter)
       throws IOException, InterruptedException {
-    if (hardLinkWorkerFiles && !deletedLeftovers) {
-      // Worker IDs restart with the server, so a killed server can leave the directory of another
-      // worker here. Unlike a symlink, a hard link in it can be to an old version of a file, and
-      // its size and modification time don't always tell (many archives have fixed timestamps).
-      workDir.getParentDirectory().deleteTree();
-      deletedLeftovers = true;
-    }
     workDir.createDirectoryAndParents();
 
     // First compute all the inputs and directories that we need. This is based only on
@@ -109,9 +111,10 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // The files must stay in place while the worker runs, since Windows doesn't delete a file that
-    // a process has open.
-    Set<PathFragment> filesToHardLink = hardLinkWorkerFiles ? workerFiles : ImmutableSet.of();
+    // These files must stay in place while the worker runs, since it has them open and Windows
+    // wouldn't delete them.
+    ImmutableSet<PathFragment> filesToHardLink =
+        hardLinkJvmModules ? getJvmModules(workerFiles) : ImmutableSet.of();
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
@@ -163,7 +166,16 @@ final class WorkerExecRoot {
   static void createWorkerFiles(Set<PathFragment> filesToCreate, SandboxInputs inputs, Path dir)
       throws IOException, InterruptedException {
     createInputs(
-        filesToCreate, inputs, dir, HARD_LINK_WORKER_FILES ? filesToCreate : ImmutableSet.of());
+        filesToCreate,
+        inputs,
+        dir,
+        HARD_LINK_JVM_MODULES ? getJvmModules(filesToCreate) : ImmutableSet.of());
+  }
+
+  private static ImmutableSet<PathFragment> getJvmModules(Set<PathFragment> workerFiles) {
+    return workerFiles.stream()
+        .filter(file -> file.endsWith(JVM_MODULES))
+        .collect(toImmutableSet());
   }
 
   /** Creates {@code inputsToCreate} in {@code dir}, all as symlinks. */
@@ -210,17 +222,20 @@ final class WorkerExecRoot {
     }
     // A hard link to a symlink would be another symlink.
     Path source = target.resolveSymbolicLinks();
-    if (!source.asFragment().getDriveStr().equals(link.asFragment().getDriveStr())) {
-      FileSystemUtils.copyFile(source, link);
-      return;
+    IOException failure = null;
+    if (source.asFragment().getDriveStr().equals(link.asFragment().getDriveStr())) {
+      try {
+        source.createHardLink(link);
+        return;
+      } catch (IOException e) {
+        // NTFS allows 1024 links per file, which the workers of all output bases with the same repo
+        // contents cache share.
+        failure = e;
+      }
     }
-    try {
-      source.createHardLink(link);
-    } catch (IOException e) {
-      // NTFS allows 1024 links per file, which the workers of all output bases with the same repo
-      // contents cache share. A JVM may not start from a symlink, so copy the file.
-      FileSystemUtils.copyFile(source, link);
-    }
+    logger.atWarning().withCause(failure).log(
+        "Copying %s to %s (%d bytes), since it can't be hard linked", source, link, stat.getSize());
+    FileSystemUtils.copyFile(source, link);
   }
 
   /**
