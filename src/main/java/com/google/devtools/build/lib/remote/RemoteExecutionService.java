@@ -366,7 +366,7 @@ public class RemoteExecutionService {
     return CachePolicy.create(allowRemoteCache, allowDiskCache);
   }
 
-  public CachePolicy getWriteCachePolicy(Spawn spawn) {
+  public CachePolicy getWriteCachePolicy(Spawn spawn) throws InterruptedException {
     if (combinedCache == null) {
       return CachePolicy.NO_CACHE;
     }
@@ -475,14 +475,14 @@ public class RemoteExecutionService {
     semaphore.release();
   }
 
-  private boolean useOutputPaths() {
+  private boolean useOutputPaths() throws InterruptedException {
     if (this.useOutputPaths == null) {
       initUseOutputPaths();
     }
     return this.useOutputPaths;
   }
 
-  private synchronized void initUseOutputPaths() {
+  private synchronized void initUseOutputPaths() throws InterruptedException {
     // If this has already been initialized, return
     if (this.useOutputPaths != null) {
       return;

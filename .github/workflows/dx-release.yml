@@ -81,9 +81,13 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/sandbox:SpawnRunnerTests
               //src/test/java/com/google/devtools/build/lib/remote/disk:disk
               //src/test/java/com/google/devtools/build/lib/remote:DiskCacheIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/buildtool:OutputArtifactConflictTest
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetSummaryEventTest
+              //src/test/java/com/google/devtools/build/lib/analysis:BuildViewTest
+              //src/test/java/com/google/devtools/build/lib/analysis:OutputGroupProviderTest
               //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
+              //src/test/java/com/google/devtools/build/lib/analysis:TopLevelArtifactHelperTest
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
               //src/test/java/com/google/devtools/build/lib/dynamic:DynamicSpawnStrategyTest
               //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkAttrTransitionProviderTest
@@ -100,6 +104,8 @@ jobs:
               //src/test/shell/integration:sandboxing_test
               //src/test/shell/integration:target_compatible_with_test
               //src/test/shell/integration:starlark_configurations_test
+              //src/test/shell/integration:test_test
+              //src/test/shell/bazel/remote:build_without_the_bytes_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
           - name: repo-contents-cache

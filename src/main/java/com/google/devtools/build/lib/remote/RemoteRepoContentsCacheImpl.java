@@ -351,7 +351,11 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     }
 
     return remoteFs.injectRemoteRepo(
-        repoName, repoDirectoryContentFuture.resultNow(), markerFileContent, env);
+        repoName,
+        repoDirectory.getTreeDigest(),
+        repoDirectoryContentFuture.resultNow(),
+        markerFileContent,
+        env);
   }
 
   private enum CacheOp {

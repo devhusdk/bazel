@@ -29,6 +29,8 @@ import com.google.devtools.build.lib.analysis.test.CoverageReportActionFactory.C
 import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.events.EventHandler;
 import com.google.devtools.build.lib.runtime.BlazeModule;
+import com.google.devtools.build.lib.runtime.CommandEnvironment;
+import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
@@ -69,6 +71,18 @@ public class BazelCoverageReportModule extends BlazeModule {
     public ReportTypeConverter() {
       super(ReportType.class, "combined coverage report type");
     }
+  }
+
+  @Nullable private SkyframeExecutor skyframeExecutor;
+
+  @Override
+  public void beforeCommand(CommandEnvironment env) {
+    skyframeExecutor = env.getSkyframeExecutor();
+  }
+
+  @Override
+  public void afterCommand() {
+    skyframeExecutor = null;
   }
 
   @Override
@@ -113,7 +127,7 @@ public class BazelCoverageReportModule extends BlazeModule {
         if (wrapper == null) {
           return null;
         }
-        eventBus.register(new CoverageReportCollector(wrapper));
+        eventBus.register(new CoverageReportCollector(wrapper, skyframeExecutor));
         return wrapper;
       }
     };
@@ -141,14 +155,22 @@ public class BazelCoverageReportModule extends BlazeModule {
     }
   }
 
-  private record CoverageReportCollector(CoverageReportActionsWrapper wrapper) {
+  private record CoverageReportCollector(
+      CoverageReportActionsWrapper wrapper, SkyframeExecutor skyframeExecutor) {
     @Subscribe
-    public void buildComplete(BuildCompleteEvent event) {
-      event
-          .getResult()
-          .getBuildToolLogCollection()
-          .addLocalFile("coverage_report.lcov", wrapper.getCoverageReportArtifact().getPath())
-          .addLocalFile("baseline_report.lcov", wrapper.getBaselineReportArtifact().getPath());
+    public void buildComplete(BuildCompleteEvent event) throws InterruptedException {
+      addReport(event, "coverage_report.lcov", wrapper.getCoverageReportArtifact());
+      addReport(event, "baseline_report.lcov", wrapper.getBaselineReportArtifact());
+    }
+
+    private void addReport(BuildCompleteEvent event, String name, Artifact report)
+        throws InterruptedException {
+      // If a test or its coverage couldn't be built, the action that merges them doesn't run. Its
+      // output is then missing or left over from an earlier build. The evaluator is fetched only now
+      // because a command can replace it before it builds.
+      if (skyframeExecutor.getEvaluator().getExistingValue(Artifact.key(report)) != null) {
+        event.getResult().getBuildToolLogCollection().addLocalFile(name, report.getPath());
+      }
     }
   }
 }
