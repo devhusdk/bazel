@@ -312,10 +312,13 @@ bool RelativeTo(const wstring& path, const wstring& base, wstring* result) {
 }
 
 unsigned int GetAnsiCodePageOf(const wstring& executable) {
+  const wstring path = executable.size() < MAX_PATH
+                           ? executable
+                           : AsAbsoluteWindowsPath(executable.c_str());
   ACTCTXW source = {};
   source.cbSize = sizeof(source);
   source.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID | ACTCTX_FLAG_LANGID_VALID;
-  source.lpSource = executable.c_str();
+  source.lpSource = path.c_str();
   // The ID of the manifest that Windows applies to the process.
   source.lpResourceName = MAKEINTRESOURCEW(1);
   // Prefer a manifest without a language, as Windows does. //src:write_manifest

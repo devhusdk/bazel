@@ -225,6 +225,16 @@ TEST(LauncherCodePageTest, ReadsCodePageFromManifest) {
 </assembly>
 )";
   ASSERT_NO_FATAL_FAILURE(CreateExecutable(utf8_exe, manifest));
+  const string long_base = blaze_util::JoinPath(tmp_env, "launcher_code_page");
+  const string long_dir = MakeDeepDir(long_base, "bin");
+  ASSERT_GT(long_dir.size(), static_cast<size_t>(MAX_PATH));
+  ASSERT_TRUE(blaze_util::MakeDirectories(long_dir, 0777));
+  const wstring long_utf8_exe =
+      blaze_util::CstringToWstring(long_dir + "/java.exe");
+  ASSERT_TRUE(::CopyFileW(AsAbsoluteWindowsPath(utf8_exe.c_str()).c_str(),
+                          AsAbsoluteWindowsPath(long_utf8_exe.c_str()).c_str(),
+                          FALSE))
+      << ::GetLastError();
 
   auto info = DefaultLaunchInfo();
   wchar_t arg0[] = L"launcher.exe";
@@ -238,9 +248,12 @@ TEST(LauncherCodePageTest, ReadsCodePageFromManifest) {
   const unsigned int utf8 = CP_UTF8;
   EXPECT_EQ(process_code_page(utf8_exe), utf8);
   EXPECT_EQ(GetAnsiCodePageOf(utf8_exe), utf8);
+  EXPECT_EQ(GetAnsiCodePageOf(long_utf8_exe), utf8);
   EXPECT_EQ(process_code_page(system_exe), ::GetACP());
   EXPECT_EQ(GetAnsiCodePageOf(system_exe), ::GetACP());
   EXPECT_EQ(GetAnsiCodePageOf(tmp + L"/missing.exe"), ::GetACP());
+
+  blaze_util::RemoveRecursively(blaze_util::Path(long_base));
 }
 
 }  // namespace
