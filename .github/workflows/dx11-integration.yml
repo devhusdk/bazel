@@ -1,0 +1,74 @@
+# Tests all dx11 PRs on one merged tree. Not for a release.
+# proof/prs.py has the tested commit, the PR heads, the tests and the expected failures.
+name: dx11 integration
+
+# prepared-dx11-integration, the branch that holds this file, starts nothing. Start a run with
+#   git push devhusdk <commit of that branch>:refs/heads/test-dx11-integration-run
+on:
+  push:
+    branches: [test-dx11-integration-run]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  # A running job has a result for each PR it is done with, so a push waits instead.
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Every PR's tests on the merged tree.
+          - job: linux
+            os: ubuntu-24.04
+          - job: windows
+            os: windows-2022
+          # All Java and C++ tests build on the merged tree, and the must-fail cases.
+          - job: linux-build
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: proof
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          # rules_android fails if these point to an SDK that isn't there.
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+          # Bazel's server needs a Latin-1 locale for file names that aren't UTF-8. The image has
+          # only UTF-8 locales.
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+          # Without user namespaces, the tests have no linux-sandbox.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          # Not for the whole job: Bazel uses BAZEL_SH as the shell of its actions on Linux too.
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        shell: bash
+        env:
+          # Bazel labels aren't paths.
+          MSYS2_ARG_CONV_EXCL: "//"
+        run: |
+          # Not in /tmp, see main() in run.py.
+          work=$HOME/dx11
+          if [[ $RUNNER_OS == Windows ]]; then work=C:/dx11; fi
+          python proof/run.py ${{ matrix.job }} "$work"
