@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.eventbus.EventBus;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
@@ -52,6 +53,8 @@ import com.google.devtools.common.options.Options;
 import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import java.io.IOException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import org.junit.Rule;
 import org.junit.Test;
@@ -397,6 +400,32 @@ public class WorkerModuleTest {
     assertThat(workDir.getParentDirectory().exists()).isFalse();
   }
 
+  @Test
+  public void buildStarting_manyLeftovers_areNotDeletedByCaller() throws Exception {
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    Path workerDir = fs.getPath("/outputRoot/outputBase/bazel-workers");
+    // More than the tree deleter queues.
+    for (int i = 0; i < 600; i++) {
+      workerDir.getRelative("worker-" + i + "-Javac/_main").createDirectoryAndParents();
+    }
+    // The deletions in the background can't go on until the build has started.
+    fs.foregroundThread = Thread.currentThread();
+
+    WorkerModule module = new WorkerModule();
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+
+    Path trashBase = workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR);
+    assertThat(workerDir.getDirectoryEntries()).containsExactly(trashBase);
+    assertThat(fs.treesDeletedInForeground.get()).isEqualTo(0);
+
+    fs.backgroundDeletionsMayStart.countDown();
+    module.treeDeleter.shutdown();
+    assertThat(trashBase.getDirectoryEntries()).isEmpty();
+    assertThat(storedEventHandler.getEvents()).isEmpty();
+  }
+
   private static ImmutableList<Path> getFilesAndEmptyDirs(Path dir) throws IOException {
     ImmutableList.Builder<Path> result = ImmutableList.builder();
     if (dir.isDirectory() && !dir.getDirectoryEntries().isEmpty()) {
@@ -478,6 +507,12 @@ public class WorkerModuleTest {
   private static final class LockableFileSystem extends InMemoryFileSystem {
     @Nullable private volatile String lockedFile;
 
+    /** If set, other threads delete trees only after {@link #backgroundDeletionsMayStart}. */
+    @Nullable private volatile Thread foregroundThread;
+
+    private final CountDownLatch backgroundDeletionsMayStart = new CountDownLatch(1);
+    private final AtomicInteger treesDeletedInForeground = new AtomicInteger();
+
     LockableFileSystem() {
       super(BlazeClock.instance(), DigestHashFunction.SHA256);
     }
@@ -488,6 +523,16 @@ public class WorkerModuleTest {
         throw new IOException(path + " (Permission denied)");
       }
       return super.delete(path);
+    }
+
+    @Override
+    public void deleteTree(PathFragment path) throws IOException {
+      if (Thread.currentThread().equals(foregroundThread)) {
+        treesDeletedInForeground.incrementAndGet();
+      } else if (foregroundThread != null) {
+        Uninterruptibles.awaitUninterruptibly(backgroundDeletionsMayStart);
+      }
+      super.deleteTree(path);
     }
 
     @Override

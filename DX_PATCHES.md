@@ -274,7 +274,8 @@ Not filed yet:
 - Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
   server deletes them only when it destroys its workers, so those of a killed or crashed server
   stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
-  build of a server now passes them to the tree deleter one by one, and a worker also deletes the
+  build of a server now renames them, and one background task deletes them all. (With one task each,
+  the queue was full after 256, and the build waited for the others.) A worker also deletes the
   parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
   deleted, for example because Windows has a file in them open, one warning has their number and
   the first path.

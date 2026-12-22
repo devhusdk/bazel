@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.worker;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -240,29 +241,28 @@ public class WorkerModule extends BlazeModule {
                   String.format("Could not trash dir in '%s': %s", workerDir, e.getMessage())));
     }
     AsynchronousTreeDeleter deleter = new AsynchronousTreeDeleter(trashBase);
-    List<Path> undeletable = new ArrayList<>();
-    String firstError = null;
-    for (Path leftover : leftovers) {
-      try {
-        deleter.deleteTree(leftover);
-      } catch (IOException e) {
-        logger.atWarning().withCause(e).log("Could not delete %s of an earlier server", leftover);
-        if (undeletable.isEmpty()) {
-          firstError = e.getMessage();
-        }
-        // An old trash directory comes after its entries, and stays if one of them does.
-        if (undeletable.stream().noneMatch(path -> path.startsWith(leftover))) {
-          undeletable.add(leftover);
-        }
-      }
-    }
+    ImmutableMap<Path, IOException> failures = deleter.deleteTrees(leftovers);
+    failures.forEach(
+        (leftover, e) ->
+            logger.atWarning().withCause(e).log(
+                "Could not delete %s of an earlier server", leftover));
+    // An old trash directory stays if one of its entries does, so only the entry counts.
+    ImmutableList<Path> undeletable =
+        failures.keySet().stream()
+            .filter(
+                dir ->
+                    failures.keySet().stream()
+                        .noneMatch(other -> !other.equals(dir) && other.startsWith(dir)))
+            .collect(toImmutableList());
     if (!undeletable.isEmpty()) {
       env.getReporter()
           .handle(
               Event.warn(
                   String.format(
                       "Could not delete old worker directories (%d), the first is '%s': %s",
-                      undeletable.size(), undeletable.getFirst(), firstError)));
+                      undeletable.size(),
+                      undeletable.getFirst(),
+                      failures.get(undeletable.getFirst()).getMessage())));
     }
     return deleter;
   }
