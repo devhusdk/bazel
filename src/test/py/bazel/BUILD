@@ -131,6 +131,13 @@ py_test(
 )
 
 py_test(
+    name = "remote_worker_test",
+    size = "medium",
+    srcs = ["remote_worker_test.py"],
+    deps = [":test_base"],
+)
+
+py_test(
     name = "windows_remote_test",
     size = "medium",
     srcs = select({
