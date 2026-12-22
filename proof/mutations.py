@@ -213,9 +213,95 @@ MUTATIONS = [
         ["gc_keepsSharedContentsLinkedSinceItStartedToCountLinks"],
     ),
     (
-        "shared contents are deleted although an entry can't be read",
-        [("allReadable = false;", "allReadable = true;")],
+        "shared contents are deleted although a directory can't be read",
+        [
+            (
+                "entries that can't be read\");\n        allReadable = false;",
+                "entries that can't be read\");\n        allReadable = true;",
+            )
+        ],
         ["freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink"],
+    ),
+    (
+        "shared contents are deleted although an entry can't be read",
+        [
+            (
+                "a repo contents cache entry that can't be read\");\n          allReadable = false;",
+                "a repo contents cache entry that can't be read\");\n          allReadable = true;",
+            )
+        ],
+        ["freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink"],
+    ),
+    (
+        "an entry that can't be read counts as one without shared contents",
+        [("} catch (NotASymlinkException | FileNotFoundException e) {", "} catch (IOException e) {")],
+        [
+            "gc_readOnly_sharesContentsDespiteADirectoryItCannotRead",
+            "freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink",
+        ],
+    ),
+    (
+        "links of unknown type aren't counted",
+        [(" || entry.getType() == Dirent.Type.UNKNOWN) {", ") {")],
+        ["gc_readOnly_sharesContentsDespiteADirectoryItCannotRead"],
+    ),
+    # Entries of another user.
+    (
+        "an entry that can't be deleted ends the collection of its directory",
+        [
+            (
+                """logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+            "Could not collect the repo contents cache entry %s", candidate.contentsDir());""",
+                "if (candidate != null) {\n          throw e;\n        }",
+            )
+        ],
+        ["gc_continuesPastAnEntryItCannotDelete"],
+    ),
+    (
+        "a directory that can't be read ends the garbage collection",
+        [
+            (
+                """logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+                  "Could not collect repo contents cache entries in %s", entryDir);""",
+                "if (entryDir != null) {\n                throw e;\n              }",
+            )
+        ],
+        [
+            "gc_continuesPastADirectoryItCannotRead",
+            "gc_readOnly_sharesContentsDespiteADirectoryItCannotRead",
+        ],
+    ),
+    (
+        "links that can't be counted end the garbage collection",
+        [
+            (
+                """logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+          "Not deleting unused shared repo contents, since their links can't be counted");""",
+                "if (leases != null) {\n        throw e;\n      }",
+            )
+        ],
+        ["gc_readOnly_sharesContentsDespiteADirectoryItCannotRead"],
+    ),
+    (
+        "a directory that can't be read ends the sharing",
+        [
+            (
+                """logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+            "Not sharing the contents of repo contents cache entries that can't be read");""",
+                "if (dirent != null) {\n          throw e;\n        }",
+            )
+        ],
+        ["gc_readOnly_sharesContentsDespiteADirectoryItCannotRead"],
+    ),
+    (
+        "a file that can't be written stays in the trash",
+        [
+            (
+                "try {\n      FileSystemUtils.writeContentAsLatin1(staged, content);\n",
+                "FileSystemUtils.writeContentAsLatin1(staged, content);\n    try {\n",
+            )
+        ],
+        ["gc_readOnly_sharesContentsWhileTheirDigestCannotBeSaved"],
     ),
     (
         "a lease of one entry doesn't keep the others that share its contents",
@@ -289,6 +375,19 @@ MUTATIONS = [
             )
         ],
         ["gc_collectsTheOldLayoutExceptForADirectoryItCannotRead"],
+    ),
+    (
+        "an old lock that can't be opened is logged for each directory",
+        [
+            (
+                "// An older server is running a command.\n        return;\n      }",
+                "// An older server is running a command.\n        return;\n"
+                "      } catch (IOException e) {\n"
+                "        logger.atInfo().withCause(e).log(\"Could not collect %s\", entryDir);\n"
+                "      }",
+            )
+        ],
+        ["gc_logsOnceThatTheOldLockCannotBeOpened"],
     ),
     (
         "old trash that can't be deleted ends the collection of the old layout",

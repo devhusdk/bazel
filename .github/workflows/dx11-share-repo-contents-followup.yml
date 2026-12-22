@@ -14,7 +14,7 @@ concurrency:
 
 env:
   # The head of the change and the head of dx11-share-repo-contents, which it is based on.
-  HEAD: 7f65a3ed7d60cb05aff526291b76f45d60624124
+  HEAD: 663743f039efd31451f1abf3dbd8e34ab25954c5
   BASE: 2a71f1c844abab159abf31591da18058d79004c4
   ANDROID_HOME: ""
   ANDROID_SDK_ROOT: ""
@@ -25,12 +25,17 @@ env:
   TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
   JAVA_TESTS: //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
   PY_TESTS: //src/test/py/bazel:repo_contents_cache_test
-  # Fail with the sources of the base.
+  # Fail with the sources of the base. The last one is in the base too, but covers more here.
   FOLLOWUP_JAVA: >-
     gc_readOnly_sharesContentsWhileTheirDigestCannotBeSaved
     gc_readOnly_sharesContentsEvenIfItCannotListTheOldLayout
     gc_collectsTheOldLayoutExceptForADirectoryItCannotRead
     gc_deletesTheOldTrashExceptForWhatItCannotDelete
+    gc_logsOnceThatTheOldLockCannotBeOpened
+    gc_continuesPastAnEntryItCannotDelete
+    gc_continuesPastADirectoryItCannotRead
+    gc_readOnly_sharesContentsDespiteADirectoryItCannotRead
+    freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink
   # Passes with them too. The job `mutations` is for it.
   FOLLOWUP_GUARD_JAVA: gc_readOnly_neverLinksSharedContentsThatChangedAfterItCreatedThem
   # The tests of the base.
@@ -70,7 +75,6 @@ env:
     freeSpace_countsSharedContentsOnceAndDeletesThemWithAllTheirEntries
     freeSpace_keepsAllEntriesOfSharedContentsThatOneUsedRecently
     gc_maxSizeAndFreeSpace_keepAllEntriesOfSharedContentsThatOneLeases
-    freeSpace_keepsSharedContentsThatAnUnreadableEntryMayLink
     gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing
     gc_readOnly_goesOnHashingAnEntryWhereItWasInterrupted
     readOnlyEntries_areInDirectoriesThatOlderReleasesSkip
