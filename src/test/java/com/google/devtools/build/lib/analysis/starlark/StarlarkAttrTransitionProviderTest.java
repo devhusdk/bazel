@@ -214,6 +214,47 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
         .isNotEqualTo(createAttributeTransition("//read_attrs:b", "passes_attr_on"));
   }
 
+  @Test
+  public void transitionsDifferByOrderOfDictTheyRead() throws Exception {
+    scratch.file(
+        "dict_order/defs.bzl",
+        """
+        def _impl(settings, attr):
+            return {
+                "//command_line_option:copt": ["-D%s=%s" % item for item in attr.defines.items()],
+            }
+
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "defines": attr.string_dict(),
+            "dep": attr.label(cfg = transition(implementation = _impl,
+                inputs = [], outputs = ["//command_line_option:copt"])),
+        })
+        """);
+    scratch.file(
+        "dict_order/BUILD",
+        """
+        load(":defs.bzl", "leaf")
+        leaf(name = "dep", visibility = ["//visibility:public"])
+        """);
+    // A transition that reads a dict holds all attributes, so only the dicts may differ here.
+    writeDictOwner("dict_order/ab", "{'A': '1', 'B': '2'}");
+    writeDictOwner("dict_order/ab_too", "{'A': '1', 'B': '2'}");
+    writeDictOwner("dict_order/ba", "{'B': '2', 'A': '1'}");
+
+    assertThat(createAttributeTransition("//dict_order/ab:x", "dep"))
+        .isEqualTo(createAttributeTransition("//dict_order/ab_too:x", "dep"));
+    assertThat(createAttributeTransition("//dict_order/ab:x", "dep"))
+        .isNotEqualTo(createAttributeTransition("//dict_order/ba:x", "dep"));
+  }
+
+  private void writeDictOwner(String pkg, String defines) throws Exception {
+    scratch.file(
+        pkg + "/BUILD",
+        "load('//dict_order:defs.bzl', 'owner')",
+        "owner(name = 'x', dep = '//dict_order:dep', defines = " + defines + ")");
+  }
+
   private ConfigurationTransition createAttributeTransition(String target, String attribute)
       throws Exception {
     ConfiguredAttributeMapper mapper =

@@ -30,7 +30,7 @@ import com.google.devtools.build.lib.packages.Attribute;
 import com.google.devtools.build.lib.packages.AttributeMap;
 import com.google.devtools.build.lib.packages.AttributeTransitionData;
 import com.google.devtools.build.lib.packages.ConfiguredAttributeMapper;
-import com.google.devtools.build.lib.packages.StructImpl;
+import com.google.devtools.build.lib.packages.StarlarkInfo;
 import com.google.devtools.build.lib.packages.StructProvider;
 import com.google.devtools.build.lib.starlarkbuildapi.SplitTransitionProviderApi;
 import com.google.devtools.build.lib.util.HashCodes;
@@ -183,10 +183,10 @@ public class StarlarkAttributeTransitionProvider
   }
 
   final class FunctionSplitTransition extends StarlarkTransition implements SplitTransition {
-    private final StructImpl attrObject;
+    private final StarlarkInfo attrObject;
     private final StarlarkBuildSettingsDetailsValue scopeDetails;
     private final int hashCode;
-    private transient volatile WeakReference<StructImpl> equalAttributes;
+    private transient volatile WeakReference<StarlarkInfo> equalAttributes;
 
     private FunctionSplitTransition(
         StarlarkDefinedConfigTransition starlarkDefinedConfigTransition,
@@ -260,12 +260,12 @@ public class StarlarkAttributeTransitionProvider
 
     // A mapper can produce hundreds of edges that all probe the same cache entry.
     // Only memoize success for immutable structs, without retaining another target.
-    private boolean hasSameAttributes(StructImpl other) {
-      WeakReference<StructImpl> previous = equalAttributes;
+    private boolean hasSameAttributes(StarlarkInfo other) {
+      WeakReference<StarlarkInfo> previous = equalAttributes;
       if (attrObject == other || (previous != null && previous.refersTo(other))) {
         return true;
       }
-      if (!attrObject.equals(other)) {
+      if (!lookTheSame(attrObject, other)) {
         return false;
       }
       if (attrObject.isImmutable() && other.isImmutable()) {

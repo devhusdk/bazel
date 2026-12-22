@@ -117,6 +117,49 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
         .isNotEqualTo(createRuleTransition("//read_attrs:all_b"));
   }
 
+  @Test
+  public void transitionsDifferByOrderOfDictTheyRead() throws Exception {
+    scratch.file(
+        "dict_order/defs.bzl",
+        """
+        def _impl(settings, attr):
+            return {
+                "//command_line_option:copt": ["-D%s=%s" % item for item in attr.defines.items()],
+            }
+
+        sets_copts = rule(
+            implementation = lambda ctx: [],
+            attrs = {"defines": attr.string_dict()},
+            cfg = transition(implementation = _impl,
+                inputs = [], outputs = ["//command_line_option:copt"]),
+        )
+        """);
+    scratch.file(
+        "dict_order/BUILD",
+        """
+        load(":defs.bzl", "sets_copts")
+        sets_copts(name = "ab", defines = {"A": "1", "B": "2"})
+        sets_copts(name = "ab_too", defines = {"A": "1", "B": "2"})
+        sets_copts(name = "ba", defines = {"B": "2", "A": "1"})
+        """);
+
+    assertThat(createRuleTransition("//dict_order:ab"))
+        .isEqualTo(createRuleTransition("//dict_order:ab_too"));
+    assertThat(createRuleTransition("//dict_order:ab"))
+        .isNotEqualTo(createRuleTransition("//dict_order:ba"));
+
+    // The second target must not get the cached result of the first.
+    assertThat(getCopts("//dict_order:ab")).containsExactly("-DA=1", "-DB=2").inOrder();
+    assertThat(getCopts("//dict_order:ba")).containsExactly("-DB=2", "-DA=1").inOrder();
+  }
+
+  private List<String> getCopts(String target) throws Exception {
+    return getConfiguration(getConfiguredTarget(target))
+        .getOptions()
+        .get(CppOptions.class)
+        .getCoptList();
+  }
+
   private ConfigurationTransition createRuleTransition(String target) throws Exception {
     Rule rule = (Rule) getTarget(target);
     return rule.getRuleClassObject()
