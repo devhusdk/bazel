@@ -76,6 +76,7 @@ import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.Reposito
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions.RequireRepoExtensionMetadataMode;
 import com.google.devtools.build.lib.bazel.repository.RepositoryUtils;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache;
+import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache;
 import com.google.devtools.build.lib.bazel.repository.cache.RepositoryCache;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
 import com.google.devtools.build.lib.bazel.repository.downloader.UrlRewriter;
@@ -295,6 +296,11 @@ public class BazelRepositoryModule extends BlazeModule {
     credentialModule = Preconditions.checkNotNull(runtime.getBlazeModule(CredentialModule.class));
   }
 
+  @VisibleForTesting
+  LocalRepoContentsCache getRepoContentsCache() {
+    return repositoryCache.getRepoContentsCache();
+  }
+
   public HiddenLockfileCache getHiddenLockfileCache() {
     return hiddenLockfileCache;
   }
@@ -343,6 +349,9 @@ public class BazelRepositoryModule extends BlazeModule {
       }
 
       repositoryCache.getDownloadCache().setHardlink(repoOptions.getUseHardlinks());
+      repositoryCache
+          .getRepoContentsCache()
+          .setReadOnly(repoOptions.getRepoContentsCacheReadOnly());
       if (repoOptions.getExperimentalScaleTimeouts() > 0.0) {
         repositoryFetchFunction.setTimeoutScaling(repoOptions.getExperimentalScaleTimeouts());
         singleExtensionEvalFunction.setTimeoutScaling(repoOptions.getExperimentalScaleTimeouts());
@@ -480,28 +489,20 @@ public class BazelRepositoryModule extends BlazeModule {
                     .formatted(repoContentsCachePath, env.getWorkspace()),
                 Code.BAD_REPO_CONTENTS_CACHE));
       }
+      long minFreeSpace = repoOptions.getRepoContentsCacheGcMinFreeSpace();
+      repositoryCache
+          .getRepoContentsCache()
+          .setMeasureNewEntries(
+              repoOptions.getRepoContentsCacheGcMaxSize() > 0 || minFreeSpace > 0);
+      // Before startCommand, which fails on a full disk: these tasks are what frees space then.
       if (repositoryCache.getRepoContentsCache().isEnabled()) {
-        repositoryCache
-            .getRepoContentsCache()
-            .setMeasureNewEntries(repoOptions.getRepoContentsCacheGcMaxSize() > 0);
-        try (SilentCloseable c =
-            Profiler.instance()
-                .profile(ProfilerTask.REPO_CACHE_GC_WAIT, "waiting to acquire repo cache lock")) {
-          repositoryCache.getRepoContentsCache().startCommand();
-        } catch (IOException e) {
-          throw new AbruptExitException(
-              detailedExitCode(
-                  """
-                  Could not acquire lock on the repo contents cache [%s]: %s. Disable the repo \
-                  contents cache with `--repo_contents_cache=`, or specify \
-                  `--repo_contents_cache=<path on a filesystem that supports file locks>`.
-                  """
-                      .formatted(repoContentsCachePath, e.getMessage()),
-                  Code.BAD_REPO_CONTENTS_CACHE),
-              e);
-        } catch (InterruptedException e) {
-          throw InterruptedFailureDetails.abruptExitException(
-              "interrupted while waiting for the lock on the repo contents cache", e);
+        if (minFreeSpace > 0) {
+          String warning = repositoryCache.getRepoContentsCache().freeSpaceWarning(minFreeSpace);
+          if (warning != null) {
+            env.getReporter().handle(Event.warn(warning));
+          }
+          env.addIdleTask(
+              repositoryCache.getRepoContentsCache().createFreeSpaceIdleTask(minFreeSpace));
         }
         env.addIdleTask(
             repositoryCache
@@ -510,6 +511,26 @@ public class BazelRepositoryModule extends BlazeModule {
                     repoOptions.getRepoContentsCacheGcMaxAge(),
                     repoOptions.getRepoContentsCacheGcMaxSize(),
                     repoOptions.getRepoContentsCacheGcIdleDelay()));
+      }
+      // Also if the cache is disabled, since repos may still link into it from earlier commands.
+      try (SilentCloseable c =
+          Profiler.instance()
+              .profile(ProfilerTask.REPO_CACHE_GC_WAIT, "waiting to acquire repo cache lock")) {
+        repositoryCache.getRepoContentsCache().startCommand();
+      } catch (IOException e) {
+        throw new AbruptExitException(
+            detailedExitCode(
+                """
+                Could not acquire lock on the repo contents cache [%s]: %s. Disable the repo \
+                contents cache with `--repo_contents_cache=`, or specify \
+                `--repo_contents_cache=<path on a filesystem that supports file locks>`.
+                """
+                    .formatted(repoContentsCachePath, e.getMessage()),
+                Code.BAD_REPO_CONTENTS_CACHE),
+            e);
+      } catch (InterruptedException e) {
+        throw InterruptedFailureDetails.abruptExitException(
+            "interrupted while waiting for the lock on the repo contents cache", e);
       }
 
       try {
@@ -891,8 +912,9 @@ public class BazelRepositoryModule extends BlazeModule {
 
   @Override
   public void afterCommand() throws AbruptExitException {
-    if (analyzingSkyframeExecutor != null && repositoryCache.getRepoContentsCache().isEnabled()) {
-      // Before the lease ends, which keeps the entries from garbage collection.
+    if (analyzingSkyframeExecutor != null) {
+      // Before the lease ends, which keeps the entries from garbage collection. Also if the cache
+      // is disabled, since repos may still link into it from earlier commands.
       repositoryCache
           .getRepoContentsCache()
           .refreshEntriesUsedBy(
@@ -914,7 +936,9 @@ public class BazelRepositoryModule extends BlazeModule {
   /**
    * Returns a predicate for whether a configured target or aspect transitively depends on a given
    * repo, which a query that only loads its packages doesn't create. Without the reverse edges of
-   * {@code --notrack_incremental_state}, this can't be told and the answer is no.
+   * {@code --notrack_incremental_state}, this can't be told and the answer is no. A build with that
+   * flag starts with an empty graph though, so it sets up the repos it needs again, which already
+   * marks their entries.
    */
   private static Predicate<String> isUsedByAnalysis(InMemoryGraph graph) {
     // Every node a failed search visited has no configured target or aspect above it. Sharing them

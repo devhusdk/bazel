@@ -41,10 +41,12 @@ import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.cmdline.StarlarkThreadContext;
 import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
+import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.repository.RepositoryFailedEvent;
 import com.google.devtools.build.lib.repository.RepositoryFetchProgress;
 import com.google.devtools.build.lib.rules.repository.RepoRecordedInput;
@@ -77,6 +79,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -96,6 +99,10 @@ public final class RepositoryFetchFunction implements SkyFunction {
   private final LocalRepoContentsCache repoContentsCache;
   private final Supplier<ImmutableMap<String, String>> repoEnvSupplier;
   private final Supplier<ImmutableMap<String, String>> nonstrictRepoEnvSupplier;
+
+  /** The directory with the contents of each repo when this server last set it up. */
+  private final ConcurrentHashMap<RepositoryName, PathFragment> contentsOfRepo =
+      new ConcurrentHashMap<>();
 
   private double timeoutScaling = 1.0;
   @Nullable private DownloadManager downloadManager;
@@ -172,7 +179,11 @@ public final class RepositoryFetchFunction implements SkyFunction {
         }
         case RepoDefinitionValue.RepoOverride(PathFragment repoPath) -> {
           repoContentsCache.forgetLink(repositoryName.getName());
-          return setupOverride(repoPath, env, repoRoot, repositoryName);
+          return reportMovedContents(
+              setupOverride(repoPath, env, repoRoot, repositoryName),
+              repositoryName,
+              repoRoot,
+              env.getListener());
         }
         case RepoDefinitionValue.Found(RepoDefinition rd) -> {
           repoDefinition = rd;
@@ -183,13 +194,17 @@ public final class RepositoryFetchFunction implements SkyFunction {
       while (true) {
         var state = env.getState(WorkerSkyKeyComputeState<RepositoryDirectoryValue>::new);
         try {
-          return state.startOrContinueWork(
-              env,
-              "starlark-repository-" + repositoryName.getName(),
-              (workerEnv) -> {
-                return computeInternal(
-                    workerEnv, repositoryName, starlarkSemantics, repoRoot, repoDefinition);
-              });
+          return reportMovedContents(
+              state.startOrContinueWork(
+                  env,
+                  "starlark-repository-" + repositoryName.getName(),
+                  (workerEnv) -> {
+                    return computeInternal(
+                        workerEnv, repositoryName, starlarkSemantics, repoRoot, repoDefinition);
+                  }),
+              repositoryName,
+              repoRoot,
+              env.getListener());
         } catch (ExecutionException e) {
           Throwables.throwIfInstanceOf(e.getCause(), RepositoryFunctionException.class);
           Throwables.throwIfInstanceOf(e.getCause(), InterruptedException.class);
@@ -207,6 +222,35 @@ public final class RepositoryFetchFunction implements SkyFunction {
         }
       }
     }
+  }
+
+  /**
+   * Posts a {@link RepoContentsMovedEvent} if the repo has been set up and its contents are in
+   * another directory than the last time.
+   *
+   * @param value the result of setting up the repo, which this returns
+   */
+  @Nullable
+  private RepositoryDirectoryValue reportMovedContents(
+      @Nullable RepositoryDirectoryValue value,
+      RepositoryName repositoryName,
+      Path repoRoot,
+      ExtendedEventHandler listener) {
+    if (!(value instanceof Success)) {
+      return value;
+    }
+    PathFragment contents;
+    try {
+      contents = repoRoot.readSymbolicLink();
+    } catch (IOException e) {
+      // Not a symlink, so the contents are in place.
+      contents = repoRoot.asFragment();
+    }
+    PathFragment previousContents = contentsOfRepo.put(repositoryName, contents);
+    if (previousContents != null && !previousContents.equals(contents)) {
+      listener.post(new RepoContentsMovedEvent(repositoryName));
+    }
+    return value;
   }
 
   /**
@@ -263,6 +307,15 @@ public final class RepositoryFetchFunction implements SkyFunction {
     } else {
       // Make sure marker file is up-to-date; correctly describes the current repository state
       Optional<String> outdatedReason = digestWriter.areRepositoryAndMarkerFileConsistent(env);
+      // An up-to-date repo from the repo contents cache that may not be read-only as requested, or
+      // vice versa, is set up again: a matching entry is looked up or fetched instead.
+      if (outdatedReason.isEmpty()
+          && repoContentsCache.isEnabled()
+          && repoContentsCache.isLinkedToEntryWithOtherReadOnlySetting(
+              repoRoot, digestWriter.predeclaredInputHash)) {
+        outdatedReason =
+            Optional.of("--experimental_repo_contents_cache_read_only changed since it was set up");
+      }
       // A repo that links to a cache entry that is gone, or that is in the layout of older Bazel
       // versions, is set up again.
       if (outdatedReason.isEmpty()
@@ -409,15 +462,29 @@ public final class RepositoryFetchFunction implements SkyFunction {
         // Move the repo into the local repo contents cache before uploading it to the remote one:
         // the upload makes the repo's directory under the external root served from memory, which
         // would turn the move into a copy.
-        CandidateRepo newCacheEntry = null;
+        CandidateRepo cacheEntry = null;
+        Path uploadDir = repoRoot;
         if (repoContentsCache.isEnabled() && replantSymlinksResult.safeForLocalCache()) {
           try {
-            newCacheEntry =
-                repoContentsCache.moveToCache(
-                    repositoryName.getName(),
-                    repoRoot,
-                    digestWriter.markerPath,
-                    digestWriter.predeclaredInputHash);
+            // Another server may have added the same repo since the lookup above. A forced fetch
+            // always adds what it fetched.
+            if (ignoreCachedContentsReason.isEmpty()) {
+              cacheEntry =
+                  repoContentsCache.useIdenticalEntry(
+                      repoRoot, digestWriter.markerPath, digestWriter.predeclaredInputHash);
+            }
+            if (cacheEntry == null) {
+              cacheEntry =
+                  repoContentsCache.moveToCache(
+                      repositoryName.getName(),
+                      repoRoot,
+                      digestWriter.markerPath,
+                      digestWriter.predeclaredInputHash,
+                      env.getListener());
+            }
+            // An entry that another server added can link contents that entries share. The remote
+            // cache must get these and not the link.
+            uploadDir = cacheEntry.contentsDir().resolveSymbolicLinks();
           } catch (IOException e) {
             throw new RepositoryFunctionException(
                 new IOException(
@@ -427,17 +494,15 @@ public final class RepositoryFetchFunction implements SkyFunction {
                 Transience.TRANSIENT);
           }
           // Replaces an entry that an earlier hit of a query recorded for this repo.
-          repoContentsCache.recordHit(repositoryName.getName(), newCacheEntry);
+          repoContentsCache.recordHit(repositoryName.getName(), cacheEntry);
         }
         if (remoteRepoContentsCache != null) {
           if (replantSymlinksResult.safeForRemoteCache()) {
             // If the repo has been moved into the local repo contents cache, upload it from there.
             remoteRepoContentsCache.addToCache(
                 repositoryName,
-                newCacheEntry != null ? newCacheEntry.contentsDir() : repoRoot,
-                newCacheEntry != null
-                    ? newCacheEntry.recordedInputsFile()
-                    : digestWriter.markerPath,
+                uploadDir,
+                cacheEntry != null ? cacheEntry.recordedInputsFile() : digestWriter.markerPath,
                 digestWriter.predeclaredInputHash,
                 env.getListener());
           } else if (uploadEnabled) {
@@ -446,8 +511,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     .formatted(repositoryName, replantSymlinksResult.remoteCacheObstacle().get()));
           }
         }
-        if (newCacheEntry != null) {
-          Path cachedRepoDir = newCacheEntry.contentsDir();
+        if (cacheEntry != null) {
+          Path cachedRepoDir = cacheEntry.contentsDir();
           RootedPath cachedRepoDirRootedPath =
               RootedPath.toRootedPath(
                   Root.absoluteRoot(cachedRepoDir.getFileSystem()), cachedRepoDir);

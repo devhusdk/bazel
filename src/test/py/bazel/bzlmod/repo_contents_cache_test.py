@@ -75,6 +75,31 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('repo contents cache still not empty after 5 seconds')
 
+  def waitUntil(self, condition, description):
+    """Waits for what a Bazel server does once the command has ended."""
+    deadline = time.monotonic() + 60
+    while not condition():
+      if time.monotonic() > deadline:
+        self.fail('still waiting after a minute until ' + description)
+      time.sleep(0.1)
+
+  def isLocked(self, path):
+    """Returns whether a Bazel server holds a lock on a file."""
+    with open(path, 'r+b') as f:
+      try:
+        if self.IsWindows():
+          import msvcrt  # pylint: disable=g-import-not-at-top
+
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+          msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+          import fcntl  # pylint: disable=g-import-not-at-top
+
+          fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except OSError:
+        return True
+    return False
+
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
     self.assertLen(stdout, 1)
@@ -710,6 +735,84 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
+  def testConcurrentFetchesInTwoServersAddOneEntry(self):
+    dir_a = self.ScratchDir('a')
+    dir_b = self.ScratchDir('b')
+    log = os.path.join(self._temp, 'b.log')
+    # While A fetches the repo, fetch it in B. Neither the script nor what it
+    # does is an input of the repo.
+    during_fetch = self.ScratchFile(
+        'during_fetch.py',
+        [
+            'import os',
+            'import subprocess',
+            'import sys',
+            'if not os.path.exists(%r):' % log,
+            '  with open(%r, "wb") as log:' % log,
+            '    sys.exit(subprocess.call(',
+            '        [',
+            '            %r,' % self.Rlocation('io_bazel/src/bazel'),
+            '            %r,' % ('--bazelrc=' + self._test_bazelrc),
+            '            "build",',
+            '            "@my_repo//:haha",',
+            '        ],',
+            '        cwd=%r,' % dir_b,
+            '        stdin=subprocess.DEVNULL,',
+            '        stdout=log,',
+            '        stderr=log,',
+            '    ))',
+        ],
+    )
+    for d in ['a', 'b']:
+      self.ScratchFile(
+          d + '/MODULE.bazel',
+          [
+              'repo = use_repo_rule("//:repo.bzl", "repo")',
+              'repo(name = "my_repo")',
+          ],
+      )
+      self.ScratchFile(d + '/BUILD.bazel')
+      self.ScratchFile(
+          d + '/repo.bzl',
+          [
+              'def _repo_impl(rctx):',
+              '  result = rctx.execute([%s, %s])'
+              % (json.dumps(sys.executable), json.dumps(during_fetch)),
+              '  if result.return_code:',
+              '    fail(result.stderr)',
+              '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+              '  print("JUST FETCHED")',
+              '  return rctx.repo_metadata(reproducible=True)',
+              'repo = repository_rule(_repo_impl)',
+          ],
+      )
+
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
+
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    with open(log, 'rt') as f:
+      self.assertIn('JUST FETCHED', f.read())
+    repo_dir_a = self.repoDir('my_repo', cwd=dir_a)
+    self.assertRepoCached(repo_dir_a)
+    self.assertTrue(os.path.exists(os.path.join(repo_dir_a, 'BUILD')))
+    contents_dir = os.path.realpath(repo_dir_a)
+    self.assertEqual(
+        contents_dir, os.path.realpath(self.repoDir('my_repo', cwd=dir_b))
+    )
+    # Only entries with the same key are next to each other. The cache also
+    # holds entries of other repos.
+    entries = [
+        name
+        for name in os.listdir(os.path.dirname(contents_dir))
+        if name.endswith('.recorded_inputs')
+    ]
+    self.assertLen(entries, 1)
+
+    # A new server doesn't fetch the repo again.
+    self.RunBazel(['shutdown'], cwd=dir_a)
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
   def testGc_singleServer_gcAfterCacheHit(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -784,6 +887,111 @@ class RepoContentsCacheTest(test_base.TestBase):
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
     self.assertNoUnexpectedWarning(stderr)
+
+  def testGc_minFreeSpace(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    # The check holds a lock from before it deletes the trash until it ends.
+    cache_root = os.path.join(self.repo_contents_cache, 'v3')
+    trash = os.path.join(cache_root, '_trash', 'gc-interrupted')
+    os.makedirs(trash)
+
+    # No disk has this much free space. The check doesn't wait for the default
+    # idle delay.
+    args = [
+        'build',
+        '--repo_contents_cache_gc_min_free_space=1000000T',
+        '@my_repo//:haha',
+    ]
+    _, _, stderr = self.RunBazel(args)
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertRegex(stderr, 'its disk has only .* in total')
+
+    # Entries that were just used stay, for example for `bazel run`.
+    self.waitUntil(lambda: not os.path.exists(trash), 'the check has started')
+    self.waitUntil(
+        lambda: not self.isLocked(os.path.join(cache_root, 'free_space_lock')),
+        'the check has ended',
+    )
+    self.assertTrue(self.hasCacheEntry())
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+    self.RunBazel(args)
+
+    # GC'd while server is alive: not cached, but also no crash
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertNoUnexpectedWarning(stderr)
+
+  def testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "flags", error = "No space left on device")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  if rctx.attr.error:',
+            '    fail(rctx.attr.error)',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '  _repo_impl,',
+            '  attrs = {"error": attr.string()},',
+            ')',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertTrue(self.hasCacheEntry())
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+
+    # The command fails while it parses its options. If the check didn't run
+    # then, the disk would stay full and every other attempt fail as well.
+    exit_code, _, stderr = self.RunBazel(
+        [
+            'build',
+            '--repo_contents_cache_gc_min_free_space=1000000T',
+            '--@flags//:flag=1',
+            '@my_repo//:haha',
+        ],
+        allow_failure=True,
+    )
+    self.assertNotEqual(exit_code, 0)
+    self.assertIn('No space left on device', '\n'.join(stderr))
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
 
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
@@ -880,6 +1088,134 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.doTestGcWithRunningServer(
         ['--noexperimental_check_external_other_files']
     )
+
+  def startWorkerThatUsesRepo(self):
+    """Builds //:out with a worker that keeps using a file in @my_repo.
+
+    Returns:
+      The arguments that build it, and the cache entry of @my_repo.
+    """
+    self.AddBazelDep('rules_java')
+    with open(self.Path('MODULE.bazel'), 'a') as f:
+      f.write('repo = use_repo_rule("//:repo.bzl", "repo")\n')
+      f.write('repo(name = "my_repo")\n')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", "contents")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'defs.bzl',
+        [
+            'def _impl(ctx):',
+            '    out = ctx.actions.declare_file(ctx.label.name)',
+            "    flags = ctx.actions.declare_file(ctx.label.name + '.flags')",
+            "    ctx.actions.write(flags, '')",
+            '    ctx.actions.run(',
+            '        executable = ctx.executable._tool,',
+            '        arguments = [',
+            '            ctx.file.data.path,',
+            '            out.path,',
+            "            '@' + flags.path,",
+            '        ],',
+            '        inputs = [ctx.file.src, ctx.file.data, flags],',
+            '        outputs = [out],',
+            "        mnemonic = 'ReadData',",
+            '        execution_requirements = {',
+            "            'supports-workers': '1',",
+            "            'requires-worker-protocol': 'json',",
+            '        },',
+            '    )',
+            '    return DefaultInfo(files = depset([out]))',
+            'read_data = rule(',
+            '    implementation = _impl,',
+            '    attrs = {',
+            "        'src': attr.label(allow_single_file = True),",
+            "        'data': attr.label(allow_single_file = True),",
+            "        '_tool': attr.label(",
+            "            default = '//:tool',",
+            "            cfg = 'exec',",
+            '            executable = True,',
+            '        ),',
+            '    },',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'load("@rules_java//java:java_binary.bzl", "java_binary")',
+            'load(":defs.bzl", "read_data")',
+            'java_binary(',
+            '    name = "tool",',
+            '    srcs = ["Tool.java"],',
+            '    main_class = "Tool",',
+            ')',
+            'read_data(',
+            '    name = "out",',
+            '    src = "src.txt",',
+            '    data = "@my_repo//:data.txt",',
+            ')',
+        ],
+    )
+    # Resolves the path once, as a JVM does with its java.home.
+    self.ScratchFile(
+        'Tool.java',
+        [
+            'import java.nio.file.*;',
+            'import java.util.Scanner;',
+            'public class Tool {',
+            '  public static void main(String[] args) throws Exception {',
+            '    Path data = Path.of(args[0]).toRealPath();',
+            '    Scanner requests = new Scanner(System.in);',
+            '    while (requests.hasNextLine()) {',
+            '      requests.nextLine();',
+            '      Files.copy(data, Path.of(args[1]));',
+            '      System.out.println("{\\"exitCode\\": 0}");',
+            '    }',
+            '  }',
+            '}',
+        ],
+    )
+    args = ['build', '--strategy=ReadData=worker', '//:out']
+    self.ScratchFile('src.txt', ['1'])
+    _, _, stderr = self.RunBazel(args)
+    self.assertRegex('\n'.join(stderr), r'processes: .*\bworker\b')
+    return args, os.readlink(self.repoDir('my_repo'))
+
+  def deleteEntry(self, contents_dir):
+    os.remove(contents_dir + '.recorded_inputs')
+    shutil.rmtree(contents_dir)
+
+  def assertWorkerUsesNewRepo(self, args):
+    self.ScratchFile('src.txt', ['2'])
+    _, _, stderr = self.RunBazel(args)
+    self.assertRegex('\n'.join(stderr), r'processes: .*\bworker\b')
+    self.AssertFileContentContains(self.Path('bazel-bin/out'), 'contents')
+
+  def testWorkerRestartedAfterItsRepoWasDeleted(self):
+    args, old_entry = self.startWorkerThatUsesRepo()
+
+    # As garbage collection does.
+    self.deleteEntry(old_entry)
+
+    self.assertWorkerUsesNewRepo(args)
+
+  def testWorkerRestartedAfterItsRepoWasFetchedAgain(self):
+    args, old_entry = self.startWorkerThatUsesRepo()
+
+    # The repo now links to a new entry with the same contents, and garbage
+    # collection can delete the old one, which no repo links to.
+    self.RunBazel(['fetch', '--repo=@my_repo', '--force'])
+    self.assertNotEqual(os.readlink(self.repoDir('my_repo')), old_entry)
+    self.deleteEntry(old_entry)
+
+    self.assertWorkerUsesNewRepo(args)
 
   def testGcOfLinkedDuplicateRollsOverToRemainingEntry(self):
     self.setUpRepoUsedByAction()
@@ -1327,6 +1663,273 @@ class RepoContentsCacheTest(test_base.TestBase):
     with open(os.path.join(workspace, 'bazel-bin/out.txt'), 'r') as f:
       self.assertEqual(f.read(), 'hello world5\n')
 
+  def testReposWithIdenticalContentsShareThem(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    if os.geteuid() == 0:
+      self.skipTest('root can write to read-only files')
+    with open(self._test_bazelrc, 'at') as f:
+      f.write('common --experimental_repo_contents_cache_read_only\n')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    repo_bzl = [
+        'def _repo_impl(rctx):',
+        '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+        '  rctx.file("sub/data", "data")',
+        '  return rctx.repo_metadata(reproducible=True)',
+        'repo = repository_rule(_repo_impl)',
+    ]
+    self.ScratchFile('repo.bzl', repo_bzl)
+    self.RunBazel(['build', '@my_repo//:haha'])
+    repo_dir = self.repoDir('my_repo')
+
+    # An edit to the .bzl file that doesn't change what the repo contains
+    # fetches it again into a new entry, which the idle garbage collection
+    # makes share the contents with the first one.
+    self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(['build', '@my_repo//:haha'])
+    # Garbage collection leaves the contents of recently used entries alone.
+    long_unused = time.time() - 4 * 60 * 60
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (long_unused, long_unused))
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
+    )
+
+    shared_dir = os.path.realpath(
+        os.path.join(self.repo_contents_cache, 'v3', '_shared')
+    )
+
+    # Runs no Bazel command, which would interrupt the garbage collection.
+    def SharesContents():
+      contents_dir = os.path.realpath(repo_dir)
+      # The cache also holds entries of other repos.
+      linked = [
+          recorded_inputs
+          for recorded_inputs in self.recordedInputsFiles()
+          if os.path.realpath(os.path.splitext(recorded_inputs)[0])
+          == contents_dir
+      ]
+      return len(linked) == 2 and os.path.dirname(contents_dir) == shared_dir
+
+    self.waitUntil(SharesContents, 'the entries of my_repo share contents')
+    with open(os.path.join(repo_dir, 'sub/data')) as f:
+      self.assertEqual(f.read(), 'data')
+
+  def testCachedRepoIsReadOnly(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    if os.geteuid() == 0:
+      self.skipTest('root can write to read-only files')
+    with open(self._test_bazelrc, 'at') as f:
+      f.write('common --experimental_repo_contents_cache_read_only\n')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("sub/data", "data")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    repo_dir = self.repoDir('my_repo')
+    self.assertRepoCached(repo_dir)
+    contents_dir = os.path.realpath(repo_dir)
+
+    # Writes through the symlink into the cache fail instead of changing the
+    # repo for every workspace that uses the cache.
+    with self.assertRaises(PermissionError):
+      open(os.path.join(repo_dir, 'BUILD'), 'a').close()
+    with self.assertRaises(PermissionError):
+      open(os.path.join(repo_dir, 'sub/data'), 'w').close()
+    with self.assertRaises(PermissionError):
+      open(os.path.join(repo_dir, 'sub/new_file'), 'w').close()
+
+    # GC deletes the read-only entry.
+    self.RunBazel(['clean', '--expunge'])
+    self.RunBazel([
+        'build',
+        '--repo_contents_cache_gc_max_age=1ms',
+        '--repo_contents_cache_gc_idle_delay=1ms',
+        '@my_repo//:haha',
+    ])
+    trash_dir = os.path.join(self.repo_contents_cache, 'v3', '_trash')
+    self.waitUntil(
+        lambda: not self.hasCacheEntry()
+        and not os.path.exists(contents_dir)
+        and not os.listdir(trash_dir),
+        'the read-only cache entry %s is deleted' % contents_dir,
+    )
+
+  def testReadOnlyAndWritableEntriesAreSeparate(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    if os.geteuid() == 0:
+      self.skipTest('root can write to read-only files')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    _, _, stderr = self.RunBazel([
+        'build',
+        '--experimental_repo_contents_cache_read_only',
+        '@my_repo//:haha',
+    ])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    repo_dir = self.repoDir('my_repo')
+    self.assertRepoCached(repo_dir)
+    read_only_contents_dir = os.path.realpath(repo_dir)
+    self.assertFalse(os.access(read_only_contents_dir, os.W_OK))
+
+    # Without the flag, the read-only entry isn't used: the repo is fetched
+    # again into a writable entry.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    repo_dir = self.repoDir('my_repo')
+    self.assertRepoCached(repo_dir)
+    writable_contents_dir = os.path.realpath(repo_dir)
+    self.assertNotEqual(writable_contents_dir, read_only_contents_dir)
+    self.assertTrue(os.access(writable_contents_dir, os.W_OK))
+    with open(os.path.join(repo_dir, 'BUILD'), 'a') as f:
+      f.write('# edited\n')
+
+    # With the flag, the read-only entry is used again.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel([
+        'build',
+        '--experimental_repo_contents_cache_read_only',
+        '@my_repo//:haha',
+    ])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertEqual(
+        os.path.realpath(self.repoDir('my_repo')), read_only_contents_dir
+    )
+
+  def testReadOnlyFlagChangeAppliesToFetchedRepo(self):
+    if self.IsWindows():
+      self.skipTest('the flag has no effect on Windows')
+    if os.geteuid() == 0:
+      self.skipTest('root can write to read-only files')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    repo_dir = self.repoDir('my_repo')
+    self.assertRepoCached(repo_dir)
+    writable_contents_dir = os.path.realpath(repo_dir)
+    self.assertTrue(os.access(writable_contents_dir, os.W_OK))
+
+    # The marker file of the fetched repo is still up-to-date, but the repo is
+    # switched to a read-only entry.
+    self.RunBazel(['shutdown'])
+    _, _, stderr = self.RunBazel([
+        'build',
+        '--experimental_repo_contents_cache_read_only',
+        '@my_repo//:haha',
+    ])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertRepoCached(repo_dir)
+    read_only_contents_dir = os.path.realpath(repo_dir)
+    self.assertNotEqual(read_only_contents_dir, writable_contents_dir)
+    self.assertFalse(os.access(read_only_contents_dir, os.W_OK))
+
+    # And back to the writable entry.
+    self.RunBazel(['shutdown'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertEqual(os.path.realpath(repo_dir), writable_contents_dir)
+
+  def testVendorCachedRepo_readOnly(self):
+    with open(self._test_bazelrc, 'at') as f:
+      f.write('common --experimental_repo_contents_cache_read_only\n')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("sub/data", "data")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertRepoCached(self.repoDir('my_repo'))
+
+    self.RunBazel(['vendor', '--vendor_dir=vendor', '--repo=@my_repo'])
+
+    # Vendored repos are meant to be edited, even if they were copied from a
+    # read-only cache entry.
+    vendor_dir = os.path.join(self._test_cwd, 'vendor')
+    (vendored_repo,) = [
+        d for d in os.listdir(vendor_dir) if d.endswith('my_repo')
+    ]
+    vendored_repo = os.path.join(vendor_dir, vendored_repo)
+    with open(os.path.join(vendored_repo, 'BUILD'), 'a') as f:
+      f.write('# edited\n')
+    with open(os.path.join(vendored_repo, 'sub/data'), 'w') as f:
+      f.write('edited')
+    with open(os.path.join(vendored_repo, 'sub/new_file'), 'w') as f:
+      f.write('new')
+    os.rename(
+        os.path.join(vendored_repo, 'sub'),
+        os.path.join(vendored_repo, 'renamed'),
+    )
+
   def testCacheEntryContentsDeleted(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -1572,14 +2175,21 @@ class RepoContentsCacheTest(test_base.TestBase):
     if not os.path.isdir(entries_dir):
       return files
     for l1 in os.listdir(entries_dir):
+      if l1.startswith('_') and not l1.startswith('_read_only_'):
+        continue
       l1_path = os.path.join(entries_dir, l1)
-      if not l1.startswith('_') and os.path.isdir(l1_path):
-        for l2 in os.listdir(l1_path):
-          if l2.endswith('.recorded_inputs'):
-            files.append(os.path.join(l1_path, l2))
+      try:
+        l2_names = os.listdir(l1_path)
+      except (FileNotFoundError, NotADirectoryError):
+        # An entry directory that garbage collection just deleted, or a file.
+        continue
+      for l2 in l2_names:
+        if l2.endswith('.recorded_inputs'):
+          files.append(os.path.join(l1_path, l2))
     return files
 
-  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+  def scratchToolRepos(self):
+    """Creates `//:tools`, whose select() branches each use another repo."""
     self.ScratchFile(
         'MODULE.bazel',
         [
@@ -1616,16 +2226,26 @@ class RepoContentsCacheTest(test_base.TestBase):
         ],
     )
 
+  def toolEntries(self):
+    """The recorded inputs files of `scratchToolRepos` by repo name."""
+    entries = {}
+    for recorded_inputs in self.recordedInputsFiles():
+      name_file = os.path.join(
+          recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
+      )
+      if os.path.isfile(name_file):
+        with open(name_file) as f:
+          entries[f.read()] = recorded_inputs
+    return entries
+
+  def testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses(self):
+    self.scratchToolRepos()
+
     def entry_mtimes():
-      mtimes = {}
-      for recorded_inputs in self.recordedInputsFiles():
-        name_file = os.path.join(
-            recorded_inputs[: -len('.recorded_inputs')], 'name.txt'
-        )
-        if os.path.isfile(name_file):
-          with open(name_file) as f:
-            mtimes[f.read()] = os.path.getmtime(recorded_inputs)
-      return mtimes
+      return {
+          name: os.path.getmtime(recorded_inputs)
+          for name, recorded_inputs in self.toolEntries().items()
+      }
 
     # The query fetches the repos of both select() branches.
     self.RunBazel(['query', 'deps(//:tools)'])
@@ -1645,6 +2265,41 @@ class RepoContentsCacheTest(test_base.TestBase):
     mtimes = entry_mtimes()
     self.assertGreater(mtimes['host_tool'], long_ago)
     self.assertEqual(mtimes['other_tool'], long_ago)
+
+  def queryOnlyEntries(self):
+    # LocalRepoContentsCacheTest checks that GC deletes these after a day.
+    names = []
+    for name, recorded_inputs in self.toolEntries().items():
+      marker = recorded_inputs[: -len('.recorded_inputs')] + '.query_only'
+      if (
+          os.path.exists(marker)
+          and os.stat(recorded_inputs).st_mtime_ns
+          <= os.stat(marker).st_mtime_ns
+      ):
+        names.append(name)
+    return names
+
+  def testQueryMarksTheEntriesThatNoBuildUses(self):
+    self.scratchToolRepos()
+
+    # The query fetches the repos of both select() branches.
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The build uses only one of them.
+    self.RunBazel(['build', '//:tools'])
+    self.assertCountEqual(self.toolEntries(), ['host_tool', 'other_tool'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
+
+  def testBuildWithoutIncrementalStateUsesTheEntriesOfAQuery(self):
+    self.scratchToolRepos()
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The graph of this build has no reverse edges to tell what its targets depend
+    # on. But it starts empty, so the build sets up the repo it needs again.
+    self.RunBazel(['build', '--notrack_incremental_state', '//:tools'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
 
 
 if __name__ == '__main__':

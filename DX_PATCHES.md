@@ -126,6 +126,15 @@ One commit per PR, its head adapted to the base where needed.
 - Resolve each external parent directory once per prefetcher (#33493).
 - Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the
   entry leases of #33172.
+- `--experimental_repo_contents_cache_read_only` (#33316): make the repos that move into the repo
+  contents cache read-only. Off by default. Goes on top of #33172.
+- Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
+  Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
+  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
+  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
+  copy only together with all entries that link it. Read-only entries are in `v3/_read_only_<hash>`
+  and shared copies in `v3/_shared`. Releases before dx11 skip both, so they never write to a shared
+  copy, but they don't delete them or count them for their limits either.
 - Fix query crashes on a failing module extension (#33494).
 - Wait for a server that is shutting down instead of killing it (#33495).
 - Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).
@@ -429,6 +438,41 @@ Not filed yet:
   unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
   there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
   `bazel run` don't see the variable, and batch mode doesn't set it.
+- Delete what an interrupted garbage collection of the repo contents cache left in the trash
+  before looking at the entries. Without it, a server that is never idle for long enough to finish
+  a run moves entries to the trash without freeing disk space. Goes on top of
+  `--repo_contents_cache_gc_max_size`.
+- `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
+  cache has less free space, delete the least recently used entries that no running command uses,
+  without waiting for the idle delay. The other limits don't look at the disk: many busy servers
+  can fill it before one of them is idle for long enough, and a size limit doesn't know what else
+  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
+  use their files after the command ends. Goes on top of `--repo_contents_cache_gc_max_size` and
+  the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
+  name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
+  on file systems that free space late.
+- Run the idle tasks of a command that fails between the setup of the modules and its own start,
+  unless its options failed to parse. On a full disk, no command can write its lease in the repo
+  contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
+  never runs. Needs none of the patches above.
+- Restart idle persistent workers when a repo links to another directory than before, because its
+  entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
+  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
+  directory, also after garbage collection deleted it. Needs none of the patches above.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
+  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
+  running command uses.
+- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
+  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age`. One query
+  over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks. The day
+  starts again with every command of a server whose repos link the entry, also if the server answers
+  a query from memory. Goes on top of the free space limit above, which records that time. In
+  9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything again.
+- Use the repo contents cache entry that another server added while this one fetched the same repo
+  (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
+  collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -481,13 +525,13 @@ Carried on 9.4.0-dxN, not here:
   (#33113).
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
-  `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403),
-  user transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
+  `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
+  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
   (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
-  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent` and
-  `--repo_contents_cache_gc_min_free_space`, holding entry locks only during commands, the
+  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
+  during commands, the
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
