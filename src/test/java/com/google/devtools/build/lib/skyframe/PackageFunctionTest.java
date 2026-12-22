@@ -1423,6 +1423,61 @@ public class PackageFunctionTest extends BuildViewTestCase {
   }
 
   @Test
+  // The test checks direct deps of the PackageValue, so testing in PACKAGE_FROM_PACKAGE_PIECES mode
+  // doesn't make sense.
+  public void testLabelsCrossesSubpackageBoundaries_skipsLookupsForGlobResultDirectories(
+      @TestParameter({"MONOLITHIC_PACKAGE", "PACKAGE_PIECE_FOR_BUILD_FILE"})
+          ComputationMode computationMode)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/foo/BUILD",
+        """
+        exports_files(glob(["src/**"]))
+
+        exports_files(["src/deep/explicit", "src/sub/blah", "other/blah"])
+        """);
+    scratch.file("pkg/foo/src/deep/globbed");
+    scratch.file("pkg/foo/src/deep/explicit");
+    scratch.file("pkg/foo/src/sub/BUILD");
+    scratch.file("pkg/foo/src/sub/blah");
+    scratch.file("pkg/foo/other/blah");
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg/foo");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ false, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+    // The glob does not descend into src/sub, so a label there still gets checked.
+    assertContainsEvent(
+        "Label '//pkg/foo:src/sub/blah' is invalid because 'pkg/foo/src/sub' is a subpackage;"
+            + " perhaps you meant to put the colon here: '//pkg/foo/src/sub:blah'?");
+    assertThat(eventCollector.filtered(EventKind.ERROR)).hasSize(1);
+
+    // The glob found files in src and src/deep, so neither is looked up for the labels below
+    // them, including the one the glob did not match. Directories outside the glob still are.
+    ImmutableSet<SkyKey> packageDeps =
+        ImmutableSet.copyOf(
+            getSkyframeExecutor()
+                .memoizingEvaluator
+                .getInMemoryGraph()
+                .getIfPresent(skyKey)
+                .getDirectDeps());
+    assertThat(packageDeps)
+        .containsNoneOf(
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src")),
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src/deep")));
+    assertThat(packageDeps)
+        .containsAtLeast(
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src/sub")),
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/other")));
+  }
+
+  @Test
   public void testSymlinkCycleEncounteredWhileHandlingLabelCrossingSubpackageBoundaries(
       @TestParameter ComputationMode computationMode) throws Exception {
     scratch.file("pkg/BUILD", "exports_files(['sub/blah'])");
@@ -1438,6 +1493,112 @@ public class PackageFunctionTest extends BuildViewTestCase {
         .contains(
             "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file");
     assertContainsEvent("circular symlinks detected");
+  }
+
+  @Test
+  public void testSymlinkCycleEncounteredInGlobResultDirectory(
+      @TestParameter ComputationMode computationMode, @TestParameter boolean keepGoing)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    // The glob matches a file next to the bad BUILD file, but not the BUILD file itself. Only
+    // Skyframe notices the cycle.
+    scratch.file("pkg/BUILD", "filegroup(name = 'fg', srcs = glob(['sub/*.txt']))");
+    scratch.file("pkg/sub/a.txt");
+    Path subBuildFilePath = scratch.resolve("pkg/sub/BUILD");
+    FileSystemUtils.ensureSymbolicLink(subBuildFilePath, subBuildFilePath);
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(getSkyframeExecutor(), skyKey, keepGoing, reporter);
+    String expectedMessage =
+        "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file";
+    if (keepGoing) {
+      assertThatEvaluationResult(result).hasNoError();
+      assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+      assertContainsEvent(expectedMessage);
+    } else {
+      assertThatEvaluationResult(result)
+          .hasErrorEntryForKeyThat(skyKey)
+          .hasExceptionThat()
+          .hasMessageThat()
+          .contains(expectedMessage);
+    }
+    assertDoesNotContainEvent("but didn't encounter it when doing the same thing earlier");
+  }
+
+  // The package already has another error before the globs report the cycle.
+  @Test
+  public void testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError(
+      @TestParameter({"MONOLITHIC_PACKAGE", "PACKAGE_PIECE_FOR_BUILD_FILE"})
+          ComputationMode computationMode)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/BUILD",
+        """
+        filegroup(name = "fg", srcs = glob(["sub/*.txt"]))
+
+        exports_files(["other/blah"])
+        """);
+    scratch.file("pkg/other/BUILD");
+    scratch.file("pkg/other/blah");
+    scratch.file("pkg/sub/a.txt");
+    Path subBuildFilePath = scratch.resolve("pkg/sub/BUILD");
+    FileSystemUtils.ensureSymbolicLink(subBuildFilePath, subBuildFilePath);
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ true, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertContainsEvent("Label '//pkg:other/blah' is invalid because 'pkg/other' is a subpackage");
+    assertContainsEvent(
+        "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file");
+    assertThrows(
+        NoSuchTargetException.class,
+        () -> result.get(skyKey).getPackageoid().getTarget("sub/a.txt"));
+  }
+
+  @Test
+  public void testLabelsCrossesSubpackageBoundaries_buildFileAddedToGlobResultDirectory(
+      @TestParameter ComputationMode computationMode) throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/BUILD",
+        """
+        filegroup(name = "fg", srcs = glob(["src/**/*.txt"]))
+
+        exports_files(["src/deep/explicit"])
+        """);
+    scratch.file("pkg/src/deep/globbed.txt");
+    scratch.file("pkg/src/deep/explicit");
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+    validPackageoidWithoutErrors("pkg");
+
+    scratch.file("pkg/src/deep/BUILD");
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter,
+            ModifiedFileSet.builder().modify(PathFragment.create("pkg/src/deep/BUILD")).build(),
+            Root.fromPath(rootDirectory));
+
+    // The package only depends on src/deep not being a subpackage through its glob.
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ false, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+    assertContainsEvent(
+        "Label '//pkg:src/deep/explicit' is invalid because 'pkg/src/deep' is a subpackage");
   }
 
   // Regression test for b/206459361.
