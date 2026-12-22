@@ -70,6 +70,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -398,6 +399,28 @@ public class ArtifactFunctionTest extends ArtifactFunctionTestCase {
         (FileArtifactValue) evaluateArtifactValue(createSourceArtifact("link"));
 
     assertThat(describeContents(metadata)).containsExactly("sub/file", describe("a"));
+  }
+
+  @Test
+  public void sourceDirectoryInMemory_metadataIsTheSameAsOnDisk() throws Throwable {
+    var digests = new ArrayList<byte[]>();
+    for (boolean inMemory : new boolean[] {false, true}) {
+      // Replaces the file system and the evaluator.
+      baseSetUp();
+      statHasMetadata = inMemory;
+      file(root.getRelative("dir/file"), "a");
+      file(root.getRelative("dir/sub/file"), "bc");
+      root.getRelative("dir/link").createSymbolicLink(PathFragment.create("sub/file"));
+
+      FileArtifactValue metadata =
+          (FileArtifactValue) evaluateArtifactValue(createSourceArtifact("dir"));
+
+      assertThat(describeContents(metadata))
+          .containsExactly(
+              "file", describe("a"), "sub/file", describe("bc"), "link", describe("bc"));
+      digests.add(metadata.getDigest());
+    }
+    assertThat(digests.get(1)).isEqualTo(digests.get(0));
   }
 
   @Test
