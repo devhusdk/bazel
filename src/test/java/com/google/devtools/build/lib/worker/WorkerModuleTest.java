@@ -26,6 +26,7 @@ import com.google.common.collect.Maps;
 import com.google.common.eventbus.EventBus;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
+import com.google.devtools.build.lib.actions.RunfilesTreeInUseEvent;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.buildtool.BuildRequest;
@@ -306,6 +307,23 @@ public class WorkerModuleTest {
     assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
 
     module.actionOutputsInUse(new ActionOutputsInUseEvent(mock(Action.class)));
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+  }
+
+  @Test
+  public void runfilesTreeInUse_destroysIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+    module.workerPool.returnWorker(workerKey, worker);
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+
+    module.runfilesTreeInUse(new RunfilesTreeInUseEvent(PathFragment.create("tool.runfiles")));
 
     assertThat(module.workerPool.getIdleWorkers()).isEmpty();
   }

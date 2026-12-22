@@ -103,6 +103,7 @@ java_library(
         "ResourceEstimator.java",
         "RichDataProducingAction.java",
         "RunfilesTreeAction.java",
+        "RunfilesTreeInUseEvent.java",
         "RunningActionEvent.java",
         "SandboxedSpawnStrategy.java",
         "ScanningActionEvent.java",

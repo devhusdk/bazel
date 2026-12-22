@@ -96,6 +96,87 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     self.AssertPathIsSymlink(link)
     self.assertTrue(os.readlink(link).endswith('\\foo\\sample'))
 
+  def createProjectWithRunfiles(self):
+    self.ScratchFile(
+        'foo/defs.bzl',
+        [
+            'def _tool_impl(ctx):',
+            '    tool = ctx.actions.declare_file(ctx.label.name + ".bat")',
+            '    ctx.actions.write(',
+            '        output = tool,',
+            r'        content = "@type \"%~f0.runfiles\\_main\\foo\\data\"",',
+            '        is_executable = True,',
+            '    )',
+            '    return DefaultInfo(',
+            '        executable = tool,',
+            '        runfiles = ctx.runfiles(files = [ctx.file.data]),',
+            '    )',
+            'tool = rule(',
+            '    implementation = _tool_impl,',
+            '    attrs = {"data": attr.label(allow_single_file = True)},',
+            '    executable = True,',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'foo/BUILD',
+        [
+            'load(":defs.bzl", "tool")',
+            'tool(',
+            '    name = "tool",',
+            '    data = "data",',
+            ')',
+            'genrule(',
+            '    name = "gen",',
+            '    outs = ["out.txt"],',
+            '    cmd_bat = "call $(location :tool) > $@",',
+            '    tools = [":tool"],',
+            ')',
+        ],
+    )
+
+  def assertRunfileContents(self, contents, *, enable_symlinks, links_flag):
+    self.ScratchFile('foo/data', [contents])
+    self.ScratchFile(
+        '.bazelrc',
+        [
+            'startup --%swindows_enable_symlinks'
+            % ('' if enable_symlinks else 'no'),
+            'common --spawn_strategy=local',
+            'common --enable_runfiles',
+            'common ' + links_flag,
+        ],
+    )
+    self.RunBazel(['build', '//foo:gen'])
+    self.AssertFileContentContains(self.Path('bazel-bin/foo/out.txt'), contents)
+
+  def testEditOfCopiedRunfile(self):
+    for links_flag in ['--build_runfile_links', '--nobuild_runfile_links']:
+      with self.subTest(links_flag):
+        self.createProjectWithRunfiles()
+        # The edits don't change the size of the file.
+        for contents in ['one', 'two', 'six']:
+          self.assertRunfileContents(
+              contents, enable_symlinks=False, links_flag=links_flag
+          )
+
+  def testRunfilesAfterChangeOfWindowsEnableSymlinks(self):
+    for links_flag in ['--build_runfile_links', '--nobuild_runfile_links']:
+      with self.subTest(links_flag):
+        self.createProjectWithRunfiles()
+        for contents, enable_symlinks in [
+            ('one', False),
+            ('two', True),
+            ('six', True),
+            ('ten', False),
+            ('one', False),
+        ]:
+          self.assertRunfileContents(
+              contents,
+              enable_symlinks=enable_symlinks,
+              links_flag=links_flag,
+          )
+
 
 if __name__ == '__main__':
   absltest.main()
