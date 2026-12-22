@@ -286,6 +286,9 @@ Not filed yet:
   the first path.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Shut down the channel to a remote cache or executor when a command ends before the server has sent
+  its capabilities, and when they can't be fetched. Until then, each such command left a channel
+  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
