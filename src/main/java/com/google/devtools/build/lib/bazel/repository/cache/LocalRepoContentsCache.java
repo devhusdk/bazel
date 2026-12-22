@@ -124,7 +124,8 @@ import javax.annotation.concurrent.GuardedBy;
  * directories, whose names start with {@link #READ_ONLY_PREFIX}. Garbage collection then makes
  * entries with identical read-only contents share one copy in {@link #SHARED_CONTENTS_DIR}, which
  * their contents directory becomes a symlink to: a change to a .bzl file that a repo rule loads
- * changes the predeclared inputs hash of its repos, even if it doesn't change what they contain. A
+ * changes the predeclared inputs hash of its repos, even if it doesn't change what they contain.
+ * Entries that a command used within {@link #SHARING_MIN_AGE} keep their own contents until then. A
  * shared copy is deleted once no entry links it. It counts once for the limit on the size and for
  * free space, which only delete it together with all entries that link it, once none of them is in
  * use.
@@ -296,6 +297,13 @@ public final class LocalRepoContentsCache {
   private static final Duration FREE_SPACE_MIN_AGE = TOUCH_INTERVAL.plusHours(2);
 
   /**
+   * How long ago the {@link #lastUseNanos} of an entry must be for its contents to be replaced by a
+   * symlink to identical shared ones. That moves its own contents away, which a program that {@code
+   * bazel run} started may still use, as with {@link #FREE_SPACE_MIN_AGE}.
+   */
+  private static final Duration SHARING_MIN_AGE = FREE_SPACE_MIN_AGE;
+
+  /**
    * How long ago the {@link #lastUseNanos} of an entry that no command that analyzes ever used must
    * be for it to be deleted. A query over all dependencies fetches the repos of every host and
    * every {@code select()} branch, although builds on this machine need only a few of them. A day
@@ -368,8 +376,8 @@ public final class LocalRepoContentsCache {
   /**
    * The contents directories of the entries whose last use this server couldn't record, for example
    * because the disk is full. They may look old although a repo of this server links them, so it
-   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}. Every
-   * command tries again when it starts and ends.
+   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}, and
+   * doesn't make them share contents. Every command tries again when it starts and ends.
    */
   private final Set<Path> unrecordedUses = ConcurrentHashMap.newKeySet();
 
@@ -1533,7 +1541,7 @@ public final class LocalRepoContentsCache {
     if (readOnly && !leasesUnreadable) {
       // This reads entries of any size, and a new command interrupts it. So nothing else may wait
       // for it, although the limit on the size counts identical entries separately until then.
-      shareIdenticalContents(leases, trashDir);
+      shareIdenticalContents(leases, now.minus(SHARING_MIN_AGE), trashDir);
       deleteTrash(trashDir, stagedMarkerCutoff);
     }
   }
@@ -1613,9 +1621,7 @@ public final class LocalRepoContentsCache {
         boolean isLeased = leased.contains(candidate.id());
         if (!isLeased
             && (isBefore(lastAnalyzedNanos(candidate), cutoff)
-                || (isQueryOnly(candidate)
-                    && !unrecordedUses.contains(candidate.contentsDir())
-                    && isBefore(lastUseNanos(candidate), queryOnlyCutoff))
+                || (isQueryOnly(candidate) && !usedSince(candidate, queryOnlyCutoff))
                 // Left by a garbage collection that died while it made the entry share its
                 // contents.
                 || !candidate.contentsDir().isDirectory())) {
@@ -2239,8 +2245,10 @@ public final class LocalRepoContentsCache {
    * than a server is ever idle. So the entries of one size are linked before those of the next are
    * hashed, starting with the largest, which free the most space, and hashing an entry goes on
    * where it was interrupted.
+   *
+   * <p>Entries used since {@code usedCutoff} keep their own contents and aren't hashed.
    */
-  private void shareIdenticalContents(LeaseReader leases, Path trashDir)
+  private void shareIdenticalContents(LeaseReader leases, Instant usedCutoff, Path trashDir)
       throws InterruptedException, IOException {
     var entriesBySize = new TreeMap<Long, List<CandidateRepo>>(Comparator.reverseOrder());
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
@@ -2268,7 +2276,8 @@ public final class LocalRepoContentsCache {
         try {
           // Writable contents can't be shared, so they aren't measured.
           if (candidate.contentsDir().isDirectory(Symlinks.NOFOLLOW)
-              && isReadOnly(candidate.contentsDir())) {
+              && isReadOnly(candidate.contentsDir())
+              && !usedSince(candidate, usedCutoff)) {
             entriesBySize
                 .computeIfAbsent(getSize(candidate, trashDir), size -> new ArrayList<>())
                 .add(candidate);
@@ -2298,8 +2307,10 @@ public final class LocalRepoContentsCache {
           sharingsAmong(sameSize.getValue(), trashDir),
           leases,
           (sharing, leased) -> {
-            // A running command may read the contents, which would move away.
-            if (!leased.contains(sharing.entry().candidate().id())) {
+            // A running command may read the contents, which would move away, and so may a program
+            // started by one that used the entry since it was hashed.
+            CandidateRepo candidate = sharing.entry().candidate();
+            if (!leased.contains(candidate.id()) && !usedSince(candidate, usedCutoff)) {
               linkSharedContents(sharing.entry(), sharing.shared(), trashDir);
             }
           });
@@ -2896,6 +2907,15 @@ public final class LocalRepoContentsCache {
     return Math.max(
         lastAnalyzedNanos(candidate),
         getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), LOADED_SUFFIX)));
+  }
+
+  /**
+   * Returns whether any command used an entry since {@code cutoff}, or this server uses it but
+   * couldn't record that.
+   */
+  private boolean usedSince(CandidateRepo candidate, Instant cutoff) {
+    return unrecordedUses.contains(candidate.contentsDir())
+        || !isBefore(lastUseNanos(candidate), cutoff);
   }
 
   /**

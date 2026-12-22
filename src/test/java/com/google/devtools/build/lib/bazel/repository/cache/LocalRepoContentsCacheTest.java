@@ -3612,8 +3612,18 @@ public final class LocalRepoContentsCacheTest {
   /**
    * Fetches the repo of {@link #addFetchedRepo} again and moves it into the cache under the
    * predeclared inputs hash {@code hashLabel}, as after an edit to a .bzl file the repo rule loads.
+   * The entry looks unused for long enough to share its contents.
    */
   private static CandidateRepo fetchIntoCache(
+      LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
+      throws IOException, InterruptedException {
+    CandidateRepo entry = fetchIntoCacheNow(cache, outputBase, hashLabel, edit);
+    letTimePass(entry, Duration.ofHours(4));
+    return entry;
+  }
+
+  /** Like {@link #fetchIntoCache}, but the entry was used just now. */
+  private static CandidateRepo fetchIntoCacheNow(
       LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
       throws IOException, InterruptedException {
     Path repoDir = outputBase.getRelative("external/repo");
@@ -4031,6 +4041,76 @@ public final class LocalRepoContentsCacheTest {
     assertThat(ownsContents(used)).isFalse();
     assertThat(sharedContents(outputBase)).hasSize(1);
     assertIntact(used, first, second);
+  }
+
+  @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryForTwoHoursAfterItsLastUse() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+    // A program that `bazel run` started can still use these, although no lease lists them.
+    var built = fetchIntoCacheNow(cache, outputBase, "built", repoDir -> {});
+    var queried = fetchIntoCache(cache, outputBase, "queried");
+    FileSystemUtils.touchFile(loadedFile(queried.contentsDir()));
+
+    collectIdle(cache);
+
+    assertThat(ownsContents(built)).isTrue();
+    assertThat(ownsContents(queried)).isTrue();
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(ownsContents(second)).isFalse();
+
+    for (var entry : ImmutableList.of(built, queried)) {
+      letTimePass(entry, Duration.ofMinutes(119));
+    }
+    collectIdle(cache);
+    assertThat(ownsContents(built)).isTrue();
+    assertThat(ownsContents(queried)).isTrue();
+
+    for (var entry : ImmutableList.of(built, queried)) {
+      letTimePass(entry, Duration.ofHours(2));
+    }
+    collectIdle(cache);
+    assertThat(ownsContents(built)).isFalse();
+    assertThat(ownsContents(queried)).isFalse();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertIntact(first, second, built, queried);
+  }
+
+  @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryUsedSinceItWasHashed() throws Exception {
+    assumeUnixPermissions();
+    var used = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            if (path.getBaseName().equals("data")) {
+              PathFragment contentsDir = path.getParentDirectory().getParentDirectory();
+              if (used.compareAndSet(null, contentsDir)) {
+                // As a command of another server that ends before this entry is linked.
+                getPath(contentsDir)
+                    .replaceName(
+                        contentsDir.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                    .setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+              }
+            }
+            return super.getInputStream(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(used.get()).isNotNull();
+    var usedEntry = used.get().equals(first.contentsDir().asFragment()) ? first : second;
+    assertThat(ownsContents(usedEntry)).isTrue();
+    assertIntact(first, second);
   }
 
   @Test
@@ -5137,6 +5217,7 @@ public final class LocalRepoContentsCacheTest {
     Path shared = linkedLongAgo(outputBase);
     old.recordedInputsFile().setLastModifiedTimeNanos(100);
     other.recordedInputsFile().setLastModifiedTimeNanos(200);
+    recent.recordedInputsFile().setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
 
     freeSpace(cachePath, 1_000_000);
 

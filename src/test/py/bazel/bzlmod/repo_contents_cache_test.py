@@ -1693,6 +1693,11 @@ class RepoContentsCacheTest(test_base.TestBase):
     # fetches it again into a new entry, which the idle garbage collection
     # makes share the contents with the first one.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(['build', '@my_repo//:haha'])
+    # Garbage collection leaves the contents of recently used entries alone.
+    long_unused = time.time() - 4 * 60 * 60
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (long_unused, long_unused))
     self.RunBazel(
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )
