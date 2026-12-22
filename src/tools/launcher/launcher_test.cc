@@ -189,6 +189,9 @@ void CreateExecutable(const wstring& path, const string& manifest) {
   if (manifest.empty()) {
     return;
   }
+  // Bazel makes its outputs read-only, and CopyFileW keeps that.
+  ASSERT_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL))
+      << ::GetLastError();
   HANDLE update = ::BeginUpdateResourceW(path.c_str(), FALSE);
   ASSERT_NE(update, nullptr) << ::GetLastError();
   ASSERT_TRUE(::UpdateResourceW(update, MAKEINTRESOURCEW(24) /* RT_MANIFEST */,
