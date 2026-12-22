@@ -1,0 +1,377 @@
+"""Merges the dx10 PRs listed in prs.py and runs one job's tests and must-fail cases.
+
+Usage: run.py JOB WORK_DIR
+
+Prints one result line per PR and case, also to the step summary. Exits with 1 if one of them is
+not as expected. WORK_DIR gets the Bazel sources and the logs.
+"""
+
+import argparse
+import collections
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree
+
+import prs
+
+HERE = pathlib.Path(__file__).resolve().parent
+WINDOWS = os.name == "nt"
+
+# These files only collect entries, and every PR adds its own at the same place.
+UNION_MERGED = (
+    "DX_PATCHES.md",
+    ".github/workflows/dx-release.yml",
+    # Imports.
+    "src/test/java/com/google/devtools/build/lib/skyframe/GlobsFunctionTest.java",
+)
+
+STARTUP_FLAGS = ["--output_user_root=C:/b"] if WINDOWS else []
+TEST_FLAGS = ["--test_output=errors", "--keep_going", "--build_tests_only", "--verbose_failures"]
+if WINDOWS:
+    # As in dx-release.yml.
+    TEST_FLAGS += [
+        "--copt=-w",
+        "--host_copt=-w",
+        "--test_env=BAZEL_SH",
+        "--test_env=BAZEL_VC",
+        "--test_env=JAVA_HOME",
+    ]
+
+
+def say(text):
+    print(text, flush=True)
+
+
+class Sources:
+    """A clone of the fork with all heads, and the merged tree of the PRs."""
+
+    def __init__(self, path, repository, wanted_commits):
+        self.path = path
+        path.mkdir(parents=True)
+        self.git("init", "-q")
+        # Line endings have to be as in the repository on Windows too.
+        self.git("config", "core.autocrlf", "false")
+        self.git("config", "user.name", "TrapsterDK")
+        self.git("config", "user.email", "56176095+TrapsterDK@users.noreply.github.com")
+        attributes = path / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("".join(f"{name} merge=union\n" for name in UNION_MERGED))
+        # Enough history for the merge base of every PR.
+        self.git("fetch", "-q", "--no-tags", "--depth=40", repository, prs.BASE, *wanted_commits)
+        self.merged = None
+
+    def git(self, *args, stdin=None):
+        result = subprocess.run(
+            ["git", *args], cwd=self.path, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git {' '.join(args)} failed with exit code {result.returncode}:\n"
+                + (result.stdout + result.stderr).decode(errors="replace")
+            )
+        return result.stdout
+
+    def merge(self):
+        self.git("checkout", "-q", "--detach", prs.BASE)
+        for pr, head in active_heads().items():
+            self.git("merge", "-q", "--no-ff", "-m", f"Merge PR {pr}", head)
+        self.merged = self.git("rev-parse", "HEAD").decode().strip()
+        return self.git("rev-parse", "HEAD^{tree}").decode().strip()
+
+    def check_out(self, commit):
+        self.git("reset", "-q", "--hard", commit)
+
+    def take_back(self, change, paths):
+        pr_or_commit, count = change if isinstance(change, tuple) else (change, None)
+        commit = prs.HEADS.get(pr_or_commit, pr_or_commit)
+        if count is None:
+            before = self.git("merge-base", prs.BASE, commit).decode().strip()
+        else:
+            before = f"{commit}~{count}"
+        patch = self.git("diff", "--binary", "--full-index", before, commit, "--", *paths)
+        if not patch:
+            raise RuntimeError(f"{change} changes nothing in {paths}")
+        self.git("apply", "-R", "--3way", "-", stdin=patch)
+
+    def prepare(self, case):
+        """Checks out the sources of a case and returns which files differ from its start."""
+        start = case.at or self.merged
+        self.check_out(start)
+        for change in case.revert:
+            self.take_back(change, case.paths)
+        if case.restore:
+            self.git("checkout", "-q", prs.BASE, "--", *case.restore)
+        return self.git("diff", "--stat", start).decode().strip()
+
+
+def active_heads():
+    return {pr: head for pr, head in prs.HEADS.items() if head}
+
+
+def is_tested(pr):
+    return bool(prs.HEADS[pr]) and (not prs.ONLY or pr in prs.ONLY)
+
+
+def label_of(event_label):
+    return event_label[event_label.index("//") :]
+
+
+def path_of(uri):
+    return pathlib.Path(urllib.request.url2pathname(urllib.parse.urlparse(uri).path))
+
+
+def failures_in(xml_file):
+    """Returns the failed test cases of a test.xml as "Class#method" -> message."""
+    failures = {}
+    for suite in xml.etree.ElementTree.parse(xml_file).getroot().iter("testsuite"):
+        for case in suite.findall("testcase"):
+            problems = case.findall("failure") + case.findall("error")
+            if not problems:
+                continue
+            class_name = case.get("classname", "").rsplit(".", 1)[-1]
+            # Without parameters.
+            name = re.split(r"[\[( ]", case.get("name", ""), maxsplit=1)[0]
+            texts = [part for problem in problems for part in (problem.get("message"), problem.text)]
+            if not class_name:
+                # Bazel wrote this file, because the test ended without one. The name is the target.
+                name = re.split(r"[/:]", name)[-1]
+                name = name[: -len(".exe")] if name.endswith(".exe") else name
+                texts += [suite.findtext("system-out")]
+            message = " ".join(" ".join(text for text in texts if text).split())
+            key = f"{class_name}#{name}"
+            failures[key] = f"{failures[key]} {message}" if key in failures else message
+    return failures
+
+
+class TestResult:
+    """The status of one target, and the failed test cases of each run."""
+
+    def __init__(self):
+        self.status = "NOT BUILT"
+        self.failures = collections.defaultdict(dict)
+        self.unreadable = []
+
+
+def read_events(event_file, targets):
+    results = {target: TestResult() for target in targets}
+    last_attempts = {}
+    with open(event_file, encoding="utf-8") as lines:
+        for line in lines:
+            event = json.loads(line)
+            event_id = event.get("id", {})
+            if "testSummary" in event_id and "testSummary" in event:
+                label = label_of(event_id["testSummary"]["label"])
+                results[label].status = event["testSummary"].get("overallStatus", "NO_STATUS")
+            elif "testResult" in event_id and "testResult" in event:
+                key = event_id["testResult"]
+                shard = (label_of(key["label"]), key.get("run", 1), key.get("shard", 1))
+                attempt = key.get("attempt", 1)
+                if attempt >= last_attempts.get(shard, (0, None))[0]:
+                    last_attempts[shard] = (attempt, event["testResult"])
+    for (label, run, shard), (_, result) in sorted(last_attempts.items()):
+        if result.get("status") == "PASSED":
+            continue
+        files = {output["name"]: output["uri"] for output in result.get("testActionOutput", [])}
+        try:
+            failures = failures_in(path_of(files["test.xml"]))
+        except (KeyError, OSError, xml.etree.ElementTree.ParseError) as error:
+            failures = {}
+            results[label].unreadable.append(f"run {run}, shard {shard}: {error!r}")
+        if not failures and result.get("status") == "FAILED":
+            results[label].unreadable.append(f"run {run}, shard {shard} names no failed test")
+        results[label].failures[run].update(failures)
+    return results
+
+
+class Bazel:
+    def __init__(self, sources, logs):
+        self.sources = sources
+        self.logs = logs
+        self.executable = shutil.which("bazel")
+        self.count = 0
+
+    def run(self, *args):
+        return subprocess.run([self.executable, *STARTUP_FLAGS, *args], cwd=self.sources.path).returncode
+
+    def fetch(self, targets):
+        # Maven Central often answers "429 Too Many Requests". Without this, that is a failed test.
+        for attempt in range(6):
+            if attempt:
+                time.sleep(60 * attempt)
+            # The flags of the test, so that it can use this analysis.
+            if self.run("build", "--nobuild", *TEST_FLAGS, *targets) == 0:
+                return
+        raise RuntimeError("the external repositories of the tests can't be fetched")
+
+    def test(self, targets, runs_per_test=1):
+        self.fetch(targets)
+        self.count += 1
+        event_file = self.logs / f"events{self.count}.json"
+        exit_code = self.run(
+            "test",
+            *TEST_FLAGS,
+            f"--runs_per_test={runs_per_test}",
+            f"--build_event_json_file={event_file}",
+            *targets,
+        )
+        # 1: a target didn't build, 3: a test failed. The results have both. 4: no tests.
+        if exit_code not in (0, 1, 3):
+            raise RuntimeError(f"bazel test failed with exit code {exit_code}")
+        return read_events(event_file, targets)
+
+    def damaged_marker(self, expected):
+        if self.run("build", "//src:bazel-dev") != 0:
+            raise RuntimeError("//src:bazel-dev doesn't build")
+        binary = self.sources.path / "bazel-bin" / "src" / "bazel-dev"
+        return subprocess.run(["bash", str(HERE / "damaged_marker.sh"), str(binary), expected]).returncode == 0
+
+
+def known_failure(test, message):
+    """Returns the PR that is known to cause this failure."""
+    pr, pattern = prs.KNOWN.get(test, (None, None))
+    return pr if pr and prs.HEADS[pr] and re.search(pattern, message) else None
+
+
+def shorten(message):
+    return message if len(message) <= 400 else f"{message[:200]} ... {message[-200:]}"
+
+
+class Report:
+    def __init__(self, job):
+        self.job = job
+        self.red = False
+        self.summary = os.environ.get("GITHUB_STEP_SUMMARY")
+
+    def write(self, text):
+        say(text)
+        if self.summary:
+            with open(self.summary, "a", encoding="utf-8") as summary:
+                summary.write(text + "\n")
+
+    def result(self, title, problems, notes=()):
+        self.red |= bool(problems)
+        self.write(f"- **{'RED' if problems else 'GREEN'}** {self.job}: {title}")
+        for line in [*problems, *(f"note: {note}" for note in notes)]:
+            # Indented as code: messages can have any characters.
+            self.write(f"  - `{line.replace('`', chr(39))}`")
+
+
+def check_passes(pr, targets, results):
+    problems, notes = [], []
+    for target in targets:
+        result = results[target]
+        if result.status == "PASSED":
+            continue
+        if result.status == "FLAKY":
+            notes.append(f"{target} passed only after another attempt")
+            continue
+        others, own = [], []
+        for run, failures in sorted(result.failures.items()):
+            for test, message in failures.items():
+                cause = known_failure(test, message)
+                line = f"{test}: {shorten(message)}"
+                if cause in (None, pr):
+                    own.append(line)
+                else:
+                    others.append(f"{test} fails because of PR {cause}")
+        if result.status != "FAILED" or result.unreadable or not (own or others):
+            own.append(f"{target}: {result.status} {'; '.join(result.unreadable)}")
+        problems += own
+        notes += others
+    return problems, notes
+
+
+def check_fails(case, results):
+    problems, notes = [], []
+    runs = collections.defaultdict(dict)
+    for target in case.targets:
+        result = results[target]
+        if result.status not in ("PASSED", "FAILED") or result.unreadable:
+            problems.append(f"{target}: {result.status} {'; '.join(result.unreadable)}")
+        for run, failures in result.failures.items():
+            runs[run].update(failures)
+    for run in range(1, case.runs_per_test + 1):
+        failures = runs[run]
+        prefix = f"run {run}: " if case.runs_per_test > 1 else ""
+        for test, pattern in case.fails.items():
+            if test not in failures:
+                problems.append(f"{prefix}{test} did not fail")
+            elif not re.search(pattern, failures[test]):
+                problems.append(f"{prefix}{test} failed without /{pattern}/: {shorten(failures[test])}")
+            elif run == 1:
+                notes.append(f"{test} fails as expected: {shorten(failures[test])}")
+        for test in sorted(failures.keys() - case.fails.keys()):
+            if test in case.may_fail and re.search(case.may_fail[test], failures[test]):
+                notes.append(f"{prefix}{test} failed too, which depends on timing")
+            elif known_failure(test, failures[test]):
+                notes.append(f"{prefix}{test} fails because of PR {known_failure(test, failures[test])}")
+            else:
+                problems.append(f"{prefix}{test} failed too: {shorten(failures[test])}")
+    return problems, notes
+
+
+def cases_of(job):
+    return [case for case in prs.CASES if case.job == job and is_tested(case.pr)]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("job")
+    parser.add_argument("work_dir", type=pathlib.Path)
+    options = parser.parse_args()
+
+    work_dir = options.work_dir.resolve()
+    repository = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+    tests = {pr: targets for pr, targets in prs.TESTS.get(options.job, {}).items() if is_tested(pr)}
+    cases = cases_of(options.job)
+    exact_commits = [case.at for case in cases if case.at]
+
+    report = Report(options.job)
+    sources = Sources(work_dir / "bazel", repository, [*active_heads().values(), *exact_commits])
+    report.write(f"{options.job}: merged tree {sources.merge()} of {active_heads()}")
+    # A change that can't be taken back should show now, not after hours of tests.
+    for case in cases:
+        say(f"PR {case.pr} {case.name}:\n{sources.prepare(case)}")
+
+    logs = work_dir / "logs"
+    logs.mkdir()
+    bazel = Bazel(sources, logs)
+
+    sources.check_out(sources.merged)
+    results = {}
+    # The last ones first: the tests of 134 take the longest.
+    for pr, targets in reversed(list(tests.items())):
+        try:
+            missing = [target for target in targets if target not in results]
+            if missing:
+                results.update(bazel.test(missing))
+            problems, notes = check_passes(pr, targets, results)
+        except RuntimeError as error:
+            problems, notes = [str(error)], []
+        report.result(f"PR {pr} merged", problems, notes)
+
+    for case in cases:
+        try:
+            sources.prepare(case)
+            problems, notes = [], []
+            if case.targets:
+                problems, notes = check_fails(case, bazel.test(case.targets, case.runs_per_test))
+            if case.damaged_marker and not bazel.damaged_marker(case.damaged_marker):
+                problems.append(f"a damaged marker file doesn't lead to a {case.damaged_marker}, see the log")
+        except RuntimeError as error:
+            problems, notes = [str(error)], []
+        report.result(f"PR {case.pr} {case.name}", problems, notes)
+
+    sys.exit(1 if report.red else 0)
+
+
+if __name__ == "__main__":
+    main()
