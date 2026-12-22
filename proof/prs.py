@@ -89,9 +89,12 @@ _JAVA: Dict[int, Sequence[str]] = {
     ),
     147: (
         f"{_LIB}/actions:ActionsTests",
+        f"{_LIB}/actions/cache:ActionCacheTests",
         f"{_LIB}/rules/cpp:CcCommonTest",
         f"{_LIB}/skyframe:LateDiscoveredInputsTest",
         f"{_LIB}/skyframe:TimestampBuilderTest",
+        # 147 changes the format of this cache.
+        f"{_LIB}/skyframe:TimestampBuilderWithCompactPersistentActionCacheTest",
     ),
     155: (
         f"{_LIB}/actions:ActionsTests",
@@ -321,15 +324,13 @@ MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
         ),
     },
     147: {
-        f"{_LIB}/actions:ActionsTests": (
-            *_tests(
-                "ActionCacheCheckerTest",
-                "updateActionCache_discoversInputs_separatesSchedulingDepDiscoveredInputs",
-            ),
-            *_tests(
-                "CompactPersistentActionCacheTest",
-                "testSchedulingDepDiscoveredInputPathsRoundTrip",
-            ),
+        f"{_LIB}/actions:ActionsTests": _tests(
+            "ActionCacheCheckerTest",
+            "updateActionCache_discoversInputs_separatesSchedulingDepDiscoveredInputs",
+        ),
+        f"{_LIB}/actions/cache:ActionCacheTests": _tests(
+            "CompactPersistentActionCacheTest",
+            "testSchedulingDepDiscoveredInputPathsRoundTrip",
         ),
         f"{_LIB}/rules/cpp:CcCommonTest": _tests(
             "CcCommonTest",
