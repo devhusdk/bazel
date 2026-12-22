@@ -1,0 +1,54 @@
+# Shows what a server does during a slow shutdown. Not for a release: this branch is the dx10 base
+# plus this file and proof/.
+name: b10 slow shutdown
+
+on:
+  push:
+    branches: [test-b10-slow-shutdown]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  shutdown:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The 40 s scan was on macos_x86_64.
+          - {os: macos-15-intel, platform: darwin-x86_64}
+          - {os: ubuntu-24.04, platform: linux-x86_64}
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE: https://github.com/devhusdk/bazel/releases/download/10.0.0-dx9/bazel-10.0.0-dx9-${{ matrix.platform }}
+      PYTHONUNBUFFERED: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: proof
+      - name: Get Bazel
+        run: |
+          mkdir "$HOME/b10"
+          curl -fsSL --retry 3 "$RELEASE" -o "$HOME/b10/bazel"
+          chmod +x "$HOME/b10/bazel"
+      - name: Time the shutdowns
+        run: |
+          set -o pipefail
+          python3 proof/shutdown.py "$HOME/b10/bazel" "$HOME/b10/work" results free-memory injected control injected control injected control idle-gc | tee out.txt
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: sed -n '/^| step/,$p' out.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shutdown-${{ matrix.platform }}
+          path: results

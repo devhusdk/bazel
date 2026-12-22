@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
-"""Times how long a Bazel server takes to stop, restart or cancel, and shows what it does meanwhile.
+"""Times how long a Bazel server takes to stop, and shows what it does meanwhile.
 
 shutdown.py BAZEL WORK_DIR RESULTS_DIR SCENARIO...
 
 A command that lasts more than 5 s gets a thread dump of the server (SIGQUIT, into jvm.out) every
 3 s. Sizes come from the environment, so that the script can be tried with a small graph.
 """
-import json
+import http.server
 import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import threading
 import time
 
 BAZEL, WORK, RESULTS = (os.path.abspath(p) for p in sys.argv[1:4])
-PACKAGES = int(os.environ.get("PACKAGES", "500"))
+PACKAGES = int(os.environ.get("PACKAGES", "400"))
 TARGETS = int(os.environ.get("TARGETS", "400"))
 PRESSURE = os.environ.get("PRESSURE", "1") == "1"
 MAC = sys.platform == "darwin"
@@ -32,17 +33,16 @@ JVM = ["-XX:MaxHeapFreeRatio=30", "-XX:MinHeapFreeRatio=10", "-XX:+UnlockExperim
 rows = []
 
 
-def write(path, text, mode=0o644):
+def write(path, text):
     os.makedirs(os.path.dirname(f"{WS}/{path}"), exist_ok=True)
     with open(f"{WS}/{path}", "w") as f:
         f.write(text)
-    os.chmod(f"{WS}/{path}", mode)
 
 
 def make_workspace():
     write("MODULE.bazel", 'repo = use_repo_rule("//:repo.bzl", "repo")\n'
           + "".join(f'repo(name = "tiny{i}")\n' for i in range(5)))
-    write("BUILD.bazel", 'exports_files(["worker.py"])\n')
+    write("BUILD.bazel", "")
     write("repo.bzl", """
 def _impl(rctx):
     rctx.file("BUILD.bazel", "filegroup(name = 'ok', visibility = ['//visibility:public'])")
@@ -62,42 +62,6 @@ def nodes(n):
 """)
     for p in range(PACKAGES):
         write(f"big/p{p}/BUILD.bazel", f'load("//:big.bzl", "nodes")\nnodes({TARGETS})\n')
-    write("work.bzl", """
-def _work(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + ".out")
-    args = ctx.actions.args()
-    args.add(out)
-    args.add(ctx.attr.seconds)
-    args.use_param_file("@%s", use_always = True)
-    args.set_param_file_format("multiline")
-    ctx.actions.run(outputs = [out], inputs = ctx.files.srcs, executable = ctx.executable._worker, arguments = [args],
-        mnemonic = "Work%d" % (ctx.attr.kind), use_default_shell_env = True,
-        execution_requirements = {"supports-workers": "1", "requires-worker-protocol": "json"})
-    return DefaultInfo(files = depset([out]))
-work = rule(_work, attrs = {"seconds": attr.int(), "kind": attr.int(), "srcs": attr.label_list(allow_files = True),
-    "_worker": attr.label(default = "//:worker.py", executable = True, cfg = "exec", allow_single_file = True)})
-def _boxed(ctx):
-    out = ctx.actions.declare_file(ctx.label.name + ".out")
-    ctx.actions.run_shell(outputs = [out], inputs = ctx.files.srcs, command = "touch " + out.path)
-    return DefaultInfo(files = depset([out]))
-boxed = rule(_boxed, attrs = {"srcs": attr.label_list(allow_files = True)})
-""")
-    write("worker.py", """#!/usr/bin/env python3
-import json, sys, time
-for line in sys.stdin:
-    request = json.loads(line)
-    out, seconds = open(request["arguments"][0][1:]).read().split()
-    time.sleep(int(seconds))
-    open(out, "w").close()
-    print(json.dumps({"exitCode": 0, "output": "", "requestId": request.get("requestId", 0)}), flush=True)
-""", 0o755)
-    write("work/BUILD.bazel", """load("//:work.bzl", "boxed", "work")
-[work(name = "quick%d" % i, kind = i % 24, seconds = 0) for i in range(48)]
-[work(name = "slow%d" % i, kind = i % 24, seconds = 600) for i in range(24)]
-[boxed(name = "boxed%d" % i, srcs = glob(["in/**"])) for i in range(64)]
-""")
-    for i in range(3000):
-        write(f"work/in/{i % 100}/f{i}", "")
 
 
 def server_pid():
@@ -187,8 +151,8 @@ def print_dumps(path, skip):
                 print("        " + l[:150])
 
 
-def bazel(label, args, startup=(), interrupt_when=None, show=False):
-    """Runs the client. Returns the seconds it took, from the interrupt if there is one."""
+def bazel(label, args, startup=(), show=False):
+    """Runs the client and prints how long it took."""
     command = [BAZEL, "--nosystem_rc", "--nohome_rc", "--noworkspace_rc", f"--output_user_root={WORK}/root",
                f"--output_base={BASE}", *[f"--host_jvm_args={f}" for f in JVM],
                f"--host_jvm_args=-Xlog:gc,safepoint:file={BASE}-gc.log", *startup, *args]
@@ -199,10 +163,6 @@ def bazel(label, args, startup=(), interrupt_when=None, show=False):
     with open(log, "w") as f:
         process = subprocess.Popen(command, cwd=WS, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
     start = time.monotonic()
-    if interrupt_when:
-        interrupt_when()
-        start = time.monotonic()
-        process.send_signal(signal.SIGINT)
     next_dump = 5
     while True:
         try:
@@ -225,7 +185,7 @@ def bazel(label, args, startup=(), interrupt_when=None, show=False):
     for line in output.splitlines():
         if re.search(r"Killed|non-responsive|Waiting for server|ERROR|FATAL|Running Bazel server needs|Could not", line):
             print("    client: " + line[:200])
-    if process.returncode not in ((0, 8) if interrupt_when else (0,)):
+    if process.returncode:
         print(output[-3000:])
         raise SystemExit(f"{label} failed")
     if show:
@@ -234,19 +194,46 @@ def bazel(label, args, startup=(), interrupt_when=None, show=False):
         if pid and server_pid() in (pid, None):
             out = save(label)
             with open(f"{out}/java.log", errors="replace") as f:
-                for line in f.read().splitlines()[-400:]:
+                for line in f.read().splitlines()[-25:]:
                     if re.search(r"deletion marking|idle task|command .* on thread|async tree|Idle GC|shut", line, re.I):
                         print("    java.log: " + line.replace("com.google.devtools.build.", "")[:190])
             if seconds > 5:
                 print_dumps(f"{out}/jvm.out", skip)
         if killed:
             print("    THE SERVER WAS KILLED")
-    return seconds
 
 
 INJECT = ["--experimental_remote_repo_contents_cache"]
-CACHE = [f"--disk_cache={WORK}/disk_cache"]
 TINY = [f"@tiny{i}//:ok" for i in range(5)]
+blobs = {}
+
+
+class Cache(http.server.BaseHTTPRequestHandler):
+    """An HTTP remote cache. Repos aren't uploaded to a disk cache, so that is not enough."""
+
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, code, body=b""):
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply(200 if self.path in blobs else 404, blobs.get(self.path, b""))
+
+    def do_PUT(self):
+        blobs[self.path] = self.rfile.read(int(self.headers["Content-Length"]))
+        self.reply(200)
+
+    def log_message(self, *args):
+        pass
+
+
+cache_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Cache)
+threading.Thread(target=cache_server.serve_forever, daemon=True).start()
+# Without a local repo contents cache, or that would provide the repos.
+CACHE = [f"--remote_cache=http://127.0.0.1:{cache_server.server_port}", "--repo_contents_cache="]
 
 
 def stop_everything():
@@ -265,6 +252,10 @@ def load(label, startup):
         bazel(f"{label}-seed", ["build", *CACHE, *TINY], startup)
         bazel(f"{label}-expunge", ["clean", "--expunge"], startup)
     bazel(f"{label}-load", ["build", "--nobuild", *CACHE, "//big/...", *TINY], startup)
+    on_disk = os.path.exists(f"{BASE}/external/+repo+tiny0/BUILD.bazel")
+    print(f"    repos on disk: {on_disk}", flush=True)
+    if on_disk == bool(startup):
+        raise SystemExit("the repos are not where this scenario needs them")
     memory()
 
 
@@ -299,42 +290,11 @@ def idle_gc(label):
     gc_log(label)
 
 
-def workers(label):
-    print(f"== {label}", flush=True)
-    load(label, INJECT)
-    work = ["build", *CACHE, "--noremote_accept_cached", "--worker_max_instances=1", "--jobs=24", "--local_resources=cpu=24"]
-    targets = [f"//work:quick{i}" for i in range(48)] + [f"//work:boxed{i}" for i in range(64)]
-    bazel(f"{label}-build", [*work, *targets], INJECT)
-    bazel(f"{label}-new-startup-option", ["info", "server_pid"], [*INJECT, "--host_jvm_args=-Db10=1"], show=True)
-    startup = [*INJECT, "--host_jvm_args=-Db10=1"]
-    bazel(f"{label}-reload", ["build", "--nobuild", *CACHE, "//big/...", *TINY], startup)
-    hog = []
-
-    def running():
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
-            time.sleep(1)
-            out = subprocess.run(["ps", "-e", "-o", "args"], capture_output=True, text=True).stdout
-            if sum("worker.py" in l for l in out.splitlines()) >= 24:
-                break
-        time.sleep(5)
-        if PRESSURE:
-            hog.append(Hog())
-
-    slow = [f"//work:slow{i}" for i in range(24)]
-    bazel(f"{label}-cancel", [*work, *slow], startup, interrupt_when=running, show=True)
-    bazel(f"{label}-shutdown", ["shutdown"], startup, show=True)
-    for h in hog:
-        h.stop()
-    gc_log(label)
-
-
 SCENARIOS = {
     "injected": lambda n: shutdown(f"injected-{n}", INJECT, True),
     "control": lambda n: shutdown(f"control-{n}", [], True),
     "free-memory": lambda n: shutdown(f"free-memory-{n}", INJECT, False),
     "idle-gc": lambda n: idle_gc(f"idle-gc-{n}"),
-    "workers": lambda n: workers(f"workers-{n}"),
 }
 
 os.makedirs(RESULTS, exist_ok=True)
@@ -352,4 +312,10 @@ stop_everything()
 print("\n| step | seconds |\n| --- | ---: |")
 for label, seconds in rows:
     print(f"| {label} | {seconds:.1f} |")
+groups = {}
+for label, seconds in rows:
+    groups.setdefault(re.sub(r"-\d+", "", label), []).append(seconds)
+print("\n| median of | runs | seconds |\n| --- | ---: | ---: |")
+for label, values in groups.items():
+    print(f"| {label} | {len(values)} | {statistics.median(values):.1f} |")
 sys.exit(1 if failed else 0)
