@@ -1591,15 +1591,17 @@ public class RemoteExecutionService {
     private final Runnable onClose;
     private final AtomicBoolean closeManually = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    // Only set before the result is made available and thus before the phaser can advance.
     private volatile Runnable unregisterHandle = () -> {};
+    // Set once this execution is closed and no spawn is reusing its outputs anymore.
+    private volatile boolean reuseFinished = false;
     // The initial party stands for the execution itself and arrives when it is closed.
     private final Phaser spawnResultConsumers =
         new Phaser(1) {
           @Override
           protected boolean onAdvance(int phase, int registeredParties) {
-            // The execution is closed and no spawn is reusing its outputs anymore, so rewinding
-            // doesn't have to wait for it. Don't retain it for the rest of the build.
+            // Rewinding no longer has to wait for this execution, so don't retain it for the rest
+            // of the build. The order matters, see registerForRewinding.
+            reuseFinished = true;
             unregisterHandle.run();
             // We only use a single phase.
             return true;
@@ -1668,6 +1670,12 @@ public class RemoteExecutionService {
 
     private void registerForRewinding(RemoteRewoundActionSynchronizer synchronizer) {
       unregisterHandle = synchronizer.registerOutputUploadTask(spawnOwner, this);
+      // An execution is already closed at this point if its spawn had a cache hit that couldn't be
+      // downloaded. Checking this only after setting the handle ensures that either this check or a
+      // concurrent close unregisters the execution. Doing so twice is harmless.
+      if (reuseFinished) {
+        unregisterHandle.run();
+      }
     }
 
     /** Prevents new spawns from reusing the outputs of this execution. */

@@ -1345,6 +1345,45 @@ public class RemoteSpawnCacheTest {
     assertThat(synchronizer.hasRegisteredOutputUploadTasks(action)).isFalse();
   }
 
+  @Test
+  public void pathMappedActionWithLostCacheHitIsNotRetainedForRewinding() throws Exception {
+    // arrange
+    var synchronizer = createRewoundActionSynchronizer();
+    RemoteSpawnCache cache =
+        remoteSpawnCacheWithSynchronizer(Options.getDefaults(RemoteOptions.class), synchronizer);
+
+    ArtifactRoot outputRoot = ArtifactRoot.asDerivedRoot(execRoot, RootType.OUTPUT, "bazel-bin");
+    Action action = createActionWithTreeOutput("k8-fastbuild", outputRoot);
+    SimpleSpawn spawn = simplePathMappedSpawn("k8-fastbuild", ownerOf(action));
+    RemoteExecutionService remoteExecutionService = cache.getRemoteExecutionService();
+    doReturn(
+            RemoteActionResult.createFromCache(
+                CachedActionResult.remote(createSuccessfulResult(spawn))))
+        .when(remoteExecutionService)
+        .lookupCache(any());
+    doThrow(new CacheNotFoundException(digestUtil.computeAsUtf8("content")))
+        .when(remoteExecutionService)
+        .downloadOutputs(any(), any());
+    doAnswer(
+            invocation -> {
+              invocation.<Runnable>getArgument(2).run();
+              return null;
+            })
+        .when(remoteExecutionService)
+        .uploadOutputs(any(), any(), any(), any());
+
+    // act
+    // The cache hit closes the execution before its outputs turn out to be lost.
+    try (CacheHandle cacheHandle = cache.lookup(spawn, createPolicyWithInput(spawn))) {
+      assertThat(cacheHandle.hasResult()).isFalse();
+      cacheHandle.store(successfulSpawnResult());
+    }
+
+    // assert
+    verify(remoteExecutionService).downloadOutputs(any(), any());
+    assertThat(synchronizer.hasRegisteredOutputUploadTasks(action)).isFalse();
+  }
+
   private static RemoteRewoundActionSynchronizer createRewoundActionSynchronizer() {
     return new RemoteRewoundActionSynchronizer(
         mock(RemoteActionInputFetcher.class), mock(WalkableGraph.class));

@@ -124,15 +124,16 @@ final class RemoteSpawnCache implements SpawnCache {
     // of them against the first one. An execution stays registered until its result is in the
     // cache, or for the rest of the build if later spawns can't read it from there because it is
     // not uploaded or cached results are not accepted.
+    // The callback must not capture the action, whose Merkle tree can be large.
+    ActionKey actionKey = action.getActionKey();
     LocalExecution thisExecution =
-        LocalExecution.createIfDeduplicatable(
-            action, () -> inFlightExecutions.remove(action.getActionKey()));
+        LocalExecution.createIfDeduplicatable(action, () -> inFlightExecutions.remove(actionKey));
     LocalExecution previousExecution = null;
     try {
       if (thisExecution != null) {
         LocalExecution previousOrThisExecution =
             inFlightExecutions.merge(
-                action.getActionKey(),
+                actionKey,
                 thisExecution,
                 (existingExecution, thisExecutionArg) -> {
                   if (existingExecution.registerForOutputReuse()) {
