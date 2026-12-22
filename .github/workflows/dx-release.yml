@@ -57,6 +57,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/profiler:ProfilerTests
               //src/test/java/com/google/devtools/build/lib/rules:rules_tests
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
+              //src/test/java/com/google/devtools/build/lib/analysis/actions:PathMappersTest
               //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
               //src/test/java/com/google/devtools/build/lib/analysis:ConfigurableAttributesTest
               //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
