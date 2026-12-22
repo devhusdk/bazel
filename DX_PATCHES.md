@@ -254,6 +254,10 @@ Not filed yet:
 - Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
   They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
   every other fetch, downloads included.
+  Together with the spare threads for waiting fetches (#33285 above), the median time from the first
+  to the last fetch fell from 7.1 s to 6.5 s on a runner with 4 CPUs (devhusdk/bazel run
+  50983437881, 5 rounds, 8 archives of 300 MB and 200 small ones), with peak memory within 1%. The
+  longest pause of the small fetches varied too much between rounds to show a change.
 - Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
   threads through it, and with none left the fetch would hang and keep its place.
 - Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
