@@ -10,6 +10,9 @@ the other one:
   clean      new server, repos already fetched, no output and no cache
   no-op      the same build again, on the same server
   cache hit  like clean, but each action is in a remote cache on the same machine
+  test with an output group
+             like clean, but `bazel test --output_groups` for two tests and some libraries, which don't
+             have the group. dx11 doesn't build the default outputs of the libraries.
 """
 
 import json
@@ -36,6 +39,20 @@ TARGETS = ["//src/main/java/net/starlark/java/syntax"] if SMOKE else [
     "//src/main/java/com/google/devtools/build/lib/actions",
     "//src/main/java/net/starlark/java/cmd:starlark",
 ]
+# This build shows a difference in what is built, so it needs fewer rounds. Even like ROUNDS.
+OUTPUT_GROUP_ROUNDS = 1 if SMOKE else 4
+OUTPUT_GROUP_TARGETS = [
+    # Shell scripts, so all that takes time is the libraries.
+    "//src/test/shell:shell_utils_symlinks_test",
+    "//src/test/shell:shell_utils_test",
+    "//src/main/java/net/starlark/java/syntax",
+] + ([] if SMOKE else [
+    "//src/main/java/net/starlark/java/annot",
+    "//src/main/java/net/starlark/java/cmd:starlark",
+    "//src/main/java/net/starlark/java/eval",
+    "//src/main/java/net/starlark/java/lib/json",
+    "//src/main/java/net/starlark/java/spelling",
+])
 IMAGE = "buchgr/bazel-remote-cache:v2.6.4"
 
 MB = 1 << 20
@@ -51,11 +68,12 @@ BUILD_METRICS = {
     "actions run": 1,
     "cache hits": 1,
 }
-# Metric to the number of values in each round.
+# The rounds of each build, and its metrics with their number of values in a round.
 METRICS = {
-    "clean": BUILD_METRICS,
-    "no-op": {"wall time (s)": NO_OPS},
-    "cache hit": BUILD_METRICS,
+    "clean": (ROUNDS, BUILD_METRICS),
+    "no-op": (ROUNDS, {"wall time (s)": NO_OPS}),
+    "cache hit": (ROUNDS, BUILD_METRICS),
+    "test with an output group": (OUTPUT_GROUP_ROUNDS, BUILD_METRICS),
 }
 
 
@@ -112,9 +130,9 @@ class Release:
         # The last line: a start of the server prints lines before it.
         return self.bazel("info", key).stdout.splitlines()[-1]
 
-    def build(self, *flags, check=True):
-        return self.bazel("build", "--curses=no", "--color=no", "--noshow_progress", "--disk_cache=",
-                          "--repo_contents_cache=", f"--repository_cache={self.downloads}", *flags, *TARGETS,
+    def build(self, *flags, command="build", targets=TARGETS, check=True):
+        return self.bazel(command, "--curses=no", "--color=no", "--noshow_progress", "--disk_cache=",
+                          "--repo_contents_cache=", f"--repository_cache={self.downloads}", *flags, *targets,
                           check=check)
 
     def restart(self):
@@ -124,9 +142,9 @@ class Release:
         self.gc_log.unlink(missing_ok=True)
         self.info("release")
 
-    def measure(self, *flags):
+    def measure(self, *flags, **kwargs):
         start = time.monotonic()
-        output = self.build(*flags).stdout
+        output = self.build(*flags, **kwargs).stdout
         wall = time.monotonic() - start
         # Before the info commands below, which collect garbage.
         collections = re.findall(r"(\d+)M->(\d+)M\(\d+M\)", self.gc_log.read_text())
@@ -168,7 +186,7 @@ def run(bin_dir, sources, results):
     for release in releases:
         for attempt in range(1, 6):
             # Downloads fail now and then.
-            if release.build("--nobuild", check=False).returncode == 0:
+            if release.build("--nobuild", targets=[*TARGETS, *OUTPUT_GROUP_TARGETS], check=False).returncode == 0:
                 break
             time.sleep(60 * attempt)
         release.build(caches[release.variant].flag)
@@ -191,6 +209,11 @@ def run(bin_dir, sources, results):
             release.restart()
             cached = release.measure(caches[release.variant].flag, "--noremote_upload_local_results")
             values["cache hit"] = {k: [v] for k, v in cached.items()}
+            if i < OUTPUT_GROUP_ROUNDS:
+                release.restart()
+                tested = release.measure("--remote_cache=", "--output_groups=not_in_these_targets",
+                                         command="test", targets=OUTPUT_GROUP_TARGETS)
+                values["test with an output group"] = {k: [v] for k, v in tested.items()}
             release.bazel("shutdown")
 
             print(json.dumps({"round": i, "variant": release.variant, **values}), flush=True)
@@ -210,10 +233,10 @@ def summarize(results):
     print(f"| build | metric | {' | '.join(VARIANTS)} | change of the median | ranges |")
     print("|---|---|---|---|---|---|")
     complete = True
-    for build, metrics in METRICS.items():
+    for build, (rounds, metrics) in METRICS.items():
         for metric, per_round in metrics.items():
-            values = [[v for r in found[variant] for v in r[build][metric]] for variant in VARIANTS]
-            complete &= all(len(v) == ROUNDS * per_round for v in values)
+            values = [[v for r in found[variant] for v in r.get(build, {}).get(metric, [])] for variant in VARIANTS]
+            complete &= all(len(v) == rounds * per_round for v in values)
             if not all(values):
                 print(f"| {build} | {metric} | missing | | | |")
                 continue

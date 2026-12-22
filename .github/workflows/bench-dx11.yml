@@ -1,5 +1,5 @@
-# Compares dx11 with dx10: wall time, heap and disk use of a clean build, a no-op build and a build
-# with a filled remote cache. bench/dx11_ab.py says how. Not for a release.
+# Compares dx11 with dx10: wall time, heap and disk use of a clean build, a no-op build, a build with
+# a filled remote cache and a test command with an output group. bench/dx11_ab.py says how. Not for a release.
 name: bench dx11
 
 # prepared-bench-dx11, the branch that holds this file, starts nothing. Start a run with
@@ -20,7 +20,7 @@ env:
   # tag 10.0.0-dx10 here if its tree is another one.
   BASE: 975d10953d84b8dcc68d802ff56a6b7f2e9b91b6
   # dx11: the head of test-dx11-integration.
-  NEW: d260a1fdd5f8080c39fe2b1ae38006dd26c28802
+  NEW: 023f5660ff4a30bcf02a92e6a210c103ec590802
 
 # With pipefail, unlike the default shell.
 defaults:
