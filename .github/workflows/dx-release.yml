@@ -52,6 +52,8 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
+              //src/test/java/com/google/devtools/build/lib/rules:rules_tests
               //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
               //src/test/java/com/google/devtools/build/lib/analysis/actions:PathMappersTest
@@ -60,8 +62,11 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
               //src/test/java/com/google/devtools/build/lib/analysis:SymbolicMacroTest
               //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:ExternalRepositoryGlobIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:FilesystemValueCheckerTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsValueTest
               //src/test/java/com/google/devtools/build/lib/buildtool:QueryIntegrationTest
               //src/test/java/com/google/devtools/build/lib/server:ServerTests
               //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
