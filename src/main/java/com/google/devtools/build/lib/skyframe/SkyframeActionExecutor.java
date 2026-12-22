@@ -1370,8 +1370,9 @@ public final class SkyframeActionExecutor {
      * OutputService.RewoundActionSynchronizer#enterActionPreparation} is released.
      *
      * <p>Must not be called after an interrupt, when a spawn may still write to the outputs and
-     * make the deletion fail. It isn't needed then since the interrupt also reaches the other
-     * actions, which can't acquire the lock for reading anymore.
+     * make the deletion fail. The interrupt also stops the actions that could consume the outputs,
+     * although not at the same moment: threads are interrupted one by one, so an action waiting for
+     * the lock can still acquire it and run until its own thread is interrupted.
      */
     private void deleteIncompleteOutputs() throws ActionExecutionException, InterruptedException {
       if (!actionFileSystemType().shouldDoEagerActionPrep()) {
