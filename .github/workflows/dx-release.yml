@@ -64,6 +64,22 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/buildtool:QueryIntegrationTest
               //src/test/java/com/google/devtools/build/lib/server:ServerTests
               //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+          - name: java-core
+            targets: >-
+              //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
+              //src/test/java/com/google/devtools/build/lib/sandbox:SpawnRunnerTests
+              //src/test/java/com/google/devtools/build/lib/remote/disk:disk
+              //src/test/java/com/google/devtools/build/lib/remote:DiskCacheIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/buildtool:TargetCompleteEventTest
+              //src/test/java/com/google/devtools/build/lib/buildtool:TargetSummaryEventTest
+              //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
+              //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
+              //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest
+              //src/test/java/com/google/devtools/build/skyframe:SkyframeTests
+              //src/test/java/com/google/devtools/build/lib/collect/nestedset:NestedSetTests
+              //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleContextTest
+              //src/test/shell/integration:build_event_stream_test
+              //src/test/shell/integration:sandboxing_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
           - name: repo-contents-cache
@@ -126,6 +142,8 @@ jobs:
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
           //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
           //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
+          //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
+          //src/test/java/com/google/devtools/build/lib/remote/disk:disk
           //src/test/py/bazel:bazel_windows_symlinks_test
       - name: Upload test logs
         if: failure()
