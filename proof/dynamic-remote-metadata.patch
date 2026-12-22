@@ -1,0 +1,370 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+index 67ec99132d..4acb97bb5f 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExecutionService.java
+@@ -1396,6 +1396,11 @@ public class RemoteExecutionService {
+     // from completing sooner under the dynamic execution strategy.
+     Map<Path, Path> realToTmpPath = new HashMap<>();
+ 
++    // Files that are not downloaded to disk. Their metadata is injected into the action file system
++    // at the very end: it takes precedence over the files on disk, so if anything fails before that
++    // and the action runs locally instead, it would hide the outputs of that execution.
++    List<FileMetadata> filesToInject = new ArrayList<>();
++
+     for (FileMetadata file : metadata.files()) {
+       if (realToTmpPath.containsKey(file.path)) {
+         continue;
+@@ -1413,13 +1418,7 @@ public class RemoteExecutionService {
+         if (hasBazelOutputService) {
+           downloadsBuilder.add(immediateFuture(file));
+         } else {
+-          checkNotNull(remoteActionFileSystem)
+-              .injectRemoteFile(
+-                  file.path().asFragment(),
+-                  DigestUtil.toBinaryDigest(file.digest()),
+-                  file.digest().getSizeBytes(),
+-                  expirationTime,
+-                  isInMemoryOutputFile);
++          filesToInject.add(file);
+         }
+ 
+         if (isInMemoryOutputFile) {
+@@ -1468,13 +1467,7 @@ public class RemoteExecutionService {
+         } else if (hasBazelOutputService) {
+           downloadsBuilder.add(immediateFuture(file));
+         } else {
+-          checkNotNull(remoteActionFileSystem)
+-              .injectRemoteFile(
+-                  file.path().asFragment(),
+-                  DigestUtil.toBinaryDigest(file.digest()),
+-                  file.digest().getSizeBytes(),
+-                  expirationTime,
+-                  /* inMemoryOutput= */ false);
++          filesToInject.add(file);
+         }
+       }
+     }
+@@ -1575,6 +1568,17 @@ public class RemoteExecutionService {
+       }
+     }
+ 
++    for (FileMetadata file : filesToInject) {
++      checkNotNull(remoteActionFileSystem)
++          .injectRemoteFile(
++              file.path().asFragment(),
++              DigestUtil.toBinaryDigest(file.digest()),
++              file.digest().getSizeBytes(),
++              expirationTime,
++              inMemoryOutput != null
++                  && file.path().relativeTo(execRoot).equals(inMemoryOutputPath));
++    }
++
+     if (inMemoryOutput != null && inMemoryOutputData.get() != null) {
+       return new InMemoryOutput(inMemoryOutput, inMemoryOutputData.get());
+     }
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/BUILD b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+index b82f7ba870..8a5fed56ee 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/BUILD
++++ b/src/test/java/com/google/devtools/build/lib/remote/BUILD
+@@ -121,11 +121,13 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/clock",
+         "//src/main/java/com/google/devtools/build/lib/cmdline",
+         "//src/main/java/com/google/devtools/build/lib/collect/nestedset",
++        "//src/main/java/com/google/devtools/build/lib/dynamic",
+         "//src/main/java/com/google/devtools/build/lib/events",
+         "//src/main/java/com/google/devtools/build/lib/events:event_bus_event_handler",
+         "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
+         "//src/main/java/com/google/devtools/build/lib/exec:bin_tools",
+         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
++        "//src/main/java/com/google/devtools/build/lib/exec:execution_policy",
+         "//src/main/java/com/google/devtools/build/lib/exec:executor_builder",
+         "//src/main/java/com/google/devtools/build/lib/exec:file_write_strategy",
+         "//src/main/java/com/google/devtools/build/lib/exec:module_action_context_registry",
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/DiskCacheIntegrationTest.java b/src/test/java/com/google/devtools/build/lib/remote/DiskCacheIntegrationTest.java
+index 28ebfaf005..0a30f58b5d 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/DiskCacheIntegrationTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/DiskCacheIntegrationTest.java
+@@ -405,6 +405,48 @@ public class DiskCacheIntegrationTest extends BuildIntegrationTestCase {
+     assertThat(FileSystemUtils.readContent(link.getPath(), UTF_8)).isEqualTo("foo");
+   }
+ 
++  @Test
++  public void bwob_downloadedOutputIsMissingFromCas_usesAllOutputsOfReexecutedAction()
++      throws Exception {
++    // Arrange: Populate the disk cache with the result of a nondeterministic action whose outputs
++    // only match if they are from the same execution.
++    write(
++        "BUILD",
++        """
++        genrule(
++            name = "foo",
++            outs = ["foo.o", "foo.d"],
++            cmd = "id=$$RANDOM$$RANDOM$$RANDOM; " +
++                  "echo -n $$id > $(location foo.o); echo -n d$$id > $(location foo.d)",
++        )
++
++        genrule(
++            name = "bar",
++            srcs = ["foo.o", "foo.d"],
++            outs = ["bar.out"],
++            cmd = "cat $(location foo.d) $(location foo.o) > $@",
++        )
++        """);
++    addOptions("--remote_download_minimal");
++    buildTarget("//:foo.d");
++    var fooD = Iterables.getOnlyElement(getArtifacts("//:foo.d"));
++    String oldFooD = FileSystemUtils.readContent(fooD.getPath(), UTF_8);
++
++    // Act: Delete the blob of only the output that the next, clean build downloads.
++    getDiskCacheEntryPath(Store.CAS, digestUtil.compute(oldFooD.getBytes(UTF_8))).delete();
++    cleanAndRestartServer();
++    addOptions("--remote_download_minimal", "--remote_download_regex=.*/(foo\\.d|bar\\.out)$");
++    buildTarget("//:bar");
++
++    // Assert: The action was executed again and bar doesn't see the cached foo.o.
++    events.assertDoesNotContainEvent("disk cache hit");
++    String newFooD = FileSystemUtils.readContent(fooD.getPath(), UTF_8);
++    assertThat(newFooD).isNotEqualTo(oldFooD);
++    var bar = Iterables.getOnlyElement(getArtifacts("//:bar"));
++    assertThat(FileSystemUtils.readContent(bar.getPath(), UTF_8))
++        .isEqualTo(newFooD + newFooD.substring(1));
++  }
++
+   private void doRemoteExecWithDiskCache(boolean rewindLostInputs, String... additionalOptions)
+       throws Exception {
+     // Arrange: Prepare the workspace and populate disk cache.
+diff --git a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+index ee1d235fb5..854587285d 100644
+--- a/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
++++ b/src/test/java/com/google/devtools/build/lib/remote/RemoteExecutionServiceTest.java
+@@ -25,6 +25,7 @@ import static com.google.devtools.build.lib.testutil.TestUtils.WAIT_TIMEOUT_MILL
+ import static com.google.devtools.build.lib.testutil.TestUtils.WAIT_TIMEOUT_SECONDS;
+ import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
+ import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContent;
++import static com.google.devtools.build.lib.vfs.FileSystemUtils.writeContent;
+ import static java.nio.charset.StandardCharsets.UTF_8;
+ import static java.util.Comparator.naturalOrder;
+ import static java.util.concurrent.TimeUnit.SECONDS;
+@@ -75,6 +76,8 @@ import com.google.common.collect.ImmutableSet;
+ import com.google.common.collect.Sets;
+ import com.google.common.util.concurrent.Futures;
+ import com.google.common.util.concurrent.SettableFuture;
++import com.google.devtools.build.lib.actions.ActionContext;
++import com.google.devtools.build.lib.actions.ActionExecutionContext;
+ import com.google.devtools.build.lib.actions.ActionInput;
+ import com.google.devtools.build.lib.actions.ActionInputHelper;
+ import com.google.devtools.build.lib.actions.ActionInputMap;
+@@ -88,17 +91,22 @@ import com.google.devtools.build.lib.actions.Artifact.TreeArtifact;
+ import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
+ import com.google.devtools.build.lib.actions.ArtifactRoot;
+ import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
++import com.google.devtools.build.lib.actions.DynamicStrategyRegistry;
++import com.google.devtools.build.lib.actions.DynamicStrategyRegistry.DynamicMode;
+ import com.google.devtools.build.lib.actions.ExecutionRequirements;
+ import com.google.devtools.build.lib.actions.FileArtifactValue;
+ import com.google.devtools.build.lib.actions.PathMapper;
+ import com.google.devtools.build.lib.actions.ResourceSet;
+ import com.google.devtools.build.lib.actions.RunfilesTree;
++import com.google.devtools.build.lib.actions.SandboxedSpawnStrategy;
++import com.google.devtools.build.lib.actions.SandboxedSpawnStrategy.StopConcurrentSpawns;
+ import com.google.devtools.build.lib.actions.SimpleSpawn;
+ import com.google.devtools.build.lib.actions.Spawn;
+ import com.google.devtools.build.lib.actions.SpawnInputs;
+ import com.google.devtools.build.lib.actions.SpawnResult;
+ import com.google.devtools.build.lib.actions.SpawnResult.Status;
+ import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
++import com.google.devtools.build.lib.actions.util.DummyExecutor;
+ import com.google.devtools.build.lib.analysis.SymlinkEntry;
+ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+ import com.google.devtools.build.lib.analysis.constraints.ConstraintConstants;
+@@ -108,6 +116,8 @@ import com.google.devtools.build.lib.cmdline.LabelConstants;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+ import com.google.devtools.build.lib.collect.nestedset.Order;
++import com.google.devtools.build.lib.dynamic.DynamicExecutionOptions;
++import com.google.devtools.build.lib.dynamic.DynamicSpawnStrategy;
+ import com.google.devtools.build.lib.events.Event;
+ import com.google.devtools.build.lib.events.EventBusEventHandler;
+ import com.google.devtools.build.lib.events.EventKind;
+@@ -115,6 +125,7 @@ import com.google.devtools.build.lib.events.Reporter;
+ import com.google.devtools.build.lib.events.StoredEventHandler;
+ import com.google.devtools.build.lib.exec.ExecutionOptions;
+ import com.google.devtools.build.lib.exec.ExecutionOptions.TestOutputFormat;
++import com.google.devtools.build.lib.exec.ExecutionPolicy;
+ import com.google.devtools.build.lib.exec.SpawnProgressEvent;
+ import com.google.devtools.build.lib.exec.util.FakeOwner;
+ import com.google.devtools.build.lib.exec.util.SpawnBuilder;
+@@ -173,6 +184,7 @@ import java.nio.file.Paths;
+ import java.util.ArrayList;
+ import java.util.Collection;
+ import java.util.Collections;
++import java.util.Optional;
+ import java.util.Random;
+ import java.util.SortedMap;
+ import java.util.concurrent.ConcurrentLinkedDeque;
+@@ -1917,6 +1929,165 @@ public class RemoteExecutionServiceTest {
+     assertThat(context.isLockOutputFilesCalled()).isTrue();
+   }
+ 
++  @Test
++  public void downloadOutputs_partialDownloadFails_localOutputsAreNotShadowed() throws Exception {
++    // arrange
++    Digest d1 = cache.addContents(remoteActionExecutionContext, "remote1");
++    Digest d2 = cache.addContents(remoteActionExecutionContext, "remote2");
++    Digest d3 = cache.addException("remote3", new IOException("download failed"));
++    Tree tree =
++        Tree.newBuilder()
++            .setRoot(
++                Directory.newBuilder()
++                    .addFiles(FileNode.newBuilder().setName("file2").setDigest(d2)))
++            .build();
++    Digest dt = cache.addContents(remoteActionExecutionContext, tree.toByteArray());
++    ActionResult r =
++        ActionResult.newBuilder()
++            .setExitCode(0)
++            .addOutputFiles(OutputFile.newBuilder().setPath("outputs/file1").setDigest(d1))
++            .addOutputDirectories(
++                OutputDirectory.newBuilder().setPath("outputs/dir").setTreeDigest(dt))
++            .addOutputFiles(OutputFile.newBuilder().setPath("outputs/file3").setDigest(d3))
++            .build();
++    RemoteActionResult result = RemoteActionResult.createFromCache(CachedActionResult.remote(r));
++    Spawn spawn = newSpawnFromResult(result);
++    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
++    RemoteExecutionService service = newRemoteExecutionService();
++    RemoteAction action = service.buildRemoteAction(spawn, context);
++    createOutputDirectories(spawn);
++    when(remoteOutputChecker.shouldDownloadOutput(
++            PathFragment.create("outputs/file3"), /* treeRootExecPath= */ null))
++        .thenReturn(true);
++
++    // act
++    assertThrows(BulkTransferException.class, () -> service.downloadOutputs(action, result));
++    // The action runs locally instead.
++    Path file1 = execRoot.getRelative("outputs/file1");
++    Path file2 = execRoot.getRelative("outputs/dir/file2");
++    writeContent(file1, UTF_8, "local1");
++    writeContent(file2, UTF_8, "local2");
++
++    // assert
++    RemoteActionFileSystem actionFs = context.getActionFileSystem();
++    assertThat(actionFs.getDigest(file1.asFragment())).isEqualTo(file1.getDigest());
++    assertThat(actionFs.getDigest(file2.asFragment())).isEqualTo(file2.getDigest());
++  }
++
++  @Test
++  public void downloadOutputs_localBranchWinsBeforeLock_localOutputsAreNotShadowed()
++      throws Exception {
++    // arrange
++    Digest d1 = cache.addContents(remoteActionExecutionContext, "remote1");
++    Digest d2 = cache.addContents(remoteActionExecutionContext, "remote2");
++    Digest dOut = cache.addContents(remoteActionExecutionContext, "stdout");
++    Tree tree =
++        Tree.newBuilder()
++            .setRoot(
++                Directory.newBuilder()
++                    .addFiles(FileNode.newBuilder().setName("file2").setDigest(d2)))
++            .build();
++    Digest dt = cache.addContents(remoteActionExecutionContext, tree.toByteArray());
++    ActionResult r =
++        ActionResult.newBuilder()
++            .setExitCode(0)
++            .addOutputFiles(OutputFile.newBuilder().setPath("outputs/file1").setDigest(d1))
++            .addOutputDirectories(
++                OutputDirectory.newBuilder().setPath("outputs/dir").setTreeDigest(dt))
++            .setStdoutDigest(dOut)
++            .build();
++    RemoteActionResult result = RemoteActionResult.createFromCache(CachedActionResult.remote(r));
++    Spawn spawn = newSpawnFromResult(result);
++    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
++    RemoteExecutionService service = newRemoteExecutionService();
++    RemoteAction action = service.buildRemoteAction(spawn, context);
++    createOutputDirectories(spawn);
++    Path file1 = execRoot.getRelative("outputs/file1");
++    Path file2 = execRoot.getRelative("outputs/dir/file2");
++
++    // The remote branch has processed all output files when it starts to download stdout. That
++    // download never finishes, so the remote branch can't get to the lock before the local one.
++    CountDownLatch stdoutDownloadStarted = new CountDownLatch(1);
++    doAnswer(
++            invocation -> {
++              stdoutDownloadStarted.countDown();
++              return SettableFuture.create();
++            })
++        .when(cache.remoteCacheClient)
++        .downloadBlob(any(), eq(dOut), any());
++    SandboxedSpawnStrategy remote = mock(SandboxedSpawnStrategy.class);
++    when(remote.canExec(any(), any())).thenReturn(true);
++    when(remote.exec(any(), any(), any()))
++        .thenAnswer(
++            invocation -> {
++              service.downloadOutputs(action, result);
++              throw new AssertionError("the remote branch should have been cancelled");
++            });
++    SandboxedSpawnStrategy local = mock(SandboxedSpawnStrategy.class);
++    when(local.canExec(any(), any())).thenReturn(true);
++    when(local.exec(any(), any(), any()))
++        .thenAnswer(
++            invocation -> {
++              ActionExecutionContext localContext = invocation.getArgument(1);
++              StopConcurrentSpawns stopConcurrentSpawns = invocation.getArgument(2);
++              assertThat(stdoutDownloadStarted.await(WAIT_TIMEOUT_SECONDS, SECONDS)).isTrue();
++              stopConcurrentSpawns.stop(
++                  /* exitCode= */ 0, /* errorMessage= */ "", localContext.getFileOutErr());
++              writeContent(file1, UTF_8, "local1");
++              writeContent(file2, UTF_8, "local2");
++              return ImmutableList.of(
++                  new SpawnResult.Builder()
++                      .setStatus(Status.SUCCESS)
++                      .setExitCode(0)
++                      .setRunnerName("local")
++                      .build());
++            });
++    DynamicStrategyRegistry strategies = mock(DynamicStrategyRegistry.class);
++    when(strategies.getDynamicSpawnActionContexts(any(), eq(DynamicMode.REMOTE)))
++        .thenReturn(ImmutableList.of(remote));
++    when(strategies.getDynamicSpawnActionContexts(any(), eq(DynamicMode.LOCAL)))
++        .thenReturn(ImmutableList.of(local));
++    ActionExecutionContext actionExecutionContext =
++        ActionsTestUtil.createContext(
++            new DummyExecutor(fs, execRoot) {
++              @Override
++              public <T extends ActionContext> T getContext(Class<T> type) {
++                return type.cast(strategies);
++              }
++            },
++            reporter,
++            new ActionKeyContext(),
++            outErr,
++            execRoot,
++            /* outputMetadataStore= */ null);
++    ExecutorService executorService = Executors.newCachedThreadPool();
++    DynamicSpawnStrategy dynamic =
++        new DynamicSpawnStrategy(
++            executorService,
++            Options.getDefaults(DynamicExecutionOptions.class),
++            /* getExecutionPolicy= */ s -> ExecutionPolicy.ANYWHERE,
++            /* getPostProcessingSpawnForLocalExecution= */ s -> Optional.empty(),
++            /* numCpus= */ 1,
++            /* jobs= */ 1,
++            /* ignoreFailureCheck= */ null);
++
++    // act
++    ImmutableList<SpawnResult> spawnResults;
++    try {
++      spawnResults = dynamic.exec(spawn, actionExecutionContext);
++    } finally {
++      executorService.shutdownNow();
++    }
++
++    // assert
++    assertThat(spawnResults).hasSize(1);
++    assertThat(spawnResults.get(0).getRunnerName()).isEqualTo("local");
++    assertThat(context.isLockOutputFilesCalled()).isFalse();
++    RemoteActionFileSystem actionFs = context.getActionFileSystem();
++    assertThat(actionFs.getDigest(file1.asFragment())).isEqualTo(file1.getDigest());
++    assertThat(actionFs.getDigest(file2.asFragment())).isEqualTo(file2.getDigest());
++  }
++
+   @Test
+   public void downloadOutputs_outputFiles_noDownload() throws Exception {
+     // arrange
