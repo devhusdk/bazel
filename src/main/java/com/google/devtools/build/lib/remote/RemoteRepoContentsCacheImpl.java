@@ -212,10 +212,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
                   .formatted(repoName, maybeGetStackTrace(e))));
       return;
     }
+    var intermediateUploads = new ArrayList<ListenableFuture<Void>>();
     try {
       // TODO: Consider uploading asynchronously.
+      // The hash is known before the intermediate action results are uploaded, so upload them and
+      // the contents at the same time. Lookups that find only some of them are cache misses.
       var finalHash =
-          uploadIntermediateActionResults(context, predeclaredInputHash, recordedInputValues);
+          startIntermediateActionResultUploads(
+              context, predeclaredInputHash, recordedInputValues, intermediateUploads);
       var action = buildAction(finalHash);
       var actionKey = new ActionKey(cache.digestUtil().compute(action));
       var remotePathResolver =
@@ -235,6 +239,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               /* wallTimeInMs= */ 0,
               /* preserveExecutableBit= */ true);
       var result = manifest.upload(context, cache, reporter, /* force= */ false);
+      waitForBulkTransfer(intermediateUploads);
       // Relative repository-root symlinks have no directory Tree to install.
       if (result.getOutputDirectoriesCount() != 1) {
         return;
@@ -248,6 +253,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
           Event.warn(
               "Failed to upload repo contents to remote cache for repo %s: %s%s"
                   .formatted(repoName, maybeGetStackTrace(e), maybeMarkUnreachable(e))));
+    } finally {
+      // These are still running only if the upload of the contents failed or was interrupted.
+      intermediateUploads.forEach(upload -> upload.cancel(true));
     }
   }
 
@@ -365,27 +373,18 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   }
 
   /**
-   * Uploads the intermediate action results representing the inputs recorded at runtime and returns
-   * the input hash to use for the final action result.
+   * Starts to upload the intermediate action results representing the inputs recorded at runtime,
+   * adds the uploads to the given list and returns the input hash to use for the final action
+   * result.
    */
-  private String uploadIntermediateActionResults(
+  private String startIntermediateActionResultUploads(
       RemoteActionExecutionContext context,
       String predeclaredInputHash,
-      List<RepoRecordedInput.WithValue> recordedInputValues)
-      throws IOException, InterruptedException {
-    // The command is shared by all action results and small enough that FindMissingBlobs is not
-    // worthwhile. The REAPI spec requires the command to be uploaded before an action result that
-    // references it.
-    waitForBulkTransfer(
-        ImmutableSet.of(
-            cache.uploadBlob(
-                context, commandDigest, (Blob) COMMAND_BYTES::newInput, /* force= */ false)));
-
+      List<RepoRecordedInput.WithValue> recordedInputValues,
+      List<ListenableFuture<Void>> uploads) {
     String rollingHash = predeclaredInputHash;
-    var batches = RepoRecordedInput.WithValue.splitIntoBatches(recordedInputValues);
-    var futures = new ArrayList<ListenableFuture<Void>>(batches.size());
-    for (var batch : batches) {
-      futures.add(
+    for (var batch : RepoRecordedInput.WithValue.splitIntoBatches(recordedInputValues)) {
+      uploads.add(
           addToActionResult(
               context,
               buildAction(rollingHash),
@@ -394,7 +393,6 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         rollingHash = rollForwardHash(rollingHash, recordedInputValue);
       }
     }
-    waitForBulkTransfer(futures);
     return rollingHash;
   }
 
@@ -456,7 +454,12 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
           var stdoutDigest = cache.digestUtil().compute(stdoutBytes);
           var actionResult =
               ActionResult.newBuilder().setExitCode(0).setStdoutDigest(stdoutDigest).build();
+          // The REAPI spec requires the command and the action to be uploaded before an action
+          // result that references them. The command is shared by all action results, so it is
+          // uploaded only once, and small enough that FindMissingBlobs is not worthwhile.
           return whenAllSucceed(
+                  cache.uploadBlob(
+                      context, commandDigest, (Blob) COMMAND_BYTES::newInput, /* force= */ false),
                   cache.uploadBlob(
                       context,
                       actionKey.digest(),

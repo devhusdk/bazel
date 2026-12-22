@@ -189,6 +189,10 @@ Filed upstream:
 
 Not filed yet:
 
+- Remote repo contents cache: upload a fetched repo's contents at the same time as the entries that
+  list its recorded inputs, instead of after them. A fetch with recorded inputs waited about three
+  round trips to the cache before its upload started: 0.32 s or more for nine in ten of these repos
+  in a cold rules_dx run (50958158130).
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,

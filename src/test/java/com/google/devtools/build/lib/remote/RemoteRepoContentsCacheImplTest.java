@@ -23,8 +23,10 @@ import static org.mockito.Mockito.when;
 import build.bazel.remote.execution.v2.ActionResult;
 import build.bazel.remote.execution.v2.Digest;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
@@ -49,6 +51,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.junit.After;
 import org.junit.Before;
@@ -60,10 +63,16 @@ import org.junit.runners.JUnit4;
 public final class RemoteRepoContentsCacheImplTest {
   private static final PathFragment EXTERNAL_ROOT = PathFragment.create("/output/external");
 
-  /** A remote cache that fails every request with the given status and counts the requests. */
+  /** A remote cache that counts requests and, if a status is given, fails them with it. */
   private static final class FailingCacheClient extends InMemoryCacheClient {
     private final AtomicInteger requests = new AtomicInteger();
     @Nullable private volatile Status.Code failure;
+
+    /** The upload of the action result that lists the inputs recorded by a repo. */
+    private volatile ListenableFuture<Void> intermediateUpload = Futures.immediateVoidFuture();
+
+    /** Uploads the action result with the contents of a repo. */
+    private volatile Supplier<ListenableFuture<Void>> contentsUpload = Futures::immediateVoidFuture;
 
     @Override
     public ListenableFuture<ActionResult> downloadActionResult(
@@ -72,20 +81,30 @@ public final class RemoteRepoContentsCacheImplTest {
         boolean inlineOutErr,
         Set<String> inlineOutputFiles) {
       requests.incrementAndGet();
-      return fail();
+      return failure != null
+          ? fail()
+          : super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles);
     }
 
     @Override
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
-      return fail();
+      return failure != null ? fail() : super.uploadBlobImpl(context, digest, blob);
     }
 
     private <T> ListenableFuture<T> fail() {
       // GrpcCacheClient wraps the failed call's status in an IOException.
       return Futures.immediateFailedFuture(
           new IOException(Status.fromCode(failure).asRuntimeException()));
+    }
+
+    @Override
+    public ListenableFuture<Void> uploadActionResult(
+        RemoteActionExecutionContext context, ActionKey actionKey, ActionResult actionResult) {
+      return actionResult.getOutputDirectoriesCount() == 0
+          ? intermediateUpload
+          : contentsUpload.get();
     }
   }
 
@@ -166,6 +185,51 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(events.getEvents()).hasSize(1);
   }
 
+  // Times out if the upload of the contents waits for the intermediate action result.
+  @Test(timeout = 60_000)
+  public void addToCache_uploadsContentsWithIntermediateActionResults() throws Exception {
+    var intermediateUpload = SettableFuture.<Void>create();
+    cacheClient.intermediateUpload = intermediateUpload;
+    cacheClient.contentsUpload =
+        () -> {
+          intermediateUpload.set(null);
+          return Futures.immediateVoidFuture();
+        };
+
+    upload("repo", "ENV:FOO bar");
+
+    assertThat(events.getEvents()).isEmpty();
+    assertThat(isBackedByRemoteCache("repo")).isTrue();
+  }
+
+  @Test
+  public void addToCache_intermediateActionResultFails_keepsLocalRepo() throws Exception {
+    cacheClient.intermediateUpload =
+        Futures.immediateFailedFuture(new IOException("intermediate failed"));
+
+    upload("repo", "ENV:FOO bar");
+
+    var warning = Iterables.getOnlyElement(events.getEvents());
+    assertThat(warning.getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(warning.getMessage()).contains("intermediate failed");
+    assertThat(isBackedByRemoteCache("repo")).isFalse();
+  }
+
+  @Test(timeout = 60_000)
+  public void addToCache_contentsFail_cancelsIntermediateActionResults() throws Exception {
+    cacheClient.intermediateUpload = SettableFuture.create();
+    cacheClient.contentsUpload =
+        () -> Futures.immediateFailedFuture(new IOException("contents failed"));
+
+    upload("repo", "ENV:FOO bar");
+
+    var warning = Iterables.getOnlyElement(events.getEvents());
+    assertThat(warning.getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(warning.getMessage()).contains("contents failed");
+    assertThat(cacheClient.intermediateUpload.isCancelled()).isTrue();
+    assertThat(isBackedByRemoteCache("repo")).isFalse();
+  }
+
   @Test
   public void lookupCache_otherFailure_keepsUsingRemoteCache() throws Exception {
     cacheClient.failure = Status.Code.PERMISSION_DENIED;
@@ -181,15 +245,21 @@ public final class RemoteRepoContentsCacheImplTest {
         RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env);
   }
 
-  private void upload(String name) throws Exception {
+  private void upload(String name, String... recordedInputs) throws Exception {
     var repoDir = repoDir(name);
     repoDir.createDirectoryAndParents();
     FileSystemUtils.writeContent(repoDir.getChild("BUILD"), UTF_8, "");
     var markerFile = overlay.getPath(EXTERNAL_ROOT.getChild("@" + name + ".marker"));
     String predeclaredInputHash = "predeclared-hash-" + name;
-    FileSystemUtils.writeContent(markerFile, UTF_8, predeclaredInputHash + "\n");
+    FileSystemUtils.writeLinesAs(
+        markerFile, UTF_8, Lists.asList(predeclaredInputHash, recordedInputs));
     repoContentsCache.addToCache(
         RepositoryName.create(name), repoDir, markerFile, predeclaredInputHash, events);
+  }
+
+  /** Only the files of such a repo can be lost by the remote cache. */
+  private boolean isBackedByRemoteCache(String name) {
+    return overlay.recordLostRepoFile(repoDir(name).getChild("BUILD").asFragment());
   }
 
   private Path repoDir(String name) {
