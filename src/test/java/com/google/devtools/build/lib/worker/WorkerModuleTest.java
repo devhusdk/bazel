@@ -32,10 +32,12 @@ import com.google.devtools.build.lib.buildtool.BuildRequest;
 import com.google.devtools.build.lib.buildtool.BuildResult;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase.RecordingExceptionHandler;
 import com.google.devtools.build.lib.clock.BlazeClock;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.EventBusEventHandler;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.exec.BinTools;
+import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BlazeWorkspace;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -375,6 +377,23 @@ public class WorkerModuleTest {
     module.workerPool.returnWorker(workerKey, worker);
     assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
     return worker;
+  }
+
+  @Test
+  public void repoContentsMoved_destroysIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(request);
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+    module.workerPool.returnWorker(workerKey, worker);
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+
+    env.getEventBus().post(new RepoContentsMovedEvent(RepositoryName.createUnvalidated("jdk")));
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
   }
 
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {
