@@ -70,17 +70,7 @@ jobs:
             expected: >-
               testWorkerRestartedAfterItsRepoWasDeleted
               testWorkerRestartedAfterItsRepoWasFetchedAgain
-          - name: queries, sources before
-            ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
-            java: true
-            before: HEAD^
-            expected: >-
-              freeSpace_ordersEntriesByTheirLastUseInAnyCommand
-              freeSpace_keepsAnEntryAQueryUsedSinceItWasListed
-              freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt
-              startCommand_recordsAQueryAgainAfterThatFailed
-              gc_agesSizesAndOrphansTogether
-          # Not 4e7d68503b, whose job passed in run 50965328057.
+          # Not d3da6d594c and 4e7d68503b, whose jobs passed in runs 50969944390 and 50965328057.
           - name: earlier cache path, sources before
             ref: 750529cdbf559f35fe1ef64f89a2392e8cf5727d
             java: true
