@@ -360,6 +360,10 @@ Not filed yet:
 - Shut down the channel to a remote cache or executor when a command ends before the server has sent
   its capabilities, and when they can't be fetched. Until then, each such command left a channel
   behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
+- `shutdown` no longer discards repos that came from the remote repo contents cache. It did so when
+  it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a macOS
+  runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free memory
+  (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to stop.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
