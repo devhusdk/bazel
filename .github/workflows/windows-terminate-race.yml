@@ -1,0 +1,143 @@
+# Tests "Don't use a closed handle when terminating a process that exits". Not for the PR.
+# Pushing this commit to the branch below starts it.
+name: windows terminate race
+
+on:
+  push:
+    branches: [test-dx11-windows-terminate-race]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # The head of dx11-windows-terminate-race, and the commit of dx-10.0.0-dx10 that it is based on.
+  HEAD_SHA: 728653c74e96cd66aed660d844bb1a90a6fa1a84
+  BASE_SHA: 710f0d61ae14087884303f29e0b9e3762067d747
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  x86_64:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    defaults:
+      run:
+        working-directory: bazel
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          sparse-checkout: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: bazel
+      - name: Prepare Windows
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+          Copy-Item ..\proof\proof\windows.bazelrc user.bazelrc
+      # Maven Central often answers "429 Too Many Requests".
+      - name: Use the mirror of Maven Central
+        run: |
+          printf '%s\n' \
+            'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
+            'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - uses: bazelbuild/setup-bazelisk@v3
+
+      # The crash was on arm64. The runner for it can be small and quick, because it only runs these two files.
+      - name: Build the native test for arm64, with and without the fix
+        id: arm64
+        run: |
+          mkdir ../arm64
+          build() {
+            bash ../proof/proof/use.sh "$1"
+            bazel --output_user_root=C:/b build --config=windows_arm64 //src/test/native/windows:process_test
+            cp bazel-bin/src/test/native/windows/process_test.exe "../arm64/$1.exe"
+          }
+          build with-fix
+          build without-fix
+          ! cmp ../arm64/with-fix.exe ../arm64/without-fix.exe
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.arm64.outcome == 'success' }}
+        with:
+          name: arm64
+          path: arm64
+          retention-days: 7
+
+      - name: With the fix, the new test passes 20 times
+        if: ${{ !cancelled() }}
+        run: |
+          bash ../proof/proof/use.sh with-fix
+          python ../proof/proof/check.py --only ProcessTest.TerminateDuringWaitFor --runs 20 \
+            "With the fix: the new test passes 20 times" process
+      - name: With the fix, everything passes
+        if: ${{ !cancelled() }}
+        run: |
+          bash ../proof/proof/use.sh with-fix
+          python ../proof/proof/check.py "With the fix (no failures)" process java
+      # The new test stays, so that it runs against the old code.
+      - name: Without the fix, the new test fails
+        if: ${{ !cancelled() }}
+        run: |
+          bash ../proof/proof/use.sh without-fix
+          python ../proof/proof/check.py --only ProcessTest.TerminateDuringWaitFor --runs 20 \
+            --expect ProcessTest#TerminateDuringWaitFor "Without the fix: the new test fails" process
+      - name: Without the fix, the Java tests pass
+        if: ${{ !cancelled() }}
+        run: |
+          bash ../proof/proof/use.sh without-fix
+          python ../proof/proof/check.py "Without the fix (no failures in Java)" java
+
+  arm64:
+    needs: x86_64
+    # The other steps of that job don't matter here. Without the artifact, the download fails.
+    if: ${{ !cancelled() }}
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm64
+      - name: Run the new test 20 times with and without the fix
+        run: |
+          run() {
+            passed=0
+            for i in $(seq 20); do
+              if /usr/bin/timeout 60 "./$1.exe" --gtest_filter=ProcessTest.TerminateDuringWaitFor > log.txt 2>&1 &&
+                grep -qF '[  PASSED  ] 1 test' log.txt; then
+                passed=$((passed + 1))
+              else
+                cp log.txt "$1-failed.txt"
+              fi
+            done
+            echo "$1: $passed of 20 runs passed" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [[ -f "$1-failed.txt" ]]; then
+              { echo '```'; tail -n 15 "$1-failed.txt"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+          run with-fix
+          with_fix=$passed
+          run without-fix
+          if [[ $with_fix == 20 && $passed -lt 20 ]] && grep -qF 'The handle is invalid' without-fix-failed.txt; then
+            echo "GREEN: exactly the expected result" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "RED: the test has to pass 20 times with the fix, and to fail without it on an invalid handle" |
+              tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
