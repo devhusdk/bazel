@@ -1,9 +1,9 @@
-"""Measures cold fetches of many small repos with two Bazel binaries.
+"""Measures cold fetches of many small repos with different Bazel binaries.
 
 Usage: bench.py BIN_DIR OUT_DIR [--rounds N] [--delay SECONDS]
 
 A local server sends each archive after a fixed delay, which stands for the network. Every run has a
-new server and output base. The order of the binaries alternates from round to round.
+new server and output base. The order of the arms turns around from round to round.
 """
 
 import argparse
@@ -17,78 +17,115 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-PORT = 18765
-# Loading threads, repos, hosts. "auto" is Bazel's default, the number of CPUs.
+PORT, GRPC_PORT = 18765, 18766
+# Name, binary and how many fetches may wait without a thread.
+ARMS = {"old": ("old", 0), "limit 64": ("new", 64), "limit 256": ("new", 256), "no limit": ("new", 10**6)}
+# Protocol, loading threads, repos, maximum heap. All on 8 hosts, with 8 connections per host for
+# HTTP. "auto" is Bazel's default, the number of CPUs.
 CASES = [
-    ("16", 400, 8),
-    ("64", 400, 8),
-    ("16", 2000, 8),
-    ("64", 2000, 8),
-    ("auto", 400, 8),
-    ("16", 400, 1),
+    ("http", "16", 400, "4096m"),
+    ("http", "64", 400, "4096m"),
+    ("http", "16", 2000, "4096m"),
+    ("http", "64", 2000, "4096m"),
+    ("http", "auto", 400, "4096m"),
+    ("grpc", "16", 2000, "4096m"),
+    ("grpc", "32", 2000, "4096m"),
+    ("grpc", "32", 2000, "256m"),
 ]
 METRICS = [
     ("wall time (s)", "{:.1f}"),
     ("peak heap in use (MB)", "{:.0f}"),
     ("peak heap after a GC (MB)", "{:.0f}"),
     ("peak RSS (MB)", "{:.0f}"),
+    ("most requests at once", "{:.0f}"),
+    ("requests", "{:.0f}"),
 ]
 HEAP = re.compile(r"\) (\d+)M->(\d+)M\(\d+M\)")
 
 
-def run(binary, out, threads, repos, hosts, tag):
-    base = out / "ob"
-    gc_log = out / "gc.log"
+def run(bin_dir, work, delay, arm, proto, threads, repos, heap, tag):
+    """Returns the metrics, or None if the fetch failed."""
+    base, gc_log, stats = work / "ob", work / "gc.log", work / "stats"
     gc_log.unlink(missing_ok=True)
+    stats.unlink(missing_ok=True)
+    binary, limit = ARMS[arm]
     bazel = [
-        str(binary), "--nohome_rc", "--nosystem_rc", f"--output_base={base}",
-        f"--output_user_root={out / 'user'}", f"--host_jvm_args=-Xlog:gc:file={gc_log}:tags:filecount=0",
+        str(bin_dir / f"bazel-{binary}"), "--nohome_rc", "--nosystem_rc", f"--output_base={base}",
+        f"--output_user_root={work / 'user'}", f"--host_jvm_args=-Xmx{heap}",
+        f"--host_jvm_args=-Dbench.yield={limit}",
+        f"--host_jvm_args=-Xlog:gc:file={gc_log}:tags:filecount=0",
     ]
-    env = dict(os.environ, BENCH_N=str(repos), BENCH_HOSTS=str(hosts), BENCH_PORT=str(PORT))
+    env = dict(os.environ, BENCH_N=str(repos), BENCH_HOSTS="8", BENCH_PORT=str(PORT))
+    options = []
+    server = ["server.py", str(PORT)]
+    if proto == "grpc":
+        server = ["grpc_server.py", str(GRPC_PORT)]
+        options = [f"--remote_cache=grpc://127.0.0.1:{GRPC_PORT}", "--remote_max_connections=256",
+                   f"--remote_downloader=grpc://127.0.0.1:{GRPC_PORT}",
+                   "--remote_downloader_local_fallback"]
 
     def info(key):
         return subprocess.run(
             bazel + ["info", key], cwd=HERE / "ws", env=env, check=True, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.strip()
 
-    pid = info("server_pid")
-    command = bazel + [
-        "fetch", f"--loading_phase_threads={threads}", "--repository_cache=", "--repo_contents_cache=",
-        "--lockfile_mode=off", "@hub//:all",
-    ]
-    start = time.monotonic()
-    fetch = subprocess.run(command, cwd=HERE / "ws", env=env, text=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT)
-    wall = time.monotonic() - start
-    if fetch.returncode:
-        sys.exit(f"{tag} failed:\n{fetch.stdout[-3000:]}")
-    fetched = len(list((base / "external").glob("*/f0")))
-    if fetched != repos:
-        sys.exit(f"{tag} fetched {fetched} of {repos} repos")
-    status = pathlib.Path(f"/proc/{pid}/status").read_text()
-    rss = int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) / 1024
-    used = int(re.match(r"\d+", info("used-heap-size")).group())
-    pauses = [(int(a), int(b)) for a, b in HEAP.findall(gc_log.read_text())]
-    subprocess.run(bazel + ["shutdown"], cwd=HERE / "ws", env=env, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    subprocess.run(["chmod", "-R", "u+w", str(base)], check=True)
-    shutil.rmtree(base)
-    return [wall, max([used] + [p[0] for p in pauses]), max([0] + [p[1] for p in pauses]), rss]
+    server = subprocess.Popen([sys.executable, str(HERE / server[0]), server[1], delay, str(stats)])
+    try:
+        pid = info("server_pid")
+        command = bazel + [
+            "fetch", f"--loading_phase_threads={threads}", "--repository_cache=",
+            "--repo_contents_cache=", "--lockfile_mode=off", *options, "@hub//:all",
+        ]
+        start = time.monotonic()
+        try:
+            fetch = subprocess.run(command, cwd=HERE / "ws", env=env, text=True, timeout=900,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"{tag} timed out")
+        wall = time.monotonic() - start
+        if fetch.returncode:
+            print(f"{tag} failed with {fetch.returncode}:\n{fetch.stdout[-3000:]}", flush=True)
+            # Out of memory is a result of the small heap, anything else a mistake.
+            if heap != "256m":
+                sys.exit(1)
+            return None
+        fetched = len(list((base / "external").glob("*/f0")))
+        if fetched != repos:
+            sys.exit(f"{tag} fetched {fetched} of {repos} repos")
+        status = pathlib.Path(f"/proc/{pid}/status").read_text()
+        rss = int(re.search(r"VmHWM:\s+(\d+)", status).group(1)) / 1024
+        used = int(re.match(r"\d+", info("used-heap-size")).group())
+        pauses = [(int(a), int(b)) for a, b in HEAP.findall(gc_log.read_text())]
+        most, total = map(int, stats.read_text().split())
+        if total < repos:
+            sys.exit(f"{tag}: the server got only {total} requests")
+        return [wall, max([used] + [p[0] for p in pauses]), max([0] + [p[1] for p in pauses]), rss,
+                most, total]
+    finally:
+        subprocess.run(bazel + ["shutdown"], cwd=HERE / "ws", env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        server.kill()
+        server.wait()
+        subprocess.run(["chmod", "-R", "u+w", str(base)], check=True)
+        shutil.rmtree(base)
 
 
 def summary(results, rounds):
     lines = [f"Medians of {rounds} rounds, with their range.", "",
-             "| loading threads | repos | hosts | metric | old | new |", "|---|---|---|---|---|---|"]
+             "| protocol | loading threads | repos | heap | metric | " + " | ".join(ARMS) + " |",
+             "|---" * (5 + len(ARMS)) + "|"]
     for case in CASES:
         for i, (metric, form) in enumerate(METRICS):
             cells = []
-            for arm in ("old", "new"):
-                values = [r[i] for r in results.get((case, arm), [])]
+            for arm in ARMS:
+                runs = results.get((case, arm), [])
+                values = [r[i] for r in runs if r]
+                failed = f", {len(runs) - len(values)} failed" if len(values) < len(runs) else ""
                 if values:
                     cells.append(f"{form.format(statistics.median(values))} "
-                                 f"({form.format(min(values))} to {form.format(max(values))})")
+                                 f"({form.format(min(values))} to {form.format(max(values))}){failed}")
                 else:
-                    cells.append("-")
+                    cells.append(f"-{failed}")
             lines.append("| " + " | ".join([*map(str, case), metric, *cells]) + " |")
     return "\n".join(lines) + "\n"
 
@@ -97,32 +134,32 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("bin", type=lambda p: pathlib.Path(p).resolve())
     parser.add_argument("out", type=lambda p: pathlib.Path(p).resolve())
-    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--delay", default="0.2")
+    parser.add_argument("--smoke", action="store_true", help="only few repos in each case")
     args = parser.parse_args()
+    if args.smoke:
+        CASES[:] = [("http", "16", 20, "4096m"), ("grpc", "16", 20, "4096m"), ("grpc", "16", 20, "256m")]
     args.out.mkdir(parents=True, exist_ok=True)
     work = args.out.parent / "bench-work"
     work.mkdir(exist_ok=True)
-    server = subprocess.Popen([sys.executable, str(HERE / "server.py"), str(PORT), args.delay])
     results = {}
-    try:
-        time.sleep(1)
-        # Not measured: the first start of each binary unpacks it.
-        for arm in ("old", "new"):
-            run(args.bin / f"bazel-{arm}", work, "16", 20, 8, "warm-up")
-        with open(args.out / "results.tsv", "w") as tsv:
-            for number in range(1, args.rounds + 1):
-                for case in CASES:
-                    for arm in ("old", "new") if number % 2 else ("new", "old"):
-                        tag = f"round {number}, {arm}, threads/repos/hosts {case}"
-                        result = run(args.bin / f"bazel-{arm}", work, *case, tag)
-                        results.setdefault((case, arm), []).append(result)
-                        print(tag, *(f"{v:.1f}" for v in result), flush=True)
-                        print(number, arm, *case, *(f"{v:.2f}" for v in result), sep="\t", file=tsv,
-                              flush=True)
-                (args.out / "summary.md").write_text(summary(results, number))
-    finally:
-        server.kill()
+    # Not measured: the first start of each binary unpacks it. Shows mistakes early, too.
+    for arm in ARMS:
+        for proto in ("http", "grpc"):
+            print("warm-up", arm, proto, *run(args.bin, work, args.delay, arm, proto, "16", 20, "4096m",
+                                              "warm-up"), flush=True)
+    with open(args.out / "results.tsv", "w") as tsv:
+        for number in range(1, args.rounds + 1):
+            for case in CASES:
+                for arm in ARMS if number % 2 else reversed(ARMS):
+                    tag = f"round {number}, {arm}, {case}"
+                    result = run(args.bin, work, args.delay, arm, *case, tag)
+                    results.setdefault((case, arm), []).append(result)
+                    print(tag, *(f"{v:.1f}" for v in result or []), flush=True)
+                    print(number, arm, *case, *(f"{v:.2f}" for v in result or []), sep="\t", file=tsv,
+                          flush=True)
+            (args.out / "summary.md").write_text(summary(results, number))
 
 
 main()
