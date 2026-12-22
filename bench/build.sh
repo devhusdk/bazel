@@ -8,8 +8,8 @@ mkdir -p "$out"
 
 git init -q "$RUNNER_TEMP/bazel"
 cd "$RUNNER_TEMP/bazel"
-git fetch -q --depth=2 "https://github.com/$GITHUB_REPOSITORY" "$CHANGE"
-[[ $(git rev-parse "$CHANGE^") == "$BASE" ]]
+git fetch -q --depth=20 "https://github.com/$GITHUB_REPOSITORY" "$CHANGE"
+[[ $(git merge-base "$BASE" "$CHANGE") == "$BASE" ]]
 
 build() {
   git log -1 --format="$1: %H %s"

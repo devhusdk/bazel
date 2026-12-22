@@ -1,6 +1,6 @@
 """Compares build time and sandbox disk use with and without a limit on stashed sandboxes.
 
-Usage: bench.py BIN_DIR OUT_DIR [--rounds N] [--inmemory] [--deadline-minutes N]
+Usage: bench.py BIN_DIR OUT_DIR [--rounds N] [--inmemory] [--large] [--deadline-minutes N]
 
 The build has several stages with a mnemonic each. The actions of a stage run in parallel, have
 thousands of inputs and take half a second. A stage waits for the one before it, so that each
@@ -9,9 +9,14 @@ mnemonic reaches the full parallelism. A round has these builds for every varian
   first:    after `clean`, so without any stash
   full:     an input of every action has changed
   one each: an input of one action per stage has changed
+  at once:  like full, but started right after another full build, while the server may still be
+            deleting that one's sandboxes
 
-After each build, the pending deletions are awaited, then what is left in the sandbox directory is
-counted. OUT_DIR gets results.tsv and, after every round, summary.md.
+Before each other build, the pending deletions are awaited, then what is left in the sandbox
+directory is counted. --large has as many inputs per action as the largest stashes seen in
+practice, but fewer actions and only two variants, so that it fits on a hosted runner.
+
+OUT_DIR gets results.tsv and, after every round, summary.md.
 """
 
 import argparse
@@ -65,9 +70,6 @@ load(":defs.bzl", "stage")
 ) for i in range({stages})]
 """
 
-STAGES = 4
-ACTIONS = 48
-INPUTS = 2000
 PARALLEL = 16
 
 # Name, binary, limit. The old binary has no limit.
@@ -77,24 +79,27 @@ VARIANTS = {
     "limit 4 (default)": ("new", 4),
     "limit 0": ("new", 0),
 }
-BUILDS = ("first", "full", "one each")
+LARGE_VARIANTS = ("old", "limit 4 (default)")
+BUILDS = ("first", "full", "one each", "at once")
 
 
 class Bench:
     def __init__(self, args):
         self.args = args
+        self.variants = list(LARGE_VARIANTS if args.large else VARIANTS)
+        self.stages, self.actions, self.inputs = (2, 32, 27500) if args.large else (4, 48, 2000)
         self.base = args.out_dir.parent / "bench"
         self.workspace = self.base / "workspace"
         self.workspace.mkdir(parents=True)
         self.changes = 0
         self.write("MODULE.bazel", 'module(name = "bench")\n')
         self.write("defs.bzl", DEFS)
-        self.write("BUILD", BUILD.replace("{stages}", str(STAGES)))
+        self.write("BUILD", BUILD.replace("{stages}", str(self.stages)))
         self.write("stamp", "")
-        for index in range(INPUTS):
+        for index in range(self.inputs):
             self.write(f"data/directory_{index // 50}/some_input_file_{index}.txt", f"{index}\n")
-        for stage in range(STAGES):
-            for action in range(ACTIONS):
+        for stage in range(self.stages):
+            for action in range(self.actions):
                 self.write(f"own{stage}/action_{action}", "")
         self.results = {}
 
@@ -160,18 +165,22 @@ class Bench:
         if code:
             raise SystemExit(f"Bazel exited with {code}")
 
+    def pending_deletions(self, variant):
+        """Returns how many trees the server is deleting or still has to."""
+        trash = self.output_base(variant) / "sandbox" / "_moved_trash_dir"
+        return len(list(trash.iterdir())) if trash.exists() else 0
+
     def await_deletions(self, variant):
         """Returns how long the server kept deleting sandboxes."""
         start = time.monotonic()
-        trash = self.output_base(variant) / "sandbox" / "_moved_trash_dir"
-        while trash.exists() and any(trash.iterdir()):
-            if time.monotonic() - start > 300:
-                raise SystemExit(f"{trash} still isn't empty")
+        while self.pending_deletions(variant):
+            if time.monotonic() - start > 1200:
+                raise SystemExit(f"the trash of {variant} still isn't empty")
             time.sleep(0.05)
         return time.monotonic() - start
 
     def sandbox_state(self, variant):
-        """Returns the number of stashes per mnemonic, and the MB and files in the sandbox directory."""
+        """Returns the stashes of each mnemonic, and the MB and files in the sandbox directory."""
         sandbox = self.output_base(variant) / "sandbox"
         stashes = [
             len([path for path in directory.iterdir() if path.name.isdigit()])
@@ -191,16 +200,22 @@ class Bench:
         self.await_deletions(variant)
         metrics = {}
         for build in BUILDS:
-            if build == "full":
+            if build in ("full", "at once"):
                 self.change("stamp")
             elif build == "one each":
-                self.change(*(f"own{stage}/action_0" for stage in range(STAGES)))
+                self.change(*(f"own{stage}/action_0" for stage in range(self.stages)))
+            if build == "at once":
+                code, _ = self.build(variant, "//:all")
+                self.check(code)
+                self.change("stamp")
+                pending = self.pending_deletions(variant)
+                metrics[f"{build}: trees still to delete at its start"] = pending
             code, wall = self.build(variant, "//:all")
             self.check(code)
             deleting = self.await_deletions(variant)
             stashes, megabytes, files = self.sandbox_state(variant)
             print(f"{variant}, {build}: stashes {stashes}, {wall:.1f} s", flush=True)
-            if len(stashes) != STAGES or (limit is not None and max(stashes) > limit):
+            if len(stashes) != self.stages or (limit is not None and max(stashes) > limit):
                 raise SystemExit(f"unexpected stashes: {stashes}")
             if limit is None and min(stashes) <= 8:
                 raise SystemExit(f"too few stashes for a limit to matter: {stashes}")
@@ -209,33 +224,37 @@ class Bench:
             metrics[f"{build}: sandbox disk afterwards (MB)"] = megabytes
             metrics[f"{build}: sandbox files afterwards"] = files
             metrics[f"{build}: deleting after the build (s)"] = deleting
+        # Two variants' leftovers of large sandboxes may not fit on the disk.
+        self.check(self.bazel(variant, "clean"))
+        self.await_deletions(variant)
         self.check(self.bazel(variant, "shutdown"))
         return metrics
 
     def summarize(self, rounds):
         lines = [
-            f"{STAGES} mnemonics with {ACTIONS} actions each, {INPUTS} inputs per action, "
+            f"{self.stages} mnemonics with {self.actions} actions each, "
+            f"{self.inputs} inputs per action, "
             f"{PARALLEL} in parallel on {os.cpu_count()} CPUs, "
             f"in-memory stashes: {self.args.inmemory}. "
             f"{rounds} of {self.args.rounds} rounds. Medians of the rounds, with their range.",
             "",
-            f"| metric | {' | '.join(VARIANTS)} |",
-            "|---|" + "---|" * len(VARIANTS),
+            f"| metric | {' | '.join(self.variants)} |",
+            "|---|" + "---|" * len(self.variants),
         ]
         for metric, values in self.results.items():
             cells = [
                 f"{statistics.median(v):,.1f} ({min(v):,.1f} to {max(v):,.1f})"
-                for v in (values[variant] for variant in VARIANTS)
+                for v in (values[variant] for variant in self.variants)
             ]
             lines.append(f"| {metric} | {' | '.join(cells)} |")
         (self.args.out_dir / "summary.md").write_text("\n".join(lines) + "\n")
 
     def main(self):
         begin = time.monotonic()
-        for variant in VARIANTS:
+        for variant in self.variants:
             self.warm_up(variant)
         longest = 0
-        names = list(VARIANTS)
+        names = self.variants
         for index in range(self.args.rounds):
             round_start = time.monotonic()
             if round_start - begin + longest * 1.05 > self.args.deadline_minutes * 60:
@@ -252,7 +271,8 @@ class Bench:
             # Only whole rounds, so that all variants have as many values.
             for variant, metrics in measured.items():
                 for metric, value in metrics.items():
-                    self.results.setdefault(metric, {v: [] for v in VARIANTS})[variant].append(value)
+                    values = self.results.setdefault(metric, {v: [] for v in self.variants})
+                    values[variant].append(value)
             self.summarize(index + 1)
             longest = max(longest, time.monotonic() - round_start)
 
@@ -263,6 +283,7 @@ def parse():
     parser.add_argument("out_dir", type=lambda p: pathlib.Path(p).resolve())
     parser.add_argument("--rounds", type=int, default=8)
     parser.add_argument("--inmemory", action="store_true")
+    parser.add_argument("--large", action="store_true")
     parser.add_argument("--deadline-minutes", type=float, default=150)
     return parser.parse_args()
 

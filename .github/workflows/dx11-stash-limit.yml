@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CHANGE: fdb6c9b960660d9c5aaded09bc5ff6805f100a71
+  CHANGE: 6e300fa2b5a5f2857e61c949886bb5ad92960afb
   BASE: 1e168b9ffecd9b77c25f6b3e76b5dc26b33b2a12
   ANDROID_HOME: ""
   ANDROID_SDK_ROOT: ""
@@ -23,12 +23,16 @@ env:
   MSYS2_ARG_CONV_EXCL: "*"
   TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
   STASH: src/main/java/com/google/devtools/build/lib/sandbox/SandboxStash.java
+  DELETER: src/main/java/com/google/devtools/build/lib/sandbox/AsynchronousTreeDeleter.java
   JAVA_TESTS: //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
   RUNNER_TESTS: //src/test/java/com/google/devtools/build/lib/sandbox:SpawnRunnerTests
   SHELL_TESTS: //src/test/shell/integration:sandboxing_test
   NEW_JAVA: >-
     sandboxStash_trimKeepsMostRecentStashesOfEachMnemonic
     sandboxStash_trimForgetsRunfilesOfDeletedTestStashes
+  NEW_DELETER: >-
+    deleteTreeLater_queueFull_neverDeletesOnCaller
+    deleteTreeLater_renameFails_keepsTree
   NEW_SHELL: >-
     test_sandbox_reuse_limits_stashes_after_command
     test_sandbox_reuse_limits_stashes_after_command_in_memory
@@ -88,7 +92,7 @@ jobs:
           bazel ${{ matrix.startup }} test $TEST_FLAGS ${{ matrix.flags }} \
             --build_event_json_file="$RUNNER_TEMP/java.json" "$JAVA_TESTS" || code=$?
           ${{ matrix.python }} ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/java.json" "$code" "$JAVA_TESTS"
-          ${{ matrix.python }} ../proof/proof/ran.py "bazel-testlogs/$(tr : / <<<"${JAVA_TESTS#//}")" $NEW_JAVA
+          ${{ matrix.python }} ../proof/proof/ran.py "bazel-testlogs/$(tr : / <<<"${JAVA_TESTS#//}")" $NEW_JAVA $NEW_DELETER
       # Bazel stashes no sandboxes on Windows. The other cases of the shell test aren't known to
       # pass on a hosted macOS runner, and aren't about this change.
       - name: Shell tests
@@ -134,13 +138,17 @@ jobs:
         working-directory: bazel
         run: |
           sed -i '/^      instance\.trimInternal(maxPerMnemonic, treeDeleter);$/d' "$STASH"
+          # Without this override, deleteTreeLater is deleteTree.
+          sed -i '/^  @Override$/{N;s/^  @Override\n  public void deleteTreeLater(/  void unused(/}' "$DELETER"
           git diff
-          [[ $(git diff --numstat) == "0"$'\t'"1"$'\t'"$STASH" ]]
+          [[ $(git diff --numstat -- "$STASH") == "0"$'\t'"1"$'\t'"$STASH" ]]
+          [[ $(git diff --numstat -- "$DELETER") == "1"$'\t'"2"$'\t'"$DELETER" ]]
           targets=("$JAVA_TESTS" "$SHELL_TESTS")
           code=0
           bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/without.json" "${targets[@]}" || code=$?
           python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/without.json" "$code" "${targets[@]}" \
             --must-fail "$JAVA_TESTS" $(printf 'SandboxHelpersTest#%s ' $NEW_JAVA) \
+              $(printf 'AsynchronousTreeDeleterTest#%s ' $NEW_DELETER) \
             --must-fail "$SHELL_TESTS" $NEW_SHELL
 
   # Kept as artifacts, so that a failed measurement can be rerun without a new build.
@@ -177,6 +185,7 @@ jobs:
         stashes:
           - {name: stashes on disk, id: disk, flag: ""}
           - {name: stashes in memory, id: memory, flag: --inmemory}
+          - {name: large sandboxes, id: large, flag: --inmemory --large}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 200
     steps:
@@ -185,11 +194,15 @@ jobs:
         with:
           name: bin-${{ matrix.os }}
           path: ${{ runner.temp }}/bin
-      - name: Allow the Linux sandbox
+      - name: Prepare Linux
         if: runner.os == 'Linux'
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Measure
         run: |
+          df -h "$RUNNER_TEMP"
+          df -i "$RUNNER_TEMP"
           chmod +x "$RUNNER_TEMP"/bin/*
           python3 bench/bench.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.stashes.flag }}
       - name: Summary
