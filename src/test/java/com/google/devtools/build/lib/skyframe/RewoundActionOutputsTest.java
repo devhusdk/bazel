@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
 import com.google.devtools.build.lib.remote.AbstractActionInputPrefetcher;
 import com.google.devtools.build.lib.remote.RemoteRewoundActionSynchronizer;
+import com.google.devtools.build.lib.skyframe.rewinding.RewindableGraphInconsistencyReceiver;
 import com.google.devtools.build.lib.util.CrashFailureDetails;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
@@ -89,6 +90,9 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
   @Before
   public void enableRewinding() throws Exception {
     options.parse("--rewind_lost_inputs");
+    graphInconsistencyReceiver =
+        new RewindableGraphInconsistencyReceiver(
+            /* heuristicallyDropNodes= */ false, /* skymeldInconsistenciesExpected= */ false);
     reporter.removeHandler(failFastHandler);
   }
 
