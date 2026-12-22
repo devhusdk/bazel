@@ -141,6 +141,10 @@ public final class LocalRepoContentsCache {
    * {@code <ID>} consists of the lock file {@code <ID>.lock}, which its server holds exclusively,
    * and the file {@code <ID>.entries}, which lists the entries the command uses as {@code
    * <predeclared inputs hash>/<UUID>}, one per line.
+   *
+   * <p>A lease whose lock file isn't locked is taken for one of a server that died. So if servers
+   * share the cache but don't see each other's file locks, which can happen between a host and a
+   * container, only the age of the last use protects the entries of their running commands.
    */
   public static final String LEASES_PATH = "_leases";
 
