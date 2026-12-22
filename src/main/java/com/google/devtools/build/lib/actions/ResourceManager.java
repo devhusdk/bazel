@@ -83,6 +83,8 @@ public class ResourceManager implements ResourceEstimator {
 
   private boolean allowOneActionOnResourceUnavailable;
 
+  private boolean preventLocalStarvation;
+
   /**
    * A handle returned by {@link #acquireResources(ActionExecutionMetadata, ResourceSet,
    * ResourcePriority)} that must be closed in order to free the resources again.
@@ -181,6 +183,11 @@ public class ResourceManager implements ResourceEstimator {
     this.allowOneActionOnResourceUnavailable = allowOneActionOnResourceUnavailable;
   }
 
+  /** Sets whether a blocked local request gets its turn after {@link #MAX_PASSES} passes. */
+  public synchronized void setPreventLocalStarvation(boolean preventLocalStarvation) {
+    this.preventLocalStarvation = preventLocalStarvation;
+  }
+
   /** Returns prediction of RAM in Mb used by registered actions. */
   @Override
   public double getUsedMemoryInMb() {
@@ -207,9 +214,9 @@ public class ResourceManager implements ResourceEstimator {
    * How many younger requests may take a resource that the oldest blocked request is waiting for,
    * before that resource is held back for it.
    *
-   * <p>Holding back leaves resources idle until enough of them are free. As the count starts again
-   * for the next blocked request, this happens at most once per this many passes, which keeps the
-   * idle time small.
+   * <p>Holding back leaves resources idle until enough of them are free. That can take as long as
+   * the longest action that uses them still runs: there is no limit in seconds. As the count starts
+   * again for the next blocked request, it happens at most once per this many passes.
    */
   @VisibleForTesting static final int MAX_PASSES = 100;
 
@@ -233,7 +240,7 @@ public class ResourceManager implements ResourceEstimator {
   @SuppressWarnings("JdkObsolete")
   private final Deque<WaitingRequest> dynamicStandaloneRequests = new LinkedList<>();
 
-  // The local request that later requests pass because it doesn't fit, and how many have done so.
+  // The local request that younger requests pass because it doesn't fit, and how many have done so.
   // It is the oldest such request, and stays the same until it gets its resources or is cancelled.
   @Nullable private WaitingRequest passedRequest;
   private int passes;
@@ -653,6 +660,9 @@ public class ResourceManager implements ResourceEstimator {
 
   /** Must be called before the resources of a granted request are marked as used. */
   private synchronized void countPass(ResourceRequest granted) {
+    if (!preventLocalStarvation) {
+      return;
+    }
     if (passedRequest == null) {
       for (WaitingRequest waiting : localRequests) {
         if (waiting.getResourceLatch().getLatch().getCount() != 0
@@ -672,17 +682,6 @@ public class ResourceManager implements ResourceEstimator {
     }
   }
 
-  /**
-   * Whether {@code granted} takes a resource that the older request {@code waiting} is missing.
-   *
-   * <p>Requests older than {@code waiting} don't count: it is their turn. If they did, resources
-   * could be held back while many of them are still in the queue. Each of these would then have to
-   * wait until {@code waiting} fits as well, which leaves resources idle all that time.
-   */
-  private synchronized boolean passes(ResourceRequest granted, ResourceRequest waiting) {
-    return granted.getId() > waiting.getId() && takesMissingResource(granted, waiting);
-  }
-
   private synchronized void clearPassedRequest() {
     passedRequest = null;
     passes = 0;
@@ -690,34 +689,88 @@ public class ResourceManager implements ResourceEstimator {
 
   /** Whether a request that fits has to wait because too many others passed an older request. */
   private synchronized boolean isHeldBack(ResourceRequest request) {
-    return passes >= MAX_PASSES
-        && passedRequest.getResourceRequest() != request
-        && takesMissingResource(request, passedRequest.getResourceRequest());
+    return passes >= MAX_PASSES && passes(request, passedRequest.getResourceRequest());
   }
 
-  /** Whether {@code request} uses a resource that {@code waiting} can't get enough of right now. */
-  private synchronized boolean takesMissingResource(
-      ResourceRequest request, ResourceRequest waiting) {
-    ResourceSet requested = request.getResourceSet();
-    if (requested.getLocalTestCount() > 0
-        && !isLocalTestCountAvailable(waiting.getResourceSet().getLocalTestCount())) {
-      return true;
+  /**
+   * Whether granting {@code request} now would pass the older request {@code waiting}, by taking
+   * what that one is waiting for.
+   *
+   * <p>Requests older than {@code waiting} never do: it is their turn. If they counted, resources
+   * could be held back while many of them are still in the queue. Each of these would then have to
+   * wait until {@code waiting} fits as well, which leaves resources idle all that time.
+   */
+  private synchronized boolean passes(ResourceRequest request, ResourceRequest waiting) {
+    return request.getId() > waiting.getId()
+        && takesNextMissingResource(request.getResourceSet(), waiting.getResourceSet());
+  }
+
+  /**
+   * Whether {@code taken} would use up the first thing that {@code needed} is missing, or something
+   * before it that {@code needed} could get right now.
+   *
+   * <p>The order is fixed: worker, test slot, extra resources, memory, CPUs. What comes after the
+   * first missing thing is left to others, as {@code needed} couldn't use it yet. So CPUs, which
+   * nearly every action needs, are only kept free once nothing else is missing. What comes before
+   * stays reserved, or it could be gone again when the rest is there.
+   */
+  private synchronized boolean takesNextMissingResource(ResourceSet taken, ResourceSet needed) {
+    Map.Entry<String, Double> memory = Map.entry(ResourceSet.MEMORY, needed.getMemoryMb());
+    Map.Entry<String, Double> cpu = Map.entry(ResourceSet.CPU, needed.getCpuUsage());
+    // The load of the machine includes other processes. Holding back actions doesn't lower that
+    // part, so the request could keep waiting while nothing else runs.
+    if ((memoryLoadScheduling && !isResourceAvailable(memory))
+        || (cpuLoadScheduling && !isResourceAvailable(cpu))) {
+      return false;
     }
-    for (Map.Entry<String, Double> resource :
-        waiting.getResourceSet().getResources().entrySet()) {
-      String key = resource.getKey();
-      // The load of the machine includes other processes. Holding back actions doesn't lower that
-      // part, so the request could keep waiting while nothing else runs.
-      boolean dependsOnMachineLoad =
-          (cpuLoadScheduling && key.equals(ResourceSet.CPU))
-              || (memoryLoadScheduling && key.equals(ResourceSet.MEMORY));
-      if (!dependsOnMachineLoad
-          && requested.getResources().getOrDefault(key, 0.0) > 0
-          && !isResourceAvailable(resource)) {
+
+    WorkerKey workerKey = needed.getWorkerKey();
+    if (workerKey != null) {
+      if (workerKey.equals(taken.getWorkerKey())
+          && workerPool.getMaxTotalPerKey(workerKey) - workerPool.getNumActive(workerKey) <= 1) {
         return true;
       }
+      if (!workerPool.hasAvailableQuota(workerKey)) {
+        return false;
+      }
     }
-    return false;
+
+    int neededTests = needed.getLocalTestCount();
+    if (taken.getLocalTestCount() > 0
+        && !isLocalTestCountAvailable(neededTests, taken.getLocalTestCount())) {
+      return true;
+    }
+    if (!isLocalTestCountAvailable(neededTests, /* alsoUsed= */ 0)) {
+      return false;
+    }
+
+    for (Map.Entry<String, Double> resource : needed.getResources().entrySet()) {
+      String key = resource.getKey();
+      if (key.equals(ResourceSet.MEMORY) || key.equals(ResourceSet.CPU)) {
+        continue;
+      }
+      if (takesResource(taken, resource)) {
+        return true;
+      }
+      if (!isResourceAvailable(resource)) {
+        return false;
+      }
+    }
+    if (!memoryLoadScheduling) {
+      if (takesResource(taken, memory)) {
+        return true;
+      }
+      if (!isResourceAvailable(memory)) {
+        return false;
+      }
+    }
+    return !cpuLoadScheduling && takesResource(taken, cpu);
+  }
+
+  /** Whether {@code needed} doesn't fit once {@code taken} has its share of that resource. */
+  private synchronized boolean takesResource(ResourceSet taken, Map.Entry<String, Double> needed) {
+    double amount = taken.getResources().getOrDefault(needed.getKey(), 0.0);
+    return amount > 0 && !isTrackedResourceAvailable(needed, /* alsoUsed= */ amount);
   }
 
   /** Throws an exception if requested extra resource isn't being tracked */
@@ -795,7 +848,7 @@ public class ResourceManager implements ResourceEstimator {
       return true;
     }
 
-    if (!isLocalTestCountAvailable(resources.getLocalTestCount())) {
+    if (!isLocalTestCountAvailable(resources.getLocalTestCount(), /* alsoUsed= */ 0)) {
       return false;
     }
 
@@ -807,9 +860,9 @@ public class ResourceManager implements ResourceEstimator {
     return true;
   }
 
-  private synchronized boolean isLocalTestCountAvailable(int requested) {
-    return isAvailable(
-        availableResources.getLocalTestCount(), usedLocalTestCount, usedLocalTestCount, requested);
+  private synchronized boolean isLocalTestCountAvailable(int requested, int alsoUsed) {
+    int used = usedLocalTestCount + alsoUsed;
+    return isAvailable(availableResources.getLocalTestCount(), used, used, requested);
   }
 
   private synchronized boolean isResourceAvailable(Map.Entry<String, Double> resource) {
@@ -820,6 +873,17 @@ public class ResourceManager implements ResourceEstimator {
     if (key.equals(ResourceSet.MEMORY)) {
       return isMemoryAvailable(resource);
     }
+    return isTrackedResourceAvailable(resource, /* alsoUsed= */ 0);
+  }
+
+  /**
+   * Whether a resource is available going only by what Bazel's own actions requested.
+   *
+   * @param alsoUsed an amount to count as used in addition to what is used now
+   */
+  private synchronized boolean isTrackedResourceAvailable(
+      Map.Entry<String, Double> resource, double alsoUsed) {
+    String key = resource.getKey();
     // Use only MIN_NECESSARY_RATIO of the resource value to check for
     // allocation. This is necessary to account for the fact that most of the
     // requested resource sets use pessimistic estimations. Note that this
@@ -827,7 +891,7 @@ public class ResourceManager implements ResourceEstimator {
     // mark whole requested amount as used.
     double requested =
         resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
-    double used = usedResources.getOrDefault(key, 0.0);
+    double used = usedResources.getOrDefault(key, 0.0) + alsoUsed;
     double available = availableResources.get(key);
     return isAvailable(available, used, used, requested);
   }
