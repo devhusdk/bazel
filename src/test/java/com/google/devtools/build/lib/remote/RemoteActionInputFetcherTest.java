@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -64,6 +65,8 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.ConnectException;
+import java.net.NoRouteToHostException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
@@ -71,6 +74,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import javax.net.ssl.SSLHandshakeException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -226,12 +230,18 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
     Artifact a = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
 
-    var error =
-        prefetchWithDownloadFailure(
-            metadata, new StoredEventHandler(), new ConnectException("Connection refused"));
+    for (IOException failure :
+        ImmutableList.of(
+            new ConnectException("Connection refused"),
+            new NoRouteToHostException("No route to host"),
+            new UnknownHostException("cache.example.com"),
+            new SSLHandshakeException("Remote host terminated the handshake"))) {
+      var error = prefetchWithDownloadFailure(metadata, new StoredEventHandler(), failure);
 
-    assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
-        .containsExactly(a);
+      assertWithMessage(failure.toString())
+          .that(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
+          .containsExactly(a);
+    }
   }
 
   @Test
@@ -248,6 +258,48 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
 
     assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
         .containsExactly(a);
+  }
+
+  @Test
+  public void prefetchFiles_corruptedBlobs_warnsOnce() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact a = createRemoteArtifact("file1", "hello world", metadata, cas);
+    Artifact b = createRemoteArtifact("file2", "goodbye world", metadata, cas);
+    var failures = new HashMap<Digest, IOException>();
+    for (var m : metadata.values()) {
+      Digest digest = DigestUtil.buildDigest(m.getDigest(), m.getSize());
+      failures.put(
+          digest, new OutputDigestMismatchException(digest, digestUtil.computeAsUtf8("other")));
+    }
+    var events = new StoredEventHandler();
+
+    var error = prefetchWithDownloadFailures(metadata, events, failures);
+
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
+        .containsExactly(a, b);
+    assertThat(events.getEvents()).hasSize(1);
+  }
+
+  @Test
+  public void prefetchFiles_expiredDeadlines_warnsOnce() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    var unused1 = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
+    var unused2 = createRemoteArtifact("file2", "goodbye world", metadata, /* cas= */ null);
+    var failures = new HashMap<Digest, IOException>();
+    for (var m : metadata.values()) {
+      failures.put(
+          DigestUtil.buildDigest(m.getDigest(), m.getSize()),
+          new IOException(
+              Status.DEADLINE_EXCEEDED
+                  .withDescription("deadline exceeded after 59.%ds".formatted(m.getSize()))
+                  .asRuntimeException()));
+    }
+    var events = new StoredEventHandler();
+
+    var unused = prefetchWithDownloadFailures(metadata, events, failures);
+
+    assertThat(events.getEvents()).hasSize(1);
   }
 
   @Test
@@ -303,10 +355,19 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
       Map<ActionInput, FileArtifactValue> metadata,
       StoredEventHandler events,
       IOException failure) {
-    var cacheClient = new InMemoryCacheClient();
+    var failures = new HashMap<Digest, IOException>();
     for (var m : metadata.values()) {
-      cacheClient.addDownloadFailure(DigestUtil.buildDigest(m.getDigest(), m.getSize()), failure);
+      failures.put(DigestUtil.buildDigest(m.getDigest(), m.getSize()), failure);
     }
+    return prefetchWithDownloadFailures(metadata, events, failures);
+  }
+
+  private BulkTransferException prefetchWithDownloadFailures(
+      Map<ActionInput, FileArtifactValue> metadata,
+      StoredEventHandler events,
+      Map<Digest, IOException> failures) {
+    var cacheClient = new InMemoryCacheClient();
+    failures.forEach(cacheClient::addDownloadFailure);
     var prefetcher =
         new RemoteActionInputFetcher(
             new Reporter(events),

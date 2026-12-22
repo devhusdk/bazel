@@ -19,6 +19,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import build.bazel.remote.execution.v2.Digest;
 import build.bazel.remote.execution.v2.RequestMetadata;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Throwables;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.actions.ActionExecutionMetadata;
@@ -32,7 +33,7 @@ import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.remote.Retrier.CircuitBreakerException;
 import com.google.devtools.build.lib.remote.Retrier.ResultClassifier.Result;
 import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
-import com.google.devtools.build.lib.remote.common.OutputDigestMismatchException;
+import com.google.devtools.build.lib.remote.common.CorruptDownloadException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
 import com.google.devtools.build.lib.remote.http.HttpCacheClient;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
@@ -42,12 +43,14 @@ import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import io.grpc.Status;
 import java.io.IOException;
-import java.net.ConnectException;
+import java.net.SocketException;
 import java.net.UnknownHostException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
+import javax.net.ssl.SSLException;
 
 /**
  * Stages output files that are stored remotely to the local filesystem.
@@ -61,7 +64,7 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
   private final String buildRequestId;
   private final String commandId;
   private final CombinedCache combinedCache;
-  private final Set<String> reportedCacheErrors = ConcurrentHashMap.newKeySet();
+  private final Set<String> reportedCacheErrorKinds = ConcurrentHashMap.newKeySet();
 
   RemoteActionInputFetcher(
       Reporter reporter,
@@ -161,12 +164,11 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
                       yield e;
                     }
                     // Recovering from a lost input doesn't mention why it was lost.
-                    String error = Utils.grpcAwareErrorMessage(e, /* verboseFailures= */ false);
-                    if (reportedCacheErrors.add(error)) {
+                    if (reportedCacheErrorKinds.add(cacheErrorKind(e))) {
                       reporter.handle(
                           Event.warn(
                               "Remote Cache: "
-                                  + error
+                                  + Utils.grpcAwareErrorMessage(e, /* verboseFailures= */ false)
                                   + "\nFiles that can't be downloaded are recreated instead."));
                     }
                     yield new CacheNotFoundException(digest, input.getExecPath(), e);
@@ -181,16 +183,28 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
    */
   private static boolean isCacheFailure(IOException e) {
     for (Throwable cause = e; cause != null; cause = cause.getCause()) {
-      if (cause instanceof OutputDigestMismatchException
+      if (cause instanceof CorruptDownloadException
           || cause instanceof CircuitBreakerException
-          // Not classified as transient below since the HTTP cache doesn't retry them.
-          || cause instanceof ConnectException
-          || cause instanceof UnknownHostException) {
+          // The HTTP cache client doesn't retry these, so they aren't classified as transient below.
+          || cause instanceof SocketException
+          || cause instanceof UnknownHostException
+          || cause instanceof SSLException) {
         return true;
       }
     }
     // The error doesn't tell which protocol the cache uses.
     return RemoteRetrier.EXPERIMENTAL_GRPC_RESULT_CLASSIFIER.test(e) == Result.TRANSIENT_FAILURE
         || HttpCacheClient.HTTP_RESULT_CLASSIFIER.test(e) == Result.TRANSIENT_FAILURE;
+  }
+
+  /**
+   * Returns the gRPC status or the type of the error. Unlike the message, it's the same for all
+   * files, as it contains no file names, digests or elapsed times.
+   */
+  private static String cacheErrorKind(IOException e) {
+    Status.Code code = Status.fromThrowable(e).getCode();
+    return code == Status.Code.UNKNOWN
+        ? Throwables.getRootCause(e).getClass().getName()
+        : code.name();
   }
 }

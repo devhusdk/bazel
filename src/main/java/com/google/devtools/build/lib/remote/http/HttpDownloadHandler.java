@@ -19,10 +19,12 @@ import com.google.auth.Credentials;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.google.devtools.build.lib.remote.common.CorruptDownloadException;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.compression.Zstd;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.HttpContent;
@@ -70,7 +72,7 @@ final class HttpDownloadHandler extends AbstractHttpHandler<HttpObject> {
   @Override
   protected void channelRead0(ChannelHandlerContext ctx, HttpObject msg) throws Exception {
     if (!msg.decoderResult().isSuccess()) {
-      failAndClose(new IOException("Failed to parse the HTTP response."), ctx);
+      failAndClose(new CorruptDownloadException("Failed to parse the HTTP response."), ctx);
       return;
     }
     if (!(msg instanceof HttpResponse) && !(msg instanceof HttpContent)) {
@@ -179,7 +181,10 @@ final class HttpDownloadHandler extends AbstractHttpHandler<HttpObject> {
     if (t instanceof ReadTimeoutException) {
       super.exceptionCaught(ctx, new DownloadTimeoutException(path, bytesReceived, contentLength));
     } else if (t instanceof TooLongFrameException) {
-      super.exceptionCaught(ctx, new IOException("HTTP response too large", t));
+      super.exceptionCaught(ctx, new CorruptDownloadException("HTTP response too large", t));
+    } else if (t instanceof DecompressionException) {
+      super.exceptionCaught(
+          ctx, new CorruptDownloadException("Failed to decompress: " + t.getMessage(), t));
     } else {
       super.exceptionCaught(ctx, t);
     }
