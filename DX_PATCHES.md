@@ -144,6 +144,8 @@ One commit per PR, its head adapted to the base where needed.
   checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
   file was added to a fetched repo, and it fails on a subpackage that can't be listed.
 - Key persistent workers on the paths of their tool files (#33642, fixes #33641).
+- Only treat inputs as lost if the cache can't provide them and report why (from #30759), reworked:
+  the PR lets the build fail when the cache is unavailable, this one still recreates the inputs.
 - Reject Starlark flags from packages with errors in platform `flags` and platform mappings
   (#33661).
 - Follow symlinks from native repos into cached repos in the overlay (#31497, fixes #32346), on
@@ -207,6 +209,10 @@ One commit per PR, its head adapted to the base where needed.
   A fork addition names empty directories below the symlink they were reached through. With the PR
   alone, a source directory with a symlink to a directory that has an empty subdirectory crashes
   Bazel.
+- Retry downloads after an unknown host (#32795, fixes #32743): if no URL of a file works and a host
+  couldn't be resolved, all are tried again after 11 s and after another 22 s. A host that doesn't
+  exist thus takes 33 s longer to fail. Adapted: there is no wait if the last URL of a registry file
+  reports it as missing, and `--experimental_repository_downloader_retries` doesn't repeat the wait.
 
 ## Fork patches
 
@@ -254,6 +260,20 @@ Filed upstream:
 
 Not filed yet:
 
+- Remote repo contents cache: keep the files that were downloaded for a repo if a later command
+  looks the repo up again and gets the same contents. After `--nokeep_state_after_build`, every
+  repo served from memory was looked up again and its directory deleted. On Windows, that fails if
+  a process uses a file in it, and so did the fetch that followed (rules_dx run 50992966862:
+  `java.dll (Permission denied)` in the JDK's repo). This also holds after an interrupted or failed
+  prefetch and after a command without a cache. Files that were added to the directory, e.g. a
+  `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
+  changed contents), but moves the directory away first; drop this once it lands.
+- Let an interrupt end the wait for the remote cache's capabilities. A cancelled build no longer
+  prints "Remote Cache: java.lang.InterruptedException".
+- End a remote cache download whose blob has arrived in full and matches its digest, even if the
+  server doesn't end the call. Bazel gives it one second and then cancels the call. It waited for
+  `--remote_grpc_download_idle_timeout` (60 s): 30 downloads of a rules_dx server took that much
+  longer.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
@@ -271,6 +291,9 @@ Not filed yet:
   With the patch for #33652 above, which keeps executions for reuse until the end of the build if
   later spawns can't read their results from a cache, a rewound action could also copy its own
   deleted outputs and succeed with an empty directory output.
+- Finish the previous command's build event upload before a command opens its `--profile`. With
+  `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the same
+  profile path emptied the file while it was being uploaded, so the upload failed or had 10 bytes.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
   records that they were requested together, so the marker file and the remote repo contents cache
   also check them in parallel. Before, both the fetch and those checks went through them one after
@@ -328,10 +351,16 @@ Not filed yet:
 - Name the reason why a directory can't be created on Windows. `File.mkdir()` doesn't tell it, so a
   full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862). Only the
   second attempt, which follows a failed one, asks for the reason.
+- Shut down the channel to a remote cache or executor when a command ends before the server has sent
+  its capabilities, and when they can't be fetched. Until then, each such command left a channel
+  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
   outdated vendored and remotely cached repos.
+- Name the combined coverage reports in the build event protocol only if they were built. If a test
+  can't be built, the merged report is missing or left over from an earlier build. Until now, Bazel
+  tried to upload it anyway, with a "No such file or directory" warning or an old report.
 - Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
   They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
   every other fetch, downloads included.
@@ -383,6 +412,9 @@ Not filed yet:
   files were only requested after the download, and each of the two Skyframe restarts that followed
   downloaded the file again. In rules_dx, which patches 36 modules, that was 72 of 543 downloads of a
   cold module resolution.
+- Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
+  tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
+  both run the tests and build only group `x` of the other targets.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
