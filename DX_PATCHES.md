@@ -282,6 +282,10 @@ Not filed yet:
   the first path.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- `shutdown` no longer discards repos that came from the remote repo contents cache. It did so when
+  it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a macOS
+  runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free memory
+  (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to stop.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
