@@ -1,0 +1,36 @@
+# Which links to its files a JVM starts from, on both Windows images. For devhusdk/bazel#130.
+name: win jdk links
+
+on:
+  push:
+    branches: [test-win-jdk-links]
+
+permissions:
+  contents: read
+
+jobs:
+  jdk:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # rules_dx run 50936305232 failed on windows-latest, which was Windows Server 2025.
+        os: [windows-2022, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show the C runtime and the drives
+        run: |
+          (Get-Item C:\Windows\System32\ucrtbase.dll).VersionInfo.FileVersionRaw
+          Get-Volume | Format-Table DriveLetter,FileSystemType,DriveType,Size
+          fsutil behavior query SymlinkEvaluation
+      - name: Start a JVM from linked files
+        shell: bash
+        run: |
+          # remotejdk25_win of rules_java 10.0.0, which JavaBuilder runs on.
+          curl -sfL --retry 3 -o jdk.zip https://cdn.azul.com/zulu/bin/zulu25.38.201-ca-jdk25.0.5.1-win_x64.zip
+          echo "01c1c4cfe8c0e04a22a46d3cd1ddd18b9db9fb2a1b0a88ffd90e0aa57420845e  jdk.zip" | sha256sum -c
+          # Git Bash on Windows Server 2025 has no unzip.
+          /c/Windows/System32/tar.exe -xf jdk.zip
+          python proof/jdk_links.py zulu25.38.201-ca-jdk25.0.5.1-win_x64 C:/links D:/links
