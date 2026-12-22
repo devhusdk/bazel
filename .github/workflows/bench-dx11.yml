@@ -1,0 +1,81 @@
+# Compares dx11 with dx10: wall time, heap and disk use of a clean build, a no-op build and a build
+# with a filled remote cache. bench/dx11_ab.py says how. Not for a release.
+name: bench dx11
+
+# prepared-bench-dx11, the branch that holds this file, starts nothing. Start a run with
+#   git push devhusdk <commit of that branch>:refs/heads/bench-dx11
+on:
+  push:
+    branches: [bench-dx11]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # dx10: 6ee9013a8a with devhusdk/bazel 150, which merges before the tag. Put the commit of the
+  # tag 10.0.0-dx10 here if its tree is another one.
+  BASE: 975d10953d84b8dcc68d802ff56a6b7f2e9b91b6
+  # dx11: the head of test-dx11-integration.
+  NEW: d260a1fdd5f8080c39fe2b1ae38006dd26c28802
+
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+      - run: bench/prepare.sh "$NEW" "$RUNNER_TEMP/sources"
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Try the benchmark with a released Bazel before the long builds
+        env:
+          AB_SMOKE: 1
+          USE_BAZEL_VERSION: 9.3.1
+        run: |
+          mkdir "$RUNNER_TEMP/released"
+          for variant in dx10 dx11; do ln -s "$(command -v bazel)" "$RUNNER_TEMP/released/bazel-$variant"; done
+          python3 bench/dx11_ab.py run "$RUNNER_TEMP/released" "$RUNNER_TEMP/sources" "$RUNNER_TEMP/smoke"
+          python3 bench/dx11_ab.py summarize "$RUNNER_TEMP/smoke"
+      - run: bench/build.sh "$BASE" "$NEW" "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+
+  # One job, so that both releases run on the same machine.
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+      - run: bench/prepare.sh "$NEW" "$RUNNER_TEMP/sources"
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+      - name: Measure
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/bazel-*
+          python3 bench/dx11_ab.py run "$RUNNER_TEMP/bin" "$RUNNER_TEMP/sources" "$RUNNER_TEMP/results"
+      - name: Summarize
+        if: ${{ !cancelled() }}
+        run: python3 bench/dx11_ab.py summarize "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results
+          path: ${{ runner.temp }}/results
