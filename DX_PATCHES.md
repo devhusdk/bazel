@@ -172,6 +172,13 @@ Filed upstream:
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
   GC fell from 6.5 GiB to 0.65 GiB.
 
+Not filed yet:
+
+- Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
+  share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
+  which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
+  reset the new name.
+
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
 - Fetch a repo again when the remote cache has lost its files: commands end with the exit code for
@@ -223,7 +230,7 @@ Carried on 9.4.0-dxN, not here:
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403),
-  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
+  user transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
   and shared identical entries (#33528), `--repo_contents_cache_gc_keep_recent` and
