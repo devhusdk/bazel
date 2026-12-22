@@ -7,12 +7,12 @@ with its tests and cases. If the new head has other commits, check the PR's case
 import dataclasses
 from typing import Dict, Optional, Sequence, Tuple, Union
 
-# dx-10.0.0-dx10 with 128 and 124.
-BASE = "77ffa1a9df5809e2248b212bdf75ab4a1f1d9ce5"
+# dx-10.0.0-dx10 with 132 and 145.
+BASE = "226a910e5859320046a26c4779939bca44555e9b"
 
 # In merge order.
 HEADS = {
-    135: "eed7e299e18fb599500dc6ca9cd9dba545c85ab9",
+    135: "98bcc75a0b583162834515b91ce042813f91895d",
 }
 
 # PRs to test. Empty: all of them. Every head is merged either way.
