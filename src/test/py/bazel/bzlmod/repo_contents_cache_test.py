@@ -1668,7 +1668,8 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(['query', 'deps(//:tools)'])
     self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
 
-    # The graph of this build has no reverse edges.
+    # The graph of this build has no reverse edges to tell what its targets depend
+    # on. But it starts empty, so the build sets up the repo it needs again.
     self.RunBazel(['build', '--notrack_incremental_state', '//:tools'])
     self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
 

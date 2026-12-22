@@ -273,26 +273,6 @@ public final class BazelRepositoryModuleTest {
         .isGreaterThan(OLD_MTIME_NANOS);
   }
 
-  @Test
-  public void buildWithoutReverseEdges_marksTheEntriesOfTheReposItNeeded() throws Exception {
-    var entry = addEntry();
-    runCommandThatLinks(entry, QueryCommand.class);
-
-    runBuildWith(skyframeExecutorWithoutReverseEdges("other_repo"));
-    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isEqualTo(OLD_MTIME_NANOS);
-
-    runBuildWith(skyframeExecutorWithoutReverseEdges("repo"));
-    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos())
-        .isGreaterThan(OLD_MTIME_NANOS);
-  }
-
-  private void runBuildWith(SkyframeExecutor skyframeExecutor) throws Exception {
-    var env = spy(initCommand(BuildCommand.class, cacheOption()));
-    doReturn(skyframeExecutor).when(env).getSkyframeExecutor();
-    module.beforeCommand(env);
-    module.afterCommand();
-  }
-
   /** Returns a Skyframe executor with a configured target that depends on the given repo. */
   private static SkyframeExecutor skyframeExecutorWithTargetIn(String repoName) {
     SkyKey target = mock(SkyKey.class);
@@ -301,23 +281,6 @@ public final class BazelRepositoryModuleTest {
     when(repo.isDone()).thenReturn(true);
     when(repo.keepsEdges()).thenReturn(true);
     when(repo.getReverseDepsForDoneEntry()).thenReturn(ImmutableList.of(target));
-    return skyframeExecutorWithRepo(repoName, repo);
-  }
-
-  /**
-   * Returns a Skyframe executor as after a command with {@code --notrack_incremental_state} that
-   * needed the given repo.
-   */
-  private static SkyframeExecutor skyframeExecutorWithoutReverseEdges(String repoName) {
-    var repo = mock(InMemoryNodeEntry.class);
-    when(repo.isDone()).thenReturn(true);
-    when(repo.keepsEdges()).thenReturn(false);
-    when(repo.getReverseDepsForDoneEntry()).thenThrow(new IllegalStateException("no edges"));
-    return skyframeExecutorWithRepo(repoName, repo);
-  }
-
-  private static SkyframeExecutor skyframeExecutorWithRepo(
-      String repoName, InMemoryNodeEntry repo) {
     var graph = mock(InMemoryGraph.class);
     when(graph.getIfPresent(
             RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(repoName))))
