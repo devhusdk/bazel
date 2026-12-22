@@ -10,8 +10,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}
-  # Lets the run for the previous head finish first.
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   FIX: b4b6fe75e00be3dbaf1accb0d4db80d8145197a9
@@ -71,6 +70,8 @@ jobs:
         working-directory: bazel
         run: |
           testlogs="$(bazel info bazel-testlogs)"
+          # Bazel makes the directories of its outputs read-only.
+          chmod -R u+w "$testlogs"
           rm -rf "$testlogs"
           code=0
           bazel test $TEST_FLAGS --runs_per_test=20 --test_sharding_strategy=disabled \
@@ -91,6 +92,8 @@ jobs:
             src/test/java/com/google/devtools/build/lib/remote/RemoteRewoundActionSynchronizerTest.java
           git status --short
           testlogs="$(bazel info bazel-testlogs)"
+          # Bazel makes the directories of its outputs read-only.
+          chmod -R u+w "$testlogs"
           rm -rf "$testlogs"
           code=0
           bazel test $TEST_FLAGS \
