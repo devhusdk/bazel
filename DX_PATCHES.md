@@ -178,6 +178,12 @@ One commit per PR, its head adapted to the base where needed.
   (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
   move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
   as used (#33448) after the move and before the upload.
+- Make source directory metadata independent of its location (#33792, fixes #33773). A source
+  directory and its only subdirectory had equal metadata, so two actions that were prepared at the
+  same time could swap their subtrees and store results under the wrong remote and disk cache keys.
+  A fork addition names empty directories below the symlink they were reached through. With the PR
+  alone, a source directory with a symlink to a directory that has an empty subdirectory crashes
+  Bazel.
 
 ## Fork patches
 
