@@ -98,6 +98,14 @@ function test_path_stripping_local_fails() {
     --strategy=Javac=local \
     //src/main/java/com/example:Main &> $TEST_log && fail "build succeeded unexpectedly"
   expect_log 'Javac spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
+  expect_log 'enabled by --experimental_output_paths=strip and needs a sandboxed, worker or remote strategy'
+  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
+
+  bazel build -c fastbuild \
+    --disk_cache=$cache_dir \
+    --experimental_output_paths=off \
+    --strategy=Javac=local \
+    //src/main/java/com/example:Main &> $TEST_log || fail "build failed unexpectedly"
 }
 
 function test_path_stripping_sandboxed() {
@@ -443,6 +451,48 @@ my_rule(
 EOF
 
   bazel build --experimental_output_paths=strip //pkg:all &> $TEST_log || fail "build failed unexpectedly"
+}
+
+function test_path_stripping_no_sandbox_fails() {
+  mkdir pkg
+  cat > pkg/defs.bzl <<'EOF'
+def _my_rule_impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.name)
+    args = ctx.actions.args()
+    args.add(out)
+    ctx.actions.run_shell(
+         outputs = [out],
+         command = "echo 'Hello, World!' > $1",
+         arguments = [args],
+         mnemonic = "MyAction",
+         execution_requirements = {
+             "no-sandbox": "",
+             "supports-path-mapping": "",
+         },
+    )
+    return [
+        DefaultInfo(files = depset([out])),
+    ]
+
+my_rule = rule(_my_rule_impl)
+EOF
+  cat > pkg/BUILD << 'EOF'
+load(":defs.bzl", "my_rule")
+
+my_rule(name = "no_sandbox_target")
+EOF
+
+  # No strategy flags: without a worker or remote execution, the default strategies can't run this
+  # action.
+  bazel build --experimental_output_paths=strip \
+    //pkg:no_sandbox_target &> $TEST_log && fail "build succeeded unexpectedly"
+  expect_log 'MyAction spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
+  expect_log 'needs a worker or remote strategy, since the spawn is marked as no-sandbox'
+  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
+  expect_not_log 'flags are probably too strict'
+
+  bazel build --experimental_output_paths=off \
+    //pkg:no_sandbox_target &> $TEST_log || fail "build failed unexpectedly"
 }
 
 # Verifies that path mapping results in cache hits for CppCompile actions
