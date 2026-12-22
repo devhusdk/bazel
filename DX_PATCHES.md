@@ -164,6 +164,11 @@ One commit per PR, its head adapted to the base where needed.
   spares: as before, no more programs run at once than the evaluation has threads without them.
   `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
   now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
+- Let the remote worker of the integration tests pick its own ports and report them (#33708). The
+  tests looked for a free port first, which a Bazel server of a parallel test could take or already
+  hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
+  fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
+  them with its output, after 120 s each, before the test's limit of 300 s.
 
 ## Fork patches
 
