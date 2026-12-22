@@ -15,6 +15,7 @@
 
 package com.google.devtools.build.lib.bazel.repository;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.bazel.bzlmod.BzlmodTestUtil.createModuleKey;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -57,9 +58,11 @@ import com.google.devtools.build.lib.bazel.repository.downloader.Downloader;
 import com.google.devtools.build.lib.bazel.repository.downloader.HttpDownloader;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
+import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.packages.PackageLoadingListener;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
+import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue.Failure;
 import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue.Success;
@@ -286,6 +289,40 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     assertThat(actualPath).isEqualTo(expectedPath);
     assertThat(actualPath.isSymbolicLink()).isTrue();
     assertThat(actualPath.readSymbolicLink()).isEqualTo(overrideDirectory.asFragment());
+  }
+
+  /** Sets up a repo again that is overridden with a path, and returns the events about it. */
+  private ImmutableList<Postable> setUpOverriddenRepo(RepositoryName repo, Path path)
+      throws Exception {
+    RepoDefinitionFunction.REPOSITORY_OVERRIDES.set(
+        differencer, ImmutableMap.of(repo.getName(), path.asFragment()));
+    SkyKey key = RepositoryDirectoryValue.key(repo);
+    differencer.invalidate(ImmutableSet.of(key));
+    StoredEventHandler eventHandler = new StoredEventHandler();
+    EvaluationContext evaluationContext =
+        EvaluationContext.newBuilder()
+            .setKeepGoing(false)
+            .setParallelism(8)
+            .setEventHandler(eventHandler)
+            .build();
+    assertThat(evaluator.evaluate(ImmutableList.of(key), evaluationContext).hasError()).isFalse();
+    return eventHandler.getPosts().stream()
+        .filter(RepoContentsMovedEvent.class::isInstance)
+        .collect(toImmutableList());
+  }
+
+  @Test
+  public void repoLinkedToAnotherDirectory_postsRepoContentsMovedEvent() throws Exception {
+    RepositoryName foo = RepositoryName.createUnvalidated("foo");
+    // The old directory still exists.
+    Path otherDirectory = scratch.dir("/other_foo");
+    scratch.file("/other_foo/REPO.bazel");
+
+    assertThat(setUpOverriddenRepo(foo, overrideDirectory)).isEmpty();
+    assertThat(setUpOverriddenRepo(foo, overrideDirectory)).isEmpty();
+    assertThat(setUpOverriddenRepo(foo, otherDirectory))
+        .containsExactly(new RepoContentsMovedEvent(foo));
+    assertThat(setUpOverriddenRepo(foo, otherDirectory)).isEmpty();
   }
 
   @Test
