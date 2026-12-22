@@ -76,6 +76,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/remote:DiskCacheIntegrationTest
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetSummaryEventTest
+              //src/test/java/com/google/devtools/build/lib/actions:ActionsTests
               //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
               //src/test/java/com/google/devtools/build/lib/dynamic:DynamicSpawnStrategyTest
