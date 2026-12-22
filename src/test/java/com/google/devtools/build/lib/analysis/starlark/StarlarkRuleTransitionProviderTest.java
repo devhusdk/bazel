@@ -164,6 +164,101 @@ public final class StarlarkRuleTransitionProviderTest extends BuildViewTestCase 
         .getCoptList();
   }
 
+  @Test
+  public void modulesSharingTransitionFunction_setTheirOwnSetting() throws Exception {
+    writeModulesSharingTransitionFunction("//:mode", "on");
+
+    assertThat(createRuleTransition("@@a+//:target"))
+        .isNotEqualTo(createRuleTransition("@@b+//:target"));
+    for (String module : ImmutableList.of("a", "b")) {
+      assertThat(
+              getConfiguration(getConfiguredTarget("@@" + module + "+//:target"))
+                  .getOptions()
+                  .getStarlarkOptions())
+          .containsExactly(Label.parseCanonical("@@" + module + "+//:mode"), "on");
+    }
+  }
+
+  // Both modules set the same option to the same string, which is a different label in each.
+  @Test
+  public void modulesSharingTransitionFunction_setOptionToTheirOwnLabel() throws Exception {
+    writeModulesSharingTransitionFunction("//command_line_option:platforms", "//:platform");
+
+    assertThat(createRuleTransition("@@a+//:target"))
+        .isNotEqualTo(createRuleTransition("@@b+//:target"));
+    for (String module : ImmutableList.of("a", "b")) {
+      assertThat(
+              getConfiguration(getConfiguredTarget("@@" + module + "+//:target"))
+                  .getOptions()
+                  .get(PlatformOptions.class)
+                  .getPlatforms())
+          .containsExactly(Label.parseCanonical("@@" + module + "+//:platform"));
+    }
+  }
+
+  /**
+   * Writes the modules {@code a} and {@code b}, which each have a rule with their own transition
+   * around the same function. The function reads no attributes and sets {@code setting} to {@code
+   * value}.
+   */
+  private void writeModulesSharingTransitionFunction(String setting, String value)
+      throws Exception {
+    scratch.overwriteFile(
+        "MODULE.bazel", "bazel_dep(name='a',version='1.0')", "bazel_dep(name='b',version='1.0')");
+    registry.addModule(createModuleKey("shared", "1.0"), "module(name='shared', version='1.0')");
+    scratch.file("modules/shared+1.0/REPO.bazel");
+    scratch.file("modules/shared+1.0/BUILD");
+    scratch.file(
+        "modules/shared+1.0/defs.bzl",
+        String.format(
+            """
+            def set_value(settings, attr):
+                return {"%s": "%s"}
+
+            string_flag = rule(
+                implementation = lambda ctx: [],
+                build_setting = config.string(flag = True),
+            )
+            """,
+            setting, value));
+    for (String module : ImmutableList.of("a", "b")) {
+      registry.addModule(
+          createModuleKey(module, "1.0"),
+          String.format("module(name='%s', version='1.0')", module),
+          "bazel_dep(name='shared',version='1.0')");
+      String root = "modules/" + module + "+1.0/";
+      scratch.file(root + "REPO.bazel");
+      scratch.file(
+          root + "defs.bzl",
+          String.format(
+              """
+              load("@shared//:defs.bzl", "set_value")
+
+              my_rule = rule(
+                  implementation = lambda ctx: [],
+                  cfg = transition(implementation = set_value, inputs = [], outputs = ["%s"]),
+              )
+              """,
+              setting));
+      scratch.file(
+          root + "BUILD",
+          """
+          load("@shared//:defs.bzl", "string_flag")
+          load(":defs.bzl", "my_rule")
+
+          my_rule(name = "target")
+
+          string_flag(
+              name = "mode",
+              build_setting_default = "off",
+          )
+
+          platform(name = "platform")
+          """);
+    }
+    invalidatePackages();
+  }
+
   private ConfigurationTransition createRuleTransition(String target) throws Exception {
     Rule rule = (Rule) getTarget(target);
     return rule.getRuleClassObject()
