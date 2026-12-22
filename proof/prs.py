@@ -2,7 +2,8 @@
 
 An empty string in HEADS leaves the tests and cases of a PR out. To add a PR: merge it into
 test-dx11-integration, then set LANDING and add it to HEADS, TESTS and MUST_RUN. run.py stops at once if
-a head isn't in LANDING or if a test of MUST_RUN doesn't exist.
+a head isn't in LANDING or if a target doesn't have a test that MUST_RUN names. check_targets.py finds the
+latter without a build.
 """
 
 import dataclasses
@@ -12,7 +13,7 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 BASE = "6ee9013a8a3664c5e4f8d3752c146f7ad98c3782"
 
 # The tested commit: test-dx11-integration.
-LANDING = "d260a1fdd5f8080c39fe2b1ae38006dd26c28802"
+LANDING = "023f5660ff4a30bcf02a92e6a210c103ec590802"
 
 # In merge order. Review and proof of each: see bazel-10.0.0-dx11.md in the plans.
 HEADS = {
@@ -34,6 +35,15 @@ HEADS = {
     171: "ff13caf18d7f0e50e73c10790a5fc74279af93a1",
     179: "444ba614d9b7f4833b49d4c3086fd5c7f8851e9b",
     184: "e59c86511c8d4b746b68ad3663f64c291cc087a7",
+    169: "65d955f1fd37d3a319283af323d97f53174a568b",
+    168: "073acff58660257b8fef240c4a383cec0a7efe1e",
+    174: "7b3c2fd5b85504594024545563e053d1b0b54cdd",
+    182: "af08d15be9e54e5be54f19ddd2e257f9e671bab6",
+    183: "251b716139a09b0195effbcc7a53d4f1d015f36e",
+    173: "8e84b09379d052b09aaeb5bfc4e6c4d2da90661e",
+    180: "45e85b77a1dc8a1a560647db61d0d4e388186201",
+    181: "e3400f8cd895ed085eb76f16a90a10c5dde6a02d",
+    187: "c68b7ba3a986dae0341d3d25c9ba0273a21c48be",
 }
 
 # PRs to test, for example (146, 155) after only their heads changed. Empty: all of them.
@@ -122,6 +132,37 @@ _JAVA: Dict[int, Sequence[str]] = {
         f"{_LIB}/sandbox:SmallTests",
         f"{_LIB}/worker:WorkerTests",
     ),
+    169: (f"{_LIB}/remote:RemoteTests",),
+    168: (
+        f"{_LIB}/analysis:BuildViewTest",
+        f"{_LIB}/analysis:OutputGroupProviderTest",
+        f"{_LIB}/analysis:TopLevelArtifactHelperTest",
+        f"{_LIB}/buildtool:OutputArtifactConflictTest",
+        f"{_LIB}/query2/cquery:FilesOutputFormatterCallbackTest",
+        f"{_LIB}/remote:RemoteTests",
+        f"{_LIB}/skyframe:SequencedSkyframeExecutorTest",
+    ),
+    174: (
+        f"{_LIB}/bazel/bzlmod:BzlmodTests",
+        f"{_LIB}/bazel/repository/downloader:DownloaderTestSuite",
+    ),
+    173: (
+        f"{_LIB}/exec:ExecTests",
+        f"{_LIB}/remote:RemoteCircuitBreakerRecoveryIntegrationTest",
+        f"{_LIB}/remote:RemoteTests",
+        f"{_LIB}/remote/common:common",
+        f"{_LIB}/remote/http:http",
+        f"{_LIB}/remote/zstd:zstd",
+    ),
+    180: (f"{_LIB}/remote:RemoteTests",),
+    181: (
+        f"{_LIB}/remote:RemoteTests",
+        f"{_LIB}/remote/grpc:grpc",
+    ),
+    187: (
+        f"{_LIB}/remote:RemoteTests",
+        f"{_LIB}/remote/zstd:zstd",
+    ),
 }
 
 
@@ -149,8 +190,22 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
                 f"{_SHELL}/integration:platform_based_flags_test",
                 f"{_SHELL}/integration:flags_scoping_integration_tests",
             ),
+            169: (
+                f"{_PY}:remote_repo_contents_cache_test",
+                f"{_PY}:remote_repo_contents_cache_rewinding_test",
+            ),
+            168: (
+                f"{_SHELL}/bazel/remote:build_without_the_bytes_test",
+                f"{_SHELL}/integration:build_event_stream_test",
+                f"{_SHELL}/integration:test_test",
+            ),
         }
-    ),
+    )
+    # These targets have the tag no_windows.
+    | {
+        182: (f"{_SHELL}/bazel:bazel_coverage_sh_test",),
+        183: (f"{_LIB}/buildeventservice:BazelBuildEventServiceModuleTest",),
+    },
     "windows": _with_java(
         {
             150: (
@@ -162,6 +217,7 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
                 f"{_PY}:remote_repo_contents_cache_test",
                 f"{_PY}:runfiles_test",
             ),
+            169: (f"{_PY}:remote_repo_contents_cache_test",),
         }
     )
     # On other systems, these targets have none of their tests.
@@ -468,6 +524,145 @@ MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
         f"{_LIB}/worker:WorkerTests": _tests(
             "WorkerModuleTest",
             "buildStarting_manyLeftovers_areNotDeletedByCaller",
+        ),
+    },
+    169: {
+        f"{_LIB}/remote:RemoteTests": (
+            *_tests("RemoteActionInputFetcherTest", "prefetchFiles_keptRepoFileWithWrongContents_downloadedAgain"),
+            *_tests(
+                "RemoteExternalOverlayFileSystemTest",
+                "injectRemoteRepo_afterCommandWithoutCache_keepsDownloadedFilesInUse",
+                "injectRemoteRepo_afterFailedPrefetchAndFetch_keepsDownloadedFilesInUse",
+                "injectRemoteRepo_afterInterruptedPrefetch_keepsDownloadedFilesInUse",
+                "injectRemoteRepo_otherContentsInNextCommand_deletesDownloadedFiles",
+                "injectRemoteRepo_sameContentsAfterFetch_deletesFetchedFiles",
+                "injectRemoteRepo_sameContentsAfterMaterialization_deletesAddedFiles",
+                "injectRemoteRepo_sameContentsAfterReplacementWithSymlink_deletesSymlink",
+                "injectRemoteRepo_sameContentsInNextCommand_deletesAddedFiles",
+                "injectRemoteRepo_sameContentsInNextCommand_keepsAddedFileInUse",
+                "injectRemoteRepo_sameContentsInNextCommand_keepsDownloadedFilesInUse",
+            ),
+        ),
+    },
+    168: {
+        f"{_LIB}/analysis:TopLevelArtifactHelperTest": _tests(
+            "TopLevelArtifactHelperTest",
+            "contextForTestedTarget_addsDefaultOutputGroup",
+            "contextForTestedTarget_defaultOutputGroupRequested_unchanged",
+        ),
+        f"{_LIB}/buildtool:OutputArtifactConflictTest": _tests(
+            "OutputArtifactConflictTest",
+            "testedTargetHasConflictInDefaultOutputs_otherOutputGroupRequested_targetFails",
+        ),
+        f"{_SHELL}/bazel/remote:build_without_the_bytes_test": _tests(
+            "",
+            "test_alias_of_test_with_output_groups_no_skymeld",
+            "test_alias_of_test_with_output_groups_skymeld",
+        ),
+        f"{_SHELL}/integration:test_test": _tests(
+            "",
+            "test_default_output_group_built_for_tested_targets_only_no_skymeld",
+            "test_default_output_group_built_for_tested_targets_only_skymeld",
+            "test_default_output_group_not_built_for_untested_targets_by_kind_of_test",
+            "test_default_output_group_of_aspect_not_built_for_tested_target",
+            "test_output_groups_with_build_tests_only",
+            "test_reported_output_groups_of_tested_and_untested_targets",
+            "test_validation_failure_of_untested_target_with_output_groups",
+        ),
+    },
+    174: {
+        f"{_LIB}/bazel/repository/downloader:DownloaderTestSuite": (
+            *_tests("HttpConnectorTest", "badHost_failsWithoutWaiting"),
+            *_tests(
+                "HttpDownloaderTest",
+                "downloadAndRead_missingFilesDoNotTriggerDnsBackoff",
+                "downloadAndRead_retriesEveryUrlAfterAnUnknownHost",
+                "downloadAndRead_unknownHostHonorsConfiguredRetryLimits",
+                "downloadAndRead_unknownMirrorOfMissingFile_failsWithoutWaiting",
+                "download_unknownHostFallsBackWithoutWaiting",
+                "download_unknownHostWithRetryableFailure_waitsOnlyOnce",
+                "download_unknownHostWithoutWait_keepsDownloadManagerRetries",
+                "download_unknownMirrorOfMissingFile_retriesMirror",
+            ),
+        ),
+    },
+    182: {
+        f"{_SHELL}/bazel:bazel_coverage_sh_test": _tests("", "test_bep_has_combined_report_only_if_it_was_built"),
+    },
+    183: {
+        f"{_LIB}/buildeventservice:BazelBuildEventServiceModuleTest": _tests(
+            "BazelBuildEventServiceModuleTest",
+            "testBeforeSecondCommand_profileUploadedBeforeItIsOverwritten",
+        ),
+    },
+    173: {
+        f"{_LIB}/exec:ExecTests": _tests(
+            "SpawnRunnerTest",
+            "prefetchInputsAndWait_localError_doesNotRetryBuild",
+            "prefetchInputsAndWait_missingBlobOfUnknownInput_retriesBuild",
+        ),
+        f"{_LIB}/remote:RemoteTests": (
+            *_tests("GrpcCacheClientTest", "compressedDownloadFailsWhenDataIsNotCompressed"),
+            *_tests(
+                "RemoteActionInputFetcherTest",
+                "prefetchFiles_corruptedBlob_reportsLostInputs",
+                "prefetchFiles_corruptedBlobs_warnsOnce",
+                "prefetchFiles_expiredDeadlines_warnsOnce",
+                "prefetchFiles_localDiskFull_keepsError",
+                "prefetchFiles_permissionDenied_keepsError",
+                "prefetchFiles_unavailableCache_reportsLostInputsAndCauseOnce",
+                "prefetchFiles_unreachableHttpCache_reportsLostInputs",
+            ),
+        ),
+        f"{_LIB}/remote:RemoteCircuitBreakerRecoveryIntegrationTest": _tests(
+            "RemoteCircuitBreakerRecoveryIntegrationTest",
+            "transientFailure_withRetries_downloadsInput",
+            "unavailableCache_recreatesInputAndReportsCause",
+        ),
+        f"{_LIB}/remote/common:common": _tests("BulkTransferExceptionTest", "shouldLimitTheNumberOfMessages"),
+        f"{_LIB}/remote/http:http": _tests("HttpCacheClientTest", "downloadWithWrongContentEncoding_isCorrupt"),
+    },
+    180: {
+        f"{_LIB}/remote:RemoteTests": _tests(
+            "ReferenceCountedChannelTest",
+            "getServerCapabilities_interruptedWhileAnotherThreadAsks_throwsInterruptedException",
+            "getServerCapabilities_interrupted_throwsInterruptedException",
+        ),
+    },
+    181: {
+        f"{_LIB}/remote:RemoteTests": _tests(
+            "GoogleChannelConnectionFactoryTest",
+            "capabilitiesArrive_channelIsOpenUntilRelease",
+            "capabilitiesFail_shutsDownChannel",
+            "releaseBeforeCapabilitiesArrive_shutsDownChannel",
+        ),
+        f"{_LIB}/remote/grpc:grpc": (
+            *_tests(
+                "DynamicConnectionPoolTest",
+                "closePool_whileConnectionIsCreated_noNewConnectionAllowed",
+                "closePool_whileConnectionTerminates_createDoesNotBlock",
+            ),
+            *_tests(
+                "SharedConnectionFactoryTest",
+                "closeFactory_beforeSubscriptionToReservedConnection_notCreated",
+                "closeFactory_closeConnectionsWithFatalError",
+                "closeFactory_whileNewConnectionIsDelivered_disposesCreation",
+            ),
+        ),
+    },
+    187: {
+        f"{_LIB}/remote:RemoteTests": _tests(
+            "GrpcCacheClientTest",
+            "downloadBlob_callEndsAfterBlob_isNotCancelled",
+            "downloadBlob_compressedFrameNotEnded_waits",
+            "downloadBlob_emptyMessageAfterBlob_isIgnored",
+            "downloadBlob_errorBeforeLastByte_fails",
+            "downloadBlob_interrupted_cancelsCall",
+            "downloadBlob_serverDoesNotEndCall_cancelsCallAndSucceeds",
+            "downloadBlob_serverDoesNotEndCalls_freesConnection",
+            "downloadBlob_tooManyBytes_fails",
+            "downloadBlob_withoutVerification_waitsForEndOfCall",
+            "downloadBlob_wrongOrIncompleteContent_waitsForEndOfCallAndFails",
         ),
     },
 }

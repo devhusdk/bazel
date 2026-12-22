@@ -20,6 +20,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree
 
+import check_targets
 import prs
 
 WINDOWS = os.name == "nt"
@@ -82,19 +83,6 @@ class Sources:
                 + (result.stdout + result.stderr).decode(errors="replace")
             )
         return result.stdout
-
-    def missing_tests(self, tests):
-        """Returns the tests whose class or method isn't in the checked out sources."""
-        lines = self.git(
-            "grep", "-hE", r"class [A-Za-z]|(void|def|function) +[A-Za-z]|^TEST", "--", "src/test", "src/tools"
-        ).decode(errors="replace")
-        classes = {"", *re.findall(r"\bclass (\w+)", lines)}
-        methods = set(re.findall(r"\b(?:void|def|function) +(\w+) *\(", lines))
-        for test_class, method in re.findall(r"^TEST(?:_F)?\((\w+), (\w+)\)", lines, re.MULTILINE):
-            classes.add(test_class)
-            methods.add(method)
-        names = {test: test.split("#") for test in tests}
-        return sorted(test for test, (cls, method) in names.items() if cls not in classes or method not in methods)
 
     def check_out(self, commit):
         self.git("reset", "-q", "--hard", commit)
@@ -440,11 +428,9 @@ def main():
     tree = sources.git("rev-parse", "HEAD^{tree}").decode().strip()
     report.write(f"{options.job}: tree {tree} of {active_heads()}")
     # A wrong name or a change that can't be taken back should show now, not after hours of tests.
-    missing = sources.missing_tests(
-        test for pr, targets in tests.items() for target in targets for test in must_run(options.job, pr, target)
-    )
-    if missing:
-        sys.exit(f"MUST_RUN has tests that aren't in the merged tree: {', '.join(missing)}")
+    misplaced = check_targets.misplaced(sources.path, options.job)
+    if misplaced:
+        sys.exit("\n".join(misplaced))
     for case in cases:
         say(f"PR {case.pr} {case.name}:\n{sources.prepare(case)}")
 
