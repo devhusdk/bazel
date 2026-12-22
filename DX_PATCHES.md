@@ -341,6 +341,10 @@ Not filed yet:
   "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
   identical one, its links are created at their final path, as Windows resolves a relative target
   when the link is created. Stacked on #33613.
+- Run the local spawn that writes a test's `test.xml` before all other waiting local spawns. It asks
+  for resources of its own after the test has run, and used to queue behind every local action that
+  was already waiting, so finished tests stayed unreported. Under dynamic execution it still queues
+  last, like every local branch. Split coverage post-processing keeps its place in the queue.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
