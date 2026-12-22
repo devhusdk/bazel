@@ -16,6 +16,8 @@ package com.google.devtools.build.lib.remote.zstd;
 import com.github.luben.zstd.BufferPool;
 import com.github.luben.zstd.RecyclingBufferPool;
 import com.github.luben.zstd.ZstdBufferDecompressingStreamNoFinalizer;
+import com.github.luben.zstd.ZstdIOException;
+import com.google.devtools.build.lib.remote.common.CorruptDownloadException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
@@ -90,7 +92,11 @@ public final class ZstdDecompressingOutputStream extends OutputStream {
       int produced;
       do {
         output.clear();
-        produced = decompressor.read(output);
+        try {
+          produced = decompressor.read(output);
+        } catch (ZstdIOException e) {
+          throw new CorruptDownloadException("Failed to decompress: " + e.getMessage(), e);
+        }
         out.write(output.array(), output.arrayOffset(), produced);
         // Output that doesn't fit into the buffer stays in the decompressor until the next read,
         // so read until it neither consumes input nor produces output.
