@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # The head of dx11-windows-terminate-race, and the commit of dx-10.0.0-dx10 that it is based on.
-  HEAD_SHA: dc02e3b239a41dd3a03673a9043e8c43c3d78754
+  HEAD_SHA: 0133ab8760c93732c73116655d8374293012ab38
   BASE_SHA: 710f0d61ae14087884303f29e0b9e3762067d747
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
