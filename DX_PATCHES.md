@@ -225,6 +225,10 @@ Filed upstream:
 
 Not filed yet:
 
+- End a remote cache download whose blob has arrived in full and matches its digest, even if the
+  server doesn't end the call. Bazel gives it one second and then cancels the call. It waited for
+  `--remote_grpc_download_idle_timeout` (60 s): 30 downloads of a rules_dx server took that much
+  longer.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
