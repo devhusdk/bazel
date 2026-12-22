@@ -22,8 +22,8 @@ HEADS = {
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    154: "3cccdc7c8ac37b3745e9d870b4be48c3ffc0dd1f",
-    # Contains 154.
+    154: "d13f5c3d7d820521259843933cb4e8de6802f457",
+    # Contains the first commit of 154.
     130: "c3a7b68b0977577c8d366e17ef817a4aedae75d3",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
