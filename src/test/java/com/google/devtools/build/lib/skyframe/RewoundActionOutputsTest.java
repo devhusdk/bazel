@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.actions.util.ActionCacheTestHelper.AMNESIAC_CACHE;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
@@ -29,17 +30,25 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.BuildFailedException;
 import com.google.devtools.build.lib.actions.LostInputsExecException;
 import com.google.devtools.build.lib.actions.util.TestAction;
+import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.clock.BlazeClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.remote.AbstractActionInputPrefetcher;
+import com.google.devtools.build.lib.remote.RemoteRewoundActionSynchronizer;
 import com.google.devtools.build.lib.util.CrashFailureDetails;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
+import com.google.devtools.build.lib.vfs.LocalOutputService;
+import com.google.devtools.build.lib.vfs.OutputService;
+import com.google.devtools.build.lib.vfs.OutputService.RewoundActionSynchronizer;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.skyframe.WalkableGraph;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -52,6 +61,8 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
   /** The output that can't be deleted, if any. */
   private volatile PathFragment undeletablePath;
 
+  private RewoundActionSynchronizer rewoundActionSynchronizer = RewoundActionSynchronizer.NOOP;
+
   @Override
   protected FileSystem createFileSystem() {
     return new InMemoryFileSystem(BlazeClock.instance(), DigestHashFunction.SHA256) {
@@ -61,6 +72,16 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
           throw new IOException("file is in use");
         }
         return super.delete(path);
+      }
+    };
+  }
+
+  @Override
+  protected OutputService createOutputService(BlazeDirectories directories) {
+    return new LocalOutputService(directories) {
+      @Override
+      public RewoundActionSynchronizer getRewoundActionSynchronizer() {
+        return rewoundActionSynchronizer;
       }
     };
   }
@@ -121,6 +142,58 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
     assertContainsEvent("disk full");
     assertThat(tree.getPath().getChild("child").exists()).isFalse();
     assertThat(tree.getPath().getChild("temporary").exists()).isFalse();
+  }
+
+  @Test
+  public void rewoundActionFails_partialOutputDeletedAfterUploadHasEnded() throws Exception {
+    // The graph is only used for actions that have inputs and execute after another action has been
+    // rewound, which this test doesn't have.
+    var remoteSynchronizer =
+        new RemoteRewoundActionSynchronizer(
+            mock(AbstractActionInputPrefetcher.class), mock(WalkableGraph.class));
+    rewoundActionSynchronizer = remoteSynchronizer;
+    Artifact foo = createDerivedArtifact("foo");
+    Artifact bar = createDerivedArtifact("bar");
+    var upload =
+        new RemoteRewoundActionSynchronizer.Cancellable() {
+          private boolean cancelled = false;
+          private boolean endedBeforeDeletion = false;
+
+          @Override
+          public void requestCancellation() {
+            cancelled = true;
+          }
+
+          @Override
+          public void awaitCompletion() {
+            try {
+              endedBeforeDeletion = foo.getPath().exists();
+            } catch (IOException e) {
+              throw new UncheckedIOException(e);
+            }
+          }
+        };
+    registerAction(
+        new FakeAction(
+            emptyNestedSet,
+            foo,
+            (action, execution) -> {
+              write(foo, "foo");
+              if (execution == 1) {
+                return;
+              }
+              // One spawn has succeeded and its outputs are uploaded while the next one fails.
+              var unused = remoteSynchronizer.registerOutputUploadTask(action, upload);
+              throw new IOException("disk full");
+            }));
+    registerAction(losesInputOnce(foo, bar));
+
+    assertThrows(BuildFailedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
+
+    assertContainsEvent("disk full");
+    assertThat(upload.cancelled).isTrue();
+    assertThat(upload.endedBeforeDeletion).isTrue();
+    assertThat(foo.getPath().exists()).isFalse();
   }
 
   @Test

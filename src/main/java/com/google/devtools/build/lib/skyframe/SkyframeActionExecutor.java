@@ -1376,6 +1376,9 @@ public final class SkyframeActionExecutor {
       }
       try (SilentCloseable c =
           Profiler.instance().profile(ProfilerTask.INFO, "action.deleteIncompleteOutputs")) {
+        // An upload lists the outputs on disk and could thus store a partially deleted tree as the
+        // result of a spawn that succeeded.
+        outputService.getRewoundActionSynchronizer().prepareOutputsForDeletion(action);
         prepareAction();
       } catch (IOException e) {
         String message = "failed to delete incomplete output files of rewound action";
@@ -1389,8 +1392,6 @@ public final class SkyframeActionExecutor {
             /* catastrophe= */ true,
             createDetailedExitCode(message, Code.ACTION_OUTPUTS_DELETION_FAILURE));
       }
-      // The directories of tree artifacts have to be created again if an output is downloaded.
-      outputDirectoryHelper.invalidateTreeArtifactDirectoryCreation(action.getOutputs());
     }
 
     private String getOwnerLabelAsString(Action action) {
