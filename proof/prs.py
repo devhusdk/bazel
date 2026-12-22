@@ -23,14 +23,16 @@ HEADS = {
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
     130: "2b87f05b0631c98be304ebdcffc4d9bbde88e626",
     132: "4000fae02ff6851acab65afc30930b89a9087711",
-    # Waiting for fixes after their reviews.
+    # Run 50971607846 tests these two first: with a broken launcher, all Windows tests would fail.
     137: "",
     138: "",
     # Their own runs have the must-fail checks of 140, 141, 144 and 123.
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
-    141: "26961b8f116c9e4843214e62b53f201e628212a1",
+    # Waits for a fix after its review.
+    141: "",
     144: "3415c5e44dc21e9e79f0400ba5ea12279080b011",
-    123: "269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4",
+    # Waits for fixes after its review.
+    123: "",
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
