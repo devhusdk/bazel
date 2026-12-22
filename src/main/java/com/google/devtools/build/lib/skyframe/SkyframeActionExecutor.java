@@ -1324,8 +1324,7 @@ public final class SkyframeActionExecutor {
                 }
                 throw e;
               }
-              // A successful action still has to be postprocessed and thus isn't done.
-              if (wasRewound && result.isDone()) {
+              if (wasRewound && result.isFailure()) {
                 deleteIncompleteOutputs();
               }
               return result;
@@ -1362,13 +1361,17 @@ public final class SkyframeActionExecutor {
     }
 
     /**
-     * Deletes the outputs of a rewound action that didn't complete its new execution.
+     * Deletes the outputs of a rewound action that failed or lost an input when executed again.
      *
      * <p>Other actions may have obtained the metadata of the outputs before the action was rewound
      * and may still run after it has failed, e.g. with {@code --keep_going}. They download a
      * missing output again or report it as lost, but would mistake a partial output for the one
      * described by the metadata. This must thus be called before the lock acquired by {@link
      * OutputService.RewoundActionSynchronizer#enterActionPreparation} is released.
+     *
+     * <p>Must not be called after an interrupt, when a spawn may still write to the outputs and
+     * make the deletion fail. It isn't needed then since the interrupt also reaches the other
+     * actions, which can't acquire the lock for reading anymore.
      */
     private void deleteIncompleteOutputs() throws ActionExecutionException, InterruptedException {
       if (!actionFileSystemType().shouldDoEagerActionPrep()) {
