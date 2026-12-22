@@ -22,14 +22,17 @@ HEADS = {
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    130: "2b87f05b0631c98be304ebdcffc4d9bbde88e626",
-    132: "4000fae02ff6851acab65afc30930b89a9087711",
+    # Waits for a review of its new head, which run 50974344907 tests.
+    130: "",
+    # Waits for a fix after its review.
+    132: "",
     # Run 50971607846 tests these two first: with a broken launcher, all Windows tests would fail.
-    137: "868af4d480cb2839557fbc61989a308eaac24de2",
-    138: "ac99bd58c4a624532e9ff68d555ec5c45f6ac320",
+    # Then 868af4d480cb2839557fbc61989a308eaac24de2 and ac99bd58c4a624532e9ff68d555ec5c45f6ac320.
+    137: "",
+    138: "",
     # Their own runs have the must-fail checks of 140, 141, 144 and 123.
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
-    141: "6cfba0d72619120afe9acc19c779780a6dde8673",
+    141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
     123: "cd70f2cfa9df32d10c1c97c8efc0243fb88659cb",
 }
@@ -155,8 +158,18 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_PY}:remote_worker_test",
             f"{_PY}:windows_remote_test",
             f"{_PY}:py_test",
-            # New in the release workflow's Windows job, which now gates a release.
+            # With 134, a release needs all Windows tests of dx-release.yml.
+            f"{_PY}:launcher_test",
             "//src/tools/launcher:launcher_test",
+            "//src/test/cpp:blaze_util_test",
+            "//src/test/cpp/util:file_test",
+            f"{_LIB}/vfs:VfsWindowsTests",
+            f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
+            f"{_LIB}/sandbox:HardlinkSandboxedSpawnRunnerTest",
+            f"{_LIB}/bazel/rules:BazelStrategyModuleTest",
+            f"{_LIB}/sandbox:SmallTests",
+            f"{_LIB}/remote/disk:disk",
+            f"{_PY}:bazel_windows_symlinks_test",
         ),
         129: (
             f"{_PY}:remote_repo_contents_cache_test",
