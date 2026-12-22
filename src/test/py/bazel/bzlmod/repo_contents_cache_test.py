@@ -594,6 +594,50 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', stderr)
     self.assertNoUnexpectedWarning(stderr)
 
+  def testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "flags", error = "No space left on device")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  if rctx.attr.error:',
+            '    fail(rctx.attr.error)',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '  _repo_impl,',
+            '  attrs = {"error": attr.string()},',
+            ')',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertTrue(self.hasCacheEntry())
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+
+    # The command fails while it parses its options. If the check didn't run
+    # then, the disk would stay full and every other attempt fail as well.
+    exit_code, _, stderr = self.RunBazel(
+        [
+            'build',
+            '--repo_contents_cache_gc_min_free_space=1000000T',
+            '--@flags//:flag=1',
+            '@my_repo//:haha',
+        ],
+        allow_failure=True,
+    )
+    self.assertNotEqual(exit_code, 0)
+    self.assertIn('No space left on device', '\n'.join(stderr))
+    self.sleepUntilCacheEmpty()
+
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
         'MODULE.bazel',
