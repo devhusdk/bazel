@@ -135,7 +135,8 @@ One commit per PR, its head adapted to the base where needed.
   not a crash with exit code 37.
 - Keep no completion contexts in Skyframe: replayed target and aspect events rebuild theirs from
   the graph (#32757). Its author measured 14.97 GiB of live heap before and 10.90 GiB after, with
-  72,138 top-level targets. Downloads for replayed events still need #33621.
+  72,138 top-level targets. A replayed event also gets its file system, and with it the prefetcher,
+  from the running build's output service, so #33621 above is redundant and can be dropped.
   The test depends on `actions`, because the base has no `completion_context` target.
 - Store blobs that the remote cache inlined in an action result in the disk cache too, so its
   entries also work without the remote (#33676).
@@ -247,7 +248,8 @@ Carried on 9.4.0-dxN, not here:
   user transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
-  and shared identical entries (#33528), `--repo_contents_cache_gc_keep_recent` and
+  (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
+  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent` and
   `--repo_contents_cache_gc_min_free_space`, holding entry locks only during commands, the
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
@@ -257,3 +259,8 @@ Carried on 9.4.0-dxN, not here:
   download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
+
+Not carried yet:
+
+- Allocate cached repository inodes on first lookup (#33745): opened on 2026-12-21 and not reviewed
+  upstream. Look at it again once it is.
