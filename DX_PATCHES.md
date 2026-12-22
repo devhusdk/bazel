@@ -196,6 +196,10 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

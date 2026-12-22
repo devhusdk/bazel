@@ -19,6 +19,8 @@ import os
 import tempfile
 from absl.testing import absltest
 from src.test.py.bazel.bzlmod import remote_repo_contents_cache_test_base
+from src.test.py.bazel.bzlmod.test_utils import read
+from src.test.py.bazel.bzlmod.test_utils import read_fetch_events
 
 # Whether repos containing symlinks that point out of the repo can be added to
 # the remote repo contents cache. If False, such repos are refetched instead of
@@ -468,6 +470,79 @@ class RemoteRepoContentsCacheTest(
     )
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
     self.assertFalse(os.path.exists(os.path.join(repo_dir, 'BUILD')))
+
+  def testProfileExplainsMiss(self):
+    if self.IsWindows():
+      # Otherwise the repo rule copies the file instead of linking to it.
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks'],
+          mode='a',
+      )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "linking", link_to = "//:data.txt")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile('data.txt')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.getenv("LOLOL")',
+            '  if rctx.attr.link_to:',
+            '    rctx.symlink(rctx.attr.link_to, "link")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl,'
+            ' attrs={"link_to": attr.label()})',
+        ],
+    )
+    profile = self.Path('profile.json')
+
+    def build_and_get_events(repo, value):
+      self.RunBazel(['clean', '--expunge'])
+      self.RunBazel(
+          ['build', '@%s//:haha' % repo, '--profile=' + profile],
+          env_add={'LOLOL': value},
+      )
+      # Values of environment variables can be secret.
+      self.assertNotIn(b'secret_', read(profile))
+      return [
+          e for e in read_fetch_events(profile) if '@@+repo+%s' % repo in e
+      ]
+
+    miss = 'Remote repo contents cache miss for @@+repo+my_repo: '
+    not_fetched = "Fetching @@+repo+my_repo: repo hasn't been fetched yet"
+    self.assertEqual(
+        build_and_get_events('my_repo', 'secret_one'),
+        [
+            miss
+            + 'no usable entry for this Bazel version, flags, repo rule'
+            ' definition and attributes',
+            not_fetched,
+        ],
+    )
+    self.assertEqual(build_and_get_events('my_repo', 'secret_one'), [])
+    self.assertEqual(
+        build_and_get_events('my_repo', 'secret_two'),
+        [
+            miss + 'no usable entry for the current value of ENV:LOLOL',
+            not_fetched,
+        ],
+    )
+
+    events = build_and_get_events('linking', 'secret_one')
+    self.assertLen(events, 3)
+    self.assertRegex(
+        events[2],
+        r'^Not caching @@\+repo\+linking remotely: symlink link -> .+data\.txt'
+        r" doesn't resolve within the repo$",
+    )
 
   def testRecordedInputs_differentValues(self):
     platform_file = self.ScratchFile('platform.txt')

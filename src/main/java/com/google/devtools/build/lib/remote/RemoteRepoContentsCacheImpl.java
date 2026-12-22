@@ -50,6 +50,8 @@ import com.google.devtools.build.lib.bazel.repository.DigestWriter;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.remote.common.ActionKey;
 import com.google.devtools.build.lib.exec.SpawnRunner;
 import com.google.devtools.build.lib.remote.Retrier.CircuitBreakerException;
@@ -118,6 +120,9 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private static final String REPO_DIRECTORY_PATH = "repo_contents";
   private static final Splitter SPLIT_ON_SPACE = Splitter.on(' ');
   private static final Splitter SPLIT_ON_NEWLINE = Splitter.on('\n').omitEmptyStrings();
+
+  /** Repo rules can record thousands of inputs. */
+  private static final int MAX_DESCRIBED_INPUTS = 10;
 
   // addOutputFiles and addOutputDirectories are deprecated in REAPI v2 in favor of addOutputPaths,
   // but are populated here for backwards compatibility with older RE backends.
@@ -286,7 +291,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     if (!context.getReadCachePolicy().allowRemoteCache()) {
       return false;
     }
-    var finalEntry = fetchFinalCacheEntry(env, context, predeclaredInputHash);
+    var finalEntry = fetchFinalCacheEntry(env, context, repoName, predeclaredInputHash);
     if (env.valuesMissing() || finalEntry == null) {
       return false;
     }
@@ -322,7 +327,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       return false;
     }
     var outdatedReason =
-        RepoRecordedInput.isAnyValueOutdated(env, directories, maybeRecordedInputs.get());
+        RepoRecordedInput.isAnyValueOutdated(
+            env, directories, maybeRecordedInputs.get(), /* includeEnvValues= */ false);
     if (env.valuesMissing() || outdatedReason.isPresent()) {
       env.getListener()
           .handle(
@@ -493,8 +499,11 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
      * try them in order.
      *
      * @param nextInputHashes the keys under which the next AC entries should be looked up
+     * @param recordedInputs the inputs whose current values are part of the keys
      */
-    record Intermediate(ImmutableList<String> nextInputHashes) implements CacheEntry {}
+    record Intermediate(
+        ImmutableList<String> nextInputHashes, ImmutableSet<RepoRecordedInput> recordedInputs)
+        implements CacheEntry {}
 
     /**
      * The cache entry didn't match any of the formats expected by this version of the remote repo
@@ -512,18 +521,26 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
   private CacheEntry.Final fetchFinalCacheEntry(
       SkyFunction.Environment env,
       RemoteActionExecutionContext context,
+      RepositoryName repoName,
       String predeclaredInputHash)
       throws IOException, InterruptedException {
     var currentHashes = ImmutableList.of(predeclaredInputHash);
+    // The inputs with which the lookup got furthest.
+    var lastRecordedInputs = ImmutableSet.<RepoRecordedInput>of();
     while (!currentHashes.isEmpty()) {
       var nextHashes = ImmutableList.<String>builder();
+      var recordedInputs = ImmutableSet.<RepoRecordedInput>builder();
       for (var hash : currentHashes) {
         switch (fetchCacheEntry(env, context, hash)) {
           case CacheEntry.Final finalEntry -> {
             return finalEntry;
           }
-          case CacheEntry.Intermediate(ImmutableList<String> nextInputHashes) ->
-              nextHashes.addAll(nextInputHashes);
+          case CacheEntry.Intermediate(
+              ImmutableList<String> nextInputHashes,
+              ImmutableSet<RepoRecordedInput> entryInputs) -> {
+            nextHashes.addAll(nextInputHashes);
+            recordedInputs.addAll(entryInputs);
+          }
           case CacheEntry.Invalid(String reason) -> env.getListener().handle(Event.warn(reason));
           case null -> {
             // Keep checking hashes to batch missing values in fewer restarts.
@@ -535,8 +552,34 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         return null;
       }
       currentHashes = nextHashes.build();
+      var currentRecordedInputs = recordedInputs.build();
+      if (!currentRecordedInputs.isEmpty()) {
+        lastRecordedInputs = currentRecordedInputs;
+      }
     }
+    Profiler.instance()
+        .logEvent(
+            ProfilerTask.REPOSITORY_FETCH,
+            "Remote repo contents cache miss for %s: no usable entry for %s"
+                .formatted(repoName, describeInputs(lastRecordedInputs)));
     return null;
+  }
+
+  /** Names the given recorded inputs. Doesn't contain their values, which can be secret. */
+  private static String describeInputs(ImmutableSet<RepoRecordedInput> inputs) {
+    if (inputs.isEmpty()) {
+      return "this Bazel version, flags, repo rule definition and attributes";
+    }
+    var names =
+        inputs.stream()
+            .limit(MAX_DESCRIBED_INPUTS)
+            .map(RepoRecordedInput::toString)
+            .collect(joining(", "));
+    return "the current value of "
+        + names
+        + (inputs.size() > MAX_DESCRIBED_INPUTS
+            ? " and %d more".formatted(inputs.size() - MAX_DESCRIBED_INPUTS)
+            : "");
   }
 
   // Returns null if and only if values are missing.
@@ -554,7 +597,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
     WorkerSkyKeyComputeState.yieldForFuture(env, cachedActionResultFuture);
     var cachedActionResult = getFromFuture(cachedActionResultFuture);
     if (cachedActionResult == null) {
-      return new CacheEntry.Intermediate(ImmutableList.of());
+      return new CacheEntry.Intermediate(ImmutableList.of(), ImmutableSet.of());
     }
     var actionResult = cachedActionResult.actionResult();
 
@@ -616,7 +659,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       }
       nextHashes.add(rollingHash);
     }
-    return new CacheEntry.Intermediate(nextHashes.build());
+    return new CacheEntry.Intermediate(nextHashes.build(), uniqueNextInputs);
   }
 
   private String rollForwardHash(String hash, RepoRecordedInput.WithValue inputWithValue) {
