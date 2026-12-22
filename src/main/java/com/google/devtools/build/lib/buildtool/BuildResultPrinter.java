@@ -47,6 +47,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Objects;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 /** Handles --show_result and --experimental_show_artifacts. */
@@ -162,6 +163,13 @@ class BuildResultPrinter {
 
     Collection<ConfiguredTarget> targetsToPrint = filterTargetsToPrint(configuredTargets);
     TopLevelArtifactContext context = request.getTopLevelArtifactContext();
+    ImmutableSet<ConfiguredTarget> testedTargets =
+        result.getTestTargets() == null
+            ? ImmutableSet.of()
+            : ImmutableSet.copyOf(result.getTestTargets());
+    TopLevelArtifactContext testedContext = TopLevelArtifactHelper.contextForTestedTarget(context);
+    Function<ConfiguredTarget, TopLevelArtifactContext> targetContext =
+        target -> testedTargets.contains(target) ? testedContext : context;
 
     // `essentialBudget` tracks the number of non-empty successful/skipped results that can be
     // printed under --show_result.
@@ -177,7 +185,7 @@ class BuildResultPrinter {
         splitConfiguredTargetsByResultReturnRemaining(
             targetsToPrint,
             result,
-            context,
+            targetContext,
             configuredTargetsToSkip,
             partitionedAspectKeys.validationAspects,
             targetRootCauses,
@@ -239,7 +247,7 @@ class BuildResultPrinter {
     outputConfiguredTargets(
         outErr,
         prettyPrinter,
-        context,
+        targetContext,
         succeeded,
         artifactsToPrintPerTarget,
         failed,
@@ -265,7 +273,7 @@ class BuildResultPrinter {
   private static int splitConfiguredTargetsByResultReturnRemaining(
       Collection<ConfiguredTarget> configuredTargets,
       BuildResult result,
-      TopLevelArtifactContext context,
+      Function<ConfiguredTarget, TopLevelArtifactContext> targetContext,
       Collection<ConfiguredTarget> configuredTargetsToSkip,
       ImmutableList<AspectKey> validationAspects,
       ImmutableMap<ConfiguredTargetKey, NestedSet<Cause>> targetRootCauses,
@@ -296,7 +304,8 @@ class BuildResultPrinter {
       } else if (successfulTargets.contains(target)
           && !unsuccessfulValidationTargets.contains(targetKey)) {
         succeeded.add(target);
-        ArrayList<Artifact> artifactsToPrint = getArtifactsToPrint(target, context);
+        ArrayList<Artifact> artifactsToPrint =
+            getArtifactsToPrint(target, targetContext.apply(target));
         artifactsToPrintPerTarget.add(artifactsToPrint);
         if (!artifactsToPrint.isEmpty()) {
           essentialBudget--;
@@ -398,7 +407,7 @@ class BuildResultPrinter {
   private static void outputConfiguredTargets(
       OutErr outErr,
       PathPrettyPrinter prettyPrinter,
-      TopLevelArtifactContext context,
+      Function<ConfiguredTarget, TopLevelArtifactContext> targetContext,
       ArrayList<ConfiguredTarget> succeeded,
       ArrayList<ArrayList<Artifact>> artifactsToPrintPerTarget,
       ArrayList<ConfiguredTarget> failed,
@@ -418,7 +427,8 @@ class BuildResultPrinter {
         if (!omitNothingToBuild) {
           outErr.printErr(
               String.format(
-                  "Target %s up-to-date (%s)\n", label, nothingToBuildMessage(target, context)));
+                  "Target %s up-to-date (%s)\n",
+                  label, nothingToBuildMessage(target, targetContext.apply(target))));
         }
         continue;
       }

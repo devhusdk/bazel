@@ -1633,7 +1633,7 @@ public class BuildViewTest extends BuildViewTestBase {
         new TopLevelArtifactContext(
             false,
             OutputGroupInfo.determineOutputGroups(
-                outputGroups, OutputGroupInfo.ValidationMode.OFF, /* shouldRunTests= */ false),
+                outputGroups, OutputGroupInfo.ValidationMode.OFF),
             failOnUnknownOutputGroups,
             /* forRunCommand= */ false);
     return update(context, ImmutableList.copyOf(aspects), targets);
