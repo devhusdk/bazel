@@ -31,6 +31,7 @@ import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
 import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.core.SingleEmitter;
 import io.reactivex.rxjava3.observers.TestObserver;
 import io.reactivex.rxjava3.subjects.SingleSubject;
 import java.io.IOException;
@@ -466,6 +467,29 @@ public class SharedConnectionFactoryTest {
     observer
         .assertError(IllegalStateException.class)
         .assertError(e -> e.getMessage().contains("closed"));
+  }
+
+  @Test
+  public void closeFactory_whileNewConnectionIsDelivered_disposesCreation() throws IOException {
+    AtomicBoolean disposed = new AtomicBoolean(false);
+    AtomicReference<SingleEmitter<Connection>> emitter = new AtomicReference<>();
+    AtomicReference<SharedConnectionFactory> factory = new AtomicReference<>();
+    // The emitter counts as disposed as soon as it has a value, before that value has arrived.
+    when(connectionFactory.create())
+        .thenAnswer(
+            invocation ->
+                Single.<Connection>create(emitter::set)
+                    .doOnDispose(() -> disposed.set(true))
+                    .doOnSuccess(unused -> factory.get().close()));
+    factory.set(new SharedConnectionFactory(connectionFactory, 1));
+    TestObserver<SharedConnection> observer = factory.get().create().test();
+
+    emitter.get().onSuccess(connection);
+
+    observer
+        .assertError(IllegalStateException.class)
+        .assertError(e -> e.getMessage().contains("closed"));
+    assertThat(disposed.get()).isTrue();
   }
 
   @Test

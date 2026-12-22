@@ -95,7 +95,9 @@ public class SharedConnectionFactory implements ConnectionPool {
       closed = true;
 
       Disposable d = connectionCreationDisposable.getAndSet(null);
-      if (d != null && !d.isDisposed()) {
+      if (d != null) {
+        // Even if it already counts as disposed. That is also the case while a new connection is on
+        // its way to connectionAsyncSubject, which no longer takes it below.
         d.dispose();
       }
 
