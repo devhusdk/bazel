@@ -78,7 +78,9 @@ public class CompactPersistentActionCache implements ActionCache {
   // cache records.
   private static final int VALIDATION_KEY = -10;
 
-  private static final int VERSION = 26;
+  // The base's version 26 plus the list of scheduling dependencies. Upstream numbers its later
+  // formats from 27, and this one differs from all of them.
+  private static final int VERSION = 2601;
 
   /**
    * A timestamp, represented as the number of minutes since the Unix epoch.
@@ -872,9 +874,12 @@ public class CompactPersistentActionCache implements ActionCache {
     if (entry.discoversInputs()) {
       maxDiscoveredInputsSize +=
           1 // pruned inputs presence marker
-              + VarInt.MAX_VARINT_SIZE // length
+              + VarInt.MAX_VARINT_SIZE // direct length
               + (VarInt.MAX_VARINT_SIZE // execPath
-                  * entry.getDiscoveredInputPaths().size());
+                  * entry.getDirectDiscoveredInputPaths().size())
+              + VarInt.MAX_VARINT_SIZE // scheduling dep length
+              + (VarInt.MAX_VARINT_SIZE // execPath
+                  * entry.getSchedulingDepDiscoveredInputPaths().size());
     }
 
     int estimatedOutputMetadataSize = 1; // presence marker
@@ -926,11 +931,8 @@ public class CompactPersistentActionCache implements ActionCache {
     VarInt.putVarInt(entry.discoversInputs() ? 1 : 0, sink);
     if (entry.discoversInputs()) {
       VarInt.putVarInt(entry.prunedInputs() ? 1 : 0, sink);
-      ImmutableList<String> discoveredInputPaths = entry.getDiscoveredInputPaths();
-      VarInt.putVarInt(discoveredInputPaths.size(), sink);
-      for (String discoveredInputPath : discoveredInputPaths) {
-        VarInt.putVarInt(indexer.getOrCreateIndex(discoveredInputPath), sink);
-      }
+      encodeDiscoveredInputPaths(entry.getDirectDiscoveredInputPaths(), sink);
+      encodeDiscoveredInputPaths(entry.getSchedulingDepDiscoveredInputPaths(), sink);
     }
 
     VarInt.putVarInt(entry.hasOutputMetadata() ? 1 : 0, sink);
@@ -984,6 +986,27 @@ public class CompactPersistentActionCache implements ActionCache {
     return sink.toByteArray();
   }
 
+  private void encodeDiscoveredInputPaths(
+      ImmutableList<String> paths, UnsynchronizedByteArrayOutputStream sink) throws IOException {
+    VarInt.putVarInt(paths.size(), sink);
+    for (String path : paths) {
+      VarInt.putVarInt(indexer.getOrCreateIndex(path), sink);
+    }
+  }
+
+  private ImmutableList<String> decodeDiscoveredInputPaths(ByteBuffer source) throws IOException {
+    int numDiscoveredInputs = VarInt.getVarInt(source);
+    if (numDiscoveredInputs < 0) {
+      throw new IOException("Invalid discovered input count: " + numDiscoveredInputs);
+    }
+    ImmutableList.Builder<String> builder =
+        ImmutableList.builderWithExpectedSize(numDiscoveredInputs);
+    for (int i = 0; i < numDiscoveredInputs; i++) {
+      builder.add(getStringForIndex(indexer, VarInt.getVarInt(source)));
+    }
+    return builder.build();
+  }
+
   private static String getStringForIndex(StringIndexer indexer, int index) throws IOException {
     String path = index >= 0 ? indexer.getStringForIndex(index) : null;
     if (path == null) {
@@ -1004,6 +1027,7 @@ public class CompactPersistentActionCache implements ActionCache {
       byte[] digest = MetadataDigestUtils.read(source);
 
       ImmutableList<String> discoveredInputPaths = null;
+      ImmutableList<String> schedulingDepDiscoveredInputPaths = null;
       boolean prunedInputs = false;
       int discoveredInputsPresenceMarker = VarInt.getVarInt(source);
       if (discoveredInputsPresenceMarker != 0) {
@@ -1018,18 +1042,8 @@ public class CompactPersistentActionCache implements ActionCache {
           }
           prunedInputs = true;
         }
-        int numDiscoveredInputs = VarInt.getVarInt(source);
-        if (numDiscoveredInputs < 0) {
-          throw new IOException("Invalid discovered input count: " + numDiscoveredInputs);
-        }
-        ImmutableList.Builder<String> builder =
-            ImmutableList.builderWithExpectedSize(numDiscoveredInputs);
-        for (int i = 0; i < numDiscoveredInputs; i++) {
-          int id = VarInt.getVarInt(source);
-          String filename = getStringForIndex(indexer, id);
-          builder.add(filename);
-        }
-        discoveredInputPaths = builder.build();
+        discoveredInputPaths = decodeDiscoveredInputPaths(source);
+        schedulingDepDiscoveredInputPaths = decodeDiscoveredInputPaths(source);
       }
 
       int outputMetadataPresenceMarker = VarInt.getVarInt(source);
@@ -1040,6 +1054,7 @@ public class CompactPersistentActionCache implements ActionCache {
         return new ActionCache.Entry(
             digest,
             discoveredInputPaths,
+            schedulingDepDiscoveredInputPaths,
             prunedInputs,
             /* outputFileMetadata= */ ImmutableMap.of(),
             /* outputTreeMetadata= */ ImmutableMap.of(),
@@ -1122,6 +1137,7 @@ public class CompactPersistentActionCache implements ActionCache {
       return new ActionCache.Entry(
           digest,
           discoveredInputPaths,
+          schedulingDepDiscoveredInputPaths,
           prunedInputs,
           outputFiles.buildOrThrow(),
           outputTrees.buildOrThrow(),
