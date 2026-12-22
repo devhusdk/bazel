@@ -1,5 +1,7 @@
 """What the dx11 integration run tests. run.py reads this file.
 
+This version tests what the dry run 51187813064 of dx-release.yml leaves out at the same commit: see TESTS.
+
 An empty string in HEADS leaves the tests and cases of a PR out. To add a PR: merge it into
 test-dx11-integration, then set LANDING and add it to HEADS, TESTS and MUST_RUN. run.py stops at once if
 a head isn't in LANDING or if a target doesn't have a test that MUST_RUN names. check_targets.py finds the
@@ -12,8 +14,8 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 # dx-10.0.0-dx10 before 150. With 150 its tree is 014fe0d4685ed53eac6d680d50d5f4520aa3a883.
 BASE = "6ee9013a8a3664c5e4f8d3752c146f7ad98c3782"
 
-# The tested commit: test-dx11-integration with the new last commit of 178.
-LANDING = "6a3e711f6e6a4b235495dab43296a8f209a9b4e5"
+# The tested commit: dx-10.0.0-dx11.
+LANDING = "a1586abbcad814511b6a7e79cd6b18d3fb6240aa"
 
 # In merge order. Review and proof of each: see bazel-10.0.0-dx11.md in the plans.
 HEADS = {
@@ -32,7 +34,7 @@ HEADS = {
     177: "ebfeb037f055af36f43e336ad10126e404db364d",
     126: "66dfb9fd12bed50616777946ba603d06250da7c9",
     178: "e83dad8d703582680faf786f77a6a43a83d7109c",
-    171: "ff13caf18d7f0e50e73c10790a5fc74279af93a1",
+    171: "9eeee512ec5f5fd853ba208faad2200cf92cdf40",
     179: "444ba614d9b7f4833b49d4c3086fd5c7f8851e9b",
     184: "e59c86511c8d4b746b68ad3663f64c291cc087a7",
     169: "65d955f1fd37d3a319283af323d97f53174a568b",
@@ -44,10 +46,16 @@ HEADS = {
     180: "45e85b77a1dc8a1a560647db61d0d4e388186201",
     181: "e3400f8cd895ed085eb76f16a90a10c5dde6a02d",
     187: "c68b7ba3a986dae0341d3d25c9ba0273a21c48be",
+    186: "e4bcad5535c2a1afe004761fbcac009e7f208e25",
+    175: "1daa8c14b637ffc21f3d08018cda700108bdee03",
+    188: "ce4fe47c3314536ce838bbd14286b03bfc9ad77d",
+    189: "9c9e5c2b3514a95ea2f9066979d21e31469903c6",
+    # Stands for all of the stack 123, 156, 166, 170 and 143.
+    123: "fd7eddb6028c9b5c814968c650f6b7ddbccf1178",
 }
 
 # PRs to test, for example (146, 155) after only their heads changed. Empty: all of them.
-ONLY: Tuple[int, ...] = (178,)
+ONLY: Tuple[int, ...] = ()
 
 # PRs whose cases below already ran at the heads above.
 CASES_DONE: Tuple[int, ...] = ()
@@ -170,6 +178,10 @@ def _with_java(others: Dict[int, Sequence[str]]) -> Dict[int, Sequence[str]]:
     return {pr: (*targets, *others.get(pr, ())) for pr, targets in _JAVA.items()}
 
 
+_REMOTE = f"{_LIB}/remote:RemoteTests"
+_REPOSITORY = f"{_LIB}/bazel/repository"
+_REPO_CONTENTS_CACHE_PY = f"{_PY}:repo_contents_cache_test"
+
 # Tests that have to pass on the merged tree. No test suites: Bazel reports only the tests in them.
 TESTS: Dict[str, Dict[int, Sequence[str]]] = {
     "linux": _with_java(
@@ -226,6 +238,34 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/windows:windows-tests",
             "//src/test/native/windows:process_test",
         ),
+    },
+    # The jobs of this run. The two above were in earlier ones, and the dry run has most of their targets.
+    # The target has the tag no_windows.
+    "linux-client": {189: (f"{_SHELL}/integration:client_test",)},
+    # On other systems, these targets have none of their tests.
+    "windows-native": {
+        171: (
+            f"{_LIB}/windows:windows-tests",
+            "//src/test/native/windows:process_test",
+        ),
+    },
+    # Every PR with tests of its own in RemoteTests.
+    "windows-remote": {pr: (_REMOTE,) for pr in (162, 164, 153, 173, 180, 181, 187, 188)}
+    | {pr: (_REMOTE, f"{_PY}:remote_repo_contents_cache_test") for pr in (169, 175)},
+    "windows-repository": {
+        186: (f"{_REPOSITORY}:RepositoryTests", f"{_REPOSITORY}/starlark:StarlarkTests"),
+        123: (
+            f"{_REPOSITORY}:RepositoryTests",
+            f"{_REPOSITORY}/cache:RepositoryCacheTests",
+            f"{_LIB}/bazel:BazelRepositoryModuleTest",
+            f"{_LIB}/runtime:RuntimeTests",
+        ),
+        126: (f"{_LIB}/bazel/bzlmod:BzlmodTests",),
+        174: (f"{_REPOSITORY}/downloader:DownloaderTestSuite",),
+    },
+    # These start the built Bazel.
+    "windows-repository-py": {
+        123: (_REPO_CONTENTS_CACHE_PY, f"{_PY}:bazel_vendor_test"),
     },
 }
 
@@ -663,6 +703,144 @@ MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
             "downloadBlob_tooManyBytes_fails",
             "downloadBlob_withoutVerification_waitsForEndOfCall",
             "downloadBlob_wrongOrIncompleteContent_waitsForEndOfCallAndFails",
+        ),
+    },
+    186: {
+        f"{_REPOSITORY}:RepositoryTests": _tests(
+            "RepositoryDelegatorTest",
+            "download_oneThread_extensionsDownloadAtTheSameTime",
+            "download_oneThread_failureDoesNotAffectOtherRepos",
+            "download_oneThread_interruptStopsDownloadsAndAllowsRefetch",
+            "download_oneThread_limitsDownloads",
+            "download_oneThread_reposDownloadAtTheSameTime",
+        ),
+        f"{_REPOSITORY}/starlark:StarlarkTests": _tests(
+            "StarlarkBaseExternalContextTest",
+            "downloadAndExtract_freesHostThreadWhileDownloading",
+            "download_asyncWait_freesHostThreadWhileDownloading",
+            "download_freesHostThreadWhileDownloading",
+        ),
+    },
+    175: {
+        _REMOTE: _tests(
+            "RemoteExternalOverlayFileSystemTest",
+            "ensureSubtreeMaterialized_concurrentCallers_materializedOnce",
+            "ensureSubtreeMaterialized_failed_startsOver",
+            "ensureSubtreeMaterialized_fileDeletedAfterCommand_restored",
+            "ensureSubtreeMaterialized_oneCallerInterrupted_finishedForTheOther",
+            "ensureSubtreeMaterialized_onlyOncePerCommandAndInjection",
+            "ensureSubtreeMaterialized_sameContentsAtOtherPaths_materializedSeparately",
+            "injectRemoteRepo_waitsForSubtreeMaterialization",
+        ),
+    },
+    188: {_REMOTE: _tests("RemoteModuleTest", "shutdownCommand_doesNotDiscardInMemoryRepos")},
+    189: {
+        f"{_SHELL}/integration:client_test": _tests(
+            "",
+            "test_limits_malloc_arenas_of_server",
+            "test_malloc_arena_limit_is_only_for_server",
+        ),
+    },
+    # Only tests that don't skip themselves on Windows, where read-only entries aren't supported.
+    123: {
+        f"{_REPOSITORY}:RepositoryTests": _tests(
+            "RepositoryDelegatorTest",
+            "fetch_addsAnEntryIfAnotherServerAddsOneJustBeforeTheMove",
+            "fetch_ofABuildKeepsTheEntryThatAQueryOfAnotherServerAdded",
+            "fetch_uploadsTheContentsThatTheEntryOfAnotherServerShares",
+            "fetch_usesTheEntryThatAnotherServerAddedDuringTheFetch",
+            "forcedFetch_addsAnEntryEvenIfAnotherServerAddedOneDuringTheFetch",
+            "repoLinkedToAnotherDirectory_postsRepoContentsMovedEvent",
+        ),
+        f"{_REPOSITORY}/cache:RepositoryCacheTests": _tests(
+            "LocalRepoContentsCacheTest",
+            "freeSpace_deletesLeastRecentlyUsedUntilEnoughIsFree",
+            "freeSpace_deletesTheTrashBeforeAnyEntry",
+            "freeSpace_freesTheSpaceOfEachEntryBeforeTheNext",
+            "freeSpace_keepsAnEntryAQueryUsedSinceItWasListed",
+            "freeSpace_keepsAnEntryForTwoHoursAfterTheLastCommandThatUsedIt",
+            "freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt",
+            "freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne",
+            "freeSpace_keepsEntriesWhileEnoughIsFree",
+            "freeSpace_keepsLeasedEntriesAndDeletesTheNextOnes",
+            "freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree",
+            "freeSpace_keepsTheSpaceFreeWhileOtherProcessesUseIt",
+            "freeSpace_leavesItToAServerThatIsFreeingSpace",
+            "freeSpace_leavesNothingOfAnEntryThatOnlyAQueryUsed",
+            "freeSpace_ordersEntriesByTheirLastUseInAnyCommand",
+            "freeSpace_skipsAHashDirectoryItCannotRead",
+            "gc_deletesEmptyEntryDirectoriesWithoutLeasedEntries",
+            "gc_deletesEntriesFilesWithoutALockFile",
+            "gc_deletesEntriesOnlyQueriesUsedAfterADay",
+            "gc_deletesLeasesOfDeadServers",
+            "gc_deletesOldContentsWithoutRecordedInputs",
+            "gc_deletesQueryOnlyFilesWithoutAnEntry",
+            "gc_deletesTheOldTrashExceptForWhatItCannotDelete",
+            "gc_deletesTheTrashOfAnInterruptedGcFirst",
+            "gc_keepsAnEntryInUseInsteadOfAnIdenticalOneItDeletes",
+            "gc_keepsAnEntryInsteadOfANewerIdenticalOneWithoutContents",
+            "gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash",
+            "gc_keepsDirectoriesItDidNotCreate",
+            "gc_keepsEntriesABuildFetchedForMaxAge",
+            "gc_keepsEntriesALaterQueryUsedWithinADay",
+            "gc_keepsEntriesLeasedByAnotherServer",
+            "gc_keepsEntriesLeasedWhileItReleasedTheLock",
+            "gc_keepsEntriesOfAQueryARunningCommandUses",
+            "gc_keepsEntriesOfAQueryThatABuildOfAnotherServerUsed",
+            "gc_keepsEntriesOfAQueryThatABuildOfTheSameServerUsed",
+            "gc_keepsEntriesOfAQueryThatABuildUsedIfNoFileCanBeDeleted",
+            "gc_keepsEntriesOfAQueryWhoseUseCouldNotBeRecorded",
+            "gc_keepsEntriesOfAServerThatAnswersDailyQueriesFromMemory",
+            "gc_keepsEntriesOfTheRunningCommand",
+            "gc_keepsMarkerStagedWhileDeletingTheTrash",
+            "gc_keepsMarkersStagedByRunningCommands",
+            "gc_keepsOldLayoutEntriesWithoutMaxAge",
+            "gc_keepsSharedContentsLinkedSinceItStartedToCountLinks",
+            "gc_keepsTheEntryABuildUsedInsteadOfANewerIdenticalOneOfAQuery",
+            "gc_keepsTheLeaseOfTheRunningCommandLocked",
+            "startCommand_doesNotLeaseAnEntryARepoNoLongerLinks",
+            "startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible",
+            "startCommand_leasesEntriesLinkedInEarlierCommands",
+            "startCommand_leasesLinkedEntriesAfterThePathChangedAndBack",
+            "startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath",
+            "startCommand_marksLinkedEntriesAsUsedAfterTheMachineWasSuspended",
+            "startCommand_recordsAQueryAgainAfterThatFailed",
+            "startCommand_refreshesAnEntryAgainAfterThatFailed",
+            "useIdenticalEntry_keepsTheFetchedRepoIfNoEntryIsUsable",
+            "useIdenticalEntry_keepsTheFetchedRepoIfTheEntryIsCollectedBeforeTheLease",
+            "useIdenticalEntry_linksAndLeasesTheEntry",
+            "useLinkedEntry_inAQuery_leavesTheEntryToRefreshEntriesUsedBy",
+            "useLinkedEntry_leasesAnEntryInAnotherCache",
+            "useLinkedEntry_leasesTheEntryARepoLinks",
+            "useLinkedEntry_rejectsAnEntryThatWasCollected",
+            "useLinkedEntry_rejectsOldLayoutEntries",
+            "useLinkedEntry_usesAnEntryInAnotherCacheThatCannotBeLocked",
+        ),
+        f"{_LIB}/bazel:BazelRepositoryModuleTest": _tests(
+            "BazelRepositoryModuleTest",
+            "disabledRepoContentsCache_leasesTheEntriesLinkedInEarlierCommands",
+            "disabledRepoContentsCache_marksTheEntriesUsedByAnalysis",
+            "fullDisk_repoContentsCacheStillFreesSpace",
+        ),
+        f"{_LIB}/runtime:RuntimeTests": _tests(
+            "BlazeCommandDispatcherTest",
+            "idleTasks_droppedIfTheOptionsAreInvalid",
+            "idleTasks_keptIfAModuleAbortsTheCommand",
+            "idleTasks_keptIfPackageLoadingIsInterrupted",
+            "idleTasks_keptIfTheCommandFailsOnceTheModulesAreSetUp",
+            "idleTasks_keptIfTheMainRepoMappingIsInterrupted",
+        ),
+        _REPO_CONTENTS_CACHE_PY: _tests(
+            "RepoContentsCacheTest",
+            "testBuildWithoutIncrementalStateUsesTheEntriesOfAQuery",
+            "testConcurrentFetchesInTwoServersAddOneEntry",
+            "testGc_minFreeSpace",
+            "testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched",
+            "testQueryMarksTheEntriesThatNoBuildUses",
+            "testQueryRefreshesOnlyTheEntriesOfReposThatABuildUses",
+            "testVendorCachedRepo_readOnly",
+            "testWorkerRestartedAfterItsRepoWasDeleted",
+            "testWorkerRestartedAfterItsRepoWasFetchedAgain",
         ),
     },
 }

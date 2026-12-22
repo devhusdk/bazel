@@ -23,9 +23,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Only what run 51083154194 left open: 178 on Windows. The other jobs were green there.
-          - job: windows
-            os: windows-2022
+          # Only what the dry run of dx-release.yml (51187813064) leaves out at the same commit.
+          - {job: linux-client, os: ubuntu-22.04}
+          - {job: windows-native, os: windows-2022}
+          - {job: windows-remote, os: windows-2022}
+          - {job: windows-repository, os: windows-2022}
+          - {job: windows-repository-py, os: windows-2022}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:
