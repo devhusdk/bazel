@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.Comparator.comparingLong;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
@@ -60,6 +61,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -84,8 +86,9 @@ import javax.annotation.concurrent.GuardedBy;
  * than {@code --repo_contents_cache_gc_max_age} are garbage collected, and so are the least
  * recently used ones while the cache is larger than {@code --repo_contents_cache_gc_max_size} or
  * its file system has less free space than {@code --repo_contents_cache_gc_min_free_space}, and
- * contents directories that have no recorded inputs file. For free space, only those are deleted
- * whose recorded inputs file is older than {@link #FREE_SPACE_MIN_AGE}.
+ * contents directories that have no recorded inputs file. For free space, the last use in a command
+ * that doesn't analyze counts too (see {@link #LOADED_SUFFIX}), and only those are deleted that no
+ * command used within {@link #FREE_SPACE_MIN_AGE}.
  *
  * <p>While a command runs, its server lists the entries it uses in a lease file in {@link
  * #LEASES_PATH} and holds an exclusive lock on the lease's lock file. Garbage collection skips the
@@ -106,6 +109,13 @@ public final class LocalRepoContentsCache {
    * reads their size from this file instead of walking their contents every time.
    */
   public static final String SIZE_SUFFIX = ".size";
+
+  /**
+   * The suffix of the empty file next to a cache entry whose mtime is when a command that doesn't
+   * analyze last used the entry. Only the check for free disk space reads it. The limits on the age
+   * and the size go by the mtime of the recorded inputs file, which such a command doesn't update.
+   */
+  private static final String LOADED_SUFFIX = ".loaded";
 
   /**
    * The path to a "lock" file, relative to {@link #LAYOUT_DIR}. Commands hold it shared while they
@@ -188,10 +198,11 @@ public final class LocalRepoContentsCache {
   private static final Duration TOUCH_INTERVAL = Duration.ofHours(1);
 
   /**
-   * How old the mtime of an entry must be for it to be deleted for free disk space. This keeps an
-   * entry for at least two hours after the end of the last command that used it: a program that
-   * {@code bazel run} started then may still need it, but no lease lists it anymore. The mtime can
-   * be up to {@link #TOUCH_INTERVAL} older than the end of the command.
+   * How long ago the {@link #lastUseNanos} of an entry must be for it to be deleted for free disk
+   * space. This keeps an entry for at least two hours after the end of the last command that used
+   * it: a program that {@code bazel run} started then may still need it, but no lease lists it
+   * anymore. The recorded last use can be up to {@link #TOUCH_INTERVAL} older than the end of the
+   * command.
    */
   private static final Duration FREE_SPACE_MIN_AGE = TOUCH_INTERVAL.plusHours(2);
 
@@ -232,6 +243,9 @@ public final class LocalRepoContentsCache {
    * while the machine is suspended, but the mtime gets older.
    */
   private final Map<Path, Long> lastTouchMillis = new ConcurrentHashMap<>();
+
+  /** Like {@link #lastTouchMillis}, but for the {@link #LOADED_SUFFIX} file of each entry. */
+  private final Map<Path, Long> lastLoadedMillis = new ConcurrentHashMap<>();
 
   /** Whether {@link #moveToCache} measures new entries. */
   private volatile boolean measureNewEntries;
@@ -280,7 +294,8 @@ public final class LocalRepoContentsCache {
   /**
    * The entries that repos of this server link after a cache hit in a command that doesn't
    * analyze, and whose mtime no command has updated since. Neither the lease of a later command nor
-   * a reuse of the repo updates their mtime, only {@link #refreshEntriesUsedBy}.
+   * a reuse of the repo updates their mtime, only {@link #refreshEntriesUsedBy}. Until then, their
+   * use is recorded in their {@link #LOADED_SUFFIX} file.
    */
   private final Map<String, CandidateRepo> notRefreshedEntryOfRepo = new ConcurrentHashMap<>();
 
@@ -538,6 +553,7 @@ public final class LocalRepoContentsCache {
     Path contentsDir = entryOfRepo.remove(repoName);
     if (contentsDir != null) {
       lastTouchMillis.remove(contentsDir);
+      lastLoadedMillis.remove(contentsDir);
     }
   }
 
@@ -547,14 +563,18 @@ public final class LocalRepoContentsCache {
   }
 
   /**
-   * Marks the entries in this cache that the repos of this server link as used, except those that
-   * are left to {@link #refreshEntriesUsedBy}.
+   * Marks the entries in this cache that the repos of this server link as used. For those that are
+   * left to {@link #refreshEntriesUsedBy}, only the check for free disk space counts this.
    */
   private void touchLinkedEntries() {
     for (var repoAndEntry : entryOfRepo.entrySet()) {
       Path contentsDir = repoAndEntry.getValue();
-      if (contentsDir.startsWith(root)
-          && !notRefreshedEntryOfRepo.containsKey(repoAndEntry.getKey())) {
+      if (!contentsDir.startsWith(root)) {
+        continue;
+      }
+      if (notRefreshedEntryOfRepo.containsKey(repoAndEntry.getKey())) {
+        markLoadedAtMostHourly(contentsDir);
+      } else {
         touchAtMostHourly(entryOf(contentsDir.relativeTo(root).getPathString()));
       }
     }
@@ -565,14 +585,32 @@ public final class LocalRepoContentsCache {
    * within {@link #TOUCH_INTERVAL}.
    */
   private void touchAtMostHourly(CandidateRepo candidate) {
-    long now = clock.currentTimeMillis();
-    Long last = lastTouchMillis.get(candidate.contentsDir());
-    // The clock may have been set back since.
-    if (last != null && now >= last && now - last < TOUCH_INTERVAL.toMillis()) {
-      return;
+    if (isTouchDue(lastTouchMillis, candidate.contentsDir())) {
+      candidate.touch();
+      lastTouchMillis.put(candidate.contentsDir(), clock.currentTimeMillis());
     }
-    candidate.touch();
-    lastTouchMillis.put(candidate.contentsDir(), now);
+  }
+
+  /** Like {@link #touchAtMostHourly}, but for the {@link #LOADED_SUFFIX} file of an entry. */
+  private void markLoadedAtMostHourly(Path contentsDir) {
+    if (isTouchDue(lastLoadedMillis, contentsDir)) {
+      Path loadedFile = sideFile(contentsDir, LOADED_SUFFIX);
+      try {
+        FileSystemUtils.touchFile(loadedFile);
+        lastLoadedMillis.put(contentsDir, clock.currentTimeMillis());
+      } catch (IOException e) {
+        // The next command tries again. In a cache of another user, this fails for every entry.
+        logger.atInfo().atMostEvery(1, MINUTES).withCause(e).log(
+            "Could not update %s", loadedFile);
+      }
+    }
+  }
+
+  private boolean isTouchDue(Map<Path, Long> lastMillis, Path contentsDir) {
+    long now = clock.currentTimeMillis();
+    Long last = lastMillis.get(contentsDir);
+    // The clock may have been set back since.
+    return last == null || now < last || now - last >= TOUCH_INTERVAL.toMillis();
   }
 
   /** Whether a repo can use what it links to in the cache. */
@@ -836,8 +874,8 @@ public final class LocalRepoContentsCache {
       Instant usedCutoff = now.minus(FREE_SPACE_MIN_AGE);
       long deleted = 0;
       var leases = new LeaseReader(root.getChild(LEASES_PATH));
-      for (UsedEntry entry : entriesByLastUse()) {
-        if (!Instant.ofEpochSecond(0, entry.mtimeNanos()).isBefore(usedCutoff)) {
+      for (UsedEntry entry : entriesByLastUse(LocalRepoContentsCache::lastUseNanos)) {
+        if (!Instant.ofEpochSecond(0, entry.lastUseNanos()).isBefore(usedCutoff)) {
           break;
         }
         long size = collectIfUnused(entry, leases, trashDir);
@@ -1012,12 +1050,7 @@ public final class LocalRepoContentsCache {
    */
   private void deleteEntry(CandidateRepo candidate, Path trashDir) throws IOException {
     candidate.recordedInputsFile().delete();
-    try {
-      sizeFile(candidate).delete();
-    } catch (IOException e) {
-      // The orphan pass deletes it later.
-      logger.atInfo().withCause(e).log("Could not delete %s", sizeFile(candidate));
-    }
+    deleteSideFiles(candidate.contentsDir());
     try {
       moveToTrash(candidate.contentsDir(), trashDir);
     } catch (FileNotFoundException e) {
@@ -1048,33 +1081,48 @@ public final class LocalRepoContentsCache {
       logMoveFailure(candidate.contentsDir(), e);
       return false;
     }
-    for (Path file : ImmutableList.of(candidate.recordedInputsFile(), sizeFile(candidate))) {
+    try {
+      candidate.recordedInputsFile().delete();
+    } catch (IOException e) {
+      // A later garbage collection deletes it.
+      logger.atInfo().withCause(e).log("Could not delete %s", candidate.recordedInputsFile());
+    }
+    deleteSideFiles(candidate.contentsDir());
+    return true;
+  }
+
+  /** Deletes the files next to an entry that only garbage collection reads. */
+  private static void deleteSideFiles(Path contentsDir) {
+    for (String suffix : ImmutableList.of(SIZE_SUFFIX, LOADED_SUFFIX)) {
+      Path file = sideFile(contentsDir, suffix);
       try {
         file.delete();
       } catch (IOException e) {
-        // A later garbage collection deletes it.
+        // The orphan pass deletes it later.
         logger.atInfo().withCause(e).log("Could not delete %s", file);
       }
     }
-    return true;
   }
 
   /**
    * Moves the contents directories of one predeclared inputs hash that have no recorded inputs
    * file, aren't in {@code leased} and haven't changed since {@code cutoff} to the trash. Only
-   * directories named like the UUIDs {@link #moveToCache} creates are considered. Their size files
-   * go with them, and so do size files of such entries that have neither recorded inputs nor
-   * contents, so that a size file never keeps the directory of a predeclared inputs hash from being
-   * deleted. The caller must hold the cache-wide lock exclusively.
+   * directories named like the UUIDs {@link #moveToCache} creates are considered. Their {@link
+   * #SIZE_SUFFIX} and {@link #LOADED_SUFFIX} files go with them, and so do those of such entries
+   * that have neither recorded inputs nor contents, so that they never keep the directory of a
+   * predeclared inputs hash from being deleted. The caller must hold the cache-wide lock
+   * exclusively.
    */
   private void deleteOrphanedContents(
       Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
       throws InterruptedException, IOException {
     for (Dirent dirent : entryDir.readdir(Symlinks.NOFOLLOW)) {
       String name = dirent.getName();
-      boolean sizeFile = dirent.getType() == Dirent.Type.FILE && name.endsWith(SIZE_SUFFIX);
-      if (sizeFile) {
-        name = name.substring(0, name.length() - SIZE_SUFFIX.length());
+      boolean sideFile =
+          dirent.getType() == Dirent.Type.FILE
+              && (name.endsWith(SIZE_SUFFIX) || name.endsWith(LOADED_SUFFIX));
+      if (sideFile) {
+        name = name.substring(0, name.lastIndexOf('.'));
       } else if (dirent.getType() != Dirent.Type.DIRECTORY) {
         continue;
       }
@@ -1083,21 +1131,16 @@ public final class LocalRepoContentsCache {
           || entryDir.getChild(name + RECORDED_INPUTS_SUFFIX).exists()) {
         continue;
       }
-      if (sizeFile) {
-        Path file = entryDir.getChild(dirent.getName());
-        if (!entryDir.getChild(name).exists(Symlinks.NOFOLLOW)) {
-          try {
-            file.delete();
-          } catch (IOException e) {
-            logger.atInfo().withCause(e).log("Could not delete %s", file);
-          }
+      Path contentsDir = entryDir.getChild(name);
+      if (sideFile) {
+        if (!contentsDir.exists(Symlinks.NOFOLLOW)) {
+          deleteSideFiles(contentsDir);
         }
         continue;
       }
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
-      Path contentsDir = entryDir.getChild(name);
       try {
         FileStatus status = contentsDir.stat(Symlinks.NOFOLLOW);
         // Moving a directory updates its ctime, but not its mtime. A directory this server already
@@ -1108,7 +1151,7 @@ public final class LocalRepoContentsCache {
         if (unmovableDirs.contains(contentsDir)
             || Instant.ofEpochSecond(0, lastChangedNanos).isBefore(cutoff)) {
           moveToTrash(contentsDir, trashDir);
-          entryDir.getChild(name + SIZE_SUFFIX).delete();
+          deleteSideFiles(contentsDir);
         }
       } catch (FileNotFoundException e) {
         // Already deleted.
@@ -1432,11 +1475,24 @@ public final class LocalRepoContentsCache {
     }
   }
 
-  /** An entry and when it was last used. */
-  private record UsedEntry(CandidateRepo candidate, long mtimeNanos) {}
+  /** Returns when a command that analyzes last used an entry. */
+  private static long lastAnalyzedNanos(CandidateRepo candidate) {
+    return getLastModifiedTimeOrZero(candidate.recordedInputsFile());
+  }
 
-  /** Returns the entries, least recently used first. */
-  private List<UsedEntry> entriesByLastUse() throws InterruptedException, IOException {
+  /** Returns when any command last used an entry. */
+  private static long lastUseNanos(CandidateRepo candidate) {
+    return Math.max(
+        lastAnalyzedNanos(candidate),
+        getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), LOADED_SUFFIX)));
+  }
+
+  /** An entry and when it was last used. */
+  private record UsedEntry(CandidateRepo candidate, long lastUseNanos) {}
+
+  /** Returns the entries, least recently used first according to {@code lastUse}. */
+  private List<UsedEntry> entriesByLastUse(ToLongFunction<CandidateRepo> lastUse)
+      throws InterruptedException, IOException {
     var entries = new ArrayList<UsedEntry>();
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
       if (dirent.getType() != Dirent.Type.DIRECTORY || dirent.getName().startsWith("_")) {
@@ -1453,19 +1509,18 @@ public final class LocalRepoContentsCache {
       }
       for (Path file : files) {
         if (file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX)) {
-          entries.add(
-              new UsedEntry(
-                  CandidateRepo.fromRecordedInputsFile(file), getLastModifiedTimeOrZero(file)));
+          var candidate = CandidateRepo.fromRecordedInputsFile(file);
+          entries.add(new UsedEntry(candidate, lastUse.applyAsLong(candidate)));
         }
       }
     }
-    entries.sort(comparingLong(UsedEntry::mtimeNanos));
+    entries.sort(comparingLong(UsedEntry::lastUseNanos));
     return entries;
   }
 
   /**
-   * Moves an entry to the trash, unless a running command leases it, it was used since it was
-   * listed or it can't be moved.
+   * Moves an entry to the trash, unless a running command leases it, any command used it since it
+   * was listed or it can't be moved.
    *
    * @return the size of the entry, or 0 if this didn't move it
    */
@@ -1488,7 +1543,8 @@ public final class LocalRepoContentsCache {
           return 0;
         }
         return deleteIfUnleasedAndUnused(
-            new SizedEntry(entry.candidate(), entry.mtimeNanos(), size),
+            new SizedEntry(entry.candidate(), entry.lastUseNanos(), size),
+            LocalRepoContentsCache::lastUseNanos,
             leases.read(),
             leases,
             trashDir);
@@ -1496,18 +1552,18 @@ public final class LocalRepoContentsCache {
     }
   }
 
-  private record SizedEntry(CandidateRepo candidate, long mtimeNanos, long size) {}
+  private record SizedEntry(CandidateRepo candidate, long lastUseNanos, long size) {}
 
   /**
    * Moves the least recently used entries to the trash until the cache is at most {@code maxSize}
-   * bytes. Entries leased by running commands are kept, and so are entries used since they were
-   * measured and entries that can't be moved.
+   * bytes. Only commands that analyze count as a use. Entries leased by running commands are kept,
+   * and so are entries used since they were measured and entries that can't be moved.
    */
   private void collectLeastRecentlyUsed(long maxSize, LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
     var entries = new ArrayList<SizedEntry>();
     long total = 0;
-    for (UsedEntry entry : entriesByLastUse()) {
+    for (UsedEntry entry : entriesByLastUse(LocalRepoContentsCache::lastAnalyzedNanos)) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
@@ -1519,7 +1575,7 @@ public final class LocalRepoContentsCache {
         continue;
       }
       total += size;
-      entries.add(new SizedEntry(entry.candidate(), entry.mtimeNanos(), size));
+      entries.add(new SizedEntry(entry.candidate(), entry.lastUseNanos(), size));
     }
     // As in runGc, hold the lock only for as many entries as fit in gcLockHoldTime.
     Set<String> leased = ImmutableSet.of();
@@ -1547,7 +1603,13 @@ public final class LocalRepoContentsCache {
             if (Thread.interrupted()) {
               throw new InterruptedException();
             }
-            total -= deleteIfUnleasedAndUnused(entries.get(next++), leased, leases, trashDir);
+            total -=
+                deleteIfUnleasedAndUnused(
+                    entries.get(next++),
+                    LocalRepoContentsCache::lastAnalyzedNanos,
+                    leased,
+                    leases,
+                    trashDir);
             if (clock.nanoTime() - start >= gcLockHoldTime.toNanos()) {
               break;
             }
@@ -1558,23 +1620,28 @@ public final class LocalRepoContentsCache {
   }
 
   /**
-   * Deletes an entry that no lease lists and that wasn't used since it was measured, if it can be
-   * moved to the trash. The caller must hold the cache-wide lock exclusively.
+   * Deletes an entry that no lease lists and that, according to {@code lastUse}, wasn't used since
+   * it was measured, if it can be moved to the trash. The caller must hold the cache-wide lock
+   * exclusively.
    *
    * @return by how much the size of the cache went down
    */
   private long deleteIfUnleasedAndUnused(
-      SizedEntry entry, Set<String> leased, LeaseReader leases, Path trashDir) throws IOException {
+      SizedEntry entry,
+      ToLongFunction<CandidateRepo> lastUse,
+      Set<String> leased,
+      LeaseReader leases,
+      Path trashDir)
+      throws IOException {
     var candidate = entry.candidate();
     if (leased.contains(candidate.id())) {
       return 0;
     }
-    FileStatus status = candidate.recordedInputsFile().statIfFound();
-    if (status == null) {
+    if (candidate.recordedInputsFile().statIfFound() == null) {
       // Another garbage collection deleted it, so its size no longer counts.
       return entry.size();
     }
-    if (status.getLastModifiedTimeNanos() != entry.mtimeNanos()) {
+    if (lastUse.applyAsLong(candidate) != entry.lastUseNanos()) {
       // Used since it was measured.
       return 0;
     }
@@ -1586,7 +1653,11 @@ public final class LocalRepoContentsCache {
   }
 
   private static Path sizeFile(CandidateRepo candidate) {
-    return candidate.contentsDir().replaceName(candidate.contentsDir().getBaseName() + SIZE_SUFFIX);
+    return sideFile(candidate.contentsDir(), SIZE_SUFFIX);
+  }
+
+  private static Path sideFile(Path contentsDir, String suffix) {
+    return contentsDir.replaceName(contentsDir.getBaseName() + suffix);
   }
 
   /**

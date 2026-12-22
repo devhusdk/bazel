@@ -173,9 +173,9 @@ To be filed upstream:
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
   can fill it before one of them is idle for long enough, and a size limit doesn't know what else
   takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
-  use their files after the command ends. Goes on top of #33173. Replaces the flag of the same name
-  on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache on
-  file systems that free space late.
+  use their files after the command ends. Goes on top of #33173 and #33448. Replaces the flag of the
+  same name on 9.4.0-dxN, which read the free space again after each entry and so could empty the
+  cache on file systems that free space late.
 - Restart idle persistent workers when a repo links to another directory than before, because its
   entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
   a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
