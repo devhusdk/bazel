@@ -168,6 +168,13 @@ To be filed upstream:
 - Delete what an interrupted garbage collection of the repo contents cache left in the trash
   before looking at the entries. Without it, a server that is never idle for long enough to finish
   a run moves entries to the trash without freeing disk space. Goes on top of #33173.
+- `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
+  cache has less free space, delete the least recently used entries that no running command uses,
+  without waiting for the idle delay. The other limits don't look at the disk: many busy servers
+  can fill it before one of them is idle for long enough, and a size limit doesn't know what else
+  takes up space. Goes on top of #33173. Replaces the flag of the same name on 9.4.0-dxN, which
+  read the free space again after each entry and so could empty the cache on file systems that
+  free space late.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -223,8 +230,8 @@ Carried on 9.4.0-dxN, not here:
   transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
-  and shared identical entries (#33528), `--repo_contents_cache_gc_keep_recent` and
-  `--repo_contents_cache_gc_min_free_space`, holding entry locks only during commands, the
+  and shared identical entries (#33528), `--repo_contents_cache_gc_keep_recent`, holding entry
+  locks only during commands, the
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands

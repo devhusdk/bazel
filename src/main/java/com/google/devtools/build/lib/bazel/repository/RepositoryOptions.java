@@ -159,6 +159,24 @@ public abstract class RepositoryOptions extends OptionsBase {
   public abstract long getRepoContentsCacheGcMaxSize();
 
   @Option(
+      name = "repo_contents_cache_gc_min_free_space",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      converter = ByteSizeConverter.class,
+      help =
+          """
+          Specifies how much disk space garbage collection of the repo contents cache keeps free.
+          Whenever a command ends and the disk that holds the cache has less free space, the least
+          recently used entries are garbage collected right away until that much is free, no matter
+          how recently they were used or how small the cache is. This doesn't wait for
+          `--repo_contents_cache_gc_idle_delay`, but a new command interrupts it. Entries a running
+          command uses are kept, so less space can stay free. If other files take up the space, this
+          can delete all other entries. If set to zero, the free space is not checked.
+          """)
+  public abstract long getRepoContentsCacheGcMinFreeSpace();
+
+  @Option(
       name = "repo_contents_cache_gc_idle_delay",
       defaultValue = "5m",
       documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,

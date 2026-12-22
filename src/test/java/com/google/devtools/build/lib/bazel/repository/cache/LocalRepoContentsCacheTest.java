@@ -1607,6 +1607,115 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
   }
 
+  /** Runs the free space check with 500 bytes free, which don't change as entries are deleted. */
+  private static void freeSpace(Path cachePath, long minFreeSpace) throws Exception {
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.createFreeSpaceIdleTask(minFreeSpace).run();
+  }
+
+  @Test
+  public void freeSpace_deletesLeastRecentlyUsedUntilEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    freeSpace(cachePath, 2000);
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void freeSpace_keepsEntriesWhileEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+
+    freeSpace(cachePath, 500);
+
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_keepsLeasedEntriesAndDeletesTheNextOnes() throws Exception {
+    var cachePath = newCachePath();
+    var oldestLeased = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    leases(cachePath).createDirectoryAndParents();
+
+    try (var lease = ExternalFileSystemLock.getExclusive(leases(cachePath).getChild("x.lock"))) {
+      FileSystemUtils.writeContentAsLatin1(
+          leases(cachePath).getChild("x.entries"), id("a", "repo") + "\n");
+      freeSpace(cachePath, 1000);
+    }
+
+    assertThat(oldestLeased.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_deletesTheTrashBeforeAnyEntry() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+    var trashed =
+        root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getChild("gc-interrupted");
+    addContents(trashed, /* readOnly= */ false);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> trashed.exists() ? 0 : 1000);
+
+    cache.createFreeSpaceIdleTask(1000).run();
+
+    assertThat(trashed.exists()).isFalse();
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_freesTheSpaceOfEachEntryBeforeTheNext() throws Exception {
+    var trashedEntries = new ArrayList<PathFragment>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                super.renameTo(sourcePath, targetPath);
+                if (sourcePath.getBaseName().equals(uuidOf("repo"))) {
+                  trashedEntries.add(targetPath);
+                  if (trashedEntries.size() == 2) {
+                    // As a new command does.
+                    Thread.currentThread().interrupt();
+                  }
+                }
+              }
+            });
+    addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "b", 1000, 200);
+
+    assertThrows(InterruptedException.class, () -> freeSpace(cachePath, 2500));
+
+    assertThat(trashedEntries).hasSize(2);
+    assertThat(cachePath.getFileSystem().getPath(trashedEntries.get(0)).exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_leavesItToAServerThatIsFreeingSpace() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+
+    try (var lock =
+        ExternalFileSystemLock.getExclusive(
+            root(cachePath).getChild(LocalRepoContentsCache.FREE_SPACE_LOCK_PATH))) {
+      freeSpace(cachePath, 1000);
+    }
+
+    assertThat(repo.exists()).isTrue();
+  }
+
   @Test
   public void gc_agesSizesAndOrphansTogether() throws Exception {
     var cachePath = newCachePath();
