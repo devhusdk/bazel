@@ -242,6 +242,10 @@ Not filed yet:
   A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
   server left and Windows didn't let Bazel delete (see below), and the first request would fail on
   it too.
+  `DeleteFileW` on Server 2022 deletes no link to a file that a process has mapped, so a running JVM
+  kept Bazel from deleting the sandboxes of all other workers with the same JDK
+  (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
+  semantics, as it already does for read-only files. Server 2025 doesn't need that.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).

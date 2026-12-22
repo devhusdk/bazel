@@ -740,17 +740,22 @@ int GetResultFromErrorCode(const wchar_t* function_name, const wstring& path,
   return DeletePathResult::kError;
 }
 
-// Tries to delete the read-only file or file symlink at `winpath` without
-// clearing its read-only attribute. The attribute belongs to the file, not to
-// the name, so clearing it would also make the file writable through its other
-// hard links.
+// Tries to delete the file or file symlink at `winpath` in cases that
+// DeleteFileW doesn't handle:
+// - A read-only file, without clearing its read-only attribute. The attribute
+//   belongs to the file, not to the name, so clearing it would also make the
+//   file writable through its other hard links.
+// - A hard link to a file that a process has mapped, such as the lib/modules of
+//   a running JVM. On Windows Server 2022, DeleteFileW deletes no link to such a
+//   file, even if the process opened another one.
 //
-// Returns false if the OS or the file system can't delete a read-only file
-// this way (FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE needs Windows 10
-// 1809, and FAT doesn't support FileDispositionInfoEx). Otherwise returns true
-// and stores a DeletePathResult value in `result`.
-static bool TryDeleteReadOnlyFile(const wstring& path, const wstring& winpath,
-                                  int* result, wstring* error) {
+// Returns false if the OS or the file system can't delete the file this way
+// (FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE needs Windows 10 1809, and
+// FAT doesn't support FileDispositionInfoEx). Otherwise returns true and stores
+// a DeletePathResult value in `result`.
+static bool TryDeleteWithPosixSemantics(const wstring& path,
+                                        const wstring& winpath, int* result,
+                                        wstring* error) {
   // FileDispositionInfoEx in FILE_INFO_BY_HANDLE_CLASS.
   static const FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx =
       static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
@@ -811,7 +816,7 @@ int DeletePath(const wstring& path, wstring* error) {
   if (attr & FILE_ATTRIBUTE_READONLY) {
     int result;
     if (!(attr & FILE_ATTRIBUTE_DIRECTORY) &&
-        TryDeleteReadOnlyFile(path, winpath, &result, error)) {
+        TryDeleteWithPosixSemantics(path, winpath, &result, error)) {
       return result;
     }
     // Remove the read-only attribute.
@@ -895,8 +900,13 @@ int DeletePath(const wstring& path, wstring* error) {
     // It's a regular file or symlink, DeleteFileW should be used.
     if (!DeleteFileW(wpath)) {
       // Failed to delete the file or symlink.
-      return GetResultFromErrorCode(L"DeleteFileW", path,
-                                    GetLastError(), error);
+      err = GetLastError();
+      int result;
+      if (err == ERROR_ACCESS_DENIED &&
+          TryDeleteWithPosixSemantics(path, winpath, &result, error)) {
+        return result;
+      }
+      return GetResultFromErrorCode(L"DeleteFileW", path, err, error);
     }
   }
 
