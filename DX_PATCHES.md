@@ -211,6 +211,11 @@ Not filed yet:
 - Lease the entries that repos still link in the repo contents cache of an earlier
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them. Goes on top of #33172.
+- Repo contents cache GC: also collect the entries that 9.4.0-dx7 and later 9.4.0-dxN releases and
+  10.0.0rc4-dx1 to dx5 left in `v2`, by age and unless a server of those releases uses them, with
+  the shared contents in `_shared` that no entry links anymore. The GC looked for old entries only
+  directly below the directories next to `v3`, so it never got to the ones in `v2/<hash>`. Not for
+  upstream, where no release used `v2`. Drop it once no such release runs or left entries behind.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

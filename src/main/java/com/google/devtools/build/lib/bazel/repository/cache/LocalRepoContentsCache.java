@@ -159,6 +159,35 @@ public final class LocalRepoContentsCache {
   public static final String LAYOUT_DIR = "v3";
 
   /**
+   * The {@link #LAYOUT_DIR} of the builds that mark the entries in use with lock files, and of the
+   * first ones that leased them. Only {@link #collectEntryLockLayout} deletes what they left there
+   * once no such build runs anymore.
+   */
+  private static final String ENTRY_LOCK_LAYOUT_DIR = "v2";
+
+  /** The suffix of the lock file of an entry in {@link #ENTRY_LOCK_LAYOUT_DIR}. */
+  private static final String ENTRY_LOCK_SUFFIX = ".lock";
+
+  /**
+   * The suffix of the files in {@link #ENTRY_LOCK_LAYOUT_DIR} that each hold a hit of the remote
+   * repo contents cache for a predeclared inputs hash.
+   */
+  private static final String REMOTE_HIT_SUFFIX = ".remote_hit";
+
+  /**
+   * The directory below the cache path with the contents that entries in {@link
+   * #ENTRY_LOCK_LAYOUT_DIR} share. The contents directory of such an entry is a symlink to a
+   * directory in it.
+   */
+  private static final String SHARED_CONTENTS_DIR = "_shared";
+
+  /**
+   * The lock file in {@link #SHARED_CONTENTS_DIR} that a server holds shared while it links an
+   * entry to shared contents.
+   */
+  private static final String SHARED_CONTENTS_LOCK = "lock";
+
+  /**
    * The path to a "lock" file, relative to {@link #LAYOUT_DIR}, that a server holds exclusively
    * while it deletes entries to free disk space. Servers that found the disk low at the same time
    * would otherwise each delete as much as is missing.
@@ -1062,6 +1091,9 @@ public final class LocalRepoContentsCache {
     }
     deleteTrash(trashDir, stagedMarkerCutoff);
     collectOldLayout(cutoff, orphanCutoff);
+    if (!maxAge.isZero()) {
+      collectEntryLockLayout(cutoff, stagedMarkerCutoff);
+    }
   }
 
   /** Returns the name of the next entry directory, or null if there is none. */
@@ -1328,7 +1360,9 @@ public final class LocalRepoContentsCache {
       throws InterruptedException, IOException {
     List<String> oldEntryDirs = new ArrayList<>();
     for (Dirent dirent : path.readdir(Symlinks.NOFOLLOW)) {
-      if (dirent.getType() == Dirent.Type.DIRECTORY && !dirent.getName().equals(LAYOUT_DIR)) {
+      if (dirent.getType() == Dirent.Type.DIRECTORY
+          && !dirent.getName().equals(LAYOUT_DIR)
+          && !dirent.getName().equals(ENTRY_LOCK_LAYOUT_DIR)) {
         oldEntryDirs.add(dirent.getName());
       }
     }
@@ -1376,6 +1410,167 @@ public final class LocalRepoContentsCache {
         throw new InterruptedException();
       }
       trashEntry.deleteTree();
+    }
+  }
+
+  /**
+   * Deletes the entries in {@link #ENTRY_LOCK_LAYOUT_DIR} by age, and what is left there of entries
+   * that no longer exist. The builds that use this layout hold its cache-wide lock shared while
+   * they run a command, or, if they lease their entries, while they add to their lease.
+   */
+  private void collectEntryLockLayout(Instant cutoff, Instant stagedMarkerCutoff)
+      throws InterruptedException, IOException {
+    Path layoutDir = path.getChild(ENTRY_LOCK_LAYOUT_DIR);
+    if (!layoutDir.isDirectory()) {
+      return;
+    }
+    Path trashDir = layoutDir.getChild(TRASH_PATH);
+    trashDir.createDirectoryAndParents();
+    var leases = new LeaseReader(layoutDir.getChild(LEASES_PATH));
+    for (Path entryDir : entryDirsOf(layoutDir)) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      try (var lock = FileSystemLock.tryGet(layoutDir.getChild(LOCK_PATH), LockMode.EXCLUSIVE)) {
+        collectUnlocked(entryDir, cutoff, leases.read(), trashDir);
+        deleteIfUnused(entryDir, leases.leasedHashes());
+      } catch (LockAlreadyHeldException e) {
+        // A server is running a command.
+        break;
+      } catch (UnreadableLeaseException e) {
+        logger.atWarning().withCause(e).log(
+            "Not collecting the repo contents cache entries in %s, since a lease can't be read",
+            layoutDir);
+        break;
+      } catch (FileNotFoundException e) {
+        // Another garbage collection deleted the empty entry directory.
+      }
+    }
+    deleteUnusedSharedContents(layoutDir, trashDir);
+    deleteTrash(trashDir, stagedMarkerCutoff);
+  }
+
+  private static ImmutableList<Path> entryDirsOf(Path layoutDir) throws IOException {
+    return layoutDir.readdir(Symlinks.NOFOLLOW).stream()
+        .filter(dirent -> dirent.getType() == Dirent.Type.DIRECTORY)
+        .filter(dirent -> ENTRY_DIR_NAME.matcher(dirent.getName()).matches())
+        .map(dirent -> layoutDir.getChild(dirent.getName()))
+        .collect(toImmutableList());
+  }
+
+  /**
+   * Deletes the old entries of one predeclared inputs hash in {@link #ENTRY_LOCK_LAYOUT_DIR}, and
+   * the files and contents directories without recorded inputs. Those in {@code leased} and those
+   * whose lock file a server holds are kept. The caller must hold the cache-wide lock of that
+   * layout exclusively, so no command is creating an entry.
+   */
+  private void collectUnlocked(Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
+      throws IOException {
+    var filesOfEntries = new HashMap<String, List<Dirent>>();
+    for (Dirent dirent : entryDir.readdir(Symlinks.NOFOLLOW)) {
+      String name = dirent.getName();
+      if (name.endsWith(REMOTE_HIT_SUFFIX)) {
+        if (isMissingOrOlder(entryDir.getChild(name), cutoff)) {
+          entryDir.getChild(name).delete();
+        }
+        continue;
+      }
+      int suffix = name.indexOf('.');
+      String entryName = suffix < 0 ? name : name.substring(0, suffix);
+      if (isContentsDirName(entryName)) {
+        filesOfEntries.computeIfAbsent(entryName, unused -> new ArrayList<>()).add(dirent);
+      }
+    }
+    for (var files : filesOfEntries.entrySet()) {
+      String entryName = files.getKey();
+      Path recordedInputsFile = entryDir.getChild(entryName + RECORDED_INPUTS_SUFFIX);
+      if (leased.contains(entryDir.getBaseName() + "/" + entryName)
+          || !isMissingOrOlder(recordedInputsFile, cutoff)) {
+        continue;
+      }
+      Path lockFile = entryDir.getChild(entryName + ENTRY_LOCK_SUFFIX);
+      try (var lock = FileSystemLock.tryGet(lockFile, LockMode.EXCLUSIVE)) {
+        // A server updates the mtime after its command ended, just before it unlocks the entry.
+        if (!isMissingOrOlder(recordedInputsFile, cutoff)) {
+          continue;
+        }
+        // First, since an entry without recorded inputs is a cache miss.
+        recordedInputsFile.delete();
+        for (Dirent dirent : files.getValue()) {
+          Path file = entryDir.getChild(dirent.getName());
+          if (dirent.getType() == Dirent.Type.DIRECTORY) {
+            moveToTrash(file, trashDir);
+          } else if (!file.equals(lockFile)) {
+            file.delete();
+          }
+        }
+        // Last, so that the lock file stays as long as anything it protects.
+        lockFile.delete();
+      } catch (LockAlreadyHeldException e) {
+        // A server that isn't running a command still links the entry.
+      } catch (IOException e) {
+        // Don't stop the garbage collection. The next one tries again.
+        logMoveFailure(entryDir.getChild(entryName), e);
+      }
+    }
+  }
+
+  private static boolean isMissingOrOlder(Path file, Instant cutoff) {
+    return Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(file)).isBefore(cutoff);
+  }
+
+  /**
+   * Moves the directories in {@link #SHARED_CONTENTS_DIR} that no entry in {@code layoutDir} links
+   * to the trash. A server that links an entry to shared contents then updates their mtime, all
+   * while it holds {@link #SHARED_CONTENTS_LOCK} shared. So contents that are older than the search
+   * for links, checked with that lock held exclusively, have no link that the search missed.
+   */
+  private void deleteUnusedSharedContents(Path layoutDir, Path trashDir)
+      throws InterruptedException, IOException {
+    Path sharedDir = path.getChild(SHARED_CONTENTS_DIR);
+    if (!sharedDir.isDirectory()) {
+      return;
+    }
+    var unused = new HashSet<String>();
+    for (Dirent dirent : sharedDir.readdir(Symlinks.NOFOLLOW)) {
+      if (dirent.getType() == Dirent.Type.DIRECTORY) {
+        unused.add(dirent.getName());
+      }
+    }
+    if (unused.isEmpty()) {
+      return;
+    }
+    Instant searchStart = fileSystemNow();
+    for (Path entryDir : entryDirsOf(layoutDir)) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      try {
+        for (Dirent dirent : entryDir.readdir(Symlinks.NOFOLLOW)) {
+          if (dirent.getType() == Dirent.Type.SYMLINK) {
+            unused.remove(entryDir.getChild(dirent.getName()).readSymbolicLink().getBaseName());
+          }
+        }
+      } catch (FileNotFoundException e) {
+        // Another garbage collection deleted the entry.
+      }
+    }
+    for (String name : unused) {
+      Path contents = sharedDir.getChild(name);
+      try (var lock =
+          FileSystemLock.tryGet(sharedDir.getChild(SHARED_CONTENTS_LOCK), LockMode.EXCLUSIVE)) {
+        if (Instant.ofEpochSecond(0, contents.getLastModifiedTimeNanos(Symlinks.NOFOLLOW))
+            .isBefore(searchStart)) {
+          moveToTrash(contents, trashDir);
+        }
+      } catch (LockAlreadyHeldException e) {
+        // A server is linking an entry to shared contents.
+        return;
+      } catch (FileNotFoundException e) {
+        // Another garbage collection deleted them.
+      } catch (IOException e) {
+        logMoveFailure(contents, e);
+      }
     }
   }
 

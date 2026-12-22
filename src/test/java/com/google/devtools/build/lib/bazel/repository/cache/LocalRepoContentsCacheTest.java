@@ -47,6 +47,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -198,14 +199,15 @@ public final class LocalRepoContentsCacheTest {
     Path cachePath = newCachePath();
     Path orphan =
         addContents(cachePath.getRelative(hash('a') + "/" + uuid()), /* readOnly= */ false);
-    // Directories of a different cache layout sharing this root, which have no recorded inputs
-    // file next to them: entry, trash and lease directories in a versioned subdirectory.
+    // Directories of a cache layout this build doesn't know, which shares this root. They have no
+    // recorded inputs file next to them: entry, trash and lease directories in a versioned
+    // subdirectory.
     Path otherLayoutEntry =
-        addContents(cachePath.getRelative("v2/" + hash('b') + "/" + uuid()), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v4/" + hash('b') + "/" + uuid()), /* readOnly= */ false);
     Path otherLayoutTrash =
-        addContents(cachePath.getRelative("v2/_trash/" + uuid()), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v4/_trash/" + uuid()), /* readOnly= */ false);
     Path otherLayoutLeases =
-        addContents(cachePath.getRelative("v2/_leases"), /* readOnly= */ false);
+        addContents(cachePath.getRelative("v4/_leases"), /* readOnly= */ false);
     // A directory not named like a contents directory, in an entry directory.
     Path notContents =
         addContents(cachePath.getRelative(hash('c') + "/not-a-uuid"), /* readOnly= */ false);
@@ -1257,6 +1259,119 @@ public final class LocalRepoContentsCacheTest {
     assertThat(ours.exists()).isTrue();
     assertThat(recordedInputs(ours).exists()).isTrue();
     cache.endCommand();
+  }
+
+  @Test
+  public void gc_collectsEntryLockLayoutEntriesByAge() throws Exception {
+    var cachePath = newCachePath();
+    var old = addEntryLockLayoutEntry(cachePath, "old");
+    FileSystemUtils.writeContentAsLatin1(sizeFile(old), "4");
+    var recent = addEntryLockLayoutEntry(cachePath, "recent");
+    recordedInputs(recent).setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(recent.getParentDirectory().getDirectoryEntries())
+        .containsExactly(recent, recordedInputs(recent), entryLock(recent));
+    assertThat(
+            cachePath
+                .getRelative(ENTRY_LOCK_LAYOUT_DIR)
+                .getChild(LocalRepoContentsCache.TRASH_PATH)
+                .getDirectoryEntries())
+        .isEmpty();
+  }
+
+  @Test
+  public void gc_deletesEntryLockLayoutDirectoriesWithoutEntries() throws Exception {
+    var cachePath = newCachePath();
+    var old = addEntryLockLayoutEntry(cachePath, "old");
+    var withoutInputs = addEntryLockLayoutEntry(cachePath, "without inputs");
+    recordedInputs(withoutInputs).delete();
+    var withoutContents = addEntryLockLayoutEntry(cachePath, "without contents");
+    recordedInputs(withoutContents).delete();
+    withoutContents.deleteTree();
+    var remoteHit = old.replaceName(hashOf("remote") + ".remote_hit");
+    FileSystemUtils.writeContentAsLatin1(remoteHit, "hit");
+    remoteHit.setLastModifiedTimeNanos(1);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(old.getParentDirectory().exists()).isFalse();
+  }
+
+  @Test
+  public void gc_leavesEntryLockLayoutEntriesWhileTheirServerRunsACommand() throws Exception {
+    var cachePath = newCachePath();
+    var old = addEntryLockLayoutEntry(cachePath, "old");
+
+    try (var command =
+        ExternalFileSystemLock.getShared(
+            cachePath
+                .getRelative(ENTRY_LOCK_LAYOUT_DIR)
+                .getChild(LocalRepoContentsCache.LOCK_PATH))) {
+      runGc(newCache(cachePath));
+    }
+
+    assertThat(old.exists()).isTrue();
+    assertThat(recordedInputs(old).exists()).isTrue();
+  }
+
+  @Test
+  public void gc_leavesEntriesLeasedInTheEntryLockLayout() throws Exception {
+    var cachePath = newCachePath();
+    var leased = addEntryLockLayoutEntry(cachePath, "leased");
+    var unleased = addEntryLockLayoutEntry(cachePath, "unleased");
+    var leases =
+        cachePath.getRelative(ENTRY_LOCK_LAYOUT_DIR).getChild(LocalRepoContentsCache.LEASES_PATH);
+    leases.createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(
+        leases.getChild("command.entries"), id("other", "leased") + "\n");
+
+    try (var command = ExternalFileSystemLock.getExclusive(leases.getChild("command.lock"))) {
+      runGc(newCache(cachePath));
+    }
+
+    assertThat(leased.exists()).isTrue();
+    assertThat(recordedInputs(leased).exists()).isTrue();
+    assertThat(unleased.exists()).isFalse();
+  }
+
+  @Test
+  public void gc_keepsEntryLockLayoutEntriesWithoutMaxAge() throws Exception {
+    var cachePath = newCachePath();
+    var old = addEntryLockLayoutEntry(cachePath, "old");
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertThat(old.exists()).isTrue();
+    assertThat(recordedInputs(old).exists()).isTrue();
+  }
+
+  @Test
+  public void gc_deletesContentsOnlyCollectedEntryLockLayoutEntriesShare() throws Exception {
+    var cachePath = newCachePath();
+    var old = addEntryLockLayoutEntry(cachePath, "old");
+    var recent = addEntryLockLayoutEntry(cachePath, "recent");
+    recordedInputs(recent).setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+    var unused = shareContents(cachePath, "unused", old);
+    var used = shareContents(cachePath, "used", recent);
+
+    newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
+
+    assertThat(old.exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(unused.exists()).isFalse();
+    assertThat(recent.getRelative("sub/file").exists()).isTrue();
+    assertThat(used.isWritable()).isFalse();
+  }
+
+  /** Makes the entry a link to read-only contents, as the entry lock protocol shares them. */
+  private static Path shareContents(Path cachePath, String name, Path contentsDir)
+      throws IOException {
+    var shared = addContents(cachePath.getRelative("_shared/" + name), /* readOnly= */ true);
+    shared.setLastModifiedTimeNanos(1);
+    contentsDir.deleteTree();
+    contentsDir.createSymbolicLink(PathFragment.create("../../_shared/" + name));
+    return shared;
   }
 
   @Test
