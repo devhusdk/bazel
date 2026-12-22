@@ -1,0 +1,206 @@
+# Tests both versions of "Update copied runfiles when their contents change": the one for the fork and the
+# one for bazelbuild/bazel master. Not for upstream.
+name: copied runfiles
+
+on:
+  push:
+    branches: [test-copied-runfiles]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+  JAVA_TESTS: >-
+    //src/test/java/com/google/devtools/build/lib/analysis/actions:SymlinkTreeActionTest
+    //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+    //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+  SYMLINKS_TEST: //src/test/py/bazel:bazel_windows_symlinks_test
+
+jobs:
+  test:
+    name: ${{ matrix.version }} ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [fork, upstream]
+        system: [linux, windows]
+        include:
+          # The head of dx11-copied-runfiles and the head of dx10-runfiles-dir-links that it is on.
+          - version: fork
+            head: f490b70a322b06c895eb92bc1dfc4c89caac5a65
+            base: ed4818f245453c7352f547823cb691151942e4c3
+          # The head of copied-runfiles-digest and the master that it is on. It has two commits: a worker's
+          # inputs are downloaded before its runfiles trees are updated, then the fix.
+          - version: upstream
+            head: f0927ef29e0adb6e84f4bc441ba5ff388ab3d993
+            base: ceccd7c3304b8b86ea4050b50a9ff344024e8129
+          - system: linux
+            os: ubuntu-24.04
+          - system: windows
+            os: windows-2022
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    env:
+      BASE: ${{ matrix.base }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: bazel
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          sparse-checkout: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          path: bazel
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          # rules_android fails if these point to an SDK that isn't there.
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          # Not for the whole job: Bazel uses BAZEL_SH as the shell of its actions on Linux too.
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+          Copy-Item ..\proof\proof\windows.bazelrc user.bazelrc
+      - name: Prepare master on Windows
+        if: runner.os == 'Windows' && matrix.version == 'upstream'
+        run: cat ../proof/proof/windows-upstream.bazelrc >> user.bazelrc
+      # Maven Central often answers "429 Too Many Requests". Master already has these lines.
+      - name: Use the mirror of Maven Central
+        if: matrix.version == 'fork'
+        run: |
+          printf '%s\n' \
+            'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
+            'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Get the sources without the fix
+        run: git fetch -q --no-tags --depth=1 origin "$BASE"
+
+      - name: Build Bazel
+        if: matrix.version == 'upstream'
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then root=--output_user_root=C:/b; fi
+          bazel ${root:-} build --verbose_failures //src:bazel
+
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ $RUNNER_OS == Windows ]]; then JAVA_TESTS+=" $SYMLINKS_TEST"; fi
+          bash ../proof/proof/test.sh "Test: no failures" "$JAVA_TESTS"
+
+      # Checks the number of failing unit tests in the PR draft. RunfilesTreeUpdaterTest doesn't compile with
+      # the sources from before the fix, so the patch puts the old logic behind the new constructor.
+      - name: Unit tests with the old logic
+        if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'linux' }}
+        run: |
+          git apply --verbose ../proof/proof/old-logic.patch
+          bash ../proof/proof/test.sh "Unit tests with the old logic: 15 failures" \
+            //src/test/java/com/google/devtools/build/lib/exec:ExecTests \
+            copies_unchangedTree_isOnlyReadOnce \
+            copies_editThatKeepsSizeAndModificationTime_isCopied \
+            copies_modifiedCopy_isReplaced \
+            copies_fileThatIsNowExpectedToBeEmpty_isReplaced \
+            copies_junctionToFileThatWasMissing_isReplaced \
+            copies_outdatedCopyInUse_isReplacedAfterRelease \
+            copies_outdatedCopyStillInUse_fails \
+            copies_missingFile_isCopiedOnceItExistsInTheSameCommand \
+            copies_missingFile_isCopiedForSpawnThatWaitedForUpdate \
+            switchFromCopiesToSymlinks \
+            switchFromCopiesToSymlinks_fileInUse_isFinishedByNextUpdate \
+            switchFromCopiesToSymlinks_directoryInUse_isKept \
+            switchFromSymlinksToCopies \
+            treeStamp_isDeletedByUpdate \
+            treeStamp_isDeletedByFailedUpdate
+
+      - name: Windows test without the fix, fork
+        if: ${{ !cancelled() && matrix.version == 'fork' && matrix.system == 'windows' }}
+        run: |
+          git restore --source="$BASE" -- src/main
+          git status --short
+          bash ../proof/proof/test.sh "Without the fix: 5 failures" "$SYMLINKS_TEST" \
+            testEditOfCopiedRunfile \
+            testCopiedRunfileAfterChangeOfBuildRunfileLinks \
+            testRunfilesAfterChangeOfWindowsEnableSymlinks \
+            testEditOfCopiedRunfileInUseByIdleWorker \
+            testChangedRunfileOfWorkerIsOnlyInCache
+
+      - name: Windows test without the fix, upstream
+        if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'windows' }}
+        run: |
+          git restore --source="$BASE" -- src/main
+          git status --short
+          bash ../proof/proof/test.sh "Without both commits: 5 failures" "$SYMLINKS_TEST" \
+            testEditOfCopiedRunfile \
+            testCopiedRunfileAfterChangeOfBuildRunfileLinks \
+            testRunfilesAfterChangeOfWindowsEnableSymlinks \
+            testEditOfCopiedRunfileInUseByIdleWorker \
+            testChangedRunfileOfWorkerIsOnlyInCache
+
+      # The fix alone makes the worker fail, because its runfile isn't downloaded yet.
+      - name: Windows test without the reordering
+        if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'windows' }}
+        run: |
+          git restore -- src/main
+          git restore --source="$BASE" -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
+          git diff --stat --exit-code -- src/main && exit 1
+          bash ../proof/proof/test.sh "Without the first commit: 1 failure" "$SYMLINKS_TEST" \
+            testChangedRunfileOfWorkerIsOnlyInCache
+
+      # Both tests edit a runfile that the idle worker still has open.
+      - name: Windows test without the release of idle workers
+        if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'windows' }}
+        run: |
+          git restore -- src/main
+          sed -i '/^      workerPool.destroyIdleWorkers();$/d' \
+            src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
+          git diff --exit-code -- src/main && exit 1
+          bash ../proof/proof/test.sh "Idle workers aren't destroyed: 2 failures" "$SYMLINKS_TEST" \
+            testEditOfCopiedRunfileInUseByIdleWorker \
+            testChangedRunfileOfWorkerIsOnlyInCache
+
+      # Without the stamp, SymlinkTreeAction is an action cache hit although the tree was updated without it.
+      - name: Windows test without the deletion of the stamp
+        if: ${{ !cancelled() && matrix.system == 'windows' }}
+        run: |
+          git restore -- src/main
+          sed -i '/^    execRoot.getRelative(RunfilesSupport.treeStampPath(tree.getExecPath())).delete();$/d' \
+            src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
+          git diff --exit-code -- src/main && exit 1
+          bash ../proof/proof/test.sh "The stamp isn't deleted: 1 failure" "$SYMLINKS_TEST" \
+            testCopiedRunfileAfterChangeOfBuildRunfileLinks
+
+  reproduce:
+    name: reproduce the issue
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      USE_BAZEL_VERSION: 9.4.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: proof
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Reproduce with a released Bazel
+        shell: bash
+        run: |
+          echo "### Reproduction of the issue" >> "$GITHUB_STEP_SUMMARY"
+          python proof/reproduce.py | tee -a "$GITHUB_STEP_SUMMARY"
