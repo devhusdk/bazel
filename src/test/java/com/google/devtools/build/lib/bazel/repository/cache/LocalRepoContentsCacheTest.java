@@ -1883,33 +1883,105 @@ public final class LocalRepoContentsCacheTest {
     assertThat(repo.get().exists()).isTrue();
   }
 
+  /**
+   * Returns a file system on which the last use of an entry can't be recorded while {@code
+   * failing}.
+   */
+  private static JavaIoFileSystem fileSystemFailingToRecordUse(AtomicBoolean failing) {
+    return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      @Override
+      public OutputStream getOutputStream(PathFragment path, boolean append, boolean internal)
+          throws IOException {
+        if (failing.get() && path.getBaseName().endsWith(".loaded")) {
+          throw new IOException(path + " (No space left on device)");
+        }
+        return super.getOutputStream(path, append, internal);
+      }
+
+      @Override
+      public void setLastModifiedTimeNanos(PathFragment path, long newTime) throws IOException {
+        if (failing.get()
+            && newTime == Path.NOW_SENTINEL_TIME
+            && path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+          throw new IOException(path + " (No space left on device)");
+        }
+        super.setLastModifiedTimeNanos(path, newTime);
+      }
+    };
+  }
+
   @Test
   public void startCommand_recordsAQueryAgainAfterThatFailed() throws Exception {
-    var failures = new AtomicInteger();
-    var cachePath =
-        TestUtils.createUniqueTmpDir(
-            new JavaIoFileSystem(DigestHashFunction.SHA256) {
-              @Override
-              public OutputStream getOutputStream(
-                  PathFragment path, boolean append, boolean internal) throws IOException {
-                if (path.getBaseName().endsWith(".loaded") && failures.getAndIncrement() == 0) {
-                  throw new IOException(path + " (No space left on device)");
-                }
-                return super.getOutputStream(path, append, internal);
-              }
-            });
+    var failing = new AtomicBoolean(true);
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemFailingToRecordUse(failing));
     var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 0);
     cache.setCommandAnalyzes(false);
     cache.startCommand();
     CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
     cache.recordHit("repo", entry);
     cache.endCommand();
-    assertThat(loadedFile(entry.contentsDir()).exists()).isFalse();
+    Path loadedFile = loadedFile(entry.contentsDir());
+    assertThat(loadedFile.exists()).isFalse();
+    // The entry looks old, but this server knows better.
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isTrue();
 
+    failing.set(false);
     cache.startCommand();
 
-    assertThat(loadedFile(entry.contentsDir()).exists()).isTrue();
+    assertThat(loadedFile.exists()).isTrue();
     cache.endCommand();
+    // From now on the recorded use counts again.
+    loadedFile.setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void startCommand_refreshesAnEntryAgainAfterThatFailed() throws Exception {
+    var failing = new AtomicBoolean(true);
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemFailingToRecordUse(failing));
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 0);
+    cache.startCommand();
+    CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
+    cache.recordHit("repo", entry);
+    cache.endCommand();
+    assertThat(recordedInputsMtime(entry)).isEqualTo(OLD_MTIME_NANOS);
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    failing.set(false);
+    cache.startCommand();
+
+    assertThat(recordedInputsMtime(entry)).isGreaterThan(OLD_MTIME_NANOS);
+    cache.endCommand();
+    entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_skipsAHashDirectoryItCannotRead() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+                if (path.getBaseName().equals(hashOf("unreadable"))) {
+                  throw new IOException(path + " (Permission denied)");
+                }
+                return super.getDirectoryEntries(path);
+              }
+            });
+    var unreadable = addSizedRepo(cachePath, "unreadable", 1000, 100);
+    var readable = addSizedRepo(cachePath, "readable", 1000, 200);
+
+    freeSpace(cachePath, 1000);
+
+    assertThat(unreadable.exists()).isTrue();
+    assertThat(readable.exists()).isFalse();
   }
 
   /** Returns a file system on which the contents directory of {@link #addSizedRepo} is stuck. */

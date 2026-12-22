@@ -18,6 +18,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.Comparator.comparingLong;
+import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -247,6 +248,13 @@ public final class LocalRepoContentsCache {
   /** Like {@link #lastTouchMillis}, but for the {@link #LOADED_SUFFIX} file of each entry. */
   private final Map<Path, Long> lastLoadedMillis = new ConcurrentHashMap<>();
 
+  /**
+   * The contents directories of the entries whose last use this server couldn't record, for example
+   * because the disk is full. They may look old although a repo of this server links them, so its
+   * check for free disk space keeps them. Every command tries again when it starts and ends.
+   */
+  private final Set<Path> unrecordedUses = ConcurrentHashMap.newKeySet();
+
   /** Whether {@link #moveToCache} measures new entries. */
   private volatile boolean measureNewEntries;
 
@@ -347,15 +355,6 @@ public final class LocalRepoContentsCache {
     /** Returns the entry as {@code <predeclared inputs hash>/<UUID>}. */
     private String id() {
       return contentsDir.getParentDirectory().getBaseName() + "/" + contentsDir.getBaseName();
-    }
-
-    /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
-    private void touch() {
-      try {
-        recordedInputsFile.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
-      } catch (IOException e) {
-        // swallow the exception. it's not a huge deal.
-      }
     }
   }
 
@@ -516,8 +515,7 @@ public final class LocalRepoContentsCache {
     entryOfRepo.put(repoName, candidate.contentsDir());
     if (commandAnalyzes) {
       notRefreshedEntryOfRepo.remove(repoName);
-      candidate.touch();
-      lastTouchMillis.put(candidate.contentsDir(), clock.currentTimeMillis());
+      touch(candidate);
     } else {
       notRefreshedEntryOfRepo.put(repoName, candidate);
     }
@@ -537,9 +535,7 @@ public final class LocalRepoContentsCache {
               if (!usedByAnalysis.test(repoAndEntry.getKey())) {
                 return false;
               }
-              var candidate = repoAndEntry.getValue();
-              candidate.touch();
-              lastTouchMillis.put(candidate.contentsDir(), clock.currentTimeMillis());
+              touch(repoAndEntry.getValue());
               return true;
             });
   }
@@ -554,6 +550,7 @@ public final class LocalRepoContentsCache {
     if (contentsDir != null) {
       lastTouchMillis.remove(contentsDir);
       lastLoadedMillis.remove(contentsDir);
+      unrecordedUses.remove(contentsDir);
     }
   }
 
@@ -586,24 +583,43 @@ public final class LocalRepoContentsCache {
    */
   private void touchAtMostHourly(CandidateRepo candidate) {
     if (isTouchDue(lastTouchMillis, candidate.contentsDir())) {
-      candidate.touch();
-      lastTouchMillis.put(candidate.contentsDir(), clock.currentTimeMillis());
+      touch(candidate);
+    }
+  }
+
+  /** Updates the mtime of the recorded inputs file, to delay GC for this entry. */
+  private void touch(CandidateRepo candidate) {
+    try {
+      candidate.recordedInputsFile().setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+      useRecorded(lastTouchMillis, candidate.contentsDir());
+    } catch (IOException e) {
+      useNotRecorded(lastTouchMillis, candidate.contentsDir(), e);
     }
   }
 
   /** Like {@link #touchAtMostHourly}, but for the {@link #LOADED_SUFFIX} file of an entry. */
   private void markLoadedAtMostHourly(Path contentsDir) {
     if (isTouchDue(lastLoadedMillis, contentsDir)) {
-      Path loadedFile = sideFile(contentsDir, LOADED_SUFFIX);
       try {
-        FileSystemUtils.touchFile(loadedFile);
-        lastLoadedMillis.put(contentsDir, clock.currentTimeMillis());
+        FileSystemUtils.touchFile(sideFile(contentsDir, LOADED_SUFFIX));
+        useRecorded(lastLoadedMillis, contentsDir);
       } catch (IOException e) {
-        // The next command tries again. In a cache of another user, this fails for every entry.
-        logger.atInfo().atMostEvery(1, MINUTES).withCause(e).log(
-            "Could not update %s", loadedFile);
+        useNotRecorded(lastLoadedMillis, contentsDir, e);
       }
     }
+  }
+
+  private void useRecorded(Map<Path, Long> lastMillis, Path contentsDir) {
+    lastMillis.put(contentsDir, clock.currentTimeMillis());
+    unrecordedUses.remove(contentsDir);
+  }
+
+  private void useNotRecorded(Map<Path, Long> lastMillis, Path contentsDir, IOException e) {
+    lastMillis.remove(contentsDir);
+    unrecordedUses.add(contentsDir);
+    // In a cache of another user, this fails for every entry.
+    logger.atInfo().atMostEvery(1, MINUTES).withCause(e).log(
+        "Could not record the use of %s", contentsDir);
   }
 
   private boolean isTouchDue(Map<Path, Long> lastMillis, Path contentsDir) {
@@ -877,6 +893,9 @@ public final class LocalRepoContentsCache {
       for (UsedEntry entry : entriesByLastUse(LocalRepoContentsCache::lastUseNanos)) {
         if (!Instant.ofEpochSecond(0, entry.lastUseNanos()).isBefore(usedCutoff)) {
           break;
+        }
+        if (unrecordedUses.contains(entry.candidate().contentsDir())) {
+          continue;
         }
         long size = collectIfUnused(entry, leases, trashDir);
         if (size == 0) {
@@ -1505,6 +1524,11 @@ public final class LocalRepoContentsCache {
       try {
         files = root.getChild(dirent.getName()).getDirectoryEntries();
       } catch (FileNotFoundException e) {
+        continue;
+      } catch (IOException e) {
+        // For example, another user created it without read permission for others.
+        logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
+            "Skipping repo contents cache entries that can't be read");
         continue;
       }
       for (Path file : files) {
