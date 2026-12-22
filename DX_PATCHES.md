@@ -228,6 +228,10 @@ Not filed yet:
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Name the flag to change if a path mapped spawn has no strategy. The spawn needs a sandboxed,
+  worker or remote strategy, and the error named only the strategy flags, not
+  `--experimental_output_paths=strip`. For a `no-sandbox` spawn, which fails with the default
+  strategies too, it now names the tag instead of the strategy flags.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
