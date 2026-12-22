@@ -1,10 +1,10 @@
-# Tests all dx10 PRs on one merged tree, and that their tests fail without them. Not for a release.
+# Tests what a dx10 without PR 123 still needs next to run 51023136664 and the dry run. Not for a release.
 # proof/prs.py has the tested commit, the PR heads, the tests and the expected failures.
-name: dx10 integration
+name: dx10 without 123
 
 on:
   push:
-    branches: [test-dx10-integration]
+    branches: [test-dx10-without-123]
 
 permissions:
   contents: read
@@ -21,20 +21,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Every PR's tests on the merged tree.
-          - job: linux
-            os: ubuntu-24.04
           - job: windows
             os: windows-2022
           # All Java and C++ tests build on the merged tree.
           - job: linux-build
             os: ubuntu-24.04
-          # Off, because 50975992989 ran them: the merged tree without one change at a time, whose
-          # tests have to fail, and the commits for upstream's master. See CASES_DONE in prs.py.
-          # - job: linux-cases
-          #   os: ubuntu-24.04
-          # - job: linux-master
-          #   os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:

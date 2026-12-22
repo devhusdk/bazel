@@ -11,11 +11,10 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 # from here to its head.
 BASE = "360174686bd18b524ac34b03db8fa9c3e8976eb7"
 
-# The tested tree, f950c564790526590cfbdf19fdbfe0d939187cea: dx-10.0.0-dx10 @e10a13f6ad with 130, 150
-# and 123 merged in this order, the way they land. This run counts for the release only if
-# dx-10.0.0-dx10 has the same tree after their merges. The conflicts of 123 (DX_PATCHES.md and an
-# import in WorkerModuleTest.java) are resolved by keeping both sides.
-LANDING = "8c82f1b94b4edd51341b56cfb037afa635a67680"
+# The tested tree, 014fe0d4685ed53eac6d680d50d5f4520aa3a883: dx-10.0.0-dx10 @6ee9013a8a (165 merged)
+# with 150 merged, for a release without 123. Run 51023136664 tested all PRs with 123, so here is
+# only what 123 touches and dx-release.yml doesn't test, and 150 on Windows.
+LANDING = "730c760f75a7d636d32f3044ccbe2bc7dd7b49fb"
 
 # In merge order.
 HEADS = {
@@ -50,11 +49,13 @@ HEADS = {
     157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
     # Only bazel_downloader.cfg: the downloads of all jobs test it.
     158: "7ba1c07e99da99d90c3d5f1784a55286382ab96d",
-    123: "575d1e30c216f5acb8dda34958c473817e52a21e",
+    123: "",
+    # No PR: tests of the sources that 123 would change.
+    0: LANDING,
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them.
-ONLY: Tuple[int, ...] = ()
+ONLY: Tuple[int, ...] = (0, 125, 150)
 
 # PRs whose cases below already ran at the heads above: 132's in run 50953948000, the others' in
 # 50975992989. Take a PR out if its cases were red there or its head has changed, and turn
@@ -109,185 +110,15 @@ SPLIT_ON_WINDOWS = (f"{_PY}:runfiles_test",)
 
 # Tests that have to pass on the merged tree. No test suites: Bazel reports only the tests in them.
 TESTS: Dict[str, Dict[int, Sequence[str]]] = {
-    "linux": {
-        134: (
-            f"{_PY}:remote_worker_test",
-            f"{_PY}:remote_repo_contents_cache_test",
-            f"{_PY}:remote_repo_contents_cache_rewinding_test",
-            f"{_PY}:py_test",
-            "//src/test/shell/bazel:path_mapping_test",
-            f"{_REMOTE}:build_without_the_bytes_test",
-            f"{_REMOTE}:remote_build_event_uploader_test",
-            f"{_REMOTE}:remote_downloader_test",
-            f"{_REMOTE}:remote_execution_http_test",
-            f"{_REMOTE}:remote_execution_mtls_test",
-            f"{_REMOTE}:remote_execution_sandboxing_test",
-            f"{_REMOTE}:remote_execution_test",
-            f"{_REMOTE}:remote_execution_tls_test",
-            f"{_REMOTE}:remote_execution_with_xattr_test",
-        ),
-        128: (
-            f"{_LIB}/analysis/actions:PathMappersTest",
-            "//src/test/shell/bazel:path_mapping_test",
-        ),
-        133: (
-            f"{_LIB}/bazel/bzlmod:BzlmodTests",
-            f"{_PY}:bazel_lockfile_test",
-        ),
-        139: (
-            f"{_LIB}/rules:rules_tests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-        ),
-        124: ("//src/test/cpp:proc_stat_parse_test",),
-        129: (
-            f"{_PY}:remote_repo_contents_cache_test",
-            f"{_PY}:remote_repo_contents_cache_rewinding_test",
-            f"{_PY}:repo_contents_cache_test",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/remote:RemoteTests",
-        ),
-        125: _FETCH_REASON_TESTS + _FETCH_REASON_OTHER_TESTS + (f"{_LIB}/profiler:ProfilerTests",),
-        131: _GLOB_LOADING_TESTS,
-        154: (f"{_LIB}/worker:WorkerTests",),
-        130: (
-            f"{_LIB}/worker:WorkerTests",
-            f"{_LIB}/sandbox:SmallTests",
-            "//src/test/shell/integration:bazel_sandboxed_worker_test",
-            "//src/test/shell/integration:bazel_worker_multiplexer_test",
-        ),
-        132: _GLOB_LOADING_TESTS + (f"{_LIB}/skyframe:ExternalRepositoryGlobIntegrationTest",),
-        140: (
-            f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            f"{_LIB}/concurrent:ConcurrentTests",
-            "//src/test/shell/bazel:starlark_repository_test",
-            # Covers Ctrl-C.
-            "//src/test/shell/bazel:repository_abort_test",
-        ),
-        141: (
-            "//src/test/java/com/google/devtools/build/skyframe:SkyframeTests",
-            f"{_LIB}/concurrent:ConcurrentTests",
-            f"{_LIB}/runtime:RuntimeTests",
-            f"{_LIB}/bazel/bzlmod:BzlmodTests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            "//src/test/shell/bazel:starlark_repository_test",
-            "//src/test/shell/bazel:repository_abort_test",
-        ),
-        144: (
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            f"{_LIB}/rules:rules_tests",
-            f"{_PY}:remote_repo_contents_cache_test",
-        ),
-        123: (
-            f"{_LIB}/bazel:BazelRepositoryModuleTest",
-            f"{_LIB}/runtime:RuntimeTests",
-            f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
-            f"{_LIB}/worker:WorkerTests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_PY}:repo_contents_cache_test",
-        ),
-        135: (
-            "//src/test/shell/integration:target_compatible_with_test",
-            "//src/test/shell/integration:build_event_stream_test",
-        ),
-        145: (
-            f"{_TOOLCHAINS}:ConstraintValueLookupUtilTest",
-            f"{_TOOLCHAINS}:PlatformLookupUtilTest",
-            f"{_TOOLCHAINS}:RegisteredExecutionPlatformsFunctionTest",
-            f"{_TOOLCHAINS}:RegisteredToolchainsFunctionTest",
-            f"{_TOOLCHAINS}:SingleToolchainResolutionFunctionTest",
-            f"{_TOOLCHAINS}:ToolchainResolutionFunctionTest",
-            f"{_TOOLCHAINS}:ToolchainTypeLookupUtilTest",
-            f"{_TOOLCHAINS}:ToolchainsForTargetsTest",
-            f"{_LIB}/skyframe/serialization/analysis:BazelSkycacheIntegrationTest",
-        ),
-        148: (
-            f"{_PY}:remote_repo_contents_cache_test",
-            f"{_REMOTE}:build_without_the_bytes_test",
-            f"{_LIB}/remote:RemoteTests",
-        ),
-        150: (
-            f"{_PY}:remote_repo_contents_cache_test",
-            f"{_PY}:runfiles_test",
-            f"{_LIB}/exec:ExecTests",
-            f"{_LIB}/exec/local:LocalSpawnRunnerTest",
-            f"{_LIB}/worker:WorkerTests",
-        ),
-        155: (
-            f"{_LIB}/actions:ActionsTests",
-            f"{_LIB}/exec:ExecTests",
-            f"{_LIB}/exec/local:LocalSpawnRunnerTest",
-            f"{_LIB}/sandbox:SmallTests",
-            f"{_LIB}/sandbox:SpawnRunnerTests",
-            f"{_LIB}/worker:WorkerTests",
-        ),
-        157: (f"{_LIB}/skyframe:LocalRepositoryLookupFunctionTest",),
-    },
+    # The other Linux tests of these sources are in dx-release.yml.
+    "linux-build": {0: (f"{_LIB}/runtime:RuntimeTests",)},
     "windows": {
-        # Without windows_remote_test, which is manual: its Java tests can't load java_test on the base
-        # either.
-        134: (
-            f"{_PY}:remote_worker_test",
-            f"{_PY}:py_test",
-            # With 134, a release needs all Windows tests of dx-release.yml.
-            f"{_PY}:launcher_test",
-            "//src/tools/launcher:launcher_test",
-            "//src/test/cpp:blaze_util_test",
-            "//src/test/cpp/util:file_test",
-            f"{_LIB}/vfs:VfsWindowsTests",
-            f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
-            f"{_LIB}/sandbox:HardlinkSandboxedSpawnRunnerTest",
-            f"{_LIB}/bazel/rules:BazelStrategyModuleTest",
-            f"{_LIB}/sandbox:SmallTests",
-            f"{_LIB}/remote/disk:disk",
-            f"{_PY}:bazel_windows_symlinks_test",
-        ),
-        129: (
-            f"{_PY}:remote_repo_contents_cache_test",
-            f"{_PY}:repo_contents_cache_test",
+        0: (
+            f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
+            f"{_LIB}/bazel/repository:RepositoryTests",
+            f"{_LIB}/runtime:RuntimeTests",
         ),
         125: _FETCH_REASON_TESTS,
-        154: (
-            f"{_LIB}/worker:WorkerTests",
-            f"{_PY}:bazel_windows_symlinks_test",
-        ),
-        130: (
-            f"{_LIB}/worker:WorkerTests",
-            f"{_LIB}/sandbox:SmallTests",
-            f"{_PY}:bazel_windows_symlinks_test",
-            "//src/test/native/windows:file_test",
-        ),
-        137: _LAUNCHER_TESTS,
-        138: _LAUNCHER_TESTS,
-        # repository_abort_test has the tag no_windows. starlark_repository_test can't run on this
-        # image, with or without the PRs: "cannot find @bazel_tools//tools/bash/runfiles:runfiles.bash".
-        140: (
-            f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-        ),
-        141: (
-            "//src/test/java/com/google/devtools/build/skyframe:SkyframeTests",
-            f"{_LIB}/concurrent:ConcurrentTests",
-            f"{_LIB}/runtime:RuntimeTests",
-            f"{_LIB}/bazel/bzlmod:BzlmodTests",
-            f"{_LIB}/bazel/repository:RepositoryTests",
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-        ),
-        144: (
-            f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            f"{_LIB}/rules:rules_tests",
-            f"{_PY}:remote_repo_contents_cache_test",
-        ),
-        123: (
-            f"{_LIB}/bazel:BazelRepositoryModuleTest",
-            f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
-            f"{_PY}:repo_contents_cache_test",
-        ),
-        148: (f"{_PY}:remote_repo_contents_cache_test",),
         150: (
             f"{_PY}:remote_repo_contents_cache_test",
             f"{_PY}:runfiles_test",
