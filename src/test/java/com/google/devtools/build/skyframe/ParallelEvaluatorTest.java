@@ -3407,6 +3407,94 @@ public class ParallelEvaluatorTest {
     assertThat(globalStateCleanupCounter.get()).isEqualTo(3);
   }
 
+  /**
+   * A SkyFunction that is restarted while its interrupted worker still cleans up has to find the
+   * state of that worker, since that is what makes it wait for the cleanup.
+   */
+  @Test
+  public void workerSkyKeyComputeState_droppedStateStaysDuringCleanup() throws Exception {
+    SkyKey workerKey = new SkyKeyForSkyKeyComputeStateTests("worker");
+    SkyKey dropperKey = new SkyKeyForSkyKeyComputeStateTests("dropper");
+    AtomicReference<UnnecessaryTemporaryStateDropper> dropperRef = new AtomicReference<>();
+    AtomicReference<ParallelEvaluator> evaluatorRef = new AtomicReference<>();
+    AtomicReference<SkyKeyComputeState> firstState = new AtomicReference<>();
+    AtomicReference<SkyKeyComputeState> stateDuringCleanup = new AtomicReference<>();
+    CountDownLatch workerStarted = new CountDownLatch(1);
+    CountDownLatch workerSuspended = new CountDownLatch(1);
+    tester.putSkyFunction(
+        SkyKeyForSkyKeyComputeStateTests.FUNCTION_NAME,
+        (skyKey, env) -> {
+          if (skyKey.equals(dropperKey)) {
+            // Not before the other SkyFunction is done with the worker for now. It would see the
+            // cancellation otherwise, and not be restarted.
+            workerSuspended.await();
+            dropperRef.get().drop();
+            return new StringValue("dropped");
+          }
+          var state = env.getState(WorkerSkyKeyComputeState<SkyValue>::new);
+          firstState.compareAndSet(null, state);
+          try {
+            SkyValue value =
+                state.startOrContinueWork(
+                    env,
+                    "worker",
+                    workerEnv -> {
+                      if (workerStarted.getCount() == 0) {
+                        return new StringValue("restarted");
+                      }
+                      workerStarted.countDown();
+                      try {
+                        WorkerSkyKeyComputeState.yieldForFuture(workerEnv, SettableFuture.create());
+                        return new StringValue("not interrupted");
+                      } finally {
+                        stateDuringCleanup.set(
+                            evaluatorRef.get().stateCache.getIfPresent(workerKey));
+                      }
+                    });
+            if (value == null) {
+              workerSuspended.countDown();
+            }
+            return value;
+          } catch (ExecutionException e) {
+            throw new IllegalStateException(e);
+          }
+        });
+    graph = new InMemoryGraphImpl();
+    ParallelEvaluator parallelEvaluator =
+        new ParallelEvaluator(
+            graph,
+            graphVersion,
+            Version.minimal(),
+            tester.getSkyFunctionMap(),
+            reportedEvents,
+            new EmittedEventState(),
+            EventFilter.FULL_STORAGE,
+            ErrorInfoManager.UseChildErrorInfoIfNecessary.INSTANCE,
+            revalidationReceiver,
+            GraphInconsistencyReceiver.THROWING,
+            // One thread for each key.
+            AbstractQueueVisitor.create(
+                "test-pool", 2, ParallelEvaluatorErrorClassifier.instance()),
+            new SimpleCycleDetector(/* storeExactCycles= */ true),
+            new UnnecessaryTemporaryStateDropperReceiver() {
+              @Override
+              public void onEvaluationStarted(UnnecessaryTemporaryStateDropper dropper) {
+                dropperRef.set(dropper);
+              }
+
+              @Override
+              public void onEvaluationFinished() {}
+            },
+            /* keepGoing= */ Predicates.alwaysFalse());
+    evaluatorRef.set(parallelEvaluator);
+
+    SkyValue result = parallelEvaluator.eval(ImmutableList.of(workerKey, dropperKey)).get(workerKey);
+
+    assertThat(result).isEqualTo(new StringValue("restarted"));
+    assertThat(stateDuringCleanup.get()).isNotNull();
+    assertThat(stateDuringCleanup.get()).isSameInstanceAs(firstState.get());
+  }
+
   // Test for the basic functionality of ClassToInstanceMapSkyKeyComputeState, demonstrating
   // that it can hold state associated with different classes and those states are independent.
   @Test
