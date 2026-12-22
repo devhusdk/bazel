@@ -13,9 +13,11 @@
 // limitations under the License.
 package com.google.devtools.build.lib.bazel;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.util.io.CommandExtensionReporter.NO_OP_COMMAND_EXTENSION_REPORTER;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -45,14 +47,18 @@ import com.google.devtools.build.lib.runtime.CommonCommandOptions;
 import com.google.devtools.build.lib.runtime.ConfigFlagDefinitions;
 import com.google.devtools.build.lib.runtime.commands.BuildCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
+import com.google.devtools.build.lib.server.IdleTask;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestUtils;
+import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.common.options.OptionsParser;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.UUID;
 import org.junit.Before;
@@ -66,13 +72,24 @@ public final class BazelRepositoryModuleTest {
   private static final String ENTRY_HASH = "a".repeat(64);
 
   private final BazelRepositoryModule module = new BazelRepositoryModule(ImmutableMap.of());
+  private boolean diskIsFull;
   private Path cachePath;
   private BlazeWorkspace workspace;
 
   @Before
   public void setUp() throws Exception {
     Path root =
-        TestUtils.createUniqueTmpDir(new JavaIoFileSystem(DigestHashFunction.SHA256));
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public OutputStream getOutputStream(
+                  PathFragment path, boolean append, boolean internal) throws IOException {
+                if (diskIsFull) {
+                  throw new IOException(path + " (No space left on device)");
+                }
+                return super.getOutputStream(path, append, internal);
+              }
+            });
     cachePath = root.getChild("repo_contents_cache");
     var serverDirectories =
         new ServerDirectories(
@@ -183,6 +200,28 @@ public final class BazelRepositoryModuleTest {
       }
     }
     return leased.build();
+  }
+
+  @Test
+  public void fullDisk_repoContentsCacheStillFreesSpace() throws Exception {
+    var entry = addEntry();
+    var env =
+        initCommand(
+            BuildCommand.class,
+            cacheOption(),
+            "--repo_contents_cache_gc_min_free_space=" + Long.MAX_VALUE);
+
+    diskIsFull = true;
+    assertThrows(AbruptExitException.class, () -> module.beforeCommand(env));
+    module.afterCommand();
+
+    ImmutableList<IdleTask> freeSpaceTasks =
+        env.getIdleTasks().stream()
+            .filter(task -> task.displayName().equals("Repo contents cache free disk space check"))
+            .collect(toImmutableList());
+    assertThat(freeSpaceTasks).hasSize(1);
+    freeSpaceTasks.get(0).run();
+    assertThat(entry.contentsDir().exists()).isFalse();
   }
 
   @Test

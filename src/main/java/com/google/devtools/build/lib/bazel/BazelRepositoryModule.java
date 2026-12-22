@@ -491,6 +491,20 @@ public class BazelRepositoryModule extends BlazeModule {
           .getRepoContentsCache()
           .setMeasureNewEntries(
               repoOptions.getRepoContentsCacheGcMaxSize() > 0 || minFreeSpace > 0);
+      // Before startCommand, which fails on a full disk: these tasks are what frees space then.
+      if (repositoryCache.getRepoContentsCache().isEnabled()) {
+        if (minFreeSpace > 0) {
+          env.addIdleTask(
+              repositoryCache.getRepoContentsCache().createFreeSpaceIdleTask(minFreeSpace));
+        }
+        env.addIdleTask(
+            repositoryCache
+                .getRepoContentsCache()
+                .createGcIdleTask(
+                    repoOptions.getRepoContentsCacheGcMaxAge(),
+                    repoOptions.getRepoContentsCacheGcMaxSize(),
+                    repoOptions.getRepoContentsCacheGcIdleDelay()));
+      }
       // Also if the cache is disabled, since repos may still link into it from earlier commands.
       try (SilentCloseable c =
           Profiler.instance()
@@ -510,19 +524,6 @@ public class BazelRepositoryModule extends BlazeModule {
       } catch (InterruptedException e) {
         throw InterruptedFailureDetails.abruptExitException(
             "interrupted while waiting for the lock on the repo contents cache", e);
-      }
-      if (repositoryCache.getRepoContentsCache().isEnabled()) {
-        if (minFreeSpace > 0) {
-          env.addIdleTask(
-              repositoryCache.getRepoContentsCache().createFreeSpaceIdleTask(minFreeSpace));
-        }
-        env.addIdleTask(
-            repositoryCache
-                .getRepoContentsCache()
-                .createGcIdleTask(
-                    repoOptions.getRepoContentsCacheGcMaxAge(),
-                    repoOptions.getRepoContentsCacheGcMaxSize(),
-                    repoOptions.getRepoContentsCacheGcIdleDelay()));
       }
 
       try {
