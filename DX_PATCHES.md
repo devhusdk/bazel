@@ -298,6 +298,8 @@ Not filed yet:
   the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
   otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
   stops with an error that names the path.
+- Keep the direct deps of dirty Skyframe nodes compressed until the nodes are evaluated. A build
+  of a few targets can leave most of the graph dirty but unchanged.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

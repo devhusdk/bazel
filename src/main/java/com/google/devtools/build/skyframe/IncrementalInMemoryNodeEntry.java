@@ -311,7 +311,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
    */
   @ForOverride
   protected DirtyBuildingState createDirtyBuildingStateForDoneNode(
-      DirtyType dirtyType, GroupedDeps directDeps, SkyValue value) {
+      DirtyType dirtyType, @GroupedDeps.Compressed Object directDeps, SkyValue value) {
     return new IncrementalBuildingState(dirtyType, directDeps, value);
   }
 
@@ -324,9 +324,9 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
       if (dirtyType == DirtyType.REWIND && getErrorInfo() != null) {
         return null; // Rewinding errors is no-op.
       }
-      GroupedDeps directDeps = GroupedDeps.decompress(getCompressedDirectDepsForDoneEntry());
+      @GroupedDeps.Compressed Object directDeps = getCompressedDirectDepsForDoneEntry();
       checkState(
-          dirtyType != DirtyType.DIRTY || !directDeps.isEmpty(),
+          dirtyType != DirtyType.DIRTY || !GroupedDeps.isEmpty(directDeps),
           "%s is being marked dirty but has no children that could have dirtied it",
           getKey());
       dirtyBuildingState = createDirtyBuildingStateForDoneNode(dirtyType, directDeps, value);
@@ -392,18 +392,11 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
    */
   @Nullable
   final Iterable<SkyKey> lastBuildDepsIfChangePrunable() {
-    var localDirtyBuildingState = dirtyBuildingState;
-    if (localDirtyBuildingState == null
-        || !localDirtyBuildingState.isIncremental()
+    if (!(dirtyBuildingState instanceof IncrementalBuildingState incrementalBuildingState)
         || isChanged()) {
       return null;
     }
-    try {
-      return localDirtyBuildingState.getLastBuildDirectDeps().getAllElementsAsIterable();
-    } catch (InterruptedException e) {
-      // An incremental dirty state returns its stored deps without blocking.
-      throw new IllegalStateException(e);
-    }
+    return incrementalBuildingState.lastBuildDirectDepsAsIterable();
   }
 
   /** Returns the version at which this node was last evaluated; see {@link NodeVersion}. */
@@ -503,11 +496,19 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
 
   /** {@link DirtyBuildingState} for a node on an incremental build. */
   private static class IncrementalBuildingState extends DirtyBuildingState {
-    private final GroupedDeps lastBuildDirectDeps;
+    /**
+     * The direct deps from the last build: compressed as in the done node until {@link
+     * #getLastBuildDirectDeps} is first called, then a {@link GroupedDeps}.
+     *
+     * <p>Many nodes stay dirty over several builds because nothing requests them, and they never
+     * need random access to the dep groups.
+     */
+    private Object lastBuildDirectDeps;
+
     private final SkyValue lastBuildValue;
 
     private IncrementalBuildingState(
-        DirtyType dirtyType, GroupedDeps lastBuildDirectDeps, SkyValue lastBuildValue) {
+        DirtyType dirtyType, Object lastBuildDirectDeps, SkyValue lastBuildValue) {
       super(dirtyType);
       this.lastBuildDirectDeps = lastBuildDirectDeps;
       this.lastBuildValue = lastBuildValue;
@@ -523,20 +524,36 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
       return lastBuildValue;
     }
 
+    /** Must only be called while holding the lock of the node entry. */
     @Override
     public final GroupedDeps getLastBuildDirectDeps() {
-      return lastBuildDirectDeps;
+      GroupedDeps deps = decompressLastBuildDirectDeps();
+      lastBuildDirectDeps = deps;
+      return deps;
+    }
+
+    private GroupedDeps decompressLastBuildDirectDeps() {
+      return lastBuildDirectDeps instanceof GroupedDeps deps
+          ? deps
+          : GroupedDeps.decompress(GroupedDeps.castAsCompressed(lastBuildDirectDeps));
+    }
+
+    /** Leaves the deps as they are stored, so that inspecting a node doesn't cost memory. */
+    private Iterable<SkyKey> lastBuildDirectDepsAsIterable() {
+      return lastBuildDirectDeps instanceof GroupedDeps deps
+          ? deps.getAllElementsAsIterable()
+          : GroupedDeps.compressedToIterable(GroupedDeps.castAsCompressed(lastBuildDirectDeps));
     }
 
     @Override
     protected final int getNumOfGroupsInLastBuildDirectDeps() {
-      return lastBuildDirectDeps.numGroups();
+      return getLastBuildDirectDeps().numGroups();
     }
 
     @Override
     protected MoreObjects.ToStringHelper getStringHelper() {
       return super.getStringHelper()
-          .add("lastBuildDirectDeps", lastBuildDirectDeps)
+          .add("lastBuildDirectDeps", decompressLastBuildDirectDeps())
           .add("lastBuildValue", lastBuildValue);
     }
   }
@@ -573,7 +590,7 @@ public class IncrementalInMemoryNodeEntry extends AbstractInMemoryNodeEntry<Dirt
     private final ImmutableSet<SkyKey> resetDeps;
 
     private ResetIncrementalBuildingState(
-        GroupedDeps lastBuildDirectDeps,
+        Object lastBuildDirectDeps,
         SkyValue lastBuildValue,
         int dirtyDirectDepIndex,
         ImmutableSet<SkyKey> resetDeps) {
