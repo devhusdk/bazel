@@ -20,6 +20,9 @@ Cherry-picked as they are; drop each once a release carries it.
 - Add ObjectToIntMap (2269710673).
 - Compute compact execution log entries outside the global lock (#32637).
 - Set JACOCO_MAIN_CLASS in the Windows Java launcher (#32480).
+- Print wide strings in the Windows launcher with `%ls` (8274078843). Without it, a launcher built
+  with `_CRT_STDIO_ISO_WIDE_SPECIFIERS`, which libc++ needs, prints one character of each path. The
+  commit also keeps singlejar off `_fwrite_nolock` in MinGW builds without the UCRT.
 - Deduplicate resolved execution platforms after alias expansion (62b93b56d1).
 - Retry deleting the working directory of a repo rule or module extension (#33092).
 - Tolerate a concurrent directory create in the Windows MakeDirectories (#33086).

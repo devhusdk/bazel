@@ -102,7 +102,7 @@ wstring AsAbsoluteWindowsPath(const wchar_t* path) {
   wstring wpath;
   string error;
   if (!blaze_util::AsAbsoluteWindowsPath(path, &wpath, &error)) {
-    die(L"Couldn't convert %s to absolute Windows path: %hs", path,
+    die(L"Couldn't convert %ls to absolute Windows path: %hs", path,
         error.c_str());
   }
   return wpath;
@@ -139,7 +139,7 @@ wstring GetWindowsLongPath(const wstring& path) {
   wstring abs_path = AsAbsoluteWindowsPath(path.c_str());
   wstring error = bazel::windows::GetLongPath(abs_path.c_str(), &result);
   if (!error.empty()) {
-    PrintError(L"Failed to get long path for %s: %s", path.c_str(),
+    PrintError(L"Failed to get long path for %ls: %ls", path.c_str(),
                error.c_str());
   }
   return wstring(blaze_util::RemoveUncPrefixMaybe(result.get()));
@@ -223,7 +223,7 @@ std::wstring GetRandomStr(size_t len) {
 bool NormalizePath(const wstring& path, wstring* result) {
   string error;
   if (!blaze_util::AsWindowsPath(path, result, &error)) {
-    PrintError(L"Failed to normalize %s: %hs", path.c_str(), error.c_str());
+    PrintError(L"Failed to normalize %ls: %hs", path.c_str(), error.c_str());
     return false;
   }
   std::transform(result->begin(), result->end(), result->begin(), ::tolower);
@@ -242,7 +242,7 @@ bool RelativeTo(const wstring& path, const wstring& base, wstring* result) {
   if (blaze_util::IsAbsolute(path) != blaze_util::IsAbsolute(base)) {
     PrintError(
         L"Cannot calculate relative path from an absolute and a non-absolute"
-        " path.\npath = %s\nbase = %s",
+        " path.\npath = %ls\nbase = %ls",
         path.c_str(), base.c_str());
     return false;
   }
@@ -252,7 +252,7 @@ bool RelativeTo(const wstring& path, const wstring& base, wstring* result) {
     PrintError(
         L"Cannot calculate relative path from absolute path under different "
         "drives."
-        "\npath = %s\nbase = %s",
+        "\npath = %ls\nbase = %ls",
         path.c_str(), base.c_str());
     return false;
   }
