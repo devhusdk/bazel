@@ -501,7 +501,8 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
    * Waits for the two branches of a spawn's execution to complete.
    *
    * <p>This guarantees that the two branches are stopped both on successful termination and on an
-   * exception.
+   * exception. If the spawn failed, neither branch writes any outputs after this method returns.
+   * This allows the outputs to be deleted then, which is required for a rewound action.
    *
    * @param localBranch the future running the local side of the spawn. This future must cancel
    *     {@code remoteBranch} at some point during its successful execution to guarantee
@@ -537,6 +538,9 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
                         getSpawnReadableId(spawn), e.getMessage())));
       }
       remoteBranch.cancel();
+      if (e instanceof ExecException) {
+        remoteBranch.awaitDone();
+      }
       throw e;
     }
 
@@ -544,7 +548,14 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
       return localResult;
     }
 
-    ImmutableList<SpawnResult> remoteResult = waitBranch(remoteBranch, options, context);
+    ImmutableList<SpawnResult> remoteResult;
+    try {
+      remoteResult = waitBranch(remoteBranch, options, context);
+    } catch (ExecException e) {
+      // The local branch has succeeded or been cancelled, but may still be terminating.
+      localBranch.awaitDone();
+      throw e;
+    }
 
     if (remoteResult != null && localResult != null) {
       throw new AssertionError(
@@ -720,7 +731,7 @@ public class DynamicSpawnStrategy implements SpawnStrategy {
                         cancellingStrategy, cancellingStrategy.other()));
               }
             }
-            otherBranch.getDoneSemaphore().acquire();
+            otherBranch.awaitDone();
           }
         }
       } else {
