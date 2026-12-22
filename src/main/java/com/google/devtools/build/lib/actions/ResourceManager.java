@@ -197,6 +197,16 @@ public class ResourceManager implements ResourceEstimator {
       ImmutableMap.of(ResourceSet.CPU, 0.6);
   private static final int MAX_ACTIONS_PER_CPU = 3;
 
+  /**
+   * How many requests may take a resource that the oldest blocked request is waiting for, before
+   * that resource is held back for it.
+   *
+   * <p>Holding back leaves resources idle until enough of them are free. As the count starts again
+   * for the next blocked request, this happens at most once per this many passes, which keeps the
+   * idle time small.
+   */
+  @VisibleForTesting static final int MAX_PASSES = 100;
+
   // Pair of requested resources and latch represented it for waiting.
   record WaitingRequest(ResourceRequest getResourceRequest, ResourceLatch getResourceLatch) {}
   ;
@@ -213,6 +223,11 @@ public class ResourceManager implements ResourceEstimator {
 
   @SuppressWarnings("JdkObsolete")
   private final Deque<WaitingRequest> dynamicStandaloneRequests = new LinkedList<>();
+
+  // The local request that later requests pass because it doesn't fit, and how many have done so.
+  // It is the oldest such request, and stays the same until it gets its resources or is cancelled.
+  @Nullable private WaitingRequest passedRequest;
+  private int passes;
 
   private WorkerPool workerPool;
 
@@ -318,6 +333,7 @@ public class ResourceManager implements ResourceEstimator {
     for (WaitingRequest request : dynamicStandaloneRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
+    clearPassedRequest();
     localRequests.clear();
     dynamicWorkerRequests.clear();
     dynamicStandaloneRequests.clear();
@@ -406,6 +422,11 @@ public class ResourceManager implements ResourceEstimator {
           } else {
             // Inform other side that resources shouldn't be acquired.
             resourceLatch.getLatch().countDown();
+            if (passedRequest != null && passedRequest.getResourceLatch() == resourceLatch) {
+              // Requests may be waiting only because resources were held back for this one.
+              clearPassedRequest();
+              processAllWaitingRequests();
+            }
           }
         }
       }
@@ -433,6 +454,7 @@ public class ResourceManager implements ResourceEstimator {
   private synchronized Worker incrementResources(ResourceRequest request)
       throws IOException, InterruptedException {
     ResourceSet resources = request.getResourceSet();
+    countPass(request);
 
     resources
         .getResources()
@@ -528,7 +550,7 @@ public class ResourceManager implements ResourceEstimator {
         checkResourceAvailable(availableResources.get(key), requested, key);
       }
     }
-    if (areResourcesAvailable(resources)) {
+    if (areResourcesAvailable(resources) && !isHeldBack(request)) {
       Worker worker = incrementResources(request);
       return new ResourceLatch(/* latch= */ null, worker);
     }
@@ -599,7 +621,8 @@ public class ResourceManager implements ResourceEstimator {
     while (iterator.hasNext()) {
       WaitingRequest request = iterator.next();
       if (request.getResourceLatch().getLatch().getCount() != 0) {
-        if (areResourcesAvailable(request.getResourceRequest().getResourceSet())) {
+        if (areResourcesAvailable(request.getResourceRequest().getResourceSet())
+            && !isHeldBack(request.getResourceRequest())) {
           Worker worker = incrementResources(request.getResourceRequest());
           request.getResourceLatch().setWorker(worker);
           request.getResourceLatch().getLatch().countDown();
@@ -610,6 +633,64 @@ public class ResourceManager implements ResourceEstimator {
         iterator.remove();
       }
     }
+  }
+
+  /** Must be called before the resources of a granted request are marked as used. */
+  private synchronized void countPass(ResourceRequest granted) {
+    if (passedRequest == null) {
+      for (WaitingRequest waiting : localRequests) {
+        if (waiting.getResourceLatch().getLatch().getCount() != 0
+            && takesMissingResource(granted, waiting.getResourceRequest())) {
+          passedRequest = waiting;
+          break;
+        }
+      }
+      if (passedRequest == null) {
+        return;
+      }
+    }
+    if (passedRequest.getResourceRequest() == granted) {
+      clearPassedRequest();
+    } else if (takesMissingResource(granted, passedRequest.getResourceRequest())) {
+      passes++;
+    }
+  }
+
+  private synchronized void clearPassedRequest() {
+    passedRequest = null;
+    passes = 0;
+  }
+
+  /** Whether a request that fits has to wait because too many others passed an older request. */
+  private synchronized boolean isHeldBack(ResourceRequest request) {
+    return passes >= MAX_PASSES
+        && passedRequest.getResourceRequest() != request
+        && takesMissingResource(request, passedRequest.getResourceRequest());
+  }
+
+  /** Whether {@code request} uses a resource that {@code waiting} can't get enough of right now. */
+  private synchronized boolean takesMissingResource(
+      ResourceRequest request, ResourceRequest waiting) {
+    ResourceSet requested = request.getResourceSet();
+    if (requested.getLocalTestCount() > 0
+        && !isLocalTestCountAvailable(waiting.getResourceSet().getLocalTestCount())) {
+      return true;
+    }
+    for (Map.Entry<String, Double> resource :
+        waiting.getResourceSet().getResources().entrySet()) {
+      String key = resource.getKey();
+      // The load of the machine includes other processes. Holding back actions doesn't lower that
+      // part, so the request could keep waiting while nothing else runs.
+      boolean dependsOnMachineLoad =
+          (cpuLoadScheduling && key.equals(ResourceSet.CPU))
+              || (memoryLoadScheduling && key.equals(ResourceSet.MEMORY));
+      if (!dependsOnMachineLoad
+          && requested.getResources().getOrDefault(key, 0.0) > 0
+          && !isResourceAvailable(resource)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Throws an exception if requested extra resource isn't being tracked */
@@ -687,44 +768,41 @@ public class ResourceManager implements ResourceEstimator {
       return true;
     }
 
-    int availableLocalTestCount = availableResources.getLocalTestCount();
-    if (!isAvailable(
-        availableLocalTestCount,
-        usedLocalTestCount,
-        usedLocalTestCount,
-        resources.getLocalTestCount())) {
+    if (!isLocalTestCountAvailable(resources.getLocalTestCount())) {
       return false;
     }
 
     for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
-      String key = resource.getKey();
-
-      if (key.equals(ResourceSet.CPU)) {
-        if (!isCpuAvailable(resource)) {
-          return false;
-        }
-        continue;
-      }
-      if (key.equals(ResourceSet.MEMORY)) {
-        if (!isMemoryAvailable(resource)) {
-          return false;
-        }
-        continue;
-      }
-      // Use only MIN_NECESSARY_RATIO of the resource value to check for
-      // allocation. This is necessary to account for the fact that most of the
-      // requested resource sets use pessimistic estimations. Note that this
-      // ratio is used only during comparison - for tracking we will actually
-      // mark whole requested amount as used.
-      double requested =
-          resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
-      double used = usedResources.getOrDefault(key, 0.0);
-      double available = availableResources.get(key);
-      if (!isAvailable(available, used, used, requested)) {
+      if (!isResourceAvailable(resource)) {
         return false;
       }
     }
     return true;
+  }
+
+  private synchronized boolean isLocalTestCountAvailable(int requested) {
+    return isAvailable(
+        availableResources.getLocalTestCount(), usedLocalTestCount, usedLocalTestCount, requested);
+  }
+
+  private synchronized boolean isResourceAvailable(Map.Entry<String, Double> resource) {
+    String key = resource.getKey();
+    if (key.equals(ResourceSet.CPU)) {
+      return isCpuAvailable(resource);
+    }
+    if (key.equals(ResourceSet.MEMORY)) {
+      return isMemoryAvailable(resource);
+    }
+    // Use only MIN_NECESSARY_RATIO of the resource value to check for
+    // allocation. This is necessary to account for the fact that most of the
+    // requested resource sets use pessimistic estimations. Note that this
+    // ratio is used only during comparison - for tracking we will actually
+    // mark whole requested amount as used.
+    double requested =
+        resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
+    double used = usedResources.getOrDefault(key, 0.0);
+    double available = availableResources.get(key);
+    return isAvailable(available, used, used, requested);
   }
 
   synchronized boolean isCpuAvailable(Map.Entry<String, Double> resource) {
