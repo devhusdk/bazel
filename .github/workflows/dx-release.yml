@@ -74,6 +74,9 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/buildtool:TargetSummaryEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
+              //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkAttrTransitionProviderTest
+              //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkRuleTransitionProviderTest
+              //src/test/java/net/starlark/java/eval:EvalTests
               //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest
               //src/test/java/com/google/devtools/build/skyframe:SkyframeTests
               //src/test/java/com/google/devtools/build/lib/collect/nestedset:NestedSetTests

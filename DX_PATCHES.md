@@ -142,6 +142,10 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Build only the attributes a Starlark transition can read (#33295, adapted), with tests. A rule or
+  attribute transition was a different one for each target, because it held all attributes of its
+  target, so its cached result was hardly ever reused. Now it holds only the attributes its function
+  reads from `attr`; for a function that passes `attr` on, still all of them.
 
 ## Fork patches
 
