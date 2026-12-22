@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # The head of dx11-windows-terminate-race, and the commit of dx-10.0.0-dx10 that it is based on.
-  HEAD_SHA: 728653c74e96cd66aed660d844bb1a90a6fa1a84
+  HEAD_SHA: dc02e3b239a41dd3a03673a9043e8c43c3d78754
   BASE_SHA: 710f0d61ae14087884303f29e0b9e3762067d747
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
@@ -98,11 +98,27 @@ jobs:
           bash ../proof/proof/use.sh without-fix
           python ../proof/proof/check.py --only ProcessTest.TerminateDuringWaitFor --runs 20 \
             --expect ProcessTest#TerminateDuringWaitFor "Without the fix: the new test fails" process
-      - name: Without the fix, the Java tests pass
+      # testGetExitCodeClearsErrorOfEarlierCall isn't here: it guards against a mistake in the fix and passes
+      # with the old code.
+      - name: Without the fix, the Java tests of the kept errors fail
         if: ${{ !cancelled() }}
         run: |
           bash ../proof/proof/use.sh without-fix
-          python ../proof/proof/check.py "Without the fix (no failures in Java)" java
+          python ../proof/proof/check.py \
+            --only WindowsProcessesTest.testWaitForKeepsErrorOfWrite \
+            --only WindowsProcessesTest.testStreamBytesAvailableKeepsErrorOfRead \
+            --expect WindowsProcessesTest#testWaitForKeepsErrorOfWrite \
+            --expect WindowsProcessesTest#testStreamBytesAvailableKeepsErrorOfRead \
+            "Without the fix: the errors are lost" java
+      # Two threads change a string without a lock, so this can fail, crash the JVM or pass.
+      - name: Information only, the race of two threads without the fix
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          bash ../proof/proof/use.sh without-fix
+          python ../proof/proof/check.py --only WindowsProcessesTest.testStreamErrorsOfTwoThreads --runs 5 \
+            --expect WindowsProcessesTest#testStreamErrorsOfTwoThreads \
+            "Information only, any result is fine: the race of two threads without the fix" java
 
   arm64:
     needs: x86_64

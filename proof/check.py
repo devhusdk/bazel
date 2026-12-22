@@ -1,6 +1,6 @@
 """Tests the Bazel checkout in the current directory. Fails unless exactly the given test methods fail.
 
-Usage: check.py [--expect CLASS#METHOD ...] [--only CLASS.METHOD] [--runs N] TITLE TARGET ...
+Usage: check.py [--expect CLASS#METHOD ...] [--only CLASS.METHOD ...] [--runs N] TITLE TARGET ...
 
 A TARGET is a key of TARGETS. Prints GREEN or RED with the reasons, also to the step summary. A target that
 is flaky, times out or isn't built is RED, and so is a test in MUST_RUN that was skipped or doesn't exist.
@@ -29,7 +29,7 @@ def _methods(class_name, methods):
     return [f"{class_name}#{method}" for method in methods.split()]
 
 
-# Tests that have to run whenever their target does. With --only it is just the selected one.
+# Tests that have to run whenever their target does. With --only it is just the selected ones.
 MUST_RUN = {
     "process": _methods(
         "ProcessTest", "WindowsEscapeArgTest BatchFileWithLongPathExecutes TerminateDuringWaitFor"
@@ -69,6 +69,10 @@ MUST_RUN = {
             testAppendToExistingFile
             testCwd
             testTimeout
+            testWaitForKeepsErrorOfWrite
+            testGetExitCodeClearsErrorOfEarlierCall
+            testStreamBytesAvailableKeepsErrorOfRead
+            testStreamErrorsOfTwoThreads
             """,
         ),
         *_methods(
@@ -191,7 +195,7 @@ def check(results, must_run, expected, runs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--expect", action="append", default=[])
-    parser.add_argument("--only")
+    parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("title")
     parser.add_argument("targets", nargs="+", choices=TARGETS)
@@ -199,9 +203,11 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
 
     must_run = {
-        TARGETS[target]: [options.only.replace(".", "#")] if options.only else MUST_RUN[target]
+        TARGETS[target]: [test.replace(".", "#") for test in options.only] or MUST_RUN[target]
         for target in options.targets
     }
+    # gtest separates patterns with a colon. JUnit takes a regular expression, in which "." matches its "#".
+    test_filter = (":" if options.targets == ["process"] else "|").join(options.only)
     event_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "events.json"
     event_file.unlink(missing_ok=True)
     exit_code = subprocess.run(
@@ -215,7 +221,7 @@ def main():
             "--test_output=errors",
             f"--build_event_json_file={event_file}",
             f"--runs_per_test={options.runs}",
-            *([f"--test_filter={options.only}"] if options.only else []),
+            *([f"--test_filter={test_filter}"] if test_filter else []),
             *must_run,
         ]
     ).returncode
