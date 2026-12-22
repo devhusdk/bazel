@@ -18,6 +18,7 @@ import static com.google.devtools.build.lib.packages.Attribute.attr;
 import static com.google.devtools.build.lib.packages.BuildType.LABEL;
 import static com.google.devtools.build.lib.packages.BuildType.LABEL_LIST;
 
+import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
 import com.google.devtools.build.lib.analysis.config.transitions.ConfigurationTransition;
 import com.google.devtools.build.lib.analysis.config.transitions.NoTransition;
@@ -219,6 +220,57 @@ public class TransitionsOutputFormatterTest extends ConfiguredTargetQueryTest {
 
     assertThat(getOutput("deps(//test:parent)", Transitions.LITE)).isNotNull();
     assertThat(events).isEmpty();
+  }
+
+  @Test
+  public void transitionEditedAfterQuery_appliesNewVersionInNextBuild() throws Exception {
+    setUpRules();
+    writeFile("test/transition.bzl", transitionSettingDefineTo("mode=before"));
+    writeFile(
+        "test/rules.bzl",
+        """
+        load(":transition.bzl", "my_transition")
+
+        parent = rule(
+            implementation = lambda ctx: [],
+            attrs = {"dep": attr.label(cfg = my_transition)},
+        )
+        """);
+    writeFile(
+        "test/BUILD",
+        """
+        load(":rules.bzl", "parent")
+
+        parent(
+            name = "parent",
+            dep = ":child",
+        )
+
+        simple_rule(name = "child")
+        """);
+    assertThat(String.join("\n", getOutput("deps(//test:parent)", Transitions.FULL)))
+        .contains("mode=before");
+
+    overwriteFile("test/transition.bzl", transitionSettingDefineTo("mode=after"));
+
+    CqueryNode child = Iterables.getOnlyElement(eval("labels(dep, //test:parent)"));
+    assertThat(getConfiguration(child).getCommandLineBuildVariables())
+        .containsExactly("mode", "after");
+  }
+
+  // The function needs a name, since that is what functions of different .bzl versions share.
+  private static String transitionSettingDefineTo(String define) {
+    return """
+    def _impl(settings, attr):
+        return {"//command_line_option:define": ["%s"]}
+
+    my_transition = transition(
+        implementation = _impl,
+        inputs = [],
+        outputs = ["//command_line_option:define"],
+    )
+    """
+        .formatted(define);
   }
 
   private void setUpRules() throws Exception {

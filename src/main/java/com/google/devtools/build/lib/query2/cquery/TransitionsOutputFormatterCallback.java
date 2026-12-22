@@ -48,7 +48,11 @@ class TransitionsOutputFormatterCallback extends CqueryThreadsafeCallback {
   private final HashMap<Label, Target> partialResultMap;
   private final RuleClassProvider ruleClassProvider;
   private final LabelPrinter labelPrinter;
-  private final StarlarkTransitionCache transitionCache;
+
+  // Not the cache of the analysis phase: that one is cleared at the end of analysis, so results
+  // added to it now would still be there in the next build. Since Starlark functions are compared
+  // by name, a transition would keep its old result after its .bzl file is edited.
+  private final StarlarkTransitionCache transitionCache = new StarlarkTransitionCache();
 
   @Override
   public String getName() {
@@ -70,7 +74,6 @@ class TransitionsOutputFormatterCallback extends CqueryThreadsafeCallback {
     this.ruleClassProvider = ruleClassProvider;
     this.partialResultMap = new HashMap<>();
     this.labelPrinter = labelPrinter;
-    this.transitionCache = skyframeExecutor.getSkyframeBuildView().getStarlarkTransitionCache();
   }
 
   @Override
