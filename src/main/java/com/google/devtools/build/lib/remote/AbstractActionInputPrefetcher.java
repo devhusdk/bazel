@@ -793,11 +793,6 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
       } else {
         path = maybeResolveSymlink(path);
       }
-      if (!metadata.isRemote() && !forceRefetch(path)) {
-        // The output of a rewound action is a symlink to a file that isn't the output of such an
-        // action, e.g. a source file, which must never be overwritten.
-        return Completable.complete();
-      }
       permissionsMode =
           execRoot.getFileSystem() instanceof LazyMaterializer materializer
               ? materializer.getMaterializationPermissions(

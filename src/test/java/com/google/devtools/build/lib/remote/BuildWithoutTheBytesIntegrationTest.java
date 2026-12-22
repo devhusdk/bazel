@@ -1195,8 +1195,8 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
   }
 
   @Test
-  public void actionRewinding_localExecution_rewoundActionFailsWithPartialOutput()
-      throws Exception {
+  public void actionRewinding_rewoundActionFailsWithPartialOutput(
+      @TestParameter boolean remoteConsumer) throws Exception {
     // With a disk cache, foo.out would never be lost.
     assumeFalse(useDiskCache);
     // Tells //a:foo to fail after it has written a part of its output.
@@ -1241,9 +1241,12 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
 
     // Both //a:bar and //a:baz discover that foo.out is lost and rewind //a:foo, but //a:baz only
     // does so after //a:foo has been executed again for //a:bar and //a:qux has obtained the now
-    // local metadata of foo.out. When //a:foo is executed for //a:baz, it fails and leaves a partial
-    // foo.out behind. //a:qux only consumes foo.out after that.
+    // local metadata of foo.out. When //a:foo is executed for //a:baz, it fails after writing a
+    // part of foo.out. //a:qux only consumes foo.out after that.
     addOptions("--strategy_regexp=.*=local", "--noremote_upload_local_results", "--keep_going");
+    if (remoteConsumer) {
+      addOptions("--strategy_regexp=//a:qux=remote");
+    }
     ensureMinimumJobs(5);
     var bazLostInput = new CountDownLatch(1);
     var quxStarted = new CountDownLatch(1);
@@ -1287,9 +1290,12 @@ public class BuildWithoutTheBytesIntegrationTest extends BuildWithoutTheBytesInt
     assertThrows(
         BuildFailedException.class, () -> buildTarget("//a:bar", "//a:baz", "//a:qux"));
     assertRewoundActions(rewoundKeys, "//a:foo", "//a:foo");
+    // //a:qux has to find foo.out lost rather than fail because it uploaded the partial contents.
+    assertDoesNotContainEvent("Executing genrule //a:qux failed");
 
     // //a:qux must not have been cached with the partial contents of foo.out.
     fail.delete();
+    setDownloadToplevel();
     buildTarget("//a:qux");
     assertValidOutputFile("a/qux.out", "foofoo");
   }

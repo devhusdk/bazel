@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.remote;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.devtools.build.lib.remote.util.Futures.getFromFuture;
 
@@ -305,11 +306,13 @@ public class RemoteActionFileSystem extends FileSystem {
   }
 
   /** Returns whether a path is stored remotely. Follows symlinks. */
-  @VisibleForTesting
   boolean isRemote(Path path) throws IOException {
+    return isRemote(path.asFragment());
+  }
+
+  private boolean isRemote(PathFragment path) throws IOException {
     // Files in the local filesystem are non-remote by definition, so stat only in-memory sources.
-    var status =
-        statInternal(path.asFragment(), FollowMode.FOLLOW_ALL, StatSources.IN_MEMORY_ONLY);
+    var status = statInternal(path, FollowMode.FOLLOW_ALL, StatSources.IN_MEMORY_ONLY);
     return status instanceof FileStatusWithMetadata fileStatusWithMetadata
         && fileStatusWithMetadata.getMetadata().isRemote();
   }
@@ -410,22 +413,21 @@ public class RemoteActionFileSystem extends FileSystem {
     return localFs.getPath(path).getInputStream();
   }
 
-  /**
-   * Downloads the file at {@code path} if it is a remote input.
-   *
-   * <p>Also downloads a local input if it no longer matches its metadata because the action that
-   * generated it has been rewound.
-   */
+  /** Downloads the file at {@code path} if it is remote. */
   public ListenableFuture<Void> downloadIfRemote(PathFragment path) {
-    if (!path.startsWith(execRoot)) {
-      return immediateVoidFuture();
+    try {
+      if (!isRemote(path)) {
+        return immediateVoidFuture();
+      }
+    } catch (IOException e) {
+      return immediateFailedFuture(e);
     }
-    ActionInput input = inputArtifactData.getInput(path.relativeTo(execRoot));
+    PathFragment execPath = path.relativeTo(execRoot);
+    ActionInput input = inputArtifactData.getInput(execPath);
     if (input == null) {
       // TODO(tjgq): Also look up the remote output tree.
       return immediateVoidFuture();
     }
-    // The prefetcher skips local inputs unless they are outputs of rewound actions.
     return inputPrefetcher.prefetchFiles(
         action,
         /* spawn= */ null,

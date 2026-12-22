@@ -35,6 +35,7 @@ import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import javax.annotation.Nullable;
 
@@ -85,17 +86,11 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
         && metadata.getType() != FileStateType.DIRECTORY) {
       return false;
     }
-    if (metadata.isRemote()) {
-      return true;
-    }
     // When action rewinding is enabled, an action that had remote metadata at some point during the
     // build may have been re-executed locally to regenerate lost inputs, but may then be rewound
-    // again and thus have its (now local) outputs deleted. If that execution fails, it may also
-    // leave outputs with partial contents behind, which other actions still get to see with
-    // --keep_going if they obtained the metadata before the action was rewound again. In this case,
-    // we need to download the outputs again if they are missing or don't match their metadata, even
-    // if they are now considered local.
-    return forceRefetch(path);
+    // again and thus have its (now local) outputs deleted. In this case, we need to download the
+    // outputs again, even if they are now considered local.
+    return metadata.isRemote() || (forceRefetch(path) && !path.exists(Symlinks.NOFOLLOW));
   }
 
   @Override

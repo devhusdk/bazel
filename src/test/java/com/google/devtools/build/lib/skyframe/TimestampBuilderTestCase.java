@@ -87,6 +87,7 @@ import com.google.devtools.build.lib.skyframe.ExternalFilesHelper.ExternalFileAc
 import com.google.devtools.build.lib.skyframe.PackageLookupFunction.CrossRepositoryLabelViolationStrategy;
 import com.google.devtools.build.lib.skyframe.SkyframeActionExecutor.ActionCompletedReceiver;
 import com.google.devtools.build.lib.skyframe.rewinding.ActionRewindStrategy;
+import com.google.devtools.build.lib.skyframe.rewinding.RewindableGraphInconsistencyReceiver;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCacheDeps;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.SerializationConstant;
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
@@ -294,7 +295,11 @@ public abstract class TimestampBuilderTestCase extends FoundationTestCase {
                 .buildOrThrow(),
             differencer,
             evaluationProgressReceiver,
-            GraphInconsistencyReceiver.THROWING,
+            options.getOptions(BuildRequestOptions.class).getRewindLostInputs()
+                ? new RewindableGraphInconsistencyReceiver(
+                    /* heuristicallyDropNodes= */ false,
+                    /* skymeldInconsistenciesExpected= */ false)
+                : GraphInconsistencyReceiver.THROWING,
             EventFilter.FULL_STORAGE,
             new EmittedEventState(),
             /* keepEdges= */ true,
