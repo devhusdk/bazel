@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - name: all commits
-            ref: b175a9f0f5a9d35f86e5f7e24fae62af52ae0f38
+            ref: a431104974b10a542924199bdcc2f4e59fccb484
             java: true
             worker: true
             py: true
@@ -65,6 +65,18 @@ jobs:
             expected: >-
               testWorkerRestartedAfterItsRepoWasDeleted
               testWorkerRestartedAfterItsRepoWasFetchedAgain
+          - name: stuck entry, sources before
+            ref: fa0a512cb27dff31ccf1111ec356b3c1db5dd3fb
+            java: true
+            before: true
+            expected: gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash
+          - name: queries, sources before
+            ref: a431104974b10a542924199bdcc2f4e59fccb484
+            java: true
+            before: true
+            expected: >-
+              freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt
+              gc_agesSizesAndOrphansTogether
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -112,7 +124,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: b175a9f0f5a9d35f86e5f7e24fae62af52ae0f38
+          ref: a431104974b10a542924199bdcc2f4e59fccb484
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
