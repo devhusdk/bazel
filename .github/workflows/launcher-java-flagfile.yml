@@ -1,0 +1,111 @@
+# Tests of launcher-java-flagfile-code-page, a branch on bazelbuild/bazel master. Not for upstream.
+name: launcher java flagfile
+
+on:
+  push:
+    branches: [test-up-launcher-java-flagfile]
+
+permissions:
+  contents: read
+
+env:
+  FIX: 580ebf654d639db61fcaea94b7baf06347dfba9b
+  # The upstream master that the branch is on.
+  MASTER: ceccd7c3304b8b86ea4050b50a9ff344024e8129
+
+jobs:
+  windows:
+    name: windows
+    runs-on: windows-2022
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+      MSYS2_ARG_CONV_EXCL: "//"
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+          # The two commits of the branch and master.
+          fetch-depth: 3
+          path: bazel
+      - name: Install MSYS2 tools
+        shell: pwsh
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - name: Use JDK 21 for local_jdk
+        shell: pwsh
+        run: |
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      # With UTF-8 as the code page of the system, the old launcher would work, too.
+      - name: ANSI code page of the runner
+        run: |
+          python -c "import ctypes; print('ANSI code page:', ctypes.windll.kernel32.GetACP())" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q 'ANSI code page: 1252' "$GITHUB_STEP_SUMMARY"
+      - name: Prepare
+        working-directory: bazel
+        run: |
+          cp ../proof/proof/user.bazelrc .
+          mkdir -p C:/proof
+          git log -3 --format='%h %s'
+          git diff --stat "$MASTER" HEAD
+      - name: Test with the new launcher
+        working-directory: bazel
+        run: |
+          code=0
+          bazel --output_user_root=C:/b test --keep_going --build_tests_only \
+            //src/tools/launcher:launcher_test \
+            //src/tools/launcher/util:util_test \
+            //src/test/py/bazel:launcher_test || code=$?
+          # 3 is failed tests, which failures.py lists.
+          [[ $code == 0 || $code == 3 ]]
+          cp "$(bazel --output_user_root=C:/b info bazel-bin)/src/bazel" C:/proof/bazel-new.exe
+          echo "### New launcher" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Long path of java.exe, with and without the prefix
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          bin="$(bazel --output_user_root=C:/b info bazel-bin)"
+          bazel --output_user_root=C:/b build //src/tools/launcher:launcher_test
+          cp "$bin/src/tools/launcher/launcher_test.exe" C:/proof/prefix.exe
+          python ../proof/proof/plain_path.py src/tools/launcher/util/launcher_util.cc
+          git diff
+          bazel --output_user_root=C:/b build //src/tools/launcher:launcher_test
+          cp "$bin/src/tools/launcher/launcher_test.exe" C:/proof/plain.exe
+          git checkout HEAD -- src
+          if cmp -s C:/proof/prefix.exe C:/proof/plain.exe; then echo "The two builds are the same."; exit 1; fi
+          echo "### Long path of java.exe" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/long_paths.py C:/proof/prefix.exe C:/proof/plain.exe | tee -a "$GITHUB_STEP_SUMMARY"
+      # The Python test of the branch with the launcher of master.
+      - name: Test with the old launcher
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git checkout "$MASTER" -- src/tools/launcher
+          git diff --stat HEAD
+          testlogs="$(bazel --output_user_root=C:/b info bazel-testlogs)"
+          rm -rf "$testlogs"
+          code=0
+          bazel --output_user_root=C:/b test \
+            --test_filter=LauncherTest.testWindowsJavaLauncherNonAsciiClasspathInFlagfile \
+            //src/test/py/bazel:launcher_test || code=$?
+          git checkout HEAD -- src
+          [[ $code == 3 ]]
+          cp "$(bazel --output_user_root=C:/b info bazel-bin)/src/bazel" C:/proof/bazel-old.exe
+          echo "### Old launcher" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/failures.py "$testlogs" \
+            testWindowsJavaLauncherNonAsciiClasspathInFlagfile | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Reproduction of the issue
+        if: ${{ !cancelled() }}
+        run: |
+          echo "### Reproduction of the issue" >> "$GITHUB_STEP_SUMMARY"
+          python proof/proof/reproduce.py C:/proof/bazel-old.exe C:/proof/bazel-new.exe | tee -a "$GITHUB_STEP_SUMMARY"

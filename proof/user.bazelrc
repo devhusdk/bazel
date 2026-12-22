@@ -1,0 +1,9 @@
+# Build with the Visual Studio of the runner, as scripts/bootstrap/bootstrap.sh does. The LLVM toolchain that
+# .bazelrc sets downloads Microsoft's runtime and SDK, and needs their license terms accepted in a flag.
+common --extra_toolchains=//tools/res:all
+common --extra_toolchains=@local_config_cc_toolchains//:all
+
+build --copt=-w --host_copt=-w
+build --verbose_failures
+build --test_output=errors
+build --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
