@@ -263,6 +263,9 @@ Not filed yet:
   kept Bazel from deleting the sandboxes of all other workers with the same JDK
   (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
   semantics, as it already does for read-only files. Server 2025 doesn't need that.
+  This covers every file that `DeleteFileW` may not delete, so on Server 2022 Bazel may now also
+  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did
+  that in the same run, for a `java.exe` with other links.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
