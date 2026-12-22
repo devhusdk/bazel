@@ -231,6 +231,8 @@ Filed upstream:
 
 Not filed yet:
 
+- Let an interrupt end the wait for the remote cache's capabilities. A cancelled build no longer
+  prints "Remote Cache: java.lang.InterruptedException".
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.

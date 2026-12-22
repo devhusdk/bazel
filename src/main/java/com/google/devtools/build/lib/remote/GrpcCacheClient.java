@@ -404,7 +404,7 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
   }
 
   @Override
-  public ServerCapabilities getServerCapabilities() throws IOException {
+  public ServerCapabilities getServerCapabilities() throws IOException, InterruptedException {
     return channel.getServerCapabilities();
   }
 
