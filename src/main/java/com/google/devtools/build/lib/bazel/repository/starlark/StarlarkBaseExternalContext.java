@@ -2023,13 +2023,14 @@ Strip the given number of leading components from file paths on extraction. Only
           that, use <a href="path.html#readdir"><code>path.readdir()</code></a> \
           instead.<p>The external repositories of all labels passed in one call are fetched in \
           parallel. If a repository rule makes the call, they are also checked in parallel when \
-          Bazel later determines whether its repository is up to date.<p>A single label also \
-          makes all files of its external repository available on disk, as \
-          <a href="#path"><code>path</code></a> does. Several labels don't: if a repository \
-          comes from the remote cache, even the watched files may be missing on disk. \
-          <code>read</code> and <code>template</code> work with the labels of such files. \
-          Before using the files in any other way, such as with a program that finds them on \
-          its own, call <code>path</code> with a label in that repository.\
+          Bazel later determines whether its repository is up to date.<p>A label passed as the \
+          only path also makes all files of its external repository available on disk, as \
+          <a href="#path"><code>path</code></a> does. A label passed with other paths doesn't: \
+          if its repository comes from the remote cache, even the watched file may be missing \
+          on disk. <code>read</code> works with the label of such a file, and so does \
+          <code>repository_ctx.template</code>. Before using the file in any other way, such as \
+          with a program that finds it on its own, call <code>path</code> with a label in that \
+          repository.\
           <p>Note that attempting to watch paths inside the repo currently being \
           fetched, or inside the working directory of the current module extension, will \
           result in an error. A module extension attempting to watch a path outside the \
