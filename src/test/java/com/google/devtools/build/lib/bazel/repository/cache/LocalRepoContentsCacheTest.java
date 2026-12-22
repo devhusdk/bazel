@@ -4354,6 +4354,62 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_deletesOnlyTheLinkOfAnEntryOnlyQueriesUsed() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    cache.setCommandAnalyzes(false);
+    var queried = fetchIntoCache(cache, outputBase, "queried");
+    cache.setCommandAnalyzes(true);
+    var built = fetchIntoCache(cache, outputBase, "built");
+    collectIdle(cache);
+    Path shared = linkedLongAgo(outputBase);
+    assertThat(queried.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    // Sharing the contents doesn't make the entry look like one that a build used.
+    assertThat(queryOnlyFile(queried).exists()).isTrue();
+    letTimePass(queried, Duration.ofDays(2));
+    letTimePass(built, Duration.ofDays(2));
+
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+
+    assertThat(queried.contentsDir().getParentDirectory().exists()).isFalse();
+    assertThat(sharedContents(outputBase)).containsExactly(shared);
+    assertThat(built.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    assertIntact(built);
+  }
+
+  @Test
+  public void useIdenticalEntry_ofABuildKeepsAnEntryOfAQueryWithSharedContents() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    Path cachePath = outputBase.getChild("cache");
+    var cache = newCache(cachePath, /* readOnly= */ true);
+    cache.setCommandAnalyzes(false);
+    var used = fetchIntoCache(cache, outputBase, "used");
+    var unused = fetchIntoCache(cache, outputBase, "unused");
+    collectIdle(cache);
+    Path shared = linkedLongAgo(outputBase);
+    var fetched = FetchedRepo.create(cachePath, "inputs");
+    var otherServer = newCache(cachePath, /* readOnly= */ true);
+    otherServer.setCommandAnalyzes(true);
+    otherServer.startCommand();
+
+    var entry =
+        otherServer.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("used"));
+    otherServer.recordHit("repo", entry);
+    otherServer.endCommand();
+
+    assertThat(entry.contentsDir()).isEqualTo(used.contentsDir());
+    assertThat(fetched.dir().resolveSymbolicLinks()).isEqualTo(shared);
+    letTimePass(used, Duration.ofDays(2));
+    letTimePass(unused, Duration.ofDays(2));
+    otherServer.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+    assertThat(unused.contentsDir().getParentDirectory().exists()).isFalse();
+    assertThat(used.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    assertIntact(used);
+  }
+
+  @Test
   public void gc_deletesNothingInASharedContentsDirThatIsASymlink() throws Exception {
     assumeUnixPermissions();
     Path outputBase = newCachePath();

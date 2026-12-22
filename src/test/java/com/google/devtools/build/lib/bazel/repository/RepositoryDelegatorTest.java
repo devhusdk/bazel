@@ -106,6 +106,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -347,6 +348,14 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
       throws Exception {
     var repoContentsCache = new LocalRepoContentsCache();
     repoContentsCache.setPath(cachePath);
+    return setUpServerWithCachedRepo(rootPath, repoContentsCache, remoteRepoContentsCache);
+  }
+
+  private Server setUpServerWithCachedRepo(
+      Path rootPath,
+      LocalRepoContentsCache repoContentsCache,
+      @Nullable RemoteRepoContentsCache remoteRepoContentsCache)
+      throws Exception {
     Server server = setUpServer(rootPath, repoContentsCache, remoteRepoContentsCache);
     scratch.file(rootPath.getRelative("BUILD").getPathString());
     scratch.file(
@@ -437,6 +446,42 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
         .isEqualTo(cacheEntries(cachePath).getFirst());
     assertThat(repo.getRelative("BUILD").exists()).isTrue();
     assertThat(fileSystem.getPath(markerFile(rootPath)).exists()).isFalse();
+  }
+
+  @Test
+  public void fetch_ofABuildKeepsTheEntryThatAQueryOfAnotherServerAdded() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    Server server = setUpServerWithCachedRepo(rootPath, cachePath);
+    var cacheOfQuery = new LocalRepoContentsCache();
+    cacheOfQuery.setPath(cachePath);
+    cacheOfQuery.setCommandAnalyzes(false);
+    Server queryServer =
+        setUpServerWithCachedRepo(
+            scratch.dir("/other_outputbase"), cacheOfQuery, /* remoteRepoContentsCache= */ null);
+    beforeWrite.put(
+        repoDirectory(rootPath).getRelative("BUILD"),
+        () -> {
+          try {
+            fetchCachedRepo(queryServer);
+          } catch (InterruptedException e) {
+            throw new InterruptedIOException(e.getMessage());
+          }
+          // Long enough ago to be deleted if no build uses the entry.
+          Path entry = cacheEntries(cachePath).getFirst();
+          for (String suffix :
+              ImmutableList.of(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX, ".query_only")) {
+            Path file = entry.replaceName(entry.getBaseName() + suffix);
+            file.setLastModifiedTimeNanos(
+                file.getLastModifiedTimeNanos() - Duration.ofDays(2).toNanos());
+          }
+        });
+
+    Path repo = fetchCachedRepo(server);
+    cacheOfQuery.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+
+    assertThat(cacheEntries(cachePath)).containsExactly(repo.resolveSymbolicLinks());
+    assertThat(repo.getRelative("BUILD").exists()).isTrue();
   }
 
   @Test
