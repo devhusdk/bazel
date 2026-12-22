@@ -141,6 +141,10 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Move a fresh fetch into the local repo contents cache before uploading it to the remote one
+  (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
+  move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
+  as used (#33448) after the move and before the upload.
 
 ## Fork patches
 
