@@ -70,17 +70,19 @@ jobs:
           git restore --source="$BASE_SHA" -- src/main/native/windows
           python proof/check.py --only ProcessTest.TerminateDuringWaitFor --runs 20 \
             --expect ProcessTest#TerminateDuringWaitFor "Without the fix: the new test fails" process
-      - name: Without the fix, the Java tests of the kept errors fail
+      - name: Without the fix, the Java tests of the error texts fail
         if: ${{ !cancelled() }}
         run: |
           git restore --source="$BASE_SHA" -- src/main/native/windows
           python proof/check.py \
-            --only WindowsProcessesTest.testWaitForKeepsErrorOfWrite \
-            --only WindowsProcessesTest.testStreamBytesAvailableKeepsErrorOfRead \
-            --expect WindowsProcessesTest#testWaitForKeepsErrorOfWrite \
-            --expect WindowsProcessesTest#testStreamBytesAvailableKeepsErrorOfRead \
-            "Without the fix: the errors are lost" java
-      - name: Without the fix, the mapped file keeps its other hard link
+            --only WindowsProcessesTest.testErrorOfWriteIsKeptWhileOtherThreadWaits \
+            --only WindowsProcessesTest.testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes \
+            --only WindowsProcessesTest.testGetExitCodeClearsErrorOfEarlierCall \
+            --expect WindowsProcessesTest#testErrorOfWriteIsKeptWhileOtherThreadWaits \
+            --expect WindowsProcessesTest#testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes \
+            --expect WindowsProcessesTest#testGetExitCodeClearsErrorOfEarlierCall \
+            "Without the fix: calls get no error or that of another call" java
+      - name: Without the fix, a mapped file keeps its other hard link and a read-only one gets writable
         if: ${{ !cancelled() }}
         run: |
           git restore --source="$BASE_SHA" -- src/main/native/windows
@@ -89,6 +91,7 @@ jobs:
           bazel --output_user_root=C:/b test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/without.json" "${targets[@]}" || code=$?
           python proof/bazel-verdict.py "$RUNNER_TEMP/without.json" "$code" "${targets[@]}" \
             --must-fail //src/test/native/windows:file_test \
+              WindowsFileOperationsTest#TestDeletingReadOnlyHardLinkKeepsOtherLinksReadOnly \
               WindowsFileOperationsTest#TestCanDeleteOtherHardLinkOfMappedFile
 
   workers:

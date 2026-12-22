@@ -69,10 +69,9 @@ MUST_RUN = {
             testAppendToExistingFile
             testCwd
             testTimeout
-            testWaitForKeepsErrorOfWrite
+            testErrorOfWriteIsKeptWhileOtherThreadWaits
+            testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes
             testGetExitCodeClearsErrorOfEarlierCall
-            testStreamBytesAvailableKeepsErrorOfRead
-            testStreamErrorsOfTwoThreads
             """,
         ),
         *_methods(

@@ -1,5 +1,5 @@
-# Tests seven independent changes to workers, processes and file errors against master, two of them
-# on 10.0.0-dx10 too, and measures two ways to keep copied runfiles up to date. proof/without.patch
+# Tests seven changes to workers, processes and file errors against master, three of them on
+# 10.0.0-dx10 too, and measures two ways to keep copied runfiles up to date. proof/without.patch
 # takes the fixes out again and leaves the tests. Not for a release.
 name: b3 ports
 
@@ -64,6 +64,7 @@ jobs:
               WorkerFactoryTest#create_doesNotUseMultiplexSandboxDirectoryOfEarlierServer \
               WorkerModuleTest#buildStarting_deletesWorkerDirsOfEarlierServerOnFirstBuild \
               WorkerModuleTest#buildStarting_leftoverThatCannotBeDeletedDoesNotKeepOthers \
+              WorkerModuleTest#buildStarting_manyLeftovers_areNotDeletedByCaller \
               WorkerModuleTest#buildStarting_workerDoesNotGetLeftoverThatCannotBeDeleted \
               WorkerModuleTest#repoContentsMoved_destroysIdleWorkers \
               WorkerExecRootTest#hardLinksOnlyTheJvmModulesOfTheWorker \
@@ -75,7 +76,7 @@ jobs:
               WorkerExecRootTest#doesNotKeepTheFilesOfAnEarlierWorker \
               WorkerExecRootTest#copiesAWorkerFileWithoutFreeHardLinks
 
-  # dx11-create-directory-error and dx11-missing-worker-log.
+  # dx11-create-directory-error, dx11-missing-worker-log and dx11-worker-leftovers.
   dx11:
     runs-on: ubuntu-22.04
     timeout-minutes: 240
@@ -83,7 +84,7 @@ jobs:
       run:
         working-directory: bazel
     env:
-      BASE: 710f0d61ae14087884303f29e0b9e3762067d747
+      BASE: 6ee9013a8a3664c5e4f8d3752c146f7ad98c3782
     steps:
       - uses: actions/checkout@v4
         with:
@@ -100,8 +101,10 @@ jobs:
       - name: With the changes
         run: |
           git -c user.name=proof -c user.email=proof@example.com merge --no-edit origin/dx11-missing-worker-log
-          git rev-parse HEAD^1 HEAD^2 | tee -a "$GITHUB_STEP_SUMMARY"
-          targets=("$LIB/vfs:VfsTests" "$LIB/worker:WorkerTests")
+          git -c user.name=proof -c user.email=proof@example.com merge --no-edit origin/dx11-worker-leftovers
+          git rev-parse HEAD^1^1 HEAD^1^2 HEAD^2 | tee -a "$GITHUB_STEP_SUMMARY"
+          bazel mod graph --depth=1 --lockfile_mode=error > /dev/null
+          targets=("$LIB/vfs:VfsTests" "$LIB/worker:WorkerTests" "$LIB/sandbox:SmallTests")
           code=0
           bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
           python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
@@ -117,7 +120,8 @@ jobs:
               JavaIoFileSystemTest#testCreateDirectory_unexpectedErrorKeepsItsReason \
             --must-fail "$LIB/worker:WorkerTests" \
               ErrorMessageTest#testErrorMessageWithMissingLogFile \
-              ErrorMessageTest#testErrorMessageWithUnreadableLogFile
+              ErrorMessageTest#testErrorMessageWithUnreadableLogFile \
+              WorkerModuleTest#buildStarting_manyLeftovers_areNotDeletedByCaller
 
   # Linux with symlinks in runfiles trees emulated by copies, as on Windows without
   # --windows_enable_symlinks. "none" has neither change.
