@@ -1,0 +1,26 @@
+# Shows what Windows does with a file symlink that points to a directory, for devhusdk/bazel#148.
+# Not for a release.
+name: dir link probe
+
+on:
+  push:
+    branches: [test-dx10-dir-link-probe]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: proof
+      - run: python proof/dir_link_probe.py C:\probe
+        env:
+          PYTHONUTF8: "1"
