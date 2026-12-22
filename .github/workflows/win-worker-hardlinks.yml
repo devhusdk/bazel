@@ -1,4 +1,4 @@
-# Tests of dx10-win-worker-hardlinks, one commit on dx-10.0.0-dx10. Not for upstream.
+# Tests of dx10-win-worker-hardlinks, which is BASE..FIX. Not for upstream.
 name: windows worker hard links
 
 on:
@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 env:
-  FIX: 7758fd9c099af333a2a017adec5addf131b1bf4e
+  BASE: 360174686bd18b524ac34b03db8fa9c3e8976eb7
+  FIX: f241fec45260fa9a924657eb94501a80390f664a
 
 jobs:
   windows:
@@ -39,7 +40,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.FIX }}
-          fetch-depth: 2
           path: bazel
       - uses: actions/checkout@v4
         with:
@@ -99,12 +99,13 @@ jobs:
           [[ $code == 0 || $code == 3 ]]
           echo "### Tests with the fix" >> "$GITHUB_STEP_SUMMARY"
           python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
-      # Exactly the test for the change must fail with the sources of the parent commit.
+      # Exactly the test for the change must fail with the sources of BASE.
       - name: Test with the sources before
         if: ${{ !cancelled() }}
         working-directory: bazel
         run: |
-          git checkout HEAD^ -- src/main
+          git fetch --depth 1 origin "$BASE"
+          git checkout FETCH_HEAD -- src/main
           git diff --cached --stat
           rm -rf "$(bazel --output_user_root=C:/b info bazel-testlogs)"
           code=0
