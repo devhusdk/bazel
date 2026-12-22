@@ -51,7 +51,6 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
               //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
-              //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
               //src/test/java/com/google/devtools/build/lib/rules:rules_tests
