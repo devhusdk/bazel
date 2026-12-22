@@ -1,19 +1,17 @@
-# Tests all dx10 PRs on one merged tree, and that their tests fail without them. Not for a release.
-# proof/prs.py lists the PR heads, tests and expected failures. The jobs merge the heads themselves,
-# so a new head needs only its line there.
-name: dx10 integration
+# Tests #148 and #150 on dx10, and that their tests fail without them. Not for a release.
+# proof/prs.py lists the PR heads, tests and expected failures.
+name: dx10 source directory runfiles
 
 on:
   push:
-    branches: [test-dx10-integration]
+    branches: [test-dx10-source-dir-runfiles]
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}
-  # A running job has a result for each PR it is done with, so a push waits instead.
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -30,12 +28,8 @@ jobs:
           # The merged tree without one change at a time: the change's tests have to fail.
           - job: linux-cases
             os: ubuntu-24.04
-          # Off while HEADS leaves out 130 and 138, which have all of its tests.
-          # - job: windows-cases
-          #   os: windows-2022
-          # Commits for upstream's master.
-          - job: linux-master
-            os: ubuntu-24.04
+          - job: windows-cases
+            os: windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:
