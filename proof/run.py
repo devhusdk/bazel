@@ -66,7 +66,7 @@ if WINDOWS:
         "--test_env=JAVA_HOME",
         # With four at a time, a shard of remote_repo_contents_cache_test took more than its 900 s.
         "--local_test_jobs=2",
-        # For runfiles_test, which has 900 s and no shards: it was through 12 of its 19 tests by then.
+        # A shard of remote_repo_contents_cache_test took 887 s of its 900 s in run 50987130239.
         "--test_timeout=-1,-1,1800,-1",
     ]
 
@@ -111,8 +111,20 @@ class Sources:
                 self.git("merge", "-q", "--no-ff", "-m", f"Merge PR {pr}", head)
             except RuntimeError as error:
                 self.join_conflicts(error)
+        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        self.split_runfiles_test()
         self.merged = self.git("rev-parse", "HEAD").decode().strip()
-        return self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        return tree
+
+    def split_runfiles_test(self):
+        """Gives runfiles_test shards. On Windows, 12 of its 19 tests took 900 s in one piece."""
+        build_file = self.path / "src" / "test" / "py" / "bazel" / "BUILD"
+        text = build_file.read_bytes().decode()
+        name = '    name = "runfiles_test",\n'
+        if text.count(name) != 1:
+            raise RuntimeError(f"{build_file} doesn't have this exactly once: {name}")
+        build_file.write_bytes(text.replace(name, name + "    shard_count = 4,\n").encode())
+        self.git("commit", "-q", "-a", "-m", "Split runfiles_test")
 
     def join_conflicts(self, error):
         files = self.git("diff", "--name-only", "--diff-filter=U").decode().split()
