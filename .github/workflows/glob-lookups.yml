@@ -1,0 +1,86 @@
+# Tests of dx10-glob-lookups (#132). Not for a release.
+name: glob lookups
+
+on:
+  push:
+    branches: [test-dx10-glob-lookups]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # The head of dx10-glob-lookups. This branch is its merge with dx-10.0.0-dx10 77ffa1a9df.
+  HEAD: a3dd8d91ed8076f51aa252c5e73f6660932552b2
+  # dx10-globs-digest-and-lookups: #131 with the first commit of #132, conflicts resolved.
+  WITH_DIGEST: ea7ad411e9013c1d8c4b11800e008bb209f3e2b9
+  INTEGRATION_TEST: //src/test/java/com/google/devtools/build/lib/skyframe:ExternalRepositoryGlobIntegrationTest
+  TESTS: >-
+    //src/test/java/com/google/devtools/build/lib/skyframe:ExternalRepositoryGlobIntegrationTest
+    //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
+    //src/test/java/com/google/devtools/build/lib/skyframe:GlobsFunctionTest
+    //src/test/java/com/google/devtools/build/lib/skyframe:GlobFunctionTest
+    //src/test/java/com/google/devtools/build/lib/skyframe/packages:BazelPackageLoaderTest
+  # The runner's SDK is deleted below, and rules_android fails if these point to nothing.
+  ANDROID_HOME: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          cp proof/failures.py "$RUNNER_TEMP/failures.py"
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: |
+          code=0
+          bazel test --keep_going --test_output=errors $TESTS || code=$?
+          # 3 is failed tests, which failures.py lists.
+          [[ $code == 0 || $code == 3 ]]
+          echo "### On dx-10.0.0-dx10" >> "$GITHUB_STEP_SUMMARY"
+          python3 "$RUNNER_TEMP/failures.py" "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      # Shows that heuristicallyDropNodes notices if packages ever get glob nodes in builds without
+      # incremental state: both GraphInconsistencyReceivers have to reject the dropped file state.
+      - name: Test with glob nodes in every build
+        if: ${{ !cancelled() }}
+        run: |
+          file=src/main/java/com/google/devtools/build/lib/skyframe/SkyframeExecutor.java
+          sed -i 's/return GlobbingStrategy.NON_SKYFRAME;/return GlobbingStrategy.SINGLE_GLOBS_HYBRID;/' "$file"
+          git diff
+          [[ $(git diff --numstat | cut -f1,2) == $'1\t1' ]]
+          testlogs=$(bazel info bazel-testlogs)
+          rm -rf "$testlogs"
+          code=0
+          bazel test --test_output=errors "$INTEGRATION_TEST" || code=$?
+          git checkout -- "$file"
+          [[ $code == 3 ]]
+          echo "### With glob nodes in every build" >> "$GITHUB_STEP_SUMMARY"
+          python3 "$RUNNER_TEMP/failures.py" "$testlogs" heuristicallyDropNodes | tee "$RUNNER_TEMP/failed"
+          code=${PIPESTATUS[0]}
+          cat "$RUNNER_TEMP/failed" >> "$GITHUB_STEP_SUMMARY"
+          [[ $code == 0 ]]
+          [[ $(grep -c '^FAILED .*heuristicallyDropNodes.*Unexpected inconsistency' "$RUNNER_TEMP/failed") == 2 ]]
+      - name: "Test with #131"
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --depth=2 origin "$HEAD" "$WITH_DIGEST"
+          git checkout "$WITH_DIGEST"
+          git -c user.name=proof -c user.email=proof@example.com cherry-pick "$HEAD"
+          testlogs=$(bazel info bazel-testlogs)
+          rm -rf "$testlogs"
+          code=0
+          bazel test --keep_going --test_output=errors $TESTS \
+            //src/test/java/com/google/devtools/build/lib/skyframe:GlobsValueTest || code=$?
+          [[ $code == 0 || $code == 3 ]]
+          echo "### With #131" >> "$GITHUB_STEP_SUMMARY"
+          python3 "$RUNNER_TEMP/failures.py" "$testlogs" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
