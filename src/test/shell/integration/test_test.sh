@@ -721,8 +721,10 @@ my_test(
     ],
 )
 
+# Without the tag, //pkg:all would also run the manual test in the suite.
 test_suite(
     name = "suite",
+    tags = ["manual"],
     tests = [":exclusive"],
 )
 
