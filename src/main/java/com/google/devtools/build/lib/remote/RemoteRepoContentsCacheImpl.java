@@ -391,7 +391,8 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
               buildAction(rollingHash),
               Collections2.transform(batch, RepoRecordedInput.WithValue::input)));
       for (var recordedInputValue : batch) {
-        rollingHash = rollForwardHash(rollingHash, recordedInputValue);
+        rollingHash =
+            rollForwardHash(rollingHash, recordedInputValue.input(), recordedInputValue.value());
       }
     }
     waitForBulkTransfer(futures);
@@ -610,18 +611,17 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
         if (!(value instanceof RepoRecordedInput.MaybeValue.Valid(String valueString))) {
           continue nextBatch;
         }
-        rollingHash =
-            rollForwardHash(rollingHash, new RepoRecordedInput.WithValue(input, valueString));
+        rollingHash = rollForwardHash(rollingHash, input, valueString);
       }
       nextHashes.add(rollingHash);
     }
     return new CacheEntry.Intermediate(nextHashes.build());
   }
 
-  private String rollForwardHash(String hash, RepoRecordedInput.WithValue inputWithValue) {
+  private String rollForwardHash(String hash, RepoRecordedInput input, @Nullable String value) {
     return new Fingerprint()
         .addString(hash)
-        .addString(inputWithValue.toString())
+        .addString(new RepoRecordedInput.WithValue(input, value).toString())
         .hexDigestAndReset();
   }
 
