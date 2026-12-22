@@ -1,0 +1,229 @@
+# Tests the PRs of dx11-cache-download-errors, dx11-unknown-host-retry, dx11-capabilities-interrupt,
+# dx11-channel-shutdown, dx11-coverage-report-log and dx11-profile-upload-race. Not for a release:
+# this branch is those PRs, merged, plus this file and the patch it uses.
+name: dx11 b7
+
+on:
+  push:
+    branches: [test-dx11-b7]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+# The Bazel under test mounts a tmpfs at /tmp in its sandboxes, so no output root may be below /tmp.
+env:
+  BASE: 710f0d61ae
+  BLAZE_MODULE: src/main/java/com/google/devtools/build/lib/runtime/BlazeModule.java
+
+jobs:
+  unit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      CACHE_TESTS: >-
+        //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+        //src/test/java/com/google/devtools/build/lib/remote:RemoteCircuitBreakerRecoveryIntegrationTest
+        //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+        //src/test/java/com/google/devtools/build/lib/remote/common:common
+        //src/test/java/com/google/devtools/build/lib/remote/http:http
+      OTHER_TESTS: >-
+        //src/test/java/com/google/devtools/build/lib/bazel/repository/downloader:DownloaderTestSuite
+        //src/test/java/com/google/devtools/build/lib/buildeventservice:BazelBuildEventServiceModuleTest
+        //src/test/java/com/google/devtools/build/lib/remote/grpc:grpc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+          cat > "$HOME/must_fail.sh" <<'EOF'
+          # Runs the given targets and checks that exactly the tests on stdin fail.
+          sort > "$HOME/expected"
+          if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all "$@" > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //' | sort -u > "$HOME/failed"
+          grep -A6 -E '^[0-9]+\) \w+' "$HOME/log" || tail -50 "$HOME/log"
+          diff "$HOME/expected" "$HOME/failed"
+          EOF
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the changes
+        run: >-
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors
+          $CACHE_TESTS $OTHER_TESTS
+          //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
+          //src/test/java/com/google/devtools/build/lib/remote/zstd:zstd
+          //src/test/java/com/google/devtools/build/lib/rules/cpp:LtoBackendActionTest
+          //src/test/java/com/google/devtools/build/lib/runtime/...
+      - name: Without any change
+        if: success() || failure()
+        run: |
+          git checkout -q "$BASE" -- src/main
+          # The test wrapper of the runtime calls the new hook, so its declaration stays.
+          git checkout -q "$GITHUB_SHA" -- "$BLAZE_MODULE"
+          # The downloader's tests need the constructor that the ported commit adds. Only the commit
+          # after it is taken back here; the outage steps of the other job cover the ported one.
+          git checkout -q ccb20203a9 -- src/main/java/com/google/devtools/build/lib/bazel/repository/downloader
+          bash "$HOME/must_fail.sh" $CACHE_TESTS $OTHER_TESTS <<'EOF'
+          capabilitiesFail_shutsDownChannel
+          closeFactory_beforeSubscriptionToReservedConnection_notCreated
+          closeFactory_closeConnectionsWithFatalError
+          closeFactory_whileNewConnectionIsDelivered_disposesCreation
+          closePool_whileConnectionIsCreated_noNewConnectionAllowed
+          compressedDownloadFailsWhenDataIsNotCompressed
+          compressedDownloadFailsWhenServerIgnoresReadOffset
+          downloadAndRead_unknownMirrorOfMissingFile_failsWithoutWaiting
+          download_unknownHostWithRetryableFailure_waitsOnlyOnce
+          downloadWithWrongContentEncoding_isCorrupt
+          getServerCapabilities_interrupted_throwsInterruptedException
+          getServerCapabilities_interruptedWhileAnotherThreadAsks_throwsInterruptedException
+          prefetchFiles_corruptedBlobs_warnsOnce
+          prefetchFiles_expiredDeadlines_warnsOnce
+          prefetchFiles_localDiskFull_keepsError
+          prefetchFiles_permissionDenied_keepsError
+          prefetchFiles_unavailableCache_reportsLostInputsAndCauseOnce
+          prefetchInputsAndWait_localError_doesNotRetryBuild
+          releaseBeforeCapabilitiesArrive_shutsDownChannel
+          shouldLimitTheNumberOfMessages
+          testDownloadFailsWhenServerIgnoresReadOffset
+          unavailableCache_recreatesInputAndReportsCause
+          testBeforeSecondCommand_profileUploadedBeforeItIsOverwritten
+          EOF
+      - name: With 30759 alone, which no longer recreates inputs during an outage
+        if: success() || failure()
+        run: |
+          git checkout -q "$BASE" -- src/main
+          git checkout -q "$GITHUB_SHA" -- "$BLAZE_MODULE"
+          git apply .github/dx11/30759.patch
+          bash "$HOME/must_fail.sh" $CACHE_TESTS <<'EOF'
+          compressedDownloadFailsWhenDataIsNotCompressed
+          compressedDownloadFailsWhenServerIgnoresReadOffset
+          downloadWithWrongContentEncoding_isCorrupt
+          prefetchFiles_corruptedBlob_reportsLostInputs
+          prefetchFiles_corruptedBlobs_warnsOnce
+          prefetchFiles_expiredDeadlines_warnsOnce
+          prefetchFiles_unavailableCache_reportsLostInputsAndCauseOnce
+          prefetchFiles_unreachableHttpCache_reportsLostInputs
+          prefetchInputsAndWait_localError_doesNotRetryBuild
+          shouldLimitTheNumberOfMessages
+          testDownloadFailsWhenServerIgnoresReadOffset
+          recovers_whenPrefetchingInput_succeedsWithActionRewinding
+          trips_whenPrefetchingInput_recoveryDisabled_fails
+          unavailableCache_recreatesInputAndReportsCause
+          EOF
+
+  # Everything that runs a real Bazel. It is built once with the changes and once without.
+  real:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+          mkdir -p $HOME/files $HOME/ws
+          echo 'filegroup(name = "x", visibility = ["//visibility:public"])' > $HOME/files/BUILD
+          # Bazel only fetches plain http from other hosts with a checksum. Every repository has its own
+          # archive, since the download cache would otherwise find it by that checksum.
+          for name in early late mirrored; do
+            echo "$name" > $HOME/files/name
+            tar -C $HOME/files -czf "$HOME/files/$name.tar.gz" BUILD name
+          done
+          sha() { sha256sum "$HOME/files/$1.tar.gz" | cut -d' ' -f1; }
+          (cd $HOME/files && nohup python3 -m http.server 8123 --bind 127.0.0.1 > "$HOME/http.log" 2>&1 &)
+          touch $HOME/ws/BUILD
+          cat > $HOME/ws/MODULE.bazel <<EOF
+          http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+          http_archive(name = "early", sha256 = "$(sha early)", url = "http://127.0.0.1:8123/early.tar.gz")
+          http_archive(name = "late", sha256 = "$(sha late)", url = "http://late.test:8123/late.tar.gz")
+          http_archive(name = "mirrored", sha256 = "$(sha mirrored)", urls = ["http://never.test:8123/mirrored.tar.gz", "http://127.0.0.1:8123/mirrored.tar.gz"])
+          EOF
+          cat > "$HOME/outage.sh" <<'EOF'
+          # Fetches from a host that DNS only knows some seconds after the fetch has started.
+          # Usage: outage.sh <bazel> <seconds>
+          # Exits with 0 if the fetch heals, with 1 if it fails because of the unknown host, and with 9
+          # if anything else goes wrong.
+          set -u
+          cd $HOME/ws
+          bazel="$1 --output_user_root=$HOME/o"
+          sudo sed -i '/late.test/d' /etc/hosts
+          # Includes the download cache.
+          sudo rm -rf "$HOME/o"
+          # Fetches everything else first, so that only the outage counts.
+          $bazel build @early//:x > "$HOME/early.log" 2>&1 || { cat "$HOME/early.log"; exit 9; }
+          SECONDS=0
+          $bazel build @mirrored//:x > "$HOME/mirrored.log" 2>&1 || { cat "$HOME/mirrored.log"; exit 9; }
+          echo "with a working mirror: ${SECONDS} s"
+          grep -q 'Unknown host: never.test' "$HOME/mirrored.log" || { cat "$HOME/mirrored.log"; exit 9; }
+          (sleep "$2"; echo '127.0.0.1 late.test' | sudo tee -a /etc/hosts > /dev/null) &
+          SECONDS=0
+          $bazel build @late//:x > "$HOME/late.log" 2>&1
+          code=$?
+          echo "DNS outage of $2 s: exit code $code after ${SECONDS} s"
+          wait
+          $bazel shutdown
+          cat "$HOME/late.log"
+          grep -q 'Unknown host: late.test' "$HOME/late.log" || exit 9
+          [ $code = 0 ] || exit 1
+          EOF
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: The outage script itself, with a released Bazel that has no such change
+        env:
+          USE_BAZEL_VERSION: devhusdk/10.0.0-dx9
+        run: if bash "$HOME/outage.sh" "$(command -v bazel)" 5; then exit 1; else [ $? = 1 ]; fi
+      - name: Evicted files and a stopped cache
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors
+          //src/test/shell/bazel/remote:build_without_the_bytes_test --test_sharding_strategy=disabled
+          --test_filter=test_remote_cache_eviction_retries:test_retry_build_if_remote_executor_is_unavailable:test_remote_cache_eviction_retries_toplevel_artifacts:test_remote_cache_eviction_retries_jdeps
+      - name: Repo contents cache rewinding
+        if: success() || failure()
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors
+          //src/test/py/bazel:remote_repo_contents_cache_rewinding_test
+      - name: A host that doesn't exist
+        if: success() || failure()
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors
+          //src/test/shell/bazel:external_integration_test --test_sharding_strategy=disabled
+          --test_filter=test_http_archive_no_server:test_http_404
+      - name: Coverage reports in the BEP
+        if: success() || failure()
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors --test_timeout=1800
+          //src/test/shell/bazel:bazel_coverage_sh_test
+      - name: Build Bazel with the changes
+        if: success() || failure()
+        run: |
+          bazel --output_user_root="$HOME/b" build //src:bazel-dev
+          cp -L bazel-bin/src/bazel-dev "$HOME/bazel-after"
+      - name: Outages of 5 and 25 seconds, with the changes
+        if: success() || failure()
+        run: |
+          bash "$HOME/outage.sh" "$HOME/bazel-after" 5
+          bash "$HOME/outage.sh" "$HOME/bazel-after" 25
+      - name: Coverage reports without the changes, only the new test must fail
+        if: success() || failure()
+        run: |
+          git checkout -q "$BASE" -- src/main
+          if bazel --output_user_root="$HOME/b" test --test_output=all --test_timeout=1800 \
+              //src/test/shell/bazel:bazel_coverage_sh_test > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -A60 '^test_bep_has_combined_report_only_if_it_was_built FAILED' "$HOME/log" || tail -50 "$HOME/log"
+          sed 's/\x1b\[[0-9;]*m//g' "$HOME/log" | grep -oE '^FAILED: test_\w+' | sort -u | diff <(echo 'FAILED: test_bep_has_combined_report_only_if_it_was_built') -
+      - name: An outage of 5 seconds without the changes must fail
+        if: success() || failure()
+        run: |
+          git checkout -q "$BASE" -- src/main
+          bazel --output_user_root="$HOME/b" build //src:bazel-dev
+          cp -L bazel-bin/src/bazel-dev "$HOME/bazel-before"
+          bazel --output_user_root="$HOME/b" shutdown
+          if bash "$HOME/outage.sh" "$HOME/bazel-before" 5; then exit 1; else [ $? = 1 ]; fi
