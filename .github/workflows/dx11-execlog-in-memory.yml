@@ -1,0 +1,122 @@
+# Tests dx11-execlog-source-dirs and its port to upstream master, and measures it against its base with
+# a source directory of an external repository that is only in memory.
+# Not for a release: this branch is the change plus this file and bench/.
+name: b9 execlog in-memory source dirs
+
+on:
+  push:
+    branches: [proof-dx11-execlog-in-memory]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: dx11, base: 6ee9013a8a3664c5e4f8d3752c146f7ad98c3782, new: 4ce02c38620d8978cbbd82d9532f45d59c9eb44d}
+          - {name: master, base: daf8e3c668fb8535044c3d21a6f9b99b62f82f99, new: a222b024b694e04c3e1fa1bf5ee51a801d8428ef}
+    name: test ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      TEST: src/test/java/com/google/devtools/build/lib
+      LIB: src/main/java/com/google/devtools/build/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.new }}
+          fetch-depth: 10
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the change
+        run: >-
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors
+          //$TEST/actions:ActionsTests //$TEST/exec:ExecTests //$TEST/skyframe:ArtifactFunctionTest
+          //$TEST/skyframe:RecursiveFilesystemTraversalFunctionTest
+          //src/test/shell/bazel:bazel_execlog_test
+      - name: Tests of the remote repo contents cache
+        if: success() || failure()
+        run: >-
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors
+          //src/test/py/bazel:remote_repo_contents_cache_test
+      - name: Without the digests of in-memory files, exactly their tests must fail
+        if: success() || failure()
+        run: |
+          git checkout -q "${{ matrix.base }}" -- "$LIB/skyframe/RecursiveFilesystemTraversalFunction.java"
+          if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all \
+              "//$TEST/skyframe:ArtifactFunctionTest" "//$TEST/skyframe:RecursiveFilesystemTraversalFunctionTest" > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -A6 -E '^[0-9]+\) \w+' "$HOME/log" || tail -50 "$HOME/log"
+          diff <(grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //' | sort -u) - <<'EOF'
+          sourceDirectoryInMemory_metadataIsTheSameAsOnDisk
+          testWithDigestFileStateValueWithMetadata
+          EOF
+
+  # The four files are the same in dx9 and in the base of the change, so their classes are replaced
+  # in the dx9 release. That takes a minute, and a build of two Bazels takes hours on Windows.
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+        scenario: [in-memory-20000, in-memory-100000]
+    name: ${{ matrix.scenario }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Make the two binaries
+        run: |
+          asset=bazel-10.0.0-dx9-linux-x86_64
+          [[ "$RUNNER_OS" == Linux ]] || asset=bazel-10.0.0-dx9-windows-x86_64.exe
+          curl -fsSL --retry 5 "https://github.com/devhusdk/bazel/releases/download/10.0.0-dx9/$asset" -o "$RUNNER_TEMP/dx9"
+          lib=src/main/java/com/google/devtools/build/lib
+          python3 bench/make_variants.py "$RUNNER_TEMP/dx9" "$RUNNER_TEMP/bin" "$JAVA_HOME" \
+            $lib/actions/FileArtifactValue.java $lib/exec/CompactSpawnLogContext.java $lib/skyframe/ArtifactFunction.java \
+            $lib/skyframe/RecursiveFilesystemTraversalFunction.java
+      - name: Try the script and both binaries with a small directory
+        env:
+          AB_SMOKE: 1
+        run: python3 bench/execlog_source_dir_ab.py run ${{ matrix.scenario }} "$RUNNER_TEMP/bin" "$RUNNER_TEMP/smoke"
+      - run: python3 bench/execlog_source_dir_ab.py run ${{ matrix.scenario }} "$RUNNER_TEMP/bin" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results
+
+  # Fails if a run is missing or the logs of the two binaries differ.
+  summarize:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: |
+          set -o pipefail
+          python3 bench/execlog_source_dir_ab.py summarize results | tee -a "$GITHUB_STEP_SUMMARY"
