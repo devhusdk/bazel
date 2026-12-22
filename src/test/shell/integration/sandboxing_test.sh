@@ -928,6 +928,54 @@ EOF
     || fail "Expected build to succeed"
 }
 
+function test_sandbox_reuse_limits_stashes_after_command() {
+  do_test_sandbox_reuse_limits_stashes_after_command \
+    "--noexperimental_inmemory_sandbox_stashes"
+}
+
+function test_sandbox_reuse_limits_stashes_after_command_in_memory() {
+  do_test_sandbox_reuse_limits_stashes_after_command \
+    "--experimental_inmemory_sandbox_stashes"
+}
+
+function do_test_sandbox_reuse_limits_stashes_after_command() {
+  local -r in_memory_stashes="$1"
+  # Every action waits for the other ones here, so that all four need a sandbox at the same time.
+  local -r barrier="${TEST_TMPDIR}/barrier"
+  mkdir pkg
+  cat >pkg/BUILD <<EOF
+[genrule(
+  name = "g%d" % i,
+  srcs = ["in.txt"],
+  outs = ["g%d.txt" % i],
+  cmd = """
+    touch ${barrier}/%d
+    for try in \$\$(seq 600); do
+      if [ \$\$(ls ${barrier} | wc -l) -ge 4 ]; then break; fi
+      sleep 0.1
+    done
+    cp \$< \$@
+  """ % i,
+) for i in range(4)]
+EOF
+  local -r genrule_stash="$(bazel info output_base)/sandbox/sandbox_stash/Genrule"
+
+  # Without an effective limit, there is one stash for each of the parallel actions.
+  local limit expected
+  for limit in 100 2 0; do
+    expected=$(( limit < 4 ? limit : 4 ))
+    rm -rf "${barrier}"
+    mkdir "${barrier}"
+    echo "input for ${limit}" > pkg/in.txt
+    bazel build "${in_memory_stashes}" --jobs=4 --local_resources=cpu=4 \
+      --sandbox_writable_path="${barrier}" \
+      --experimental_max_stashed_sandboxes_per_mnemonic="${limit}" \
+      //pkg:all >"${TEST_log}" 2>&1 || fail "Expected build to succeed"
+    assert_equals "${expected}" "$(ls "${genrule_stash}" | wc -l | tr -d ' ')"
+    assert_contains "input for ${limit}" bazel-genfiles/pkg/g0.txt
+  done
+}
+
 function test_sandbox_reuse_stashes_sandbox_with_changing_hermetic_tmp_and_clean() {
   mkdir pkg
   cat >pkg/BUILD <<'EOF'

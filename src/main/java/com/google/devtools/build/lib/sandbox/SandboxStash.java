@@ -14,10 +14,13 @@
 
 package com.google.devtools.build.lib.sandbox;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.flogger.GoogleLogger;
+import com.google.common.primitives.Ints;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.profiler.Profiler;
@@ -502,6 +505,56 @@ public class SandboxStash {
         instance.mnemonicStashDirs.clear();
         instance.stashCleared.set(false);
       }
+    }
+  }
+
+  /**
+   * Deletes all but the {@code maxPerMnemonic} most recently used stashes of every mnemonic.
+   *
+   * <p>Without this, the stashes of a mnemonic would remain at the highest number of its actions
+   * that ever ran in parallel until the next clean or shutdown.
+   *
+   * <p>Meant to be called between commands. Deletion may be asynchronous, but a stash that is about
+   * to be deleted can't be taken anymore once this method returns.
+   */
+  static void trim(int maxPerMnemonic, @Nullable TreeDeleter treeDeleter) {
+    if (instance != null) {
+      instance.trimInternal(maxPerMnemonic, treeDeleter);
+    }
+  }
+
+  private void trimInternal(int maxPerMnemonic, @Nullable TreeDeleter treeDeleter) {
+    try (SilentCloseable c = Profiler.instance().profile("SandboxStash.trim")) {
+      mnemonicStashDirs.forEach(
+          (mnemonic, stashDir) -> {
+            ImmutableList<Path> excessStashes;
+            try {
+              // Look at the disk rather than at readyStashes, which only knows about the stashes
+              // created with --experimental_inmemory_sandbox_stashes.
+              excessStashes =
+                  stashDir.getDirectoryEntries().stream()
+                      // Skip foreign files, such as the .DS_Store files created by macOS.
+                      .filter(path -> Ints.tryParse(path.getBaseName()) != null)
+                      // A stash gets a new, higher number each time it is used.
+                      .sorted(
+                          Comparator.comparingInt(
+                                  (Path path) -> Integer.parseInt(path.getBaseName()))
+                              .reversed())
+                      .skip(maxPerMnemonic)
+                      .collect(toImmutableList());
+            } catch (IOException e) {
+              logger.atWarning().withCause(e).log("Failed to list sandbox stashes in %s", stashDir);
+              return;
+            }
+            Set<Path> ready = readyStashes.get(mnemonic);
+            for (Path stash : excessStashes) {
+              if (ready != null) {
+                ready.remove(stash);
+              }
+              forgetStash(stash);
+              cleanDir(stash, treeDeleter);
+            }
+          });
     }
   }
 

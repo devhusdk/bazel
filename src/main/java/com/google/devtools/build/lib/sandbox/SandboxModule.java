@@ -577,6 +577,7 @@ public final class SandboxModule extends BlazeModule {
       if (cleanupSucceeded) {
         checkSandboxBaseTopOnlyContainsPersistentDirs(sandboxBase);
       }
+      SandboxStash.trim(options.getMaxStashedSandboxesPerMnemonic(), treeDeleter);
       // We intentionally keep sandboxBase around, without resetting it to null, in case we have
       // asynchronous deletions going on. In that case, we'd still want to retry this during
       // shutdown.

@@ -1334,6 +1334,149 @@ public class SandboxHelpersTest {
   }
 
   @Test
+  public void sandboxStash_trimKeepsMostRecentStashesOfEachMnemonic(
+      @TestParameter boolean inMemoryStashes) throws Exception {
+    Path sandboxBase = scratch.dir("/sandbox_stash_trim");
+    SandboxOutputs outputs = SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of());
+    // The names of the stashes are increasing numbers. Go from one to two digits, which sort
+    // differently as strings.
+    SandboxStash.stash.set(7);
+
+    SandboxStash.initialize(
+        "ws", sandboxBase, stashOptions(inMemoryStashes), new SynchronousTreeDeleter());
+    try {
+      SandboxStash stash = SandboxStash.getInstanceForTesting();
+      for (String mnemonic : ImmutableList.of("Many", "Many", "Many", "Many", "Few")) {
+        stashSandboxWithFile(sandboxBase, mnemonic, ImmutableMap.of(), outputs, "file.txt");
+      }
+      Path stashBase = sandboxBase.getChild(SandboxStash.SANDBOX_STASH_BASE);
+      Path many = stashBase.getChild("Many");
+      Path few = stashBase.getChild("Few");
+      assertThat(many.getDirectoryEntries())
+          .containsExactly(
+              many.getChild("8"), many.getChild("9"), many.getChild("10"), many.getChild("11"));
+      scratch.file(many.getChild(".DS_Store").getPathString());
+
+      SandboxStash.trim(2, new SynchronousTreeDeleter());
+
+      assertThat(many.getDirectoryEntries())
+          .containsExactly(many.getChild("10"), many.getChild("11"), many.getChild(".DS_Store"));
+      assertThat(few.getDirectoryEntries()).containsExactly(few.getChild("12"));
+      if (inMemoryStashes) {
+        assertThat(stash.getReadyStashesForTesting().get("Many"))
+            .containsExactly(many.getChild("10"), many.getChild("11"));
+        assertThat(stash.pathToContents.keySet())
+            .containsExactly(many.getChild("10"), many.getChild("11"), few.getChild("12"));
+      }
+
+      many.getChild(".DS_Store").delete();
+
+      // The remaining stashes can still be used, but no others.
+      for (int i = 0; i < 2; i++) {
+        Path sandbox = scratch.dir("/sandbox_stash_trim/taken" + i);
+        assertThat(
+                SandboxStash.takeStashedSandbox(sandbox, "Many", ImmutableMap.of(), outputs, null))
+            .isNotNull();
+        assertThat(sandbox.getRelative("execroot/file.txt").exists()).isTrue();
+      }
+      Path sandbox = scratch.dir("/sandbox_stash_trim/new");
+      assertThat(
+              SandboxStash.takeStashedSandbox(sandbox, "Many", ImmutableMap.of(), outputs, null))
+          .isNull();
+    } finally {
+      SandboxStash.initialize(
+          "ws",
+          sandboxBase,
+          Options.parse(SandboxOptions.class, "--noreuse_sandbox_directories").getOptions(),
+          null);
+    }
+  }
+
+  @Test
+  public void sandboxStash_trimForgetsRunfilesOfDeletedTestStashes(
+      @TestParameter boolean inMemoryStashes) throws Exception {
+    Path sandboxBase = scratch.dir("/sandbox_stash_trim_runfiles");
+    // Two outputs so that this is not mistaken for a test XML generation spawn.
+    SandboxOutputs outputs =
+        SandboxOutputs.create(
+            ImmutableSet.of(PathFragment.create("test.log"), PathFragment.create("test.xml")),
+            ImmutableSet.of());
+
+    SandboxStash.initialize(
+        "ws", sandboxBase, stashOptions(inMemoryStashes), new SynchronousTreeDeleter());
+    try {
+      SandboxStash stash = SandboxStash.getInstanceForTesting();
+      for (String name : ImmutableList.of("first", "second")) {
+        stashSandboxWithFile(
+            sandboxBase,
+            "TestRunner",
+            testEnvironment(name),
+            outputs,
+            "ws/" + name + ".runfiles/f");
+      }
+      assertThat(stash.getStashPathToRunfilesDirForTesting()).hasSize(2);
+
+      SandboxStash.trim(1, new SynchronousTreeDeleter());
+
+      assertThat(stash.getStashPathToRunfilesDirForTesting().values())
+          .containsExactly("ws/second.runfiles");
+      Path sandbox = scratch.dir("/sandbox_stash_trim_runfiles/new");
+      assertThat(
+              SandboxStash.takeStashedSandbox(
+                  sandbox, "TestRunner", testEnvironment("third"), outputs, null))
+          .isNotNull();
+      assertThat(sandbox.getRelative("execroot/ws/third.runfiles/f").exists()).isTrue();
+    } finally {
+      SandboxStash.initialize(
+          "ws",
+          sandboxBase,
+          Options.parse(SandboxOptions.class, "--noreuse_sandbox_directories").getOptions(),
+          null);
+    }
+  }
+
+  private static SandboxOptions stashOptions(boolean inMemoryStashes) throws Exception {
+    return Options.parse(
+            SandboxOptions.class,
+            "--reuse_sandbox_directories",
+            "--experimental_inmemory_sandbox_stashes=" + inMemoryStashes)
+        .getOptions();
+  }
+
+  private static ImmutableMap<String, String> testEnvironment(String name) {
+    return ImmutableMap.of(
+        "TEST_WORKSPACE", "ws", "TEST_SRCDIR", name + ".runfiles", "TEST_TMPDIR", "/tmp");
+  }
+
+  /** Stashes a new sandbox that contains a single file, given relative to its execroot. */
+  private void stashSandboxWithFile(
+      Path sandboxBase,
+      String mnemonic,
+      Map<String, String> environment,
+      SandboxOutputs outputs,
+      String file)
+      throws Exception {
+    Path sandbox = sandboxBase.getChild("sandbox");
+    Path path = scratch.file(sandbox.getRelative("execroot/" + file).getPathString(), "content");
+    if (SandboxStash.useInMemoryStashes()) {
+      SandboxContents root = new SandboxContents();
+      SandboxContents dir = root;
+      PathFragment fragment = PathFragment.create(file);
+      for (String segment : fragment.getParentDirectory().segments()) {
+        SandboxContents child = new SandboxContents();
+        dir.dirMap().put(segment, child);
+        dir = child;
+      }
+      dir.fileMap().put(fragment.getBaseName(), null);
+      SandboxStash.setPathContents(sandbox, root);
+      SandboxStash.setLastModified(sandbox, path.stat().getLastChangeTimeNanos() + 1);
+    }
+    SandboxStash.stashSandbox(
+        sandbox, mnemonic, environment, outputs, new SynchronousTreeDeleter(), null);
+    sandbox.deleteTree();
+  }
+
+  @Test
   public void sandboxStash_prefersStashFromSamePackage() throws Exception {
     SandboxOptions options =
         Options.parse(SandboxOptions.class, "--reuse_sandbox_directories").getOptions();

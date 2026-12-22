@@ -25,6 +25,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.common.options.Converter;
 import com.google.devtools.common.options.Converters.BooleanConverter;
+import com.google.devtools.common.options.Converters.NonNegativeIntegerConverter;
 import com.google.devtools.common.options.Converters.RegexPatternConverter;
 import com.google.devtools.common.options.Converters.TriStateConverter;
 import com.google.devtools.common.options.Option;
@@ -323,6 +324,20 @@ public abstract class SandboxOptions extends OptionsBase {
           "If set to true, directories used by sandboxed non-worker execution may be reused to"
               + " avoid unnecessary setup costs.")
   public abstract boolean getReuseSandboxDirectories();
+
+  @Option(
+      name = "experimental_max_stashed_sandboxes_per_mnemonic",
+      defaultValue = "4",
+      converter = NonNegativeIntegerConverter.class,
+      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
+      effectTags = {OptionEffectTag.HOST_MACHINE_RESOURCE_OPTIMIZATIONS, OptionEffectTag.EXECUTION},
+      help =
+          "The number of sandbox directories per action mnemonic that --reuse_sandbox_directories"
+              + " keeps on disk when a command ends. The most recently used ones are kept. There is"
+              + " no limit while a command is running, so a build that runs more actions of a"
+              + " mnemonic in parallel only has to set up the additional sandboxes once. If 0,"
+              + " sandbox directories are reused within a command, but not by the next one.")
+  public abstract int getMaxStashedSandboxesPerMnemonic();
 
   @Option(
       name = "experimental_inmemory_sandbox_stashes",

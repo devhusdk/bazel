@@ -137,7 +137,9 @@ sandboxes [persistent workers](/remote/persistent).
     depends on many factors, including the shape of the build and the
     performance of the host OS. For Linux, sandboxed builds are rarely more than
     a few percent slower. Setting `--reuse_sandbox_directories` can
-    mitigate the setup and teardown cost.
+    mitigate the setup and teardown cost. The reused sandboxes take up disk
+    space between builds; limit their number with
+    `--experimental_max_stashed_sandboxes_per_mnemonic`.
 
 -   Sandboxing effectively disables any cache the tool may have. You can
     mitigate this by using [persistent workers](/remote/persistent), at
