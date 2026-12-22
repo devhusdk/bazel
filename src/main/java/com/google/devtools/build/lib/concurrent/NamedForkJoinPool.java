@@ -49,12 +49,19 @@ public class NamedForkJoinPool extends ForkJoinPool {
     return new NamedForkJoinPool(name, numThreads, uncaughtExceptionHandler);
   }
 
-  /** A named pool with one spare per worker for managed waits during analysis. */
+  /**
+   * A named pool with one spare per worker for managed waits during analysis.
+   *
+   * <p>A spare that was added for a wait keeps running tasks after the wait ends, until it finds
+   * none. So up to {@code 2 * parallelism} threads can be busy.
+   */
   public static ForkJoinPool newBlockingPool(String name, int parallelism) {
     return new BlockingPool(name, parallelism);
   }
 
   private static final class BlockingPool extends ForkJoinPool {
+    private final Semaphore permits;
+
     BlockingPool(String name, int parallelism) {
       super(
           parallelism,
@@ -67,7 +74,20 @@ public class NamedForkJoinPool extends ForkJoinPool {
           /* saturate= */ pool -> true,
           /* keepAliveTime= */ 60,
           TimeUnit.SECONDS);
+      this.permits = new Semaphore(parallelism);
     }
+  }
+
+  /**
+   * Returns the permits of the current thread's {@linkplain #newBlockingPool blocking pool}, or
+   * null if the thread belongs to no such pool. There are as many as the pool's parallelism.
+   *
+   * <p>They are for work that tasks start outside the pool and wait for. On a pool without spares,
+   * the waiting threads limit that work by themselves.
+   */
+  @Nullable
+  public static Semaphore getCurrentPoolPermits() {
+    return ForkJoinTask.getPool() instanceof BlockingPool pool ? pool.permits : null;
   }
 
   /** Acquires a permit, compensating for the wait only on a pool with bounded spares. */
