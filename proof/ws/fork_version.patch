@@ -1,0 +1,11 @@
+Upstream: none (rules_dx only: reads the version suffix of the devhusdk/bazel fork)
+diff --git a/private/parse.bzl b/private/parse.bzl
+--- a/private/parse.bzl
++++ b/private/parse.bzl
+@@ -48,4 +48,6 @@
+         # feature detection. This allows for realistic testing of candidates and avoids the need to
+         # specify "rc1" on every version.
+         prerelease = ""
++    if prerelease.startswith("dx") and prerelease[2:].isdigit():
++        prerelease = ""
+     return [_safe_int(s, v) for s in segments], not prerelease, _parse_prerelease(prerelease)

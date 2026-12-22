@@ -1,0 +1,123 @@
+# Tests and configured target counts of dx10-toolchain-type-aliases. Not for upstream.
+name: toolchain type aliases
+
+on:
+  push:
+    branches: [test-dx10-toolchain-type-aliases]
+
+permissions:
+  contents: read
+
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # dx10-toolchain-type-aliases.
+  FIX: 82fc7b8bec3c1782112f3a4e4ee60e2a100a48ef
+  # Its base, dx-10.0.0-dx10.
+  BASE: 360174686bd18b524ac34b03db8fa9c3e8976eb7
+  # A commit of rules_dx's main that pins 10.0.0-dx9.
+  RULES_DX: 682f4e1419f05cb2eac83d6d0ae1f7de1d30cff4
+  # Both binaries have the version that rules_dx pins, so that rule sets see no difference.
+  LABEL: 10.0.0-dx9
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+          path: bazel
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/rules_dx
+          ref: ${{ env.RULES_DX }}
+          path: rules_dx
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        working-directory: bazel
+        run: |
+          code=0
+          bazel test --keep_going --test_output=errors \
+            //src/test/java/com/google/devtools/build/lib/skyframe/toolchains/... \
+            //src/test/java/com/google/devtools/build/lib/skyframe/serialization/analysis:BazelSkycacheIntegrationTest || code=$?
+          # 3 is failed tests, which failures.py lists.
+          [[ $code == 0 || $code == 3 ]]
+          echo "### With the change" >> "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Exactly this test must fail.
+      - name: Test without the change
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git fetch --depth=1 origin "$BASE"
+          git checkout FETCH_HEAD -- src/main
+          git diff --cached --stat
+          rm -rf "$(bazel info bazel-testlogs)"
+          code=0
+          bazel test --keep_going --test_output=errors \
+            //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest || code=$?
+          [[ $code == 0 || $code == 3 ]]
+          echo "### Without the change" >> "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" \
+            onlyRequestedTypeIsConfigured_typeAlias | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build both binaries
+        id: build
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          build() {
+            bazel build -c opt --stamp --embed_label="$LABEL" //src:bazel
+            install -m 755 bazel-bin/src/bazel "$RUNNER_TEMP/bazel-$1"
+          }
+          git fetch --depth=1 origin "$BASE"
+          git checkout FETCH_HEAD -- src/main
+          build base
+          git checkout -f HEAD -- src/main
+          build fix
+          bazel shutdown
+          if cmp -s "$RUNNER_TEMP/bazel-base" "$RUNNER_TEMP/bazel-fix"; then exit 1; fi
+          mkdir "$RUNNER_TEMP/out"
+          echo "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          {
+            echo "### Configured targets"
+            echo "| run | configured | without aspects | actions | analysis ms | configurations |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      # 50 configurations that each resolve one custom toolchain type.
+      - name: Measure a small workspace
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: proof/proof/ws
+        run: |
+          USE_BAZEL_VERSION=devhusdk/10.0.0-rc4dx6 ../measure.sh small-rc4dx6 bazel //:fan
+          ../measure.sh small-base "$RUNNER_TEMP/bazel-base" //:fan
+          ../measure.sh small-fix "$RUNNER_TEMP/bazel-fix" //:fan
+          cmp "$OUT/small-base.actions" "$OUT/small-fix.actions"
+      # The first run only fetches, so that the analysis times of the other two are comparable. It
+      # also shows whether two runs of one binary give the same actions.
+      - name: Measure the Java tests of rules_dx
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: rules_dx
+        run: |
+          ../proof/proof/measure.sh java-fetch "$RUNNER_TEMP/bazel-base" //java/tests/...
+          ../proof/proof/measure.sh java-base "$RUNNER_TEMP/bazel-base" //java/tests/...
+          ../proof/proof/measure.sh java-fix "$RUNNER_TEMP/bazel-fix" //java/tests/...
+          wc -l "$OUT"/java-*.actions
+          cmp "$OUT/java-fetch.actions" "$OUT/java-base.actions"
+          diff <(grep -E '^ERROR' "$OUT/java-base.log" | sort) <(grep -E '^ERROR' "$OUT/java-fix.log" | sort)
+          cmp "$OUT/java-base.actions" "$OUT/java-fix.actions"
+          echo "java-base and java-fix have the same actions and keys" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: measurements
+          path: ${{ runner.temp }}/out

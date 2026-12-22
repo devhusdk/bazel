@@ -1,0 +1,7 @@
+module(name = "ab")
+bazel_dep(name = "rules_java", version = "10.0.0")
+bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "rules_python", version = "2.5.2")
+bazel_dep(name = "bazel_features", version = "1.58.0")
+single_version_override(module_name = "bazel_features", patch_strip = 1, patches = ["//:fork_version.patch"])
+register_toolchains("//:mine")

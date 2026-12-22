@@ -1,0 +1,7 @@
+load(":defs.bzl", "fan", "impl", "int_setting", "leaf")
+int_setting(name = "n", build_setting_default = -1)
+toolchain_type(name = "my_type")
+impl(name = "my_impl")
+toolchain(name = "mine", toolchain = ":my_impl", toolchain_type = ":my_type")
+leaf(name = "leaf")
+fan(name = "fan", dep = ":leaf")
