@@ -218,12 +218,6 @@ Filed upstream:
   `logSpawn` time fell from 1006 s to 230 s and p90 from 3.04 s to 0.99 s on Linux, and the total
   from 73.0 s to 30.3 s on Windows, where p90 stayed at about 3 s. Replaces #33740 (lock-free entry
   hand-off), which measured no gain (devhusdk/bazel run 50706161956).
-- Compact execution log: take the files of a source directory from its metadata instead of reading
-  the directory again. Skyframe has already found and digested them, and the thread of the action
-  walked and digested the directory a second time while every action with the same input waited: in
-  one Windows test step of rules_dx, actions spent 332,936 thread-seconds there, 171.6 s at most
-  for one spawn. A directory with a dangling symlink is still read, and so is every source
-  directory with `BAZEL_TRACK_SOURCE_DIRECTORIES=0`.
 - Hold no zstd buffers in a compressed download between writes (#33750, issue #33749). Every
   in-flight compressed ByteStream read held a 128 KiB input buffer: 1.69 GB in 12,863 buffers in
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
@@ -231,6 +225,12 @@ Filed upstream:
 
 Not filed yet:
 
+- Compact execution log: take the files of a source directory from its metadata instead of reading
+  the directory again. Skyframe has already found and digested them, and the thread of the action
+  walked and digested the directory a second time while every action with the same input waited: in
+  one Windows test step of rules_dx, actions spent 332,936 thread-seconds there, 171.6 s at most
+  for one spawn. A directory with a dangling symlink is still read, and so is every source
+  directory with `BAZEL_TRACK_SOURCE_DIRECTORIES=0`.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
