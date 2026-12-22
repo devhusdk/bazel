@@ -53,6 +53,8 @@ Cherry-picked as they are; drop each once a release carries it.
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
 - Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
+- Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
+  file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
