@@ -60,7 +60,10 @@ public final class RepositoryUtilsTest {
       throws Exception {
     var result = replantSymlinks(new FileSystemWithoutFileSymlinks(), "dir/file");
 
-    assertThat(result.safeForRemoteCache()).isFalse();
+    assertThat(result.remoteCacheObstacle())
+        .hasValue(
+            "symlink link -> dir/file doesn't point to a directory, and this system doesn't support"
+                + " other symlinks");
   }
 
   @Test
@@ -107,7 +110,7 @@ public final class RepositoryUtilsTest {
             PathFragment.EMPTY_FRAGMENT,
             /* replantSymlinksIntoMainRepo= */ false);
 
-    assertThat(result.safeForRemoteCache()).isFalse();
+    assertThat(result.remoteCacheObstacle()).hasValue("the root of the repo is a symlink");
   }
 
   /**

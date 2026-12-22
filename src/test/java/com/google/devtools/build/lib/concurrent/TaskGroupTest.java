@@ -22,6 +22,7 @@ import com.google.devtools.build.lib.concurrent.TaskGroup.Subtask;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
@@ -472,5 +473,40 @@ public final class TaskGroupTest {
             });
     assertThat(e).hasMessageThat().contains("Owner did not join after forking");
     assertThat(interrupted.get()).isTrue();
+  }
+
+  @Test
+  public void fork_threadFailsToStart_closeDoesNotWaitForIt() throws Exception {
+    var startError = new OutOfMemoryError("unable to create native thread");
+    ThreadFactory threadFactory =
+        task ->
+            new Thread(task) {
+              @Override
+              public void start() {
+                throw startError;
+              }
+            };
+    var thrown = new AtomicReference<Throwable>();
+    // Waiting in close() can't be interrupted, so use a daemon thread and look at its state to fail
+    // instead of hanging.
+    var owner =
+        new Thread(
+            () -> {
+              try (var group =
+                  TaskGroup.open(threadFactory, Policies.allSuccessful(), Joiners.voidOrThrow())) {
+                group.fork(() -> 1);
+              } catch (Throwable e) {
+                thrown.set(e);
+              }
+            });
+    owner.setDaemon(true);
+    owner.start();
+    while (owner.getState() != Thread.State.TERMINATED
+        && owner.getState() != Thread.State.WAITING) {
+      Thread.onSpinWait();
+    }
+
+    assertThat(owner.getState()).isEqualTo(Thread.State.TERMINATED);
+    assertThat(thrown.get()).isSameInstanceAs(startError);
   }
 }

@@ -50,11 +50,13 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
               //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
               //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
+              //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
               //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
               //src/test/java/com/google/devtools/build/lib/rules:rules_tests
               //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
+              //src/test/java/com/google/devtools/build/lib/profiler:ProfilerTests
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
               //src/test/java/com/google/devtools/build/lib/analysis/actions:PathMappersTest
               //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
@@ -62,6 +64,8 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
               //src/test/java/com/google/devtools/build/lib/analysis:SymbolicMacroTest
               //src/test/java/com/google/devtools/build/lib/skyframe/toolchains:RegisteredToolchainsFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:ExternalRepositoryGlobIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
               //src/test/java/com/google/devtools/build/lib/skyframe:FilesystemValueCheckerTest
               //src/test/java/com/google/devtools/build/lib/skyframe:GlobsValueTest
@@ -87,15 +91,18 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleContextTest
               //src/test/shell/integration:build_event_stream_test
               //src/test/shell/integration:sandboxing_test
+              //src/test/shell/integration:target_compatible_with_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
           - name: repo-contents-cache
             targets: >-
               //src/test/py/bazel:repo_contents_cache_test
+              //src/test/py/bazel:bazel_vendor_test
           - name: integration
             targets: >-
               //src/test/py/bazel:remote_repo_contents_cache_test
               //src/test/py/bazel:remote_repo_contents_cache_rewinding_test
+              //src/test/py/bazel:remote_worker_test
               //src/test/py/bazel:mod_command_test
               //src/test/py/bazel:bazel_lockfile_test
               //src/test/py/bazel:bazel_yanked_versions_test
@@ -144,6 +151,7 @@ jobs:
           --build_tests_only --verbose_failures --copt=-w --host_copt=-w
           --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
           //src/test/py/bazel:launcher_test
+          //src/tools/launcher:launcher_test
           //src/test/cpp:blaze_util_test
           //src/test/cpp/util:file_test
           //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
@@ -267,9 +275,7 @@ jobs:
           "$bin" --ignore_all_rc_files build //:g @bazel_tools//tools/jdk:proguard_allowlister
 
   release:
-    # test-windows still runs and reports, but its failures (launcher_test needing a matching
-    # local JDK on the runner image) are about the CI image, not the dx patches, so they don't gate.
-    if: ${{ !cancelled() && inputs.publish && needs.build.result == 'success' && needs.test-linux.result == 'success' }}
+    if: ${{ inputs.publish }}
     needs: [build, test-linux, test-windows]
     runs-on: ubuntu-22.04
     permissions:

@@ -26,7 +26,6 @@
 #include "src/main/cpp/util/file.h"
 #include "src/main/cpp/util/file_platform.h"
 #include "src/main/cpp/util/path_platform.h"
-#include "src/main/cpp/util/strings.h"
 #include "src/main/native/windows/file.h"
 #include "src/main/native/windows/process.h"
 #include "src/tools/launcher/util/launcher_util.h"
@@ -122,7 +121,7 @@ vector<wstring> JavaBinaryLauncher::ProcessesCommandLine() {
     // launcher.
     if (GetFlagValue(arg, L"--wrapper_script_flag=", &flag_value)) {
       if (!ProcessWrapperArgument(flag_value)) {
-        die(L"invalid wrapper argument '%s'", arg.c_str());
+        die(L"invalid wrapper argument '%ls'", arg.c_str());
       }
     } else if (!args.empty() || !ProcessWrapperArgument(arg)) {
       args.push_back(arg);
@@ -233,7 +232,7 @@ wstring JavaBinaryLauncher::CreateClasspathJar(const wstring& classpath) {
           wstring error;
           if (bazel::windows::CreateJunction(junction, jar_dir, &error) !=
               bazel::windows::CreateJunctionResult::kSuccess) {
-            die(L"CreateClasspathJar failed: %s", error.c_str());
+            die(L"CreateClasspathJar failed: %ls", error.c_str());
           }
 
           jar_dirs.insert(std::make_pair(jar_dir, junction));
@@ -269,7 +268,7 @@ wstring JavaBinaryLauncher::CreateClasspathJar(const wstring& classpath) {
   }
   jar_manifest_file.close();
   if (jar_manifest_file.fail()) {
-    die(L"Couldn't write jar manifest file: %s",
+    die(L"Couldn't write jar manifest file: %ls",
         jar_manifest_file_path.c_str());
   }
 
@@ -282,7 +281,7 @@ wstring JavaBinaryLauncher::CreateClasspathJar(const wstring& classpath) {
   arguments.push_back(jar_manifest_file_path);
 
   if (this->LaunchProcess(jar_bin, arguments, /* suppressOutput */ true) != 0) {
-    die(L"Couldn't create classpath jar: %s", manifest_jar_path.c_str());
+    die(L"Couldn't create classpath jar: %ls", manifest_jar_path.c_str());
   }
 
   // Delete jar_manifest_file after classpath jar is created.
@@ -291,35 +290,39 @@ wstring JavaBinaryLauncher::CreateClasspathJar(const wstring& classpath) {
   return manifest_jar_path;
 }
 
-wstring JavaBinaryLauncher::CreateClasspathFlagfile(const wstring& classpath) {
+wstring JavaBinaryLauncher::CreateClasspathFlagfile(const wstring& classpath,
+                                                    const wstring& java_bin) {
   wstring binary_base_path = GetBinaryPathWithoutExtension(GetLauncherPath());
 
-  // Wrap in quotes so that space isn't interpreted as an argument delimiter.
-  // Replace backslashes with forward slashes to avoid accidental interpretation
-  // as escape sequences.
-  wstring contents;
-  contents.reserve(classpath.length() + 3);
-  contents += L"\"";
-  for (const wchar_t& c : classpath) {
-    contents += (c == L'\\' ? L'/' : c);
-  }
-  contents += L"\"\n";
+  // java.exe decodes flagfiles the same way as its command line, with its ANSI
+  // code page.
+  const unsigned int code_page = GetAnsiCodePageOf(java_bin);
 
-  // Flagfiles must be UTF-8.
-  std::string contents_utf8;
-  if (!blaze_util::WcsToUtf8(contents, &contents_utf8)) {
-    die(L"Couldn't convert classpath to UTF-8: %s", contents.c_str());
+  // Wrap in quotes so that space isn't interpreted as an argument delimiter.
+  string contents = "\"";
+  wstringstream classpath_ss(classpath);
+  wstring path;
+  while (getline(classpath_ss, path, L';')) {
+    string encoded_path;
+    if (!EncodeForJavaFlagfile(path, code_page, &encoded_path)) {
+      die(L"Java can't read the path %ls: code page %u, which java.exe uses, "
+          L"doesn't have all of its characters",
+          path.c_str(), code_page);
+    }
+    contents += encoded_path;
+    contents += ';';
   }
+  contents += "\"\n";
 
   // Enable long path support for flagfile_path.
   wstring flagfile_path =
       binary_base_path + L"-" + rand_id_ + L"-classpath.txt";
   blaze_util::AddUncPrefixMaybe(&flagfile_path);
   ofstream flagfile{flagfile_path.c_str()};
-  flagfile << contents_utf8;
+  flagfile << contents;
   flagfile.close();
   if (flagfile.fail()) {
-    die(L"Couldn't write classpath flagfile: %s", flagfile_path.c_str());
+    die(L"Couldn't write classpath flagfile: %ls", flagfile_path.c_str());
   }
 
   return flagfile_path;
@@ -355,7 +358,7 @@ ExitCode JavaBinaryLauncher::Launch() {
                                      /*has_workspace_name =*/true);
   if (this->print_javabin ||
       this->GetLaunchInfoByKey(JAVA_START_CLASS) == L"--print_javabin") {
-    wprintf(L"%s\n", java_bin.c_str());
+    wprintf(L"%ls\n", java_bin.c_str());
     return 0;
   }
 
@@ -366,7 +369,7 @@ ExitCode JavaBinaryLauncher::Launch() {
     wstring deploy_jar =
         GetBinaryPathWithoutExtension(GetLauncherPath()) + L"_deploy.jar";
     if (!DoesFilePathExist(deploy_jar.c_str())) {
-      die(L"Option --singlejar was passed, but %s does not exist.\n  (You may "
+      die(L"Option --singlejar was passed, but %ls does not exist.\n  (You may "
           "need to build it explicitly.)",
           deploy_jar.c_str());
     }
@@ -440,7 +443,7 @@ ExitCode JavaBinaryLauncher::Launch() {
       arguments.push_back(classpath_file);
       delete_junction_base_dir = true;
     } else {
-      classpath_file = CreateClasspathFlagfile(classpath_str);
+      classpath_file = CreateClasspathFlagfile(classpath_str, java_bin);
       arguments.push_back(L"@" + classpath_file);
     }
   } else {
