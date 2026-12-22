@@ -19,12 +19,13 @@ env:
     //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
     //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
     //src/test/java/com/google/devtools/build/lib/rules:rules_tests
-  # The tests that the last two commits, with the fixes from the reviews, add or change.
+  # The tests that the last three commits, with the fixes from the reviews, add or change.
   FIX_TESTS: >-
     testBuildingOutOfDateVendoredRepo
     testBuildingVendoredRepoWithNoFetch
     testProfileDoesNotExplainDisabledUpload
     testProfileExplainsFetch
+    testProfileExplainsFetchAfterRepoMappingChange
     testProfileExplainsFetchOfOutOfDateVendoredRepo
     testProfileExplainsMiss
     testRecordedInputs_unknownType
@@ -41,22 +42,22 @@ jobs:
       matrix:
         include:
           - name: dx10
-            ref: 03df5326d0a99d6419e7c155a6a6a986f5f87da5
+            ref: 5ec3edfcf249ae3c2cb47f442f2b8ede4bc7a6a4
             more_tests: //src/test/java/com/google/devtools/build/lib/profiler:ProfilerTests
           - name: master
-            ref: 2202d53ab2ee59b202d72fa7eda776a4b60c2de6
+            ref: 7aff6447b01bcf2c268ee5618a2f73359993119c
           # Exactly the named tests must fail with the earlier sources.
           - name: dx10, sources before the fixes
-            ref: 03df5326d0a99d6419e7c155a6a6a986f5f87da5
-            before: HEAD~2
+            ref: 5ec3edfcf249ae3c2cb47f442f2b8ede4bc7a6a4
+            before: HEAD~3
             more_tests: //src/test/java/com/google/devtools/build/lib/profiler:ProfilerTests
             more_failures: testLogEventBeforeFirstStart
           - name: master, sources before the fixes
-            ref: 2202d53ab2ee59b202d72fa7eda776a4b60c2de6
-            before: HEAD~2
-          - name: master, sources before all commits
-            ref: 2202d53ab2ee59b202d72fa7eda776a4b60c2de6
+            ref: 7aff6447b01bcf2c268ee5618a2f73359993119c
             before: HEAD~3
+          - name: master, sources before all commits
+            ref: 7aff6447b01bcf2c268ee5618a2f73359993119c
+            before: HEAD~4
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -66,7 +67,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
-          fetch-depth: 4
+          fetch-depth: 5
           path: bazel
       - name: Free disk space
         run: |
@@ -89,8 +90,8 @@ jobs:
           expected=(${{ matrix.more_failures }})
           case $BEFORE in
             "") targets+=($OTHER_TESTS) ;;
-            HEAD~2) expected+=($FIX_TESTS) ;;
-            HEAD~3) expected+=($FIX_TESTS $FEATURE_TESTS) ;;
+            HEAD~3) expected+=($FIX_TESTS) ;;
+            HEAD~4) expected+=($FIX_TESTS $FEATURE_TESTS) ;;
           esac
           code=0
           bazel test --keep_going --test_output=errors "${targets[@]}" || code=$?
@@ -106,13 +107,15 @@ jobs:
       matrix:
         include:
           - name: dx10
-            ref: 241c9aca41ece368d223a7b1475af1d796092f4c
+            ref: a9ae9245ddb9e037f166fac41df7f0c0a8bc76e4
           - name: master
-            ref: e4f42b46cf3e34eee4d0d07aee4277d81ad5c2d2
+            ref: b702fe2434a213c95414f07ea284bccec4e7617a
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 240
     env:
-      UNIT_TESTS: //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+      TESTS: >-
+        //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+        //src/test/py/bazel:bazel_lockfile_test
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,7 +123,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
-          fetch-depth: 2
+          fetch-depth: 3
           path: bazel
       - name: Free disk space
         run: |
@@ -132,20 +135,20 @@ jobs:
         working-directory: bazel
         run: |
           code=0
-          bazel test --keep_going --test_output=errors \
-            $UNIT_TESTS //src/test/py/bazel:bazel_lockfile_test || code=$?
+          bazel test --keep_going --test_output=errors $TESTS || code=$?
           [[ $code == 0 || $code == 3 ]]
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
           exit "${PIPESTATUS[0]}"
       - name: Test with the sources before the fix
         working-directory: bazel
         run: |
-          git checkout HEAD^ -- src/main
+          git checkout HEAD~2 -- src/main
           git diff --cached --stat
           code=0
-          bazel test --test_output=errors $UNIT_TESTS || code=$?
+          bazel test --keep_going --test_output=errors $TESTS || code=$?
           [[ $code == 3 ]]
-          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" updateLockfileKeepsRecordedInputOfUnknownType | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" \
+            updateLockfileKeepsRecordedInputOfUnknownType testUnknownRecordedInputOfUnevaluatedExtension | tee -a "$GITHUB_STEP_SUMMARY"
           exit "${PIPESTATUS[0]}"
 
   windows:
@@ -162,7 +165,7 @@ jobs:
           path: proof
       - uses: actions/checkout@v4
         with:
-          ref: 03df5326d0a99d6419e7c155a6a6a986f5f87da5
+          ref: 5ec3edfcf249ae3c2cb47f442f2b8ede4bc7a6a4
           path: bazel
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
