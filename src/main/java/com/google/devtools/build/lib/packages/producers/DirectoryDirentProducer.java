@@ -15,14 +15,20 @@ package com.google.devtools.build.lib.packages.producers;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.actions.FileStateType;
+import com.google.devtools.build.lib.actions.FileStateValue;
+import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
+import com.google.devtools.build.lib.packages.BuildFileName;
 import com.google.devtools.build.lib.packages.Globber.Operation;
 import com.google.devtools.build.lib.packages.producers.GlobComputationProducer.GlobDetail;
 import com.google.devtools.build.lib.skyframe.PackageLookupValue;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.state.StateMachine;
+import java.io.IOException;
 import java.util.Set;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
@@ -38,6 +44,13 @@ import javax.annotation.Nullable;
  * <p>Checks whether {@link #direntPath} is a qualified glob matching result, and add to result if
  * so. Before creating the next {@link FragmentProducer} also checks whether (1) there are pattern
  * fragment(s) left to match and (2) subpackage crossing exists .
+ *
+ * <p>In an external repository, the file states of the BUILD files are looked up first. If none
+ * exists, the directory cannot be a package and the {@link PackageLookupValue} is skipped. This
+ * keeps a {@link PackageLookupValue} and two {@link FileValue}s of missing BUILD files out of the
+ * Skyframe graph for every directory a recursive glob descends into. The file states have to stay:
+ * they are how Bazel notices that a BUILD file was added to a fetched repository, which makes it
+ * fetch the repository again.
  */
 final class DirectoryDirentProducer implements StateMachine, Consumer<SkyValue> {
 
@@ -49,7 +62,18 @@ final class DirectoryDirentProducer implements StateMachine, Consumer<SkyValue> 
 
   private final int fragmentIndex;
 
+  /**
+   * The names of the files that {@link
+   * com.google.devtools.build.lib.skyframe.PackageLookupFunction} may look for in a directory.
+   */
+  private static final ImmutableList<String> BUILD_FILE_NAMES =
+      ImmutableList.of(
+          BuildFileName.BUILD.getFilenameFragment().getPathString(),
+          BuildFileName.BUILD_DOT_BAZEL.getFilenameFragment().getPathString());
+
   // -------------------- Internal State --------------------
+  private FileValue directoryValue = null;
+  private boolean mayHaveBuildFile = false;
   private PackageLookupValue packageLookupValue = null;
   @Nullable private final Set<Pair<PathFragment, Integer>> visitedGlobSubTasks;
 
@@ -80,16 +104,60 @@ final class DirectoryDirentProducer implements StateMachine, Consumer<SkyValue> 
       return DONE;
     }
 
-    tasks.lookUp(
-        PackageLookupValue.key(
-            PackageIdentifier.create(globDetail.packageIdentifier().getRepository(), direntPath)),
-        (Consumer<SkyValue>) this);
-    return this::checkSubpackageExistence;
+    // In the main repository, the package can also come from another package path entry.
+    if (globDetail.packageIdentifier().getRepository().isMain()) {
+      return lookUpPackage(tasks);
+    }
+    tasks.lookUp(FileValue.key(directory()), v -> directoryValue = (FileValue) v);
+    return this::lookUpBuildFileStates;
   }
 
   @Override
   public void accept(SkyValue skyValue) {
     packageLookupValue = (PackageLookupValue) skyValue;
+  }
+
+  private RootedPath directory() {
+    return RootedPath.toRootedPath(globDetail.packageRoot(), direntPath);
+  }
+
+  private StateMachine lookUpBuildFileStates(Tasks tasks) {
+    Preconditions.checkNotNull(directoryValue);
+    // Only the real path of a file has a file state that is checked for changes, see FileFunction.
+    RootedPath realDirectory = directoryValue.realRootedPath(directory());
+    // --heuristically_drop_nodes drops a file state once its FileValue is done, and only a
+    // FileValue
+    // may miss it then. That flag needs --notrack_incremental_state, where packages are globbed
+    // without Skyframe, see SkyframeExecutor#getGlobbingStrategy.
+    for (String buildFileName : BUILD_FILE_NAMES) {
+      tasks.lookUp(
+          FileStateValue.key(
+              RootedPath.toRootedPath(
+                  realDirectory.getRoot(),
+                  realDirectory.getRootRelativePath().getRelative(buildFileName))),
+          IOException.class,
+          this::acceptBuildFileState);
+    }
+    return this::checkBuildFileStates;
+  }
+
+  private void acceptBuildFileState(@Nullable SkyValue value, @Nullable IOException exception) {
+    // The package lookup reports the exception with the package it belongs to.
+    if (exception != null || ((FileStateValue) value).getType() != FileStateType.NONEXISTENT) {
+      mayHaveBuildFile = true;
+    }
+  }
+
+  private StateMachine checkBuildFileStates(Tasks tasks) {
+    return mayHaveBuildFile ? lookUpPackage(tasks) : addResultsOrCreateNextFragmentProducer(tasks);
+  }
+
+  private StateMachine lookUpPackage(Tasks tasks) {
+    tasks.lookUp(
+        PackageLookupValue.key(
+            PackageIdentifier.create(globDetail.packageIdentifier().getRepository(), direntPath)),
+        (Consumer<SkyValue>) this);
+    return this::checkSubpackageExistence;
   }
 
   private StateMachine checkSubpackageExistence(Tasks tasks) {
