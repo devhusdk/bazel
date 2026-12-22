@@ -640,6 +640,21 @@ public abstract class ExecutionOptions extends OptionsBase {
               + " unavailable.")
   public abstract boolean getAllowOneActionOnResourceUnavailable();
 
+  @Option(
+      name = "experimental_prevent_local_action_starvation",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
+      effectTags = {OptionEffectTag.EXECUTION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          "If set, a local action that waits for resources gets its turn after 100 younger actions"
+              + " took resources it was waiting for. Bazel then keeps these resources free until"
+              + " the action fits, so some of them can be idle until running actions finish."
+              + " Resources that are allocated by the load of the machine, see"
+              + " --experimental_cpu_load_scheduling and --experimental_memory_load_scheduling,"
+              + " are never kept free.")
+  public abstract boolean getPreventLocalActionStarvation();
+
   /**
    * Accepts a filesystem path, or boolean-like values selecting a default location or disabling the
    * log.
