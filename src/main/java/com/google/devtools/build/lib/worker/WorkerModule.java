@@ -21,7 +21,9 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.eventbus.Subscribe;
 import com.google.common.flogger.GoogleLogger;
+import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
 import com.google.devtools.build.lib.buildtool.BuildRequest;
 import com.google.devtools.build.lib.buildtool.BuildResult;
 import com.google.devtools.build.lib.events.Event;
@@ -29,6 +31,7 @@ import com.google.devtools.build.lib.exec.ExecutionOptions;
 import com.google.devtools.build.lib.exec.SpawnStrategyRegistry;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.exec.local.LocalExecutionOptions;
+import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeWorkspace;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -61,6 +64,21 @@ public class WorkerModule extends BlazeModule {
   WorkerPoolConfig config;
   @VisibleForTesting WorkerPool workerPool;
   @VisibleForTesting @Nullable WorkerLifecycleManager workerLifecycleManager;
+
+  /**
+   * Whether a worker that runs or has opened a file prevents its deletion, which is only the case on
+   * Windows.
+   */
+  private final boolean idleWorkersMayHoldOutputs;
+
+  public WorkerModule() {
+    this(/* idleWorkersMayHoldOutputs= */ OS.getCurrent() == OS.WINDOWS);
+  }
+
+  @VisibleForTesting
+  WorkerModule(boolean idleWorkersMayHoldOutputs) {
+    this.idleWorkersMayHoldOutputs = idleWorkersMayHoldOutputs;
+  }
 
   @Override
   public Iterable<Class<? extends OptionsBase>> getCommandOptions(String commandName) {
@@ -285,6 +303,37 @@ public class WorkerModule extends BlazeModule {
         checkNotNull(env.getOptions().getOptions(ExecutionOptions.class));
     registryBuilder.registerStrategy(
         new WorkerSpawnStrategy(spawnRunner, executionOptions), "worker");
+  }
+
+  /**
+   * Destroys the idle workers on Windows, where a worker from an earlier build that runs or has
+   * opened a previous output of the action prevents its deletion. A worker that runs a tool built
+   * by the action is idle, since the actions that use it depend on this one. One that has merely
+   * opened an output may be active, or share its process with an active multiplex worker, and is
+   * left alone.
+   */
+  @Subscribe
+  public void actionOutputsInUse(ActionOutputsInUseEvent event) {
+    if (idleWorkersMayHoldOutputs && workerPool != null && workerPool.destroyIdleWorkers() > 0) {
+      event.markReleased();
+    }
+  }
+
+  /**
+   * Destroys the idle workers, since one of them may run from the old contents of the repo, for
+   * example from a JDK, and they can be deleted at any time. The key of the worker is the same if
+   * the new contents are, because it has the paths in the exec root and not the directories they
+   * link to. Such a worker is idle, because the actions that use it depend on the repo.
+   *
+   * <p>This doesn't pick the workers that use the repo. Their keys only have the exec paths of tool
+   * files, and a tool can use the repo through a symlink in the output tree, or get a path into it
+   * as an argument.
+   */
+  @Subscribe
+  public void repoContentsMoved(RepoContentsMovedEvent event) {
+    if (workerPool != null) {
+      workerPool.destroyIdleWorkers();
+    }
   }
 
   @Override

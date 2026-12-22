@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.worker;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat.JSON;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
@@ -24,18 +25,22 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.eventbus.EventBus;
 import com.google.common.util.concurrent.Uninterruptibles;
+import com.google.devtools.build.lib.actions.Action;
+import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
 import com.google.devtools.build.lib.buildtool.BuildRequest;
 import com.google.devtools.build.lib.buildtool.BuildResult;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase.RecordingExceptionHandler;
 import com.google.devtools.build.lib.clock.BlazeClock;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventBusEventHandler;
 import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.exec.BinTools;
+import com.google.devtools.build.lib.repository.RepoContentsMovedEvent;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BlazeWorkspace;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -467,6 +472,73 @@ public class WorkerModuleTest {
       assertThat(module.workerPool).isNotNull();
     }
     assertThat(module.workerLifecycleManager).isNull();
+  }
+
+  @Test
+  public void actionOutputsInUse_destroysIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ true);
+    var unused = startBuildWithIdleWorker(module);
+    var event = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(event);
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+    assertThat(event.released()).isTrue();
+  }
+
+  @Test
+  public void actionOutputsInUse_withoutIdleWorkers_notReleased() throws Exception {
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ true);
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(request);
+    var event = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(event);
+
+    assertThat(event.released()).isFalse();
+  }
+
+  @Test
+  public void actionOutputsInUse_whereWorkersDontHoldOutputs_keepsIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ false);
+    Worker worker = startBuildWithIdleWorker(module);
+    var event = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(event);
+
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+    assertThat(event.released()).isFalse();
+  }
+
+  private Worker startBuildWithIdleWorker(WorkerModule module) throws Exception {
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(request);
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+    module.workerPool.returnWorker(workerKey, worker);
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+    return worker;
+  }
+
+  @Test
+  public void repoContentsMoved_destroysIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(request);
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+    module.workerPool.returnWorker(workerKey, worker);
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+
+    env.getEventBus().post(new RepoContentsMovedEvent(RepositoryName.createUnvalidated("jdk")));
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
   }
 
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {
