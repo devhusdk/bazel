@@ -205,7 +205,9 @@ Not filed yet:
   server deletes them only when it destroys its workers, so those of a killed or crashed server
   stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
   build of a server now passes them to the tree deleter one by one, and a worker also deletes the
-  parent of its working directory. One output base had 701 of them, 389 empty.
+  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
+  deleted, for example because Windows has a file in them open, one warning has their number and
+  the first path.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
