@@ -143,6 +143,7 @@ public class HttpDownloader implements Downloader {
             clientEnv,
             downloadLimiter,
             /* reportProgressEvents= */ true,
+            /* missingFileIsFinal= */ false,
             payload -> {
               stageAndRename(
                   destination,
@@ -216,6 +217,7 @@ public class HttpDownloader implements Downloader {
         clientEnv,
         registryLimiter,
         /* reportProgressEvents= */ false, // TODO(wyv): Do we need to report any event here?
+        /* missingFileIsFinal= */ true,
         payload -> {
           ByteArrayOutputStream out = new ByteArrayOutputStream();
           payload.transferTo(out);
@@ -255,15 +257,15 @@ public class HttpDownloader implements Downloader {
   /**
    * Connects to each of {@code urls} in order and hands the first one that succeeds to {@code
    * processor}, returning its result. On failure it falls back to the next URL; if every URL fails,
-   * an unknown host can trigger a retry of the entire list, unless the last URL reports the file as
-   * missing. The final failure is built by {@code
+   * an unknown host can trigger a retry of the entire list. The final failure is built by {@code
    * onAllUrlsFailed} from the last pass's errors.
    *
    * <p>This is the shared engine behind {@link #download} (which streams the payload to a file) and
    * {@link #downloadAndRead} (which reads it into memory). They differ only in how the payload is
    * consumed ({@code processor}), what is thrown when every URL fails ({@code onAllUrlsFailed}),
-   * how many of them may run in parallel per host ({@code limiter}), and whether per-URL progress
-   * is reported ({@code reportProgressEvents}).
+   * how many of them may run in parallel per host ({@code limiter}), whether per-URL progress is
+   * reported ({@code reportProgressEvents}), and whether there is no retry for an unknown host if the
+   * last URL reports the file as missing ({@code missingFileIsFinal}).
    */
   private <T> T downloadFromUrls(
       List<URI> urls,
@@ -275,6 +277,7 @@ public class HttpDownloader implements Downloader {
       Map<String, String> clientEnv,
       HostLimiter limiter,
       boolean reportProgressEvents,
+      boolean missingFileIsFinal,
       StreamProcessor<T> processor,
       Function<List<IOException>, IOException> onAllUrlsFailed)
       throws IOException, InterruptedException {
@@ -311,10 +314,11 @@ public class HttpDownloader implements Downloader {
         }
       }
 
-      // A URL that reports the file as missing after the other URLs failed settles the download, as
-      // it does for any other failure. A mirror that never resolves would otherwise delay the lookup
-      // of every module that a registry doesn't have.
-      if (Iterables.getLast(ioExceptions, null) instanceof FileNotFoundException
+      // Bazel asks registries for modules that they may not have. A mirror that never resolves would
+      // otherwise delay each of these lookups. An archive should exist, so if its last URL doesn't
+      // have it, the mirror may be the only one that does.
+      if ((missingFileIsFinal
+              && Iterables.getLast(ioExceptions, null) instanceof FileNotFoundException)
           || ioExceptions.stream().noneMatch(HttpDownloader::failedToResolveHost)) {
         throw onAllUrlsFailed.apply(ioExceptions);
       }

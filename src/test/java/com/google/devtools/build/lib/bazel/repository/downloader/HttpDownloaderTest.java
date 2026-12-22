@@ -225,6 +225,41 @@ public class HttpDownloaderTest {
   }
 
   @Test
+  public void download_unknownMirrorOfMissingFile_retriesMirror() throws Exception {
+    URI mirror = URI.create("http://mirror.example/archive");
+    URI missing = workingDir.newFolder().toPath().resolve("archive").toUri();
+    ProxyHelper proxyHelper = mock(ProxyHelper.class);
+    AtomicInteger attempts = new AtomicInteger();
+    when(proxyHelper.createProxyIfNeeded(mirror))
+        .thenAnswer(
+            unused -> {
+              attempts.getAndIncrement();
+              throw new UnknownHostException(mirror.getHost());
+            });
+    Sleeper sleeper = mock(Sleeper.class);
+    HttpDownloader downloader =
+        new HttpDownloader(2, Duration.ZERO, 8, .1f, sleeper, unused -> proxyHelper);
+
+    assertThrows(
+        IOException.class,
+        () ->
+            downloader.download(
+                ImmutableList.of(mirror, missing),
+                ImmutableMap.of(),
+                StaticCredentials.EMPTY,
+                Optional.empty(),
+                "testCanonicalId",
+                fs.getPath(workingDir.newFile().getAbsolutePath()),
+                eventHandler,
+                ImmutableMap.of(),
+                Optional.empty(),
+                "testRepo"));
+
+    verify(sleeper).sleepMillis(11_000);
+    assertThat(attempts.get()).isEqualTo(2);
+  }
+
+  @Test
   public void download_unknownHostWithRetryableFailure_waitsOnlyOnce() throws Exception {
     // Two attempts: one wait for the unknown host, which the download manager doesn't repeat.
     assertThat(countAttemptsWithUnknownHost(/* maxAttempts= */ 2, /* expectedWaits= */ 1))
