@@ -8,18 +8,18 @@ import sys
 data = collections.defaultdict(list)
 for path in pathlib.Path(sys.argv[1]).glob("*/results.tsv"):
     for row in path.read_text().splitlines():
-        workload, variant, ms, cpu, nodes, heap = row.split("\t")
-        for metric, value in (("load wall time (ms)", int(ms)), ("load CPU time (ms)", int(cpu)),
-                              ("Skyframe nodes", int(nodes)), ("live heap (MB)", int(heap) / 1e6)):
-            data[workload, metric, variant].append(value)
+        workload, variant, metric, value = row.split("\t")
+        data[workload, metric, variant].append(int(value))
 
-print("| workload | metric | variant | runs | median | min to max | change |")
+print("| workload | metric | variant | values | median | min to max | change |")
 print("|---|---|---|---|---|---|---|")
 for workload, metric in sorted({key[:2] for key in data}):
-    base = statistics.median(data[workload, metric, "base"])
-    for variant in ("base", "lookups", "digest"):
-        v = data[workload, metric, variant]
-        m = statistics.median(v)
-        fmt = ".2f" if "MB" in metric else ".0f"
-        print(f"| {workload} | {metric} | {variant} | {len(v)} | {m:{fmt}} | "
-              f"{min(v):{fmt}} to {max(v):{fmt}} | {(m - base) / base * 100:+.2f}% |")
+    base = data[workload, metric, "base"]
+    for variant in ("base", "digest", "lookups", "both"):
+        # A variant that did not build has no values.
+        if v := data[workload, metric, variant]:
+            m = statistics.median(v)
+            b = statistics.median(base) if base else 0
+            change = f"{(m - b) / b * 100:+.2f}%" if b else "n/a"
+            print(f"| {workload} | {metric} | {variant} | {len(v)} | {m:,.0f} | "
+                  f"{min(v):,} to {max(v):,} | {change} |")
