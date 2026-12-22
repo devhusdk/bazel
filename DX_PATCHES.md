@@ -201,6 +201,10 @@ Not filed yet:
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Run the local spawn that writes a test's `test.xml` before all other waiting local spawns. It asks
+  for resources of its own after the test has run, and used to queue behind every local action that
+  was already waiting, so finished tests stayed unreported. Under dynamic execution it still queues
+  last, like every local branch. Split coverage post-processing keeps its place in the queue.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

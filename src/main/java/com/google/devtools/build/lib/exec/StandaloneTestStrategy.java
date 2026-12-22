@@ -500,7 +500,8 @@ public class StandaloneTestStrategy extends TestStrategy {
         // make a log-to-XML conversion book the whole test's CPU/memory/custom resources and
         // queue behind unrelated actions.
         ResourceSetOrBuilder.ignoringOverrides(SpawnAction.DEFAULT_RESOURCE_SET),
-        derivedSpawnMnemonic(action, TestRunnerAction.TEST_XML_GENERATION_MNEMONIC));
+        derivedSpawnMnemonic(action, TestRunnerAction.TEST_XML_GENERATION_MNEMONIC),
+        /* completesStartedAction= */ true);
   }
 
   private static Spawn createCoveragePostProcessingSpawn(
@@ -542,7 +543,9 @@ public class StandaloneTestStrategy extends TestStrategy {
         // As in createXmlGeneratingSpawn: the test target's `resources:` entries describe the
         // test process, not this post-processing step.
         ResourceSetOrBuilder.ignoringOverrides(SpawnAction.DEFAULT_RESOURCE_SET),
-        derivedSpawnMnemonic(action, TestRunnerAction.TEST_COVERAGE_POST_PROCESSING_MNEMONIC));
+        derivedSpawnMnemonic(action, TestRunnerAction.TEST_COVERAGE_POST_PROCESSING_MNEMONIC),
+        // Merging coverage can take long, so it waits its turn like any other local spawn.
+        /* completesStartedAction= */ false);
   }
 
   private static String derivedSpawnMnemonic(TestRunnerAction action, String separateMnemonic) {

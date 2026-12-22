@@ -67,6 +67,9 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
           - name: java-core
             targets: >-
+              //src/test/java/com/google/devtools/build/lib/actions:ActionsTests
+              //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+              //src/test/java/com/google/devtools/build/lib/exec/local:ExecLocalTests
               //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
               //src/test/java/com/google/devtools/build/lib/sandbox:SpawnRunnerTests
               //src/test/java/com/google/devtools/build/lib/remote/disk:disk

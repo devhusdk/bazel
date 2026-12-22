@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.DiscoveredModulesPruner;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.OutputMetadataStore;
+import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.SpawnResult;
 import com.google.devtools.build.lib.actions.SpawnResult.Status;
@@ -782,6 +783,11 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
     assertThat(xmlGeneratingSpawn.getLocalResources())
         .isEqualTo(AbstractAction.DEFAULT_RESOURCE_SET);
     assertThat(xmlGeneratingSpawn.getExecutionInfo()).containsKey("resources:cpu:4");
+
+    // The test has run by then, so its test.xml doesn't wait behind actions that haven't started.
+    assertThat(ResourcePriority.local(testSpawn)).isEqualTo(ResourcePriority.LOCAL);
+    assertThat(ResourcePriority.local(xmlGeneratingSpawn))
+        .isEqualTo(ResourcePriority.LOCAL_COMPLETING);
   }
 
   @Test
