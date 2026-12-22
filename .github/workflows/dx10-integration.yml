@@ -1,6 +1,5 @@
 # Tests all dx10 PRs on one merged tree, and that their tests fail without them. Not for a release.
-# proof/prs.py lists the PR heads, tests and expected failures. The jobs merge the heads themselves,
-# so a new head needs only its line there.
+# proof/prs.py has the tested commit, the PR heads, the tests and the expected failures.
 name: dx10 integration
 
 on:
@@ -27,8 +26,7 @@ jobs:
             os: ubuntu-24.04
           - job: windows
             os: windows-2022
-          # All Java and C++ tests build on the merged tree. Then 155's tests have to fail without
-          # its effects.
+          # All Java and C++ tests build on the merged tree.
           - job: linux-build
             os: ubuntu-24.04
           # Off, because 50975992989 ran them: the merged tree without one change at a time, whose

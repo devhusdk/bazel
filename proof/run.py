@@ -1,4 +1,4 @@
-"""Merges the dx10 PRs listed in prs.py and runs one job's tests and must-fail cases.
+"""Checks out the dx10 PRs as they land, see prs.py, and runs one job's tests and must-fail cases.
 
 Usage: run.py JOB WORK_DIR
 
@@ -24,27 +24,6 @@ import prs
 
 HERE = pathlib.Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
-
-# These files only collect entries, and every PR adds its own at the same place.
-UNION_MERGED = (
-    "DX_PATCHES.md",
-    ".github/workflows/dx-release.yml",
-    # Imports.
-    "src/test/java/com/google/devtools/build/lib/skyframe/GlobsFunctionTest.java",
-    "src/test/java/com/google/devtools/build/lib/worker/WorkerModuleTest.java",
-    # 132 has the tests that 131 adds, and more.
-    "src/test/java/com/google/devtools/build/lib/skyframe/PackageFunctionTest.java",
-)
-
-# In these files two PRs add a test after the last one. Git's conflict leaves out the lines that both
-# additions share, so they go between the two sides.
-JOINED = {
-    # 139 and 144.
-    "src/test/java/com/google/devtools/build/lib/rules/repository/RepoRecordedInputTest.java": (
-        "  }\n\n  @Test\n"
-    ),
-}
-CONFLICT = re.compile(r"^<<<<<<< .*?\n(.*?)^=======\n(.*?)^>>>>>>> .*?\n", re.DOTALL | re.MULTILINE)
 
 # Maven Central often answers "429 Too Many Requests". The lines have to be in this order: Bazel
 # tries the mirror first, then the original.
@@ -76,7 +55,7 @@ def say(text):
 
 
 class Sources:
-    """A clone of the fork with all heads, and the merged tree of the PRs."""
+    """A clone of the fork with all heads, and the tree that dx-10.0.0-dx10 gets."""
 
     def __init__(self, path, repository, wanted_commits):
         self.path = path
@@ -86,12 +65,9 @@ class Sources:
         self.git("config", "core.autocrlf", "false")
         self.git("config", "user.name", "TrapsterDK")
         self.git("config", "user.email", "56176095+TrapsterDK@users.noreply.github.com")
-        attributes = path / ".git" / "info" / "attributes"
-        attributes.parent.mkdir(exist_ok=True)
-        attributes.write_text("".join(f"{name} merge=union\n" for name in UNION_MERGED))
         # Enough history for the merge base of every PR.
-        self.git("fetch", "-q", "--no-tags", "--depth=40", repository, prs.BASE, *wanted_commits)
-        self.merged = None
+        self.git("fetch", "-q", "--no-tags", "--depth=40", repository, prs.BASE, prs.LANDING, *wanted_commits)
+        self.merged = prs.LANDING
 
     def git(self, *args, stdin=None):
         result = subprocess.run(
@@ -103,43 +79,6 @@ class Sources:
                 + (result.stdout + result.stderr).decode(errors="replace")
             )
         return result.stdout
-
-    def merge(self):
-        self.git("checkout", "-q", "--detach", prs.BASE)
-        for pr, head in active_heads().items():
-            try:
-                self.git("merge", "-q", "--no-ff", "-m", f"Merge PR {pr}", head)
-            except RuntimeError as error:
-                self.join_conflicts(error)
-        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
-        self.split_runfiles_test()
-        self.merged = self.git("rev-parse", "HEAD").decode().strip()
-        return tree
-
-    def split_runfiles_test(self):
-        """Gives runfiles_test shards. On Windows, 12 of its 19 tests took 900 s in one piece."""
-        build_file = self.path / "src" / "test" / "py" / "bazel" / "BUILD"
-        text = build_file.read_bytes().decode()
-        name = '    name = "runfiles_test",\n'
-        if text.count(name) != 1:
-            raise RuntimeError(f"{build_file} doesn't have this exactly once: {name}")
-        build_file.write_bytes(text.replace(name, name + "    shard_count = 4,\n").encode())
-        self.git("commit", "-q", "-a", "-m", "Split runfiles_test")
-
-    def join_conflicts(self, error):
-        files = self.git("diff", "--name-only", "--diff-filter=U").decode().split()
-        if not files or not JOINED.keys() >= set(files):
-            raise error
-        for name in files:
-            path = self.path / name
-            text, count = CONFLICT.subn(
-                lambda match: match[1] + JOINED[name] + match[2], path.read_bytes().decode()
-            )
-            if count != 1:
-                raise error
-            path.write_bytes(text.encode())
-            self.git("add", name)
-        self.git("commit", "-q", "--no-edit")
 
     def missing_tests(self, tests):
         """Returns the tests whose class or method isn't in the checked out sources."""
@@ -339,11 +278,22 @@ class Bazel:
         return [f"bazel build failed with exit code {exit_code}", *not_built(event_file)]
 
     def test(self, targets, runs_per_test=1):
-        self.fetch(targets, TEST_FLAGS)
+        split = [target for target in targets if WINDOWS and target in prs.SPLIT_ON_WINDOWS]
+        whole = [target for target in targets if target not in split]
+        results = {}
+        if whole:
+            results.update(self.test_together(whole, TEST_FLAGS, runs_per_test))
+        if split:
+            flags = [*TEST_FLAGS, "--test_sharding_strategy=forced=4"]
+            results.update(self.test_together(split, flags, runs_per_test))
+        return results
+
+    def test_together(self, targets, flags, runs_per_test):
+        self.fetch(targets, flags)
         event_file = self.next_event_file()
         exit_code = self.run(
             "test",
-            *TEST_FLAGS,
+            *flags,
             f"--runs_per_test={runs_per_test}",
             f"--build_event_json_file={event_file}",
             *targets,
@@ -480,7 +430,9 @@ def main():
 
     report = Report(options.job)
     sources = Sources(work_dir / "bazel", repository, [*active_heads().values(), *exact_commits])
-    report.write(f"{options.job}: merged tree {sources.merge()} of {active_heads()}")
+    sources.check_out(prs.LANDING)
+    tree = sources.git("rev-parse", "HEAD^{tree}").decode().strip()
+    report.write(f"{options.job}: tree {tree} of {active_heads()}")
     # A wrong name or a change that can't be taken back should show now, not after hours of tests.
     missing = sources.missing_tests(
         test for pr, targets in tests.items() for target in targets for test in must_run(options.job, pr, target)

@@ -1,7 +1,7 @@
-"""What the dx10 integration run merges and tests. run.py reads this file.
+"""What the dx10 integration run tests. run.py reads this file.
 
-To test a new head of a PR, change its line in HEADS and push. An empty string leaves the PR out,
-with its tests and cases. If the new head has other commits, check the PR's cases below too.
+An empty string in HEADS leaves the tests and cases of a PR out. For a new head, make LANDING again
+too, and check the PR's cases below.
 """
 
 import dataclasses
@@ -10,6 +10,12 @@ from typing import Dict, Optional, Sequence, Tuple, Union
 # dx-10.0.0-dx10 before the first merge of these PRs. It stays, because the cases take back a PR
 # from here to its head.
 BASE = "360174686bd18b524ac34b03db8fa9c3e8976eb7"
+
+# The tested tree, f950c564790526590cfbdf19fdbfe0d939187cea: dx-10.0.0-dx10 @e10a13f6ad with 130, 150
+# and 123 merged in this order, the way they land. This run counts for the release only if
+# dx-10.0.0-dx10 has the same tree after their merges. The conflicts of 123 (DX_PATCHES.md and an
+# import in WorkerModuleTest.java) are resolved by keeping both sides.
+LANDING = "8c82f1b94b4edd51341b56cfb037afa635a67680"
 
 # In merge order.
 HEADS = {
@@ -39,15 +45,15 @@ HEADS = {
     148: "f315076aee2756f21a460b2249ed139065ef13b0",
     # Stacked on 148.
     150: "864a051bd215ac793b6d3960e302175c6f3bb18e",
-    155: "a2c3f0518b4f2510382c0e052b64c26687150eb6",
+    # Moved to dx11, and not in LANDING.
+    155: "",
     157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
     # Only bazel_downloader.cfg: the downloads of all jobs test it.
     158: "7ba1c07e99da99d90c3d5f1784a55286382ab96d",
     123: "575d1e30c216f5acb8dda34958c473817e52a21e",
 }
 
-# PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
-# head is merged either way.
+# PRs to test, for example (140, 141) after only their heads changed. Empty: all of them.
 ONLY: Tuple[int, ...] = ()
 
 # PRs whose cases below already ran at the heads above: 132's in run 50953948000, the others' in
@@ -96,6 +102,10 @@ _GLOB_LOADING_TESTS = _GLOB_TESTS + (
     f"{_LIB}/pkgcache:PackageLoadingTest",
     f"{_LIB}/query2:RBuildFilesVisitorTest",
 )
+
+# On Windows, 12 of the 19 tests took 900 s in one piece. Not for all targets, because shell tests
+# can't be split.
+SPLIT_ON_WINDOWS = (f"{_PY}:runfiles_test",)
 
 # Tests that have to pass on the merged tree. No test suites: Bazel reports only the tests in them.
 TESTS: Dict[str, Dict[int, Sequence[str]]] = {
@@ -512,6 +522,29 @@ MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
             _REMOTE_REPO_CONTENTS_CACHE, "testRunWithSourceDirectoryInRunfiles", "testSourceDirectoryInRunfiles"
         ),
         f"{_LIB}/exec:ExecTests": _tests("SymlinkTreeHelperTest", "createRunfilesSymlinks_passesTargetType"),
+        # All of its tests.
+        f"{_PY}:runfiles_test": _tests(
+            "RunfilesTest",
+            "testPythonRunfilesLibraryInBazelToolsRepo",
+            "testJavaRunfilesLibraryInBazelToolsRepo",
+            "testBashRunfilesLibraryInBazelToolsRepo",
+            "testCppRunfilesLibraryInBazelToolsRepo",
+            "testRunfilesLibrariesFindRunfilesWithoutEnvvars",
+            "testRunfilesLibrariesFindRunfilesWithRunfilesManifestEnvvar",
+            "testRunfilesLibrariesFindRlocationpathExpansion",
+            "testRunfilesDirectoryIncrementalityEnableRunfilesFlippedOn",
+            "testRunfilesDirectoryIncrementalityEnableRunfilesFlippedOff",
+            "testRunfilesDirectoryIncrementalityNoBuildRunfileLinksEnableRunfilesFlippedOn",
+            "testRunfilesDirectoryIncrementalityNoBuildRunfileLinksEnableRunfilesFlippedOff",
+            "testRunfilesDirectoryIncrementalityEnableRunfilesFlippedOnRun",
+            "testRunfilesDirectoryIncrementalityEnableRunfilesFlippedOffRun",
+            "testRunfilesDirectoryIncrementalityNoBuildRunfileLinksEnableRunfilesFlippedOnRun",
+            "testRunfilesDirectoryIncrementalityNoBuildRunfileLinksEnableRunfilesFlippedOffRun",
+            "testTestsRunWithNoBuildRunfileLinksAndNoEnableRunfiles",
+            "testWrappedShBinary",
+            "testWrappedJavaBinary",
+            "testWorkerToolWithRunfilesOnlyInCache",
+        ),
     },
     155: {
         f"{_LIB}/actions:ActionsTests": _tests("ResourceManagerTest", "testRelease_localCompletingBeforeEarlierLocal"),
