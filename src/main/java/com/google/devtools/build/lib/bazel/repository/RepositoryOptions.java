@@ -157,7 +157,9 @@ public abstract class RepositoryOptions extends OptionsBase {
           entries, so files hard-linked into an entry, for example with
           --experimental_repository_cache_hardlinks, count in full even though they take no extra
           disk space. Entries left by Bazel versions that use the previous layout of the cache are
-          not counted. If set to zero, the size is not limited.
+          not counted. With --experimental_repo_contents_cache_read_only, entries with identical
+          contents count once, but only after garbage collection has made them share these, which
+          it does last. If set to zero, the size is not limited.
           """)
   public abstract long getRepoContentsCacheGcMaxSize();
 
@@ -199,6 +201,35 @@ public abstract class RepositoryOptions extends OptionsBase {
           to the repo contents cache.
           """)
   public abstract Duration getRepoContentsCacheGcIdleDelay();
+
+  @Option(
+      name = "experimental_repo_contents_cache_read_only",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.BAZEL_CLIENT_OPTIONS,
+      effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          """
+          If set, the directories and files of repos added to the repo contents cache are made
+          read-only, so that writes through `external/<repo>` fail instead of changing the cached
+          repo for every workspace that uses the cache. Copies of their files are read-only as well,
+          so actions that copy a source file of such a repo and then modify the copy fail. File
+          permissions don't restrict root, so processes running as root, as in many CI containers,
+          can still write to them. Files with more than one hard link, such as those linked from the
+          repository cache with `--experimental_repository_cache_hardlinks`, stay writable. Repos
+          from the remote repo contents cache aren't made read-only. Garbage collection makes cached
+          repos with identical contents share one read-only copy. It ignores extended attributes and
+          ACLs, such as those of macOS, so repos that differ only in these share the copy of one of
+          them. Bazel versions without this flag neither use nor delete read-only entries. Has no
+          effect if the cache is on a filesystem without Unix file permissions, as on Windows, where
+          repos then use the same cache entries as without this flag. Read-only and writable copies
+          of a repo are separate cache entries, so workspaces that don't set this flag keep getting
+          writable repos. After a change of the flag, a cached repo is switched to an entry that
+          matches it, which is fetched if there is none, the next time Bazel checks the repo, for
+          example after a server restart. To delete the cache by hand, run `chmod -R u+w` on it
+          before `rm -rf`.
+          """)
+  public abstract boolean getRepoContentsCacheReadOnly();
 
   @Option(
       name = "registry",
