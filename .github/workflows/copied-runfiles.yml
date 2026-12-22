@@ -16,11 +16,6 @@ concurrency:
 env:
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
-  JAVA_TESTS: >-
-    //src/test/java/com/google/devtools/build/lib/analysis/actions:SymlinkTreeActionTest
-    //src/test/java/com/google/devtools/build/lib/exec:ExecTests
-    //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
-  SYMLINKS_TEST: //src/test/py/bazel:bazel_windows_symlinks_test
 
 jobs:
   test:
@@ -33,8 +28,8 @@ jobs:
         include:
           # The head of dx11-copied-runfiles and the head of dx10-runfiles-dir-links that it is on.
           - version: fork
-            head: f490b70a322b06c895eb92bc1dfc4c89caac5a65
-            base: ed4818f245453c7352f547823cb691151942e4c3
+            head: 875da57f5fd247f72b5b725546a50f541b1b75a3
+            base: 864a051bd215ac793b6d3960e302175c6f3bb18e
           # The head of copied-runfiles-digest and the master that it is on. It has two commits: a worker's
           # inputs are downloaded before its runfiles trees are updated, then the fix.
           - version: upstream
@@ -48,6 +43,8 @@ jobs:
     timeout-minutes: 355
     env:
       BASE: ${{ matrix.base }}
+      # check.py reads it.
+      VERSION: ${{ matrix.version }}
     defaults:
       run:
         shell: bash
@@ -104,8 +101,9 @@ jobs:
       - name: Test
         if: ${{ !cancelled() }}
         run: |
-          if [[ $RUNNER_OS == Windows ]]; then JAVA_TESTS+=" $SYMLINKS_TEST"; fi
-          bash ../proof/proof/test.sh "Test: no failures" "$JAVA_TESTS"
+          targets=(action exec worker)
+          if [[ $RUNNER_OS == Windows ]]; then targets+=(symlinks); fi
+          python ../proof/proof/check.py "Test: no failures" "${targets[@]}"
 
       # Checks the number of failing unit tests in the PR draft. RunfilesTreeUpdaterTest doesn't compile with
       # the sources from before the fix, so the patch puts the old logic behind the new constructor.
@@ -113,47 +111,46 @@ jobs:
         if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'linux' }}
         run: |
           git apply --verbose ../proof/proof/old-logic.patch
-          bash ../proof/proof/test.sh "Unit tests with the old logic: 15 failures" \
-            //src/test/java/com/google/devtools/build/lib/exec:ExecTests \
-            copies_unchangedTree_isOnlyReadOnce \
-            copies_editThatKeepsSizeAndModificationTime_isCopied \
-            copies_modifiedCopy_isReplaced \
-            copies_fileThatIsNowExpectedToBeEmpty_isReplaced \
-            copies_junctionToFileThatWasMissing_isReplaced \
-            copies_outdatedCopyInUse_isReplacedAfterRelease \
-            copies_outdatedCopyStillInUse_fails \
-            copies_missingFile_isCopiedOnceItExistsInTheSameCommand \
-            copies_missingFile_isCopiedForSpawnThatWaitedForUpdate \
-            switchFromCopiesToSymlinks \
-            switchFromCopiesToSymlinks_fileInUse_isFinishedByNextUpdate \
-            switchFromCopiesToSymlinks_directoryInUse_isKept \
-            switchFromSymlinksToCopies \
-            treeStamp_isDeletedByUpdate \
-            treeStamp_isDeletedByFailedUpdate
+          python ../proof/proof/check.py "Unit tests with the old logic: 15 failures" exec \
+            --expect RunfilesTreeUpdaterTest#copies_unchangedTree_isOnlyReadOnce \
+            --expect RunfilesTreeUpdaterTest#copies_editThatKeepsSizeAndModificationTime_isCopied \
+            --expect RunfilesTreeUpdaterTest#copies_modifiedCopy_isReplaced \
+            --expect RunfilesTreeUpdaterTest#copies_fileThatIsNowExpectedToBeEmpty_isReplaced \
+            --expect RunfilesTreeUpdaterTest#copies_junctionToFileThatWasMissing_isReplaced \
+            --expect RunfilesTreeUpdaterTest#copies_outdatedCopyInUse_isReplacedAfterRelease \
+            --expect RunfilesTreeUpdaterTest#copies_outdatedCopyStillInUse_fails \
+            --expect RunfilesTreeUpdaterTest#copies_missingFile_isCopiedOnceItExistsInTheSameCommand \
+            --expect RunfilesTreeUpdaterTest#copies_missingFile_isCopiedForSpawnThatWaitedForUpdate \
+            --expect RunfilesTreeUpdaterTest#switchFromCopiesToSymlinks \
+            --expect RunfilesTreeUpdaterTest#switchFromCopiesToSymlinks_fileInUse_isFinishedByNextUpdate \
+            --expect RunfilesTreeUpdaterTest#switchFromCopiesToSymlinks_directoryInUse_isKept \
+            --expect RunfilesTreeUpdaterTest#switchFromSymlinksToCopies \
+            --expect RunfilesTreeUpdaterTest#treeStamp_isDeletedByUpdate \
+            --expect RunfilesTreeUpdaterTest#treeStamp_isDeletedByFailedUpdate
 
       - name: Windows test without the fix, fork
         if: ${{ !cancelled() && matrix.version == 'fork' && matrix.system == 'windows' }}
         run: |
           git restore --source="$BASE" -- src/main
           git status --short
-          bash ../proof/proof/test.sh "Without the fix: 5 failures" "$SYMLINKS_TEST" \
-            testEditOfCopiedRunfile \
-            testCopiedRunfileAfterChangeOfBuildRunfileLinks \
-            testRunfilesAfterChangeOfWindowsEnableSymlinks \
-            testEditOfCopiedRunfileInUseByIdleWorker \
-            testChangedRunfileOfWorkerIsOnlyInCache
+          python ../proof/proof/check.py "Without the fix: 5 failures" symlinks \
+            --expect BazelWindowsSymlinksTest#testEditOfCopiedRunfile \
+            --expect BazelWindowsSymlinksTest#testCopiedRunfileAfterChangeOfBuildRunfileLinks \
+            --expect BazelWindowsSymlinksTest#testRunfilesAfterChangeOfWindowsEnableSymlinks \
+            --expect BazelWindowsSymlinksTest#testEditOfCopiedRunfileInUseByIdleWorker \
+            --expect BazelWindowsSymlinksTest#testChangedRunfileOfWorkerIsOnlyInCache
 
       - name: Windows test without the fix, upstream
         if: ${{ !cancelled() && matrix.version == 'upstream' && matrix.system == 'windows' }}
         run: |
           git restore --source="$BASE" -- src/main
           git status --short
-          bash ../proof/proof/test.sh "Without both commits: 5 failures" "$SYMLINKS_TEST" \
-            testEditOfCopiedRunfile \
-            testCopiedRunfileAfterChangeOfBuildRunfileLinks \
-            testRunfilesAfterChangeOfWindowsEnableSymlinks \
-            testEditOfCopiedRunfileInUseByIdleWorker \
-            testChangedRunfileOfWorkerIsOnlyInCache
+          python ../proof/proof/check.py "Without both commits: 5 failures" symlinks \
+            --expect BazelWindowsSymlinksTest#testEditOfCopiedRunfile \
+            --expect BazelWindowsSymlinksTest#testCopiedRunfileAfterChangeOfBuildRunfileLinks \
+            --expect BazelWindowsSymlinksTest#testRunfilesAfterChangeOfWindowsEnableSymlinks \
+            --expect BazelWindowsSymlinksTest#testEditOfCopiedRunfileInUseByIdleWorker \
+            --expect BazelWindowsSymlinksTest#testChangedRunfileOfWorkerIsOnlyInCache
 
       # The fix alone makes the worker fail, because its runfile isn't downloaded yet.
       - name: Windows test without the reordering
@@ -162,8 +159,8 @@ jobs:
           git restore -- src/main
           git restore --source="$BASE" -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
           git diff --stat --exit-code -- src/main && exit 1
-          bash ../proof/proof/test.sh "Without the first commit: 1 failure" "$SYMLINKS_TEST" \
-            testChangedRunfileOfWorkerIsOnlyInCache
+          python ../proof/proof/check.py "Without the first commit: 1 failure" symlinks \
+            --expect BazelWindowsSymlinksTest#testChangedRunfileOfWorkerIsOnlyInCache
 
       # Both tests edit a runfile that the idle worker still has open.
       - name: Windows test without the release of idle workers
@@ -173,9 +170,9 @@ jobs:
           sed -i '/^      workerPool.destroyIdleWorkers();$/d' \
             src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
           git diff --exit-code -- src/main && exit 1
-          bash ../proof/proof/test.sh "Idle workers aren't destroyed: 2 failures" "$SYMLINKS_TEST" \
-            testEditOfCopiedRunfileInUseByIdleWorker \
-            testChangedRunfileOfWorkerIsOnlyInCache
+          python ../proof/proof/check.py "Idle workers aren't destroyed: 2 failures" symlinks \
+            --expect BazelWindowsSymlinksTest#testEditOfCopiedRunfileInUseByIdleWorker \
+            --expect BazelWindowsSymlinksTest#testChangedRunfileOfWorkerIsOnlyInCache
 
       # Without the stamp, SymlinkTreeAction is an action cache hit although the tree was updated without it.
       - name: Windows test without the deletion of the stamp
@@ -185,8 +182,8 @@ jobs:
           sed -i '/^    execRoot.getRelative(RunfilesSupport.treeStampPath(tree.getExecPath())).delete();$/d' \
             src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
           git diff --exit-code -- src/main && exit 1
-          bash ../proof/proof/test.sh "The stamp isn't deleted: 1 failure" "$SYMLINKS_TEST" \
-            testCopiedRunfileAfterChangeOfBuildRunfileLinks
+          python ../proof/proof/check.py "The stamp isn't deleted: 1 failure" symlinks \
+            --expect BazelWindowsSymlinksTest#testCopiedRunfileAfterChangeOfBuildRunfileLinks
 
   reproduce:
     name: reproduce the issue
