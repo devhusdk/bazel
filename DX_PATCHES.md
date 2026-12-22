@@ -473,6 +473,13 @@ Not filed yet:
 - Use the repo contents cache entry that another server added while this one fetched the same repo
   (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
   collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
+- Run a test tagged `no-coverage` without coverage collection when coverage is enabled. Its action
+  gets no coverage inputs, outputs or environment and has the same key as without
+  `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests and share
+  the results of tagged ones, unless they use binaries that are built differently for coverage.
+  Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
+  second command to run them. If no test and no baseline has coverage, the missing report is now a
+  warning instead of an error.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
