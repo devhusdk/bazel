@@ -53,6 +53,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -721,13 +722,72 @@ public final class LocalRepoContentsCacheTest {
 
     assertThat(leasedEntries(cachePath)).containsExactly(id("first", "used"));
     cache.endCommand();
+  }
 
-    // A command with another cache doesn't lease the entry there.
+  @Test
+  public void startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath() throws Exception {
+    var cachePath = newCachePath();
+    var otherPath = newCachePath();
+    var clock = new ManualClock();
+    var cache = new LocalRepoContentsCache(clock);
+    cache.setPath(cachePath);
+    cache.startCommand();
+    CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
+    cache.recordHit("repo", entry);
+    cache.endCommand();
+
+    // Without --experimental_check_external_repository_files, Skyframe keeps the repo as it is.
     cache.setPath(otherPath);
+    entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    clock.advance(Duration.ofHours(4));
     cache.startCommand();
 
     assertThat(leasedEntries(otherPath)).isEmpty();
+    assertThat(leasedEntries(cachePath)).containsExactly(id("hash", "repo"));
+    assertThat(recordedInputsMtime(entry)).isGreaterThan(OLD_MTIME_NANOS);
     cache.endCommand();
+    assertThat(leases(otherPath).getDirectoryEntries()).isEmpty();
+    assertThat(leases(cachePath).getDirectoryEntries()).isEmpty();
+
+    // The same if the cache is disabled.
+    cache.setPath(null);
+    cache.startCommand();
+    assertThat(leasedEntries(cachePath)).containsExactly(id("hash", "repo"));
+    cache.endCommand();
+    assertThat(leases(cachePath).getDirectoryEntries()).isEmpty();
+
+    // A cache that was deleted since isn't created again.
+    cachePath.deleteTree();
+    cache.startCommand();
+    cache.endCommand();
+    assertThat(cachePath.exists()).isFalse();
+  }
+
+  @Test
+  public void useLinkedEntry_leasesAnEntryInAnotherCache() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var collected = addRepo(cachePath, "first", "collected");
+    recordedInputs(collected).delete();
+    var repoRoots = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var usedLink = repoRoots.getChild("used");
+    usedLink.createSymbolicLink(used);
+    var collectedLink = repoRoots.getChild("collected");
+    collectedLink.createSymbolicLink(collected);
+
+    // With --nofetch, a repo that an earlier command linked is used as it is.
+    for (Path otherPath : Arrays.asList(newCachePath(), null)) {
+      var cache = newCache(otherPath);
+      cache.startCommand();
+
+      assertThat(cache.useLinkedEntry("used", usedLink)).isEqualTo(LinkedEntry.USABLE);
+      assertThat(cache.useLinkedEntry("collected", collectedLink))
+          .isEqualTo(LinkedEntry.UNUSABLE);
+
+      assertThat(leasedEntries(cachePath)).containsExactly(id("first", "used"));
+      cache.endCommand();
+      assertThat(leases(cachePath).getDirectoryEntries()).isEmpty();
+    }
   }
 
   @Test

@@ -480,31 +480,32 @@ public class BazelRepositoryModule extends BlazeModule {
                     .formatted(repoContentsCachePath, env.getWorkspace()),
                 Code.BAD_REPO_CONTENTS_CACHE));
       }
+      long minFreeSpace = repoOptions.getRepoContentsCacheGcMinFreeSpace();
+      repositoryCache
+          .getRepoContentsCache()
+          .setMeasureNewEntries(
+              repoOptions.getRepoContentsCacheGcMaxSize() > 0 || minFreeSpace > 0);
+      // Also if the cache is disabled, since repos may still link into it from earlier commands.
+      try (SilentCloseable c =
+          Profiler.instance()
+              .profile(ProfilerTask.REPO_CACHE_GC_WAIT, "waiting to acquire repo cache lock")) {
+        repositoryCache.getRepoContentsCache().startCommand();
+      } catch (IOException e) {
+        throw new AbruptExitException(
+            detailedExitCode(
+                """
+                Could not acquire lock on the repo contents cache [%s]: %s. Disable the repo \
+                contents cache with `--repo_contents_cache=`, or specify \
+                `--repo_contents_cache=<path on a filesystem that supports file locks>`.
+                """
+                    .formatted(repoContentsCachePath, e.getMessage()),
+                Code.BAD_REPO_CONTENTS_CACHE),
+            e);
+      } catch (InterruptedException e) {
+        throw InterruptedFailureDetails.abruptExitException(
+            "interrupted while waiting for the lock on the repo contents cache", e);
+      }
       if (repositoryCache.getRepoContentsCache().isEnabled()) {
-        long minFreeSpace = repoOptions.getRepoContentsCacheGcMinFreeSpace();
-        repositoryCache
-            .getRepoContentsCache()
-            .setMeasureNewEntries(
-                repoOptions.getRepoContentsCacheGcMaxSize() > 0 || minFreeSpace > 0);
-        try (SilentCloseable c =
-            Profiler.instance()
-                .profile(ProfilerTask.REPO_CACHE_GC_WAIT, "waiting to acquire repo cache lock")) {
-          repositoryCache.getRepoContentsCache().startCommand();
-        } catch (IOException e) {
-          throw new AbruptExitException(
-              detailedExitCode(
-                  """
-                  Could not acquire lock on the repo contents cache [%s]: %s. Disable the repo \
-                  contents cache with `--repo_contents_cache=`, or specify \
-                  `--repo_contents_cache=<path on a filesystem that supports file locks>`.
-                  """
-                      .formatted(repoContentsCachePath, e.getMessage()),
-                  Code.BAD_REPO_CONTENTS_CACHE),
-              e);
-        } catch (InterruptedException e) {
-          throw InterruptedFailureDetails.abruptExitException(
-              "interrupted while waiting for the lock on the repo contents cache", e);
-        }
         if (minFreeSpace > 0) {
           env.addIdleTask(
               repositoryCache.getRepoContentsCache().createFreeSpaceIdleTask(minFreeSpace));
