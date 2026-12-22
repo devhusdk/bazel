@@ -1,0 +1,91 @@
+# Compares 10.0.0-dx9 with 10.0.0-dx10 on rules_dx, with and without in-memory sandbox stashes, and
+# keeps a profile of every timed build. Not for a release, and it publishes nothing.
+#
+# A round runs all four arms on one machine: A dx9, B dx10, C dx9 and D dx10 without the stashes.
+# Over the eight rounds, each pair runs four times in each order.
+#
+# Start: push to the branch ab-dx9-dx10-profiles. A further push cancels the run.
+name: ab dx9 dx10 profiles
+
+on:
+  push:
+    branches: [ab-dx9-dx10-profiles]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ab-dx9-dx10-profiles
+  cancel-in-progress: true
+
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
+
+env:
+  TARGETS: //cli/...
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      # The account shares about 20 concurrent jobs.
+      max-parallel: 4
+      matrix:
+        round: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/rules_dx
+          # The commit that run 51131967773 measured.
+          ref: 1903a7c688791150610b551ea1156faa0488c639
+          path: rules_dx
+          persist-credentials: false
+      - run: bench/prepare_runner.sh
+      - run: bench/binaries.sh "$RUNNER_TEMP/bin"
+      - name: Measure the four arms
+        # Below the limit of the job, so that the results so far are uploaded.
+        timeout-minutes: 335
+        env:
+          AB_REPO: ${{ github.workspace }}/rules_dx
+          AB_RESULTS: ${{ runner.temp }}/results
+          AB_MIN_DISK_GB: 15
+          AB_RUNS: ${{ matrix.round }} ${{ matrix.round }}
+          RULES_DX_REV: HEAD
+        run: |
+          read -ra targets <<<"$TARGETS"
+          bench/bazel-ab-rules-dx.sh "$RUNNER_TEMP/bin/bazel-dx9" "$RUNNER_TEMP/bin/bazel-dx10" "${targets[@]}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-${{ matrix.round }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+
+  summarize:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+      - name: Put the rounds together
+        run: |
+          {
+            echo "Rounds: $(ls results | tr '\n' ' ')"
+            echo '```'
+            bench/bazel-ab-rules-dx.sh summarize results/*/results.tsv
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"

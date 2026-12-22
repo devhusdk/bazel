@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Compare two Bazel binaries on rules_dx, in alternating runs (A B, B A, A B).
+# Compare two Bazel binaries on rules_dx, each with (A, B) and without (C, D) in-memory sandbox
+# stashes. Run 1 to 4 have the orders A B C D, D C B A, C D A B and B A D C, then they repeat.
 #
 #   bazel-ab-rules-dx.sh <bazel A> <bazel B> [build target...]
 #   bazel-ab-rules-dx.sh summarize <results.tsv>...
 #
+# A profile of every timed build is kept beside results.tsv.
+#
 # Pass the binaries themselves, not bazelisk. The build targets default to //cli/...; pass //... for
 # the whole repository if the disk has room. RULES_DX_REV picks the commit (default origin/main).
 #
-# Each side has its own checkout, whose MODULE.bazel.lock its binary writes first, unmeasured: a
+# Each binary has its own checkout, whose MODULE.bazel.lock its binary writes first, unmeasured: a
 # binary ignores a lock of another version, and would evaluate every module extension again.
 #
 # Every run gets a fresh output base: `//... --nobuild`, heap after GC, node count, no-op time, then
@@ -19,29 +22,106 @@
 # when it exits. Results stay in ~/.cache/rules-dx-orchestration/ab/<time>/.
 #
 # For other machines: AB_REPO (a rules_dx clone), AB_RESULTS and AB_WORK (existing directories),
-# AB_MIN_DISK_GB (free disk that a run waits for), and AB_RUNS (first and last run, default "1 3").
+# AB_MIN_DISK_GB (free disk that a run waits for), and AB_RUNS (first and last run, default "1 4").
 set -euo pipefail
 
-# B/A compares the two sides of one run, so runs from different machines can be put together.
+# The ratios compare arms of one round, so rounds from different machines can be put together.
+# The profiles are read from the directory of each results.tsv.
 summarize() { # results.tsv...
   python3 -I - "$@" <<'PY'
-import collections, statistics, sys
+import collections, gzip, json, math, pathlib, statistics, sys
 
-values = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(list)))
-for path in sys.argv[1:]:
-    for line in open(path):
-        run, side, metric, value = line.rstrip("\n").split("\t")
-        values[metric][side][run].append(float(value.rstrip("MB")))
-print(f"{'median':28}{'A':>14}{'B':>14}{'B/A':>8}   {'B/A per run':24} range A | range B")
-for metric, sides in values.items():
-    a, b = ({run: statistics.median(v) for run, v in sides[s].items()} for s in "AB")
-    ratios = [b[run] / a[run] for run in sorted(a) if a[run] and run in b]
-    ratio = f"{statistics.median(ratios):.3f}" if ratios else "-"
-    each = " ".join(f"{r:.3f}" for r in ratios)
-    middle = "".join(f"{statistics.median(s.values()):14g}" if s else f"{'none':>14}" for s in (a, b))
-    flat = [[v for run in sides[s].values() for v in run] for s in "AB"]
-    spread = " | ".join(f"{min(s):g}-{max(s):g}" if s else "none" for s in flat)
-    print(f"{metric:28}{middle}{ratio:>8}   {each:24} {spread}")
+# Two-sided 95% quantiles of Student's t for 1 to 30 degrees of freedom.
+T95 = [
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+    2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+]
+
+
+def union_us(spans):
+    """Length covered by (thread, start, end) spans, so a span inside another counts once."""
+    total, thread, covered = 0, None, 0
+    for tid, start, end in sorted(spans):
+        if tid != thread:
+            thread, covered = tid, start
+        total += max(0, end - max(start, covered))
+        covered = max(covered, end)
+    return total
+
+
+def profile_seconds(path):
+    """Seconds summed over all threads, so they can exceed the wall time."""
+    with gzip.open(path) as f:
+        events = json.load(f)["traceEvents"]
+    sandbox = []
+    sums = dict.fromkeys(("delete", "process", "gc", "action"), 0)
+    for e in events:
+        if e.get("ph") != "X":
+            continue
+        category, name, duration = e.get("cat"), e["name"], e.get("dur", 0)
+        # The work around the sandboxed process: setup, copying outputs, and delete, which stashes.
+        if name.startswith("sandbox."):
+            sandbox.append((e["tid"], e["ts"], e["ts"] + duration))
+        if name == "sandbox.delete":
+            sums["delete"] += duration
+        elif category == "Sandbox execution process wall time":
+            sums["process"] += duration
+        elif category == "gc notification":
+            sums["gc"] += duration
+        elif category == "action processing":
+            sums["action"] += duration
+    return {
+        "profile.sandbox_overhead_s": union_us(sandbox) / 1e6,
+        "profile.sandbox_delete_s": sums["delete"] / 1e6,
+        "profile.sandbox_process_s": sums["process"] / 1e6,
+        "profile.gc_s": sums["gc"] / 1e6,
+        "profile.action_s": sums["action"] / 1e6,
+    }
+
+
+samples = collections.defaultdict(lambda: collections.defaultdict(list))
+for path in map(pathlib.Path, sys.argv[1:]):
+    for line in path.read_text().splitlines():
+        run, side, metric, value = line.split("\t")
+        samples[metric][side, int(run)].append(float(value.rstrip("MB")))
+        # Only a build that finished has a complete profile.
+        if metric == "build.wall_s":
+            for name, seconds in profile_seconds(path.parent / f"{run}-{side}-build.profile.gz").items():
+                samples[name][side, int(run)].append(seconds)
+values = {m: {key: statistics.median(v) for key, v in by_arm.items()} for m, by_arm in samples.items()}
+
+print("A dx9, B dx10, C dx9 without in-memory stashes, D dx10 without in-memory stashes\n")
+print(f"{'median':28}" + "".join(f"{side:>14}" for side in "ABCD"))
+for metric, by_arm in values.items():
+    arms = ([v for (side, _), v in by_arm.items() if side == arm] for arm in "ABCD")
+    print(f"{metric:28}" + "".join(f"{statistics.median(v):14g}" if v else f"{'none':>14}" for v in arms))
+
+
+def show(title, ratio, needed):
+    print(f"\n{title}\n{'':28}{'mean':>7}  {'95% interval':16}ratio per round")
+    for metric, by_arm in values.items():
+        each = {}
+        for run in sorted({run for _, run in by_arm}):
+            arms = [by_arm.get((side, run)) for side in needed]
+            if all(arms):  # A ratio needs every arm, and none of them 0.
+                each[run] = ratio(*arms)
+        if not each:
+            continue
+        logs = [math.log(r) for r in each.values()]
+        mean, interval = statistics.fmean(logs), "-"
+        if len(logs) > 1:
+            half = T95[len(logs) - 2] * statistics.stdev(logs) / math.sqrt(len(logs))
+            interval = f"{math.exp(mean - half):.3f} to {math.exp(mean + half):.3f}"
+        rounds = " ".join(f"{run}:{r:.3f}" for run, r in each.items())
+        print(f"{metric:28}{math.exp(mean):7.3f}  {interval:16}{rounds}")
+
+
+show("B/A: dx10 against dx9", lambda a, b: b / a, "AB")
+show("D/C: dx10 against dx9, both without in-memory stashes", lambda c, d: d / c, "CD")
+show("C/A: dx9 without against with in-memory stashes", lambda a, c: c / a, "AC")
+show("D/B: dx10 without against with in-memory stashes", lambda b, d: d / b, "BD")
+show("(B/A)/(D/C): the part of the gap that needs in-memory stashes", lambda a, b, c, d: b / a / (d / c), "ABCD")
 PY
 }
 
@@ -51,17 +131,24 @@ if [[ ${1-} == summarize ]] && (($# > 1)); then
   exit
 fi
 if (($# < 2)); then
-  sed -n '4,8s/^# \{0,1\}//p' "$0" >&2
+  sed -n '5,6s/^# \{0,1\}//p' "$0" >&2
   exit 2
 fi
 declare -A bin=([A]=$(realpath -e "$1") [B]=$(realpath -e "$2"))
+bin[C]=${bin[A]}
+bin[D]=${bin[B]}
+# The arms of one binary share its checkout.
+declare -A checkout=([A]=A [B]=B [C]=A [D]=B)
+declare -A flags=([A]=--experimental_inmemory_sandbox_stashes [C]=--noexperimental_inmemory_sandbox_stashes)
+flags[B]=${flags[A]}
+flags[D]=${flags[C]}
 shift 2
 targets=("$@")
 ((${#targets[@]})) || targets=(//cli/...)
 
 repo=${AB_REPO:-$HOME/code/rules_dx}
 min_disk=${AB_MIN_DISK_GB:-30}
-read -r first_run last_run <<<"${AB_RUNS:-1 3}"
+read -r first_run last_run <<<"${AB_RUNS:-1 4}"
 rev=$(git -C "$repo" rev-parse --verify "${RULES_DX_REV:-origin/main}^{commit}")
 results=${AB_RESULTS:-$HOME/.cache/rules-dx-orchestration/ab/$(date -u +%Y%m%dT%H%M%SZ)}
 mkdir -p "$results"
@@ -73,7 +160,7 @@ sampler=
 
 # The home and system rc files stay out: they can set caches, and hold credentials.
 bz() {
-  (cd "$work/$side/rules_dx" && exec "${bin[$side]}" --nohome_rc --nosystem_rc --output_base="$ob" "$@")
+  (cd "$work/${checkout[$side]}/rules_dx" && exec "${bin[$side]}" --nohome_rc --nosystem_rc --output_base="$ob" "$@")
 }
 
 drop_output_base() {
@@ -113,6 +200,8 @@ record() { # run, metric, value
 
 # Run a build and set `seconds` and `status`. Exit code 1 is a target that failed under --keep_going;
 # it is recorded, so a difference between the sides shows. Any other failure stops the comparison.
+#
+# The profile is not slimmed: that merges short events, such as those of the sandbox.
 build() { # log, build arguments...
   local log=$1 start end
   shift
@@ -120,7 +209,7 @@ build() { # log, build arguments...
   start=$(date +%s%N)
   status=0
   bz build --lockfile_mode=error --keep_going --disk_cache= --remote_cache= --bes_backend= --sandbox_base= \
-    --color=no --curses=no "$@" >"$log" 2>&1 || status=$?
+    --color=no --curses=no "${flags[$side]}" --profile="${log%.log}.profile.gz" --noslim_profile "$@" >"$log" 2>&1 || status=$?
   end=$(date +%s%N)
   seconds=$(awk -v ns=$((end - start)) 'BEGIN {printf "%.2f", ns / 1e9}')
   if ((status > 1)); then
@@ -204,9 +293,9 @@ for side in A B; do
   drop_output_base
 done
 
+orders=("A B C D" "D C B A" "C D A B" "B A D C")
 for ((run = first_run; run <= last_run; run++)); do
-  order=(A B)
-  ((run % 2)) || order=(B A)
+  read -ra order <<<"${orders[(run - 1) % 4]}"
   for side in "${order[@]}"; do one_run "$run"; done
 done
 
