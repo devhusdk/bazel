@@ -245,6 +245,13 @@ Not filed yet:
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
+  server deletes them only when it destroys its workers, so those of a killed or crashed server
+  stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
+  build of a server now passes them to the tree deleter one by one, and a worker also deletes the
+  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
+  deleted, for example because Windows has a file in them open, one warning has their number and
+  the first path.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
