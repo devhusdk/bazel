@@ -74,6 +74,8 @@ One commit per PR, its head adapted to the base where needed.
   reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
   file system (#31446), don't add repos whose root is a symlink (from #31452).
 - Create the parent directory of a prefetched output symlink (#33004, fixes #33003).
+- Link runfiles directories that aren't on disk yet with junctions on Windows (#31423, closed as
+  stale), and replace the links that earlier versions made with the wrong type.
 - Recreate directories of empty tree artifacts on action cache hits (#32474).
 - Don't crash when rewinding is asked to recover a lost repo file (#33099).
 - Stop using the remote repo contents cache once the remote cache is unreachable (#33089, fixes
@@ -250,11 +252,48 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
+  that the client's reaction to it is checked against.
+- On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
+  (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
+  `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
+  (rules_dx run 50936305232): `Error occurred during initialization of VM / Unable to load
+  ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime returns a size of 0
+  for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
+  50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
+  linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
+  link changes the ChangeTime of the source file, so the next build checks its contents again. On
+  another drive or without a free hard link (NTFS allows 1024) the file is copied, with a warning
+  in the server log.
+  With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
+  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
+  A worker's own files now stay in place while their contents are the same.
+  A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
+  server left and Windows didn't let Bazel delete (see below), and the first request would fail on
+  it too.
+  `DeleteFileW` on Server 2022 deletes no link to a file that a process has mapped, so a running JVM
+  kept Bazel from deleting the sandboxes of all other workers with the same JDK
+  (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
+  semantics, as it already does for read-only files. Server 2025 doesn't need that.
+  This covers every file that `DeleteFileW` may not delete, so on Server 2022 Bazel may now also
+  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did
+  that in the same run, for a `java.exe` with other links.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
+  server deletes them only when it destroys its workers, so those of a killed or crashed server
+  stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
+  build of a server now passes them to the tree deleter one by one, and a worker also deletes the
+  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
+  deleted, for example because Windows has a file in them open, one warning has their number and
+  the first path.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- `shutdown` no longer discards repos that came from the remote repo contents cache. It did so when
+  it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a macOS
+  runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free memory
+  (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to stop.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
@@ -303,10 +342,11 @@ Dropped in dx6, with what replaces them:
 - Key the caches on whether Windows symlinks are emulated with copies: dropped. Caches key inputs
   by contents, not by how they are staged (sandboxed and local spawns on Linux share keys too),
   cache hits recreate symlinks in the reader's own mode, and no failure was seen.
-- Windows worker sandbox hard links (TrapsterDK run 50638889985): peak disk 2140 MB to 277 MB,
-  but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a no-op build rose
-  from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose ChangeTime the links
-  change.
+- Hard links for all inputs of a Windows worker sandbox (TrapsterDK run 50638889985): peak disk
+  2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
+  no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
+  ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
+  which this list missed; a hard link for `lib/modules` (above) replaces it.
 
 ## Dropped on 10.0
 
@@ -334,8 +374,8 @@ Carried on 9.4.0-dxN, not here:
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, download cache GC at command end,
+  and their storage in the local repo contents cache and disk cache, shared copies for Windows
+  worker sandbox hard links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
 
