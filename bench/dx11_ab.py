@@ -1,23 +1,33 @@
 #!/usr/bin/env python3
-"""Compares two Bazel releases: wall time, heap and disk use of ordinary builds.
+"""Compares the memory of two Bazel releases in builds with a filled remote cache.
 
 dx11_ab.py run BIN_DIR SOURCES RESULTS_DIR   BIN_DIR has bazel-dx10 and bazel-dx11, and SOURCES is the
                                              Bazel checkout that both build
 dx11_ab.py summarize RESULTS_DIR             fails if a measurement is missing
 
 A round measures these builds with one release and then with the other, and the next round starts with
-the other one:
-  clean      new server, repos already fetched, no output and no cache
-  no-op      the same build again, on the same server
-  cache hit  like clean, but each action is in a remote cache on the same machine
+the other one. Each has a new server and no outputs, but the repos are already fetched:
+  cache hit             each action is in a remote cache on the same machine
+  cache hit, 1 GB heap  the same with a heap that can't grow or shrink
   test with an output group
-             like clean, but `bazel test --output_groups` for two tests and some libraries, which don't
-             have the group. dx11 doesn't build the default outputs of the libraries.
+                        no cache, and `bazel test --output_groups` for two tests and some libraries, which
+                        don't have the group. dx11 doesn't build the default outputs of the libraries.
+
+How to read the memory: the peak memory of the server has two levels, about 1.2 and 2.4 GB, depending on
+whether the JVM let the young generation grow before it collected. So look at p and at the values of each
+round, not at the medians.
+  - The release needs more if the heap after a GC or after the build is higher, or if it takes more
+    collections or time in the fixed heap.
+  - If those are equal and only the peak with the default heap differs (p below 0.05), the release makes the
+    JVM grow the heap more often. That costs memory on the machine, but -Xmx avoids it.
+  - If the peak doesn't differ either, the earlier difference was chance.
 """
 
+import collections
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import statistics
@@ -30,8 +40,7 @@ VARIANTS = ("dx10", "dx11")
 # One round with a small target, to test this script before the long builds.
 SMOKE = os.environ.get("AB_SMOKE") == "1"
 # Even, so that each release is first in half of the rounds.
-ROUNDS = 1 if SMOKE else 6
-NO_OPS = 5
+ROUNDS = 1 if SMOKE else 30
 # C++, Java with annotation processors, protos and persistent workers.
 TARGETS = ["//src/main/java/net/starlark/java/syntax"] if SMOKE else [
     "//src/main/cpp:client",
@@ -40,15 +49,15 @@ TARGETS = ["//src/main/java/net/starlark/java/syntax"] if SMOKE else [
     "//src/main/java/net/starlark/java/cmd:starlark",
 ]
 # This build shows a difference in what is built, so it needs fewer rounds. Even like ROUNDS.
-OUTPUT_GROUP_ROUNDS = 1 if SMOKE else 4
+OUTPUT_GROUP_ROUNDS = 1 if SMOKE else 6
 OUTPUT_GROUP_TARGETS = [
-    # Shell scripts, so all that takes time is the libraries.
+    # Shell scripts, so all that takes time is the libraries. No java_binary: its one-version validation needs
+    # all the libraries, so both releases would build them.
     "//src/test/shell:shell_utils_symlinks_test",
     "//src/test/shell:shell_utils_test",
     "//src/main/java/net/starlark/java/syntax",
 ] + ([] if SMOKE else [
     "//src/main/java/net/starlark/java/annot",
-    "//src/main/java/net/starlark/java/cmd:starlark",
     "//src/main/java/net/starlark/java/eval",
     "//src/main/java/net/starlark/java/lib/json",
     "//src/main/java/net/starlark/java/spelling",
@@ -56,29 +65,56 @@ OUTPUT_GROUP_TARGETS = [
 IMAGE = "buchgr/bazel-remote-cache:v2.6.4"
 
 MB = 1 << 20
-BUILD_METRICS = {
-    "wall time (s)": 1,
+FIXED_HEAP = ("--host_jvm_args=-Xms1g", "--host_jvm_args=-Xmx1g")
+METRICS = (
+    "wall time (s)",
     # What the heap holds at most before and after a collection. The first one depends more on when
     # the JVM collects than on Bazel.
-    "peak heap before a GC (MB)": 1,
-    "peak heap after a GC (MB)": 1,
-    "heap after the build (MB)": 1,
-    "peak memory of the server (MB)": 1,
-    "disk (MB)": 1,
-    "actions run": 1,
-    "cache hits": 1,
+    "peak heap before a GC (MB)",
+    "peak heap after a GC (MB)",
+    # What was allocated since the last collection is only in this one.
+    "heap at the end of the build (MB)",
+    "heap after the build and a GC (MB)",
+    # What the JVM reserved, used or not.
+    "largest heap size (MB)",
+    "peak memory of the server (MB)",
+    "collections",
+    "pauses (ms)",
+    "disk (MB)",
+    "actions run",
+    "cache hits",
+)
+# Followed by the kind and cause of a collection. A round only has those that happened.
+GC_KIND = "GC: "
+# The rounds of each build.
+BUILDS = {
+    "cache hit": ROUNDS,
+    "cache hit, 1 GB heap": ROUNDS,
+    "test with an output group": OUTPUT_GROUP_ROUNDS,
 }
-# The rounds of each build, and its metrics with their number of values in a round.
-METRICS = {
-    "clean": (ROUNDS, BUILD_METRICS),
-    "no-op": (ROUNDS, {"wall time (s)": NO_OPS}),
-    "cache hit": (ROUNDS, BUILD_METRICS),
-    "test with an output group": (OUTPUT_GROUP_ROUNDS, BUILD_METRICS),
-}
+# Printed round by round too, since a median hides the two levels.
+LISTED = ("peak heap before a GC (MB)", "peak memory of the server (MB)")
 
 
 def sh(*command, **kwargs):
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+
+def parse_gc_log(log):
+    """The metrics from the output of -Xlog:gc."""
+    # [1.234s] GC(5) Pause Young (Normal) (G1 Evacuation Pause) 588M->219M(1000M) 12.345ms
+    # [1.234s] GC(6) Concurrent Mark Cycle 45.678ms
+    events = re.findall(r"GC\(\d+\) (.+?)(?: (\d+)M->(\d+)M\((\d+)M\))? ([\d.]+)ms$", log, re.MULTILINE)
+    heaps = [tuple(map(int, heap)) for _, *heap, _ in events if heap[0]]
+    kinds = collections.Counter(kind for kind, *_ in events)
+    return {
+        "peak heap before a GC (MB)": max((before for before, _, _ in heaps), default=0),
+        "peak heap after a GC (MB)": max((after for _, after, _ in heaps), default=0),
+        "largest heap size (MB)": max((size for _, _, size in heaps), default=0),
+        "collections": sum(n for kind, n in kinds.items() if kind.startswith(("Pause Young", "Pause Full"))),
+        "pauses (ms)": sum(float(ms) for kind, *_, ms in events if kind.startswith("Pause")),
+        **{GC_KIND + kind: n for kind, n in kinds.items()},
+    }
 
 
 class Cache:
@@ -110,6 +146,8 @@ class Release:
     def __init__(self, variant, binary, sources, root):
         self.variant = variant
         self.binary = binary
+        # The server restarts if a command has other ones than the command before it.
+        self.heap_flags = ()
         self.gc_log = root / f"{variant}-gc.log"
         self.downloads = root / "downloads"
         self.output_base = root / f"out-{variant}"
@@ -119,7 +157,8 @@ class Release:
 
     def bazel(self, *args, check=True):
         command = [self.binary, "--nosystem_rc", "--nohome_rc", f"--output_base={self.output_base}",
-                   f"--host_jvm_args=-Xlog:gc:file={self.gc_log}:none", *args]
+                   f"--host_jvm_args=-Xlog:gc:file={self.gc_log}:uptime",
+                   *self.heap_flags, *args]
         process = subprocess.run(command, cwd=self.workspace, text=True, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT)
         if check and process.returncode:
@@ -135,10 +174,14 @@ class Release:
                           "--repo_contents_cache=", f"--repository_cache={self.downloads}", *flags, *targets,
                           check=check)
 
-    def restart(self):
+    def heap_size(self, key):
+        return int(self.info(key).removesuffix("MB")) * 10**6 // MB
+
+    def restart(self, heap_flags=()):
         """Leaves a new server without outputs, but with the fetched repos."""
         self.bazel("clean")
         self.bazel("shutdown")
+        self.heap_flags = heap_flags
         self.gc_log.unlink(missing_ok=True)
         self.info("release")
 
@@ -147,9 +190,11 @@ class Release:
         output = self.build(*flags, **kwargs).stdout
         wall = time.monotonic() - start
         # Before the info commands below, which collect garbage.
-        collections = re.findall(r"(\d+)M->(\d+)M\(\d+M\)", self.gc_log.read_text())
-        if not collections:
-            sys.exit(f"{self.variant}: no collection in the GC log")
+        gc_log = self.gc_log.read_text()
+        gc_metrics = parse_gc_log(gc_log)
+        if not gc_metrics["collections"]:
+            sys.exit(f"{self.variant}: no collection in the GC log\n{gc_log[-8000:]}")
+        heap_at_end = self.heap_size("used-heap-size")
         processes = re.search(r"INFO: [\d,]+ process(?:es)?: (.*)\.", output)
         if not processes:
             sys.exit(f"{self.variant}: no process summary\n{output[-8000:]}")
@@ -161,15 +206,15 @@ class Release:
         status = pathlib.Path("/proc", self.info("server_pid"), "status").read_text()
         return {
             "wall time (s)": wall,
-            "peak heap before a GC (MB)": max(int(before) for before, _ in collections),
-            "peak heap after a GC (MB)": max(int(after) for _, after in collections),
-            "heap after the build (MB)": int(self.info("used-heap-size-after-gc").removesuffix("MB")) * 10**6 // MB,
+            **gc_metrics,
+            "heap at the end of the build (MB)": heap_at_end,
+            "heap after the build and a GC (MB)": self.heap_size("used-heap-size-after-gc"),
             "peak memory of the server (MB)": int(re.search(r"VmHWM:\s+(\d+) kB", status).group(1)) // 1024,
             # Counts a file with several hard links once.
             "disk (MB)": int(sh("du", "-s", "-B1", self.output_base).split()[0]) // MB,
             "actions run": sum(counts.values()),
             "cache hits": hits,
-        }
+        }, gc_log
 
 
 def run(bin_dir, sources, results):
@@ -195,59 +240,76 @@ def run(bin_dir, sources, results):
     for i in range(ROUNDS):
         for release in releases if i % 2 == 0 else releases[::-1]:
             values = {}
-            release.restart()
-            values["clean"] = {k: [v] for k, v in release.measure("--remote_cache=").items()}
-            # The info commands of measure() had other options than a build, so the first build after them
-            # can do more than a no-op.
-            release.build("--remote_cache=")
-            no_ops = []
-            for _ in range(NO_OPS):
-                start = time.monotonic()
-                release.build("--remote_cache=")
-                no_ops.append(time.monotonic() - start)
-            values["no-op"] = {"wall time (s)": no_ops}
-            release.restart()
-            cached = release.measure(caches[release.variant].flag, "--noremote_upload_local_results")
-            values["cache hit"] = {k: [v] for k, v in cached.items()}
+
+            def measure(build, *flags, heap_flags=(), **kwargs):
+                release.restart(heap_flags)
+                values[build], gc_log = release.measure(*flags, **kwargs)
+                (results / f"{release.variant}-{i}-{build.replace(' ', '-')}.gc.log").write_text(gc_log)
+
+            cached = (caches[release.variant].flag, "--noremote_upload_local_results")
+            measure("cache hit", *cached)
+            measure("cache hit, 1 GB heap", *cached, heap_flags=FIXED_HEAP)
             if i < OUTPUT_GROUP_ROUNDS:
-                release.restart()
-                tested = release.measure("--remote_cache=", "--output_groups=not_in_these_targets",
-                                         command="test", targets=OUTPUT_GROUP_TARGETS)
-                values["test with an output group"] = {k: [v] for k, v in tested.items()}
+                measure("test with an output group", "--remote_cache=", "--output_groups=not_in_these_targets",
+                        command="test", targets=OUTPUT_GROUP_TARGETS)
             release.bazel("shutdown")
 
             print(json.dumps({"round": i, "variant": release.variant, **values}), flush=True)
-            if values["clean"]["cache hits"] != [0]:
-                sys.exit("the clean build used a cache")
-            # Some actions can't be cached.
-            if cached["cache hits"] < 9 * cached["actions run"]:
-                sys.exit("the build with the filled cache ran more than a tenth of its actions")
-            (results / f"{release.variant}-{i}.json").write_text(json.dumps(values))
+            for build in ("cache hit", "cache hit, 1 GB heap"):
+                # Some actions can't be cached.
+                if values[build]["cache hits"] < 9 * values[build]["actions run"]:
+                    sys.exit("the build with the filled cache ran more than a tenth of its actions")
+            (results / f"{release.variant}-{i:02}.json").write_text(json.dumps(values))
     for cache in caches.values():
         cache.remove()
+
+
+def p_value(base, new):
+    """How often a random split of the values has means at least as far apart (permutation test)."""
+    values = base + new
+    total = sum(values)
+
+    def distance(part):
+        return abs(sum(part) / len(base) - (total - sum(part)) / len(new))
+
+    # Rounding must not make an equal split look closer.
+    observed = distance(base) - 1e-9
+    rng = random.Random(0)
+    samples = 10_000
+    extreme = sum(distance(rng.sample(values, len(base))) >= observed for _ in range(samples))
+    return (extreme + 1) / (samples + 1)
 
 
 def summarize(results):
     found = {variant: [json.loads(p.read_text()) for p in sorted(results.glob(f"{variant}-*.json"))]
              for variant in VARIANTS}
-    print(f"| build | metric | {' | '.join(VARIANTS)} | change of the median | ranges |")
+    print(f"| build | metric | {' | '.join(VARIANTS)} | change of the median | p |")
     print("|---|---|---|---|---|---|")
     complete = True
-    for build, (rounds, metrics) in METRICS.items():
-        for metric, per_round in metrics.items():
-            values = [[v for r in found[variant] for v in r.get(build, {}).get(metric, [])] for variant in VARIANTS]
-            complete &= all(len(v) == rounds * per_round for v in values)
-            if not all(values):
-                print(f"| {build} | {metric} | missing | | | |")
-                continue
+    lists = []
+    for build, rounds in BUILDS.items():
+        measured = {variant: [r[build] for r in found[variant] if build in r] for variant in VARIANTS}
+        if any(len(m) != rounds for m in measured.values()):
+            complete = False
+        if not all(measured.values()):
+            print(f"| {build} | missing | | | | |")
+            continue
+        kinds = sorted({k for m in measured.values() for r in m for k in r if k.startswith(GC_KIND)})
+        for metric in (*METRICS, *kinds):
+            # A kind of collection that didn't happen in a round isn't there.
+            values = [[r.get(metric, 0) if metric in kinds else r[metric] for r in measured[variant]]
+                      for variant in VARIANTS]
             digits = 2 if "(s)" in metric else 0
             cells = [f"{statistics.median(v):,.{digits}f} ({min(v):,.{digits}f} to {max(v):,.{digits}f}, "
                      f"n={len(v)})" for v in values]
             base, new = map(statistics.median, values)
             change = f"{(new - base) / base * 100:+.1f}%" if base else f"{new - base:+,.{digits}f}"
-            overlap = max(map(min, values)) <= min(map(max, values))
-            print(f"| {build} | {metric} | {' | '.join(cells)} | {change} | "
-                  f"{'overlap' if overlap else 'apart'} |")
+            print(f"| {build} | {metric} | {' | '.join(cells)} | {change} | {p_value(*values):.3f} |")
+            if metric in LISTED:
+                lists += [f"- {build}, {metric}, {variant}: {', '.join(map(str, sorted(v)))}"
+                          for variant, v in zip(VARIANTS, values)]
+    print("\nThe values of all rounds, sorted:\n")
+    print("\n".join(lists))
     if not complete:
         sys.exit("some measurements are missing")
 

@@ -1,0 +1,63 @@
+# Follows up on two open points of the comparison of dx11 with dx10 in run 51083167404, with its binaries:
+#   1. Does the server of dx11 need more memory in a build with a filled remote cache, or did the JVM
+#      only collect at other moments? Many rounds, with the default heap and with a fixed one of 1 GB.
+#   2. What does a test command with an output group save (devhusdk/bazel#168)?
+# bench/dx11_ab.py says how, and how to read the result. Not for a release.
+name: bench dx11 cached
+
+on:
+  push:
+    branches: [bench-dx11-cached]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # bazel-dx10 is 975d10953d and bazel-dx11 is NEW, both built by bench/build.sh of 077ab8171a.
+  BINARIES_RUN: 51083167404
+  NEW: 023f5660ff4a30bcf02a92e6a210c103ec590802
+
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # One job, so that both releases run on the same machine.
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+          run-id: ${{ env.BINARIES_RUN }}
+          github-token: ${{ github.token }}
+      - run: bench/prepare.sh "$NEW" "$RUNNER_TEMP/sources"
+      - name: Try the benchmark with a small target
+        env:
+          AB_SMOKE: 1
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/bazel-*
+          sha256sum "$RUNNER_TEMP"/bin/bazel-*
+          python3 bench/dx11_ab.py run "$RUNNER_TEMP/bin" "$RUNNER_TEMP/sources" "$RUNNER_TEMP/smoke"
+          python3 bench/dx11_ab.py summarize "$RUNNER_TEMP/smoke"
+      - name: Measure
+        run: python3 bench/dx11_ab.py run "$RUNNER_TEMP/bin" "$RUNNER_TEMP/sources" "$RUNNER_TEMP/results"
+      - name: Summarize
+        if: ${{ !cancelled() }}
+        run: python3 bench/dx11_ab.py summarize "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results
+          path: ${{ runner.temp }}/results
