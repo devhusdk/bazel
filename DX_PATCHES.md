@@ -196,6 +196,11 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
+  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
+  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
+  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
+  stops with an error that names the path.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

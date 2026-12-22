@@ -102,11 +102,12 @@ class JavaBinaryLauncher : public BinaryLauncherBase {
   // Returns the path to the classpath jar.
   std::wstring CreateClasspathJar(const std::wstring& classpath);
 
-  // Creates a classpath flagfile to pass the CLASSPATH value when its length is
-  // over the limit.
+  // Creates a classpath flagfile to pass the CLASSPATH value to `java_bin` when
+  // its length is over the limit.
   //
   // Returns the path to the classpath flagfile.
-  std::wstring CreateClasspathFlagfile(const std::wstring& classpath);
+  std::wstring CreateClasspathFlagfile(const std::wstring& classpath,
+                                       const std::wstring& java_bin);
 
   // Creates a directory based on the binary path, all the junctions will be
   // generated under this directory.
