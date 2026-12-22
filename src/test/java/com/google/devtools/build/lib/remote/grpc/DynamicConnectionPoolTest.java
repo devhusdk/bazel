@@ -209,6 +209,25 @@ public class DynamicConnectionPoolTest {
   }
 
   @Test
+  public void closePool_whileConnectionIsCreated_noNewConnectionAllowed() throws Exception {
+    DynamicConnectionPool pool = new DynamicConnectionPool(connectionFactory, 1);
+    TestObserver<SharedConnection> observer = new TestObserver<>();
+    Thread creation = new Thread(() -> pool.create().subscribe(observer));
+    synchronized (pool) {
+      creation.start();
+      while (creation.getState() != Thread.State.BLOCKED) {
+        Thread.onSpinWait();
+      }
+      pool.close();
+    }
+    creation.join();
+
+    observer
+        .assertError(IllegalStateException.class)
+        .assertError(e -> e.getMessage().contains("closed"));
+  }
+
+  @Test
   public void closePool_closeUnderlyingConnection() throws IOException {
     DynamicConnectionPool pool = new DynamicConnectionPool(connectionFactory, 1);
     TestObserver<SharedConnection> observer = pool.create().test();

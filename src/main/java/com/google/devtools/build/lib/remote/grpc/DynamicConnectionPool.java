@@ -83,11 +83,12 @@ public class DynamicConnectionPool implements ConnectionPool {
    * will create a new {@link SharedConnectionFactory}.
    */
   private Single<SharedConnection> createConnection() {
-    if (closed.get()) {
-      throw new IllegalStateException("closed");
-    }
-
     synchronized (this) {
+      // Checked under the lock so that close() sees every factory added here.
+      if (closed.get()) {
+        throw new IllegalStateException("closed");
+      }
+
       for (int times = 0; times < factories.size(); ++times) {
         Single<SharedConnection> connection = nextFactory().tryCreate();
         if (connection != null) {

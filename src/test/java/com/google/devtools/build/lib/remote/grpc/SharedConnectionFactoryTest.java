@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -45,6 +46,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.MockitoJUnit;
 import org.mockito.junit.MockitoRule;
@@ -163,6 +165,25 @@ public class SharedConnectionFactoryTest {
     }
   }
 
+  private static MethodDescriptor<byte[], byte[]> createTestMethod() {
+    MethodDescriptor.Marshaller<byte[]> nullMarshaller =
+        new MethodDescriptor.Marshaller<>() {
+          @Override
+          public InputStream stream(byte[] bytes) {
+            return null;
+          }
+
+          @Override
+          public byte[] parse(InputStream inputStream) {
+            return null;
+          }
+        };
+    return MethodDescriptor.newBuilder(nullMarshaller, nullMarshaller)
+        .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
+        .setFullMethodName("testMethod")
+        .build();
+  }
+
   @SuppressWarnings({"unchecked", "CannotMockFinalClass"})
   @Test
   public void create_belowMaxConcurrency_fatalErrorPreventsReuse() throws IOException {
@@ -202,26 +223,8 @@ public class SharedConnectionFactoryTest {
         .assertComplete();
 
     // Submit a call on the first connection and have it fail.
-    MethodDescriptor.Marshaller<byte[]> nullMarshaller =
-        new MethodDescriptor.Marshaller<>() {
-          @Override
-          public InputStream stream(byte[] bytes) {
-            return null;
-          }
-
-          @Override
-          public byte[] parse(InputStream inputStream) {
-            return null;
-          }
-        };
     try (Connection firstConnection = observer1.values().getFirst()) {
-      var call =
-          firstConnection.call(
-              MethodDescriptor.newBuilder(nullMarshaller, nullMarshaller)
-                  .setType(MethodDescriptor.MethodType.CLIENT_STREAMING)
-                  .setFullMethodName("testMethod")
-                  .build(),
-              CallOptions.DEFAULT);
+      var call = firstConnection.call(createTestMethod(), CallOptions.DEFAULT);
       ClientCall.Listener<byte[]> listener = new ClientCall.Listener<>() {};
       call.start(listener, new Metadata());
       listener.onClose(Status.fromThrowable(new FatalIOException()), new Metadata());
@@ -404,6 +407,53 @@ public class SharedConnectionFactoryTest {
     factory.close();
 
     verify(connection, times(1)).close();
+  }
+
+  @SuppressWarnings({"unchecked", "CannotMockFinalClass"})
+  @Test
+  public void closeFactory_closeConnectionsWithFatalError() throws IOException {
+    ClientCall<Object, Object> underlyingCall = mock(ClientCall.class);
+    when(connection.call(any(), any())).thenReturn(underlyingCall);
+    Connection newConnection = mock(Connection.class);
+    Queue<Connection> connectionsToCreate =
+        new ArrayDeque<>(ImmutableList.of(connection, newConnection));
+    when(connectionFactory.create()).thenAnswer(_ -> Single.just(connectionsToCreate.remove()));
+    SharedConnectionFactory factory =
+        new SharedConnectionFactory(connectionFactory, 4, t -> t instanceof FatalIOException);
+    for (int i = 0; i < 2; i++) {
+      SharedConnection sharedConnection = factory.create().test().values().getFirst();
+      sharedConnection
+          .call(createTestMethod(), CallOptions.DEFAULT)
+          .start(new ClientCall.Listener<>() {}, new Metadata());
+    }
+    ArgumentCaptor<ClientCall.Listener<Object>> listeners = ArgumentCaptor.captor();
+    verify(underlyingCall, times(2)).start(listeners.capture(), any());
+    Status fatalStatus = Status.INTERNAL.withCause(new FatalIOException());
+
+    listeners.getAllValues().get(0).onClose(fatalStatus, new Metadata());
+    factory.create().test().assertValue(conn -> conn.getUnderlyingConnection() == newConnection);
+    // A late error of a call on the old connection doesn't affect the new one.
+    listeners.getAllValues().get(1).onClose(fatalStatus, new Metadata());
+    factory.create().test().assertValue(conn -> conn.getUnderlyingConnection() == newConnection);
+    verify(connection, never()).close();
+    factory.close();
+
+    verify(connection).close();
+    verify(newConnection).close();
+  }
+
+  @Test
+  public void closeFactory_beforeSubscriptionToReservedConnection_notCreated() throws IOException {
+    SharedConnectionFactory factory = new SharedConnectionFactory(connectionFactory, 1);
+    Single<SharedConnection> reserved = factory.tryCreate();
+    factory.close();
+
+    TestObserver<SharedConnection> observer = reserved.test();
+
+    observer
+        .assertError(IllegalStateException.class)
+        .assertError(e -> e.getMessage().contains("closed"));
+    verify(connectionFactory, never()).create();
   }
 
   @Test
