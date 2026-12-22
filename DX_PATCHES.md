@@ -227,8 +227,8 @@ Not filed yet:
 
 - Compact execution log: take the files of a source directory from its metadata instead of reading
   the directory again. Skyframe has already found and digested them, and the thread of the action
-  walked and digested the directory a second time while every action with the same input waited: in
-  one Windows test step of rules_dx, about 400 threads waited for one 168.8 s walk. This includes
+  walked the directory a second time while every action with the same input waited: in one Windows
+  test step of rules_dx, about 400 threads waited for one 168.8 s walk. The change also covers
   directories of an external repository whose files are only in memory (remote repo contents
   cache). A directory with a dangling symlink is still read, and so is every source directory with
   `BAZEL_TRACK_SOURCE_DIRECTORIES=0`.
