@@ -104,7 +104,6 @@ import com.google.devtools.build.lib.analysis.SymlinkEntry;
 import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
 import com.google.devtools.build.lib.analysis.constraints.ConstraintConstants;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
-import com.google.devtools.build.lib.clock.JavaClock;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
@@ -145,7 +144,7 @@ import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.util.io.FileOutErr;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
-import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.OutputService;
 import com.google.devtools.build.lib.vfs.Path;
@@ -153,7 +152,7 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.SyscallCache;
-import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.vfs.util.EmulatedSymlinksFileSystem;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import com.google.devtools.common.options.Options;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
@@ -238,7 +237,7 @@ public class RemoteExecutionServiceTest {
 
   RemoteOptions remoteOptions;
   private ExecutionOptions executionOptions;
-  private FileSystem fs;
+  private EmulatedSymlinksFileSystem fs;
   private Path execRoot;
   private ArtifactRoot sourceRoot;
   private ArtifactRoot artifactRoot;
@@ -257,7 +256,7 @@ public class RemoteExecutionServiceTest {
     remoteOptions = Options.getDefaults(RemoteOptions.class);
     executionOptions = Options.getDefaults(ExecutionOptions.class);
 
-    fs = new InMemoryFileSystem(new JavaClock(), DigestHashFunction.SHA256);
+    fs = new EmulatedSymlinksFileSystem();
 
     execRoot = fs.getPath("/execroot/_main");
     execRoot.createDirectoryAndParents();
@@ -1389,6 +1388,35 @@ public class RemoteExecutionServiceTest {
         RemoteActionResult.createFromCache(CachedActionResult.remote(poisoned.build()));
 
     assertThrows(IOException.class, () -> service.downloadOutputs(action, poisonedResult));
+  }
+
+  @Test
+  public void downloadOutputs_emulatedSymlinksToExistingFile_linkOnlyIfDeclared() throws Exception {
+    fs.setEmulateSymlinks(true);
+    Path target = execRoot.getRelative("outputs/target");
+    FileSystemUtils.writeContent(target, UTF_8, "content");
+    ActionResult.Builder builder = ActionResult.newBuilder();
+    builder.addOutputSymlinksBuilder().setPath("outputs/link").setTarget("target");
+    builder.addOutputSymlinksBuilder().setPath("outputs/file").setTarget("target");
+    RemoteActionResult result =
+        RemoteActionResult.createFromCache(CachedActionResult.remote(builder.build()));
+    Spawn spawn =
+        newSpawn(
+            ImmutableMap.of(),
+            ImmutableSet.of(
+                ActionsTestUtil.createUnresolvedSymlinkArtifact(artifactRoot, "link"),
+                ActionsTestUtil.createArtifact(artifactRoot, "file")));
+    FakeSpawnExecutionContext context = newSpawnExecutionContext(spawn);
+    RemoteExecutionService service = newRemoteExecutionService();
+    RemoteAction action = service.buildRemoteAction(spawn, context);
+
+    service.downloadOutputs(action, result);
+
+    assertThat(execRoot.getRelative("outputs/link").readSymbolicLink())
+        .isEqualTo(target.asFragment());
+    Path file = execRoot.getRelative("outputs/file");
+    assertThat(file.isSymbolicLink()).isFalse();
+    assertThat(readContent(file, UTF_8)).isEqualTo("content");
   }
 
   @Test

@@ -167,12 +167,12 @@ public class UnresolvedSymlinkActionTest extends BuildViewTestCase {
               "Creating unresolved symlink");
 
       execute(action);
-      assertThat(output.readSymbolicLink()).isEqualTo(target);
+      assertThat(output.readSymbolicLink()).isEqualTo(targetPath.asFragment());
       output.delete();
 
       FileSystemUtils.writeContentAsLatin1(targetPath, "content");
       execute(action);
-      assertThat(output.readSymbolicLink()).isEqualTo(target);
+      assertThat(output.readSymbolicLink()).isEqualTo(targetPath.asFragment());
       output.delete();
       targetPath.delete();
     }
