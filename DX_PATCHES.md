@@ -5,7 +5,7 @@ Releases are tagged `10.0.0-dxN`, which Bazelisk accepts; the build label is the
 `bazel_compatibility` check reads it as release 10.0.0 with the suffix `-dxN`. Up to dx8, releases
 were based on 10.0.0rc4 and tagged `10.0.0-rc4dxN`.
 
-Base: the upstream branch `release-10.0.0` at 641a074fbc, 114 commits after 10.0.0rc4 and before
+Base: the upstream branch `release-10.0.0` at 3aa13ffe25, 121 commits after 10.0.0rc4 and before
 any later release candidate.
 
 This fork carries only general fixes and improvements: commits from upstream master that the base
@@ -31,7 +31,6 @@ Cherry-picked as they are; drop each once a release carries it.
 - Take the hidden lockfile out of Skyframe (#33334).
 - Replace the tree artifact directory when reusing a deduplicated spawn's outputs (#33412).
 - Keep the real paths of files in cached repos stable (#32446), which reverts the base's #32391.
-- Expand registered toolchains once instead of per configuration (#31592).
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
 - Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
 - Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
@@ -39,7 +38,9 @@ Cherry-picked as they are; drop each once a release carries it.
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
 #32391, #31563 with #32887 and #32975, #32831 (as #33117), #31609 (as #32943), and the fix for a
-negative `--cache_computed_file_digests` (f09cb507af).
+negative `--cache_computed_file_digests` (f09cb507af). Since 3aa13ffe25 it also has #31592 (as
+#33752), which dx9 picked, and waits for all Merkle subtrees before it reports a failed one (#32567,
+as #33541).
 
 ## Open upstream PRs
 
@@ -60,7 +61,9 @@ One commit per PR, its head adapted to the base where needed.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Garbage collection for the repository cache; lookups and stores no longer recreate or age
   entries (#33000).
-- Filter toolchain declarations by requested type (#31046).
+- Filter toolchain declarations by requested type (#31046), adapted to the base's
+  `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
+  has both the requested type and the module that owns it.
 - Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
   running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
   the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
