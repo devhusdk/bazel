@@ -26,6 +26,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Preserve trailing dots and Unix backslashes in cached repository filenames (#31107).
 - Treat local repo contents cache entries without contents as misses (#33102).
 - Give the remote downloader its own circuit breaker (#33106).
+- Take the Starlark flag details of an exec transition from the current configuration if it has them
+  (bd27d7b4ce). Adapted: the base recognizes the exec transition by its name.
 - Don't reopen a LazyFileOutputStream after close (#33104).
 - Report a clear error when the repo contents cache lock can't be acquired (#33098).
 - Take the hidden lockfile out of Skyframe (#33334).
