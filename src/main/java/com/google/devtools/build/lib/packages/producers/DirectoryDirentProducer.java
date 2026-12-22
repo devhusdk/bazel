@@ -125,6 +125,10 @@ final class DirectoryDirentProducer implements StateMachine, Consumer<SkyValue> 
     Preconditions.checkNotNull(directoryValue);
     // Only the real path of a file has a file state that is checked for changes, see FileFunction.
     RootedPath realDirectory = directoryValue.realRootedPath(directory());
+    // --heuristically_drop_nodes drops a file state once its FileValue is done, and only a
+    // FileValue
+    // may miss it then. That flag needs --notrack_incremental_state, where packages are globbed
+    // without Skyframe, see SkyframeExecutor#getGlobbingStrategy.
     for (String buildFileName : BUILD_FILE_NAMES) {
       tasks.lookUp(
           FileStateValue.key(
