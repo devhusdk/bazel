@@ -1,8 +1,6 @@
-# Third proof run of batch B7. Not for a release: this branch is the PRs of batch B7, merged, plus
-# dx11-uploader-test-order, which removes a race from a test, plus this file.
-#
-# Only what run 51071129886 couldn't prove, because RemoteTests didn't build there: dx11-read-complete
-# and its port to master, download-without-call-end. That run covers the other branches.
+# Third proof run of batch B7, not for a release: only download-without-call-end, the port of
+# dx11-read-complete to master. RemoteTests didn't build in run 51071129886. The integration run of
+# dx11 covers dx11-read-complete itself.
 name: dx11 b7 3
 
 on:
@@ -32,10 +30,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: dx11
-            ref: ${{ github.sha }}
-            # 806be8059b has the other PRs that change this directory.
-            revert: git checkout -q 806be8059b -- $LIB/remote
           - name: master
             ref: 355f67c86b953a3bc40d0ad0668a84c3db65be33
             revert: git checkout -q b011f937ab -- $LIB/remote
