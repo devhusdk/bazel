@@ -735,6 +735,84 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
+  def testConcurrentFetchesInTwoServersAddOneEntry(self):
+    dir_a = self.ScratchDir('a')
+    dir_b = self.ScratchDir('b')
+    log = os.path.join(self._temp, 'b.log')
+    # While A fetches the repo, fetch it in B. Neither the script nor what it
+    # does is an input of the repo.
+    during_fetch = self.ScratchFile(
+        'during_fetch.py',
+        [
+            'import os',
+            'import subprocess',
+            'import sys',
+            'if not os.path.exists(%r):' % log,
+            '  with open(%r, "wb") as log:' % log,
+            '    sys.exit(subprocess.call(',
+            '        [',
+            '            %r,' % self.Rlocation('io_bazel/src/bazel'),
+            '            %r,' % ('--bazelrc=' + self._test_bazelrc),
+            '            "build",',
+            '            "@my_repo//:haha",',
+            '        ],',
+            '        cwd=%r,' % dir_b,
+            '        stdin=subprocess.DEVNULL,',
+            '        stdout=log,',
+            '        stderr=log,',
+            '    ))',
+        ],
+    )
+    for d in ['a', 'b']:
+      self.ScratchFile(
+          d + '/MODULE.bazel',
+          [
+              'repo = use_repo_rule("//:repo.bzl", "repo")',
+              'repo(name = "my_repo")',
+          ],
+      )
+      self.ScratchFile(d + '/BUILD.bazel')
+      self.ScratchFile(
+          d + '/repo.bzl',
+          [
+              'def _repo_impl(rctx):',
+              '  result = rctx.execute([%s, %s])'
+              % (json.dumps(sys.executable), json.dumps(during_fetch)),
+              '  if result.return_code:',
+              '    fail(result.stderr)',
+              '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+              '  print("JUST FETCHED")',
+              '  return rctx.repo_metadata(reproducible=True)',
+              'repo = repository_rule(_repo_impl)',
+          ],
+      )
+
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
+
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    with open(log, 'rt') as f:
+      self.assertIn('JUST FETCHED', f.read())
+    repo_dir_a = self.repoDir('my_repo', cwd=dir_a)
+    self.assertRepoCached(repo_dir_a)
+    self.assertTrue(os.path.exists(os.path.join(repo_dir_a, 'BUILD')))
+    contents_dir = os.path.realpath(repo_dir_a)
+    self.assertEqual(
+        contents_dir, os.path.realpath(self.repoDir('my_repo', cwd=dir_b))
+    )
+    # Only entries with the same key are next to each other. The cache also
+    # holds entries of other repos.
+    entries = [
+        name
+        for name in os.listdir(os.path.dirname(contents_dir))
+        if name.endswith('.recorded_inputs')
+    ]
+    self.assertLen(entries, 1)
+
+    # A new server doesn't fetch the repo again.
+    self.RunBazel(['shutdown'], cwd=dir_a)
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'], cwd=dir_a)
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
   def testGc_singleServer_gcAfterCacheHit(self):
     self.ScratchFile(
         'MODULE.bazel',

@@ -63,6 +63,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -987,6 +988,45 @@ public final class LocalRepoContentsCache {
     }
     try (OutputStream out = file.getOutputStream(/* append= */ true)) {
       out.write(content.toString().getBytes(ISO_8859_1));
+    }
+  }
+
+  /**
+   * Links a freshly fetched repo to an existing entry with the same recorded inputs and deletes the
+   * fetched contents. There is such an entry if another server fetched the repo at the same time
+   * and finished first. If one finishes between this method and {@link #moveToCache}, both entries
+   * stay until garbage collection deletes the duplicate.
+   *
+   * @return the existing entry, now leased by the running command, or null if there is none, in
+   *     which case the fetched repo is unchanged. As for any other hit, the caller must pass the
+   *     entry to {@link #recordHit}.
+   */
+  @Nullable
+  public CandidateRepo useIdenticalEntry(
+      Path fetchedRepoDir, Path fetchedRepoMarkerFile, String predeclaredInputHash)
+      throws IOException, InterruptedException {
+    byte[] recordedInputs = FileSystemUtils.readContent(fetchedRepoMarkerFile);
+    for (CandidateRepo candidate : getCandidateRepos(predeclaredInputHash)) {
+      // Until the entry is leased, garbage collection can delete it.
+      if (!hasRecordedInputs(candidate, recordedInputs) || !useEntry(candidate)) {
+        continue;
+      }
+      // Delete the marker file first: if a following operation fails, the repo is out-of-date.
+      fetchedRepoMarkerFile.delete();
+      fetchedRepoDir.deleteTree();
+      FileSystemUtils.ensureSymbolicLink(fetchedRepoDir, candidate.contentsDir());
+      return candidate;
+    }
+    return null;
+  }
+
+  private static boolean hasRecordedInputs(CandidateRepo candidate, byte[] recordedInputs) {
+    try {
+      return Arrays.equals(
+          FileSystemUtils.readContent(candidate.recordedInputsFile()), recordedInputs);
+    } catch (IOException e) {
+      // Garbage collection deleted the entry.
+      return false;
     }
   }
 

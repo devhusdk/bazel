@@ -462,16 +462,29 @@ public final class RepositoryFetchFunction implements SkyFunction {
         // Move the repo into the local repo contents cache before uploading it to the remote one:
         // the upload makes the repo's directory under the external root served from memory, which
         // would turn the move into a copy.
-        CandidateRepo newCacheEntry = null;
+        CandidateRepo cacheEntry = null;
+        Path uploadDir = repoRoot;
         if (repoContentsCache.isEnabled() && replantSymlinksResult.safeForLocalCache()) {
           try {
-            newCacheEntry =
-                repoContentsCache.moveToCache(
-                    repositoryName.getName(),
-                    repoRoot,
-                    digestWriter.markerPath,
-                    digestWriter.predeclaredInputHash,
-                    env.getListener());
+            // Another server may have added the same repo since the lookup above. A forced fetch
+            // always adds what it fetched.
+            if (ignoreCachedContentsReason.isEmpty()) {
+              cacheEntry =
+                  repoContentsCache.useIdenticalEntry(
+                      repoRoot, digestWriter.markerPath, digestWriter.predeclaredInputHash);
+            }
+            if (cacheEntry == null) {
+              cacheEntry =
+                  repoContentsCache.moveToCache(
+                      repositoryName.getName(),
+                      repoRoot,
+                      digestWriter.markerPath,
+                      digestWriter.predeclaredInputHash,
+                      env.getListener());
+            }
+            // An entry that another server added can link contents that entries share. The remote
+            // cache must get these and not the link.
+            uploadDir = cacheEntry.contentsDir().resolveSymbolicLinks();
           } catch (IOException e) {
             throw new RepositoryFunctionException(
                 new IOException(
@@ -481,17 +494,15 @@ public final class RepositoryFetchFunction implements SkyFunction {
                 Transience.TRANSIENT);
           }
           // Replaces an entry that an earlier hit of a query recorded for this repo.
-          repoContentsCache.recordHit(repositoryName.getName(), newCacheEntry);
+          repoContentsCache.recordHit(repositoryName.getName(), cacheEntry);
         }
         if (remoteRepoContentsCache != null) {
           if (replantSymlinksResult.safeForRemoteCache()) {
             // If the repo has been moved into the local repo contents cache, upload it from there.
             remoteRepoContentsCache.addToCache(
                 repositoryName,
-                newCacheEntry != null ? newCacheEntry.contentsDir() : repoRoot,
-                newCacheEntry != null
-                    ? newCacheEntry.recordedInputsFile()
-                    : digestWriter.markerPath,
+                uploadDir,
+                cacheEntry != null ? cacheEntry.recordedInputsFile() : digestWriter.markerPath,
                 digestWriter.predeclaredInputHash,
                 env.getListener());
           } else if (uploadEnabled) {
@@ -500,8 +511,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     .formatted(repositoryName, replantSymlinksResult.remoteCacheObstacle().get()));
           }
         }
-        if (newCacheEntry != null) {
-          Path cachedRepoDir = newCacheEntry.contentsDir();
+        if (cacheEntry != null) {
+          Path cachedRepoDir = cacheEntry.contentsDir();
           RootedPath cachedRepoDirRootedPath =
               RootedPath.toRootedPath(
                   Root.absoluteRoot(cachedRepoDir.getFileSystem()), cachedRepoDir);
