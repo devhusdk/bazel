@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -24,6 +25,7 @@ import build.bazel.remote.execution.v2.Directory;
 import build.bazel.remote.execution.v2.FileNode;
 import build.bazel.remote.execution.v2.Tree;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.ActionInput;
@@ -384,6 +386,132 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
   }
 
   @Test
+  public void rewoundActionOutput_localWithPartialContents_redownloaded() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact a = createLocalArtifact("file", "hello world", metadata);
+    cas.put(HashCode.fromBytes(metadata.get(a).getDigest()), "hello world".getBytes(UTF_8));
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+
+    // The action is rewound again and fails after it has written a part of its output.
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(a));
+    replaceContents(a.getPath(), "hello");
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void rewoundActionOutput_localWithPartialContentsNotInCache_lost() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createLocalArtifact("file", "hello world", metadata);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(new HashMap<>());
+
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(a));
+    replaceContents(a.getPath(), "hello");
+
+    var e =
+        assertThrows(
+            BulkTransferException.class,
+            () ->
+                wait(
+                    prefetcher.prefetchFilesInterruptibly(
+                        action,
+                        metadata.keySet(),
+                        metadata::get,
+                        Priority.MEDIUM,
+                        Reason.INPUTS)));
+
+    assertThat(
+            e.getLostArtifacts(execPath -> execPath.equals(a.getExecPath()) ? a : null)
+                .byDigest()
+                .values())
+        .containsExactly(a);
+  }
+
+  @Test
+  public void rewoundActionOutput_localWithExpectedContents_notDownloaded() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createLocalArtifact("file", "hello world", metadata);
+    // A download would fail since the cache is empty.
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(new HashMap<>());
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(a));
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    // The action is rewound again and recreates the file with the same contents.
+    replaceContents(a.getPath(), "hello world");
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void rewoundActionOutput_consumedThroughSymlinkArtifact_redownloaded() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact target = createLocalArtifact("target", "hello world", metadata);
+    FileArtifactValue targetMetadata = metadata.remove(target);
+    cas.put(HashCode.fromBytes(targetMetadata.getDigest()), "hello world".getBytes(UTF_8));
+    Path linkPath = artifactRoot.getRoot().getRelative("link");
+    linkPath.createSymbolicLink(target.getPath());
+    Artifact link = ActionsTestUtil.createArtifact(artifactRoot, linkPath);
+    metadata.put(
+        link,
+        FileArtifactValue.createFromExistingWithResolvedPath(
+            targetMetadata, target.getPath().asFragment()));
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+
+    // Only the action that generates the target is rewound.
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(target));
+    replaceContents(target.getPath(), "hello");
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(linkPath.isSymbolicLink()).isTrue();
+    assertThat(FileSystemUtils.readContent(target.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void rewoundActionOutput_symlinkToSourceFile_sourceFileNotOverwritten() throws Exception {
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Path source = fs.getPath("/src/file");
+    source.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(source, UTF_8, "hello world");
+    Path outputPath = artifactRoot.getRoot().getRelative("file");
+    outputPath.createSymbolicLink(source);
+    Artifact output = ActionsTestUtil.createArtifact(artifactRoot, outputPath);
+    // The action created the symlink itself, so the metadata doesn't have a resolved path.
+    ImmutableMap<ActionInput, FileArtifactValue> metadata =
+        ImmutableMap.of(
+            output,
+            FileArtifactValue.createForNormalFile(
+                source.getDigest(), FileContentsProxy.create(source.stat()), source.getFileSize()));
+    cas.put(HashCode.fromBytes(source.getDigest()), "hello world".getBytes(UTF_8));
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    prefetcher.handleRewoundActionOutputs(ImmutableList.of(output));
+
+    // The user edits the source file during the build.
+    FileSystemUtils.writeContent(source, UTF_8, "edited");
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(source, UTF_8)).isEqualTo("edited");
+    assertThat(outputPath.isSymbolicLink()).isTrue();
+  }
+
+  @Test
   public void prefetchFiles_execRootOnOverlayFileSystem_replacesParentFile() throws Exception {
     Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
     Map<HashCode, byte[]> cas = new HashMap<>();
@@ -409,6 +537,26 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
 
     assertThat(FileSystemUtils.readContent(a.getPath(), StandardCharsets.UTF_8))
         .isEqualTo("hello world");
+  }
+
+  /** Creates an artifact with the metadata of the output of a locally executed action. */
+  private Artifact createLocalArtifact(
+      String rootRelativePath, String contents, Map<ActionInput, FileArtifactValue> metadata)
+      throws IOException {
+    Path path = artifactRoot.getRoot().getRelative(rootRelativePath);
+    path.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(path, UTF_8, contents);
+    Artifact artifact = ActionsTestUtil.createArtifact(artifactRoot, path);
+    metadata.put(
+        artifact,
+        FileArtifactValue.createForNormalFile(
+            path.getDigest(), FileContentsProxy.create(path.stat()), path.getFileSize()));
+    return artifact;
+  }
+
+  private static void replaceContents(Path path, String contents) throws IOException {
+    path.delete();
+    FileSystemUtils.writeContent(path, UTF_8, contents);
   }
 
   private CombinedCache newCombinedCache(DigestUtil digestUtil, Map<HashCode, byte[]> cas) {

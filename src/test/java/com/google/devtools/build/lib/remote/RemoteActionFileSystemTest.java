@@ -211,6 +211,28 @@ public final class RemoteActionFileSystemTest extends RemoteActionFileSystemTest
   }
 
   @Test
+  public void getInputStream_forLocalInput_letsPrefetcherRestoreContents() throws Exception {
+    // The action that generates the input has been rewound and only recreated it partially.
+    ActionInputMap inputs = new ActionInputMap(1);
+    Artifact artifact = createLocalArtifact("local-file", "local contents", inputs);
+    FileSystem actionFs = createActionFileSystem(inputs);
+    writeLocalFile(actionFs, artifact.getPath().asFragment(), "local");
+    doAnswer(mockPrefetchFile(artifact.getPath(), "local contents"))
+        .when(inputFetcher)
+        .prefetchFiles(
+            any(),
+            any(),
+            argThat(arg -> arg.get().equals(ImmutableList.of(artifact))),
+            any(),
+            eq(Priority.CRITICAL),
+            eq(Reason.INPUTS));
+
+    Path actionFsPath = actionFs.getPath(artifact.getPath().asFragment());
+
+    assertThat(FileSystemUtils.readContent(actionFsPath, UTF_8)).isEqualTo("local contents");
+  }
+
+  @Test
   public void getInputStream_interruptedWhileFetchingRemoteOutputFile_throwsInterruptedIOException()
       throws Exception {
     ActionInputMap inputs = new ActionInputMap(1);

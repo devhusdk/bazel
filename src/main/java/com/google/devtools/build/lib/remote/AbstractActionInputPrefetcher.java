@@ -548,17 +548,17 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
               Lists.transform(
                   ImmutableSet.copyOf(symlinks.reverse()).asList(), this::plantSymlink));
 
-      if (!canDownloadFile(inputPath, metadata)) {
-        // If the artifact is a declared ("unresolved") symlink, it can't be "downloaded", but the
-        // symlink logic above creates it.
-        return toListenableFuture(plantSymlinks);
-      }
-
       for (var symlink : symlinks) {
         // A symlink may be located at an ancestor of the path, e.g. at the root of the tree
         // artifact that a TreeFileArtifact belongs to or at a directory of an external repo, so the
         // part of the path below it has to be translated relative to its target.
         inputPath = symlink.resolveOne(inputPath);
+      }
+
+      if (!canDownloadFile(inputPath, metadata)) {
+        // If the artifact is a declared ("unresolved") symlink, it can't be "downloaded", but the
+        // symlink logic above creates it.
+        return toListenableFuture(plantSymlinks);
       }
 
       @Nullable Path treeRootPath = maybeGetTreeRoot(input, metadataSupplier);
@@ -792,6 +792,11 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
         path = treeRoot.getRelative(treeRootRelativePath);
       } else {
         path = maybeResolveSymlink(path);
+      }
+      if (!metadata.isRemote() && !forceRefetch(path)) {
+        // The output of a rewound action is a symlink to a file that isn't the output of such an
+        // action, e.g. a source file, which must never be overwritten.
+        return Completable.complete();
       }
       permissionsMode =
           execRoot.getFileSystem() instanceof LazyMaterializer materializer
