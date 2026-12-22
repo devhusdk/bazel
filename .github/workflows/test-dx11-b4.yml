@@ -1,0 +1,177 @@
+# Tests dx11-test-output-groups, dx10-fetch-module-files-once, dx11-recorded-input-excludes and
+# dx10-exec-baseline-platform together, tests lockfile-unknown-input, and measures
+# dx10-fetch-module-files-once and dx10-parse-lockfile-early. Not for a release: this branch is
+# those branches plus this file and proof/.
+name: dx11 batch B4
+
+on:
+  push:
+    branches: [test-dx11-b4]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  BASE: 710f0d61ae14087884303f29e0b9e3762067d747
+  LOCKFILE_MASTER: 10b6265f78580ee52feca33f767d6b251379209d
+  PARSE_EARLY: baf9773dd6bdce88c1b9216575a4e0207888674c
+  BZLMOD: src/main/java/com/google/devtools/build/lib/bazel/bzlmod
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+defaults:
+  run:
+    # With pipefail.
+    shell: bash
+
+jobs:
+  java:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the changes
+        run: >-
+          bazel --output_user_root=/tmp/b test --keep_going --test_output=errors
+          //src/test/java/com/google/devtools/build/lib/analysis:BuildViewTest
+          //src/test/java/com/google/devtools/build/lib/analysis:OutputGroupProviderTest
+          //src/test/java/com/google/devtools/build/lib/analysis:TopLevelArtifactHelperTest
+          //src/test/java/com/google/devtools/build/lib/analysis/config:BuildConfigurationFunctionTest
+          //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
+          //src/test/java/com/google/devtools/build/lib/buildtool:OutputArtifactConflictTest
+          //src/test/java/com/google/devtools/build/lib/rules:rules_tests
+          //src/test/java/com/google/devtools/build/lib/query2/cquery:FilesOutputFormatterCallbackTest
+          //src/test/java/com/google/devtools/build/lib/skyframe:SequencedSkyframeExecutorTest
+      - name: Exactly the new tests fail without the changes
+        if: success() || failure()
+        run: |
+          rm -rf "$(bazel --output_user_root=/tmp/b info bazel-testlogs)"
+          git checkout -q "$BASE" -- src/main
+          code=0
+          bazel --output_user_root=/tmp/b test --keep_going --test_output=errors \
+            //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests \
+            //src/test/java/com/google/devtools/build/lib/rules:rules_tests || code=$?
+          # 3 is failed tests, which failures.py compares with the expected ones.
+          [[ $code == 3 ]]
+          python3 proof/failures.py "$(bazel --output_user_root=/tmp/b info bazel-testlogs)" \
+            testParse_rejectsInvalidRepoCacheFriendlyPaths \
+            testSingleVersionOverridePatches_absentPatch \
+            testSingleVersionOverridePatches_requestsModuleFileOnce | tee -a "$GITHUB_STEP_SUMMARY"
+
+  shell:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the changes
+        run: >-
+          bazel --output_user_root=/tmp/b test --keep_going --test_output=errors
+          //src/test/shell/integration:build_event_stream_test
+          //src/test/shell/integration:flags_scoping_integration_tests
+          //src/test/shell/integration:platform_based_flags_test
+          //src/test/shell/integration:test_test
+          //src/test/py/bazel:bazel_lockfile_test
+          //src/test/py/bazel:bazel_overrides_test
+      - name: Exactly these output group tests fail without the changes
+        if: success() || failure()
+        run: |
+          rm -rf "$(bazel --output_user_root=/tmp/b info bazel-testlogs)"
+          git checkout -q "$BASE" -- src/main
+          code=0
+          bazel --output_user_root=/tmp/b test --test_output=errors \
+            --test_filter='test_*output_group*' //src/test/shell/integration:test_test || code=$?
+          [[ $code == 3 ]]
+          python3 proof/failures.py "$(bazel --output_user_root=/tmp/b info bazel-testlogs)" \
+            test_default_output_group_built_for_tested_targets_only_skymeld \
+            test_default_output_group_built_for_tested_targets_only_no_skymeld \
+            test_default_output_group_not_built_for_untested_targets_by_kind_of_test \
+            test_default_output_group_of_aspect_not_built_for_tested_target \
+            test_reported_output_groups_of_tested_and_untested_targets | tee -a "$GITHUB_STEP_SUMMARY"
+
+  lockfile-master:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.LOCKFILE_MASTER }}
+          fetch-depth: 2
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the changes
+        working-directory: bazel
+        run: >-
+          bazel --output_user_root=/tmp/b test --keep_going --test_output=errors
+          //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+          //src/test/java/com/google/devtools/build/lib/rules:rules_tests
+          //src/test/py/bazel:bazel_lockfile_test
+      - name: Exactly the new test fails without the last commit
+        if: success() || failure()
+        working-directory: bazel
+        run: |
+          rm -rf "$(bazel --output_user_root=/tmp/b info bazel-testlogs)"
+          git checkout -q HEAD^ -- src/main
+          code=0
+          bazel --output_user_root=/tmp/b test --test_output=errors \
+            //src/test/java/com/google/devtools/build/lib/rules:rules_tests || code=$?
+          [[ $code == 3 ]]
+          python3 ../proof/proof/failures.py "$(bazel --output_user_root=/tmp/b info bazel-testlogs)" \
+            testParse_rejectsInvalidRepoCacheFriendlyPaths | tee -a "$GITHUB_STEP_SUMMARY"
+
+  bench:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          path: bazel
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/rules_dx
+          path: rules_dx
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build Bazel with neither change, with the first and with both
+        working-directory: bazel
+        run: |
+          build() {
+            bazel --output_user_root=/tmp/b build -c opt --stamp --embed_label=10.0.0-dx10 //src:bazel
+            install -m 755 bazel-bin/src/bazel "$RUNNER_TEMP/bazel-$1"
+          }
+          git checkout -q "$BASE" -- "$BZLMOD/ModuleFileFunction.java"
+          build neither
+          git checkout -q "$GITHUB_SHA" -- "$BZLMOD/ModuleFileFunction.java"
+          build fetch-once
+          git fetch -q origin "$PARSE_EARLY"
+          git checkout -q "$PARSE_EARLY" -- "$BZLMOD/BazelModuleResolutionFunction.java"
+          build both
+          bazel --output_user_root=/tmp/b shutdown
+      - name: Measure
+        run: >-
+          python3 bazel/proof/bench.py "$PWD/rules_dx" 9
+          neither="$RUNNER_TEMP/bazel-neither"
+          fetch-once="$RUNNER_TEMP/bazel-fetch-once"
+          both="$RUNNER_TEMP/bazel-both"
+          | tee -a "$GITHUB_STEP_SUMMARY"
