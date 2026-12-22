@@ -157,6 +157,7 @@ java_test(
         "//src/main/java/com/google/devtools/build/lib/packages/metrics",
         "//src/main/java/com/google/devtools/build/lib/remote/util:tracing_metadata_utils",
         "//src/main/java/com/google/devtools/build/lib/runtime:blaze_command_cluster",
+        "//src/main/java/com/google/devtools/build/lib/runtime:blaze_command_result",
         "//src/main/java/com/google/devtools/build/lib/runtime:build_summary_stats_module",
         "//src/main/java/com/google/devtools/build/lib/runtime:no_spawn_cache_module",
         "//src/main/java/com/google/devtools/build/lib/util:abrupt_exit_exception",
