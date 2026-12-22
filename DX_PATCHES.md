@@ -69,6 +69,8 @@ One commit per PR, its head adapted to the base where needed.
 - Propagate analysis phase flags to the no-config configuration (#31309).
 - Path mapping support for `cc_common` (#30789).
 - Reset `--allow_analysis_failures` in the exec transition (#33254).
+- Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
+  share the regular exec configuration.
 - Skip `select()` branches set to None in the `values` check (#33304, fixes #33303).
 - Delegate `select()` key visibility to symbolic macros (#33302).
 - Redact credential flags in `--announce_rc` output (#33373, fixes #33372).
