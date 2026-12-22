@@ -47,6 +47,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -2281,6 +2282,29 @@ public final class LocalRepoContentsCacheTest {
     // The space of entries that an earlier check deleted can become free during this one.
     assertThat(LocalRepoContentsCache.missingSpace(1500, 500, 1500, 100)).isEqualTo(0);
     assertThat(LocalRepoContentsCache.missingSpace(1500, 500, 1499, 100)).isEqualTo(900);
+  }
+
+  @Test
+  public void usableSpaceOf_tellsAFullDiskFromUnknownSpace() throws Exception {
+    assertThat(LocalRepoContentsCache.usableSpaceOf(fileOnDisk(/* usable= */ 0, /* total= */ 9)))
+        .isEqualTo(0);
+    // As a full disk, this would delete every entry that isn't in use.
+    var unknown = fileOnDisk(/* usable= */ 0, /* total= */ 0);
+    assertThrows(IOException.class, () -> LocalRepoContentsCache.usableSpaceOf(unknown));
+  }
+
+  private static File fileOnDisk(long usable, long total) {
+    return new File("file") {
+      @Override
+      public long getUsableSpace() {
+        return usable;
+      }
+
+      @Override
+      public long getTotalSpace() {
+        return total;
+      }
+    };
   }
 
   @Test

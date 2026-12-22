@@ -35,7 +35,6 @@ import com.google.devtools.build.lib.server.IdleTaskException;
 import com.google.devtools.build.lib.util.FileSystemLock;
 import com.google.devtools.build.lib.util.FileSystemLock.LockAlreadyHeldException;
 import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
-import com.google.devtools.build.lib.util.StringEncoding;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileStatus;
@@ -43,10 +42,10 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.file.Files;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -269,13 +268,7 @@ public final class LocalRepoContentsCache {
     long of(Path path) throws IOException;
   }
 
-  // Unlike File#getUsableSpace, this doesn't return 0 on failure, which would look like a full disk
-  // and delete the whole cache.
-  private UsableSpace usableSpace =
-      path ->
-          Files.getFileStore(
-                  java.nio.file.Path.of(StringEncoding.internalToPlatform(path.getPathString())))
-              .getUsableSpace();
+  private UsableSpace usableSpace = path -> usableSpaceOf(path.getPathFile());
 
   /** The lease files of one command in one cache, and the entries listed in them. */
   private record Lease(
@@ -938,6 +931,24 @@ public final class LocalRepoContentsCache {
         }
       }
     };
+  }
+
+  /**
+   * Returns how many bytes this process can still write to the file system of an existing file.
+   *
+   * <p>This doesn't use {@link java.nio.file.Files#getFileStore}, which fails with "Mount point not
+   * found" if the mount of the file isn't listed, as in some containers and chroots.
+   *
+   * @throws IOException if that is unknown, which must not look like a full disk
+   */
+  @VisibleForTesting
+  static long usableSpaceOf(File file) throws IOException {
+    long usable = file.getUsableSpace();
+    // Both return 0 on failure.
+    if (usable == 0 && file.getTotalSpace() == 0) {
+      throw new IOException("Could not determine the free disk space of " + file);
+    }
+    return usable;
   }
 
   private void freeSpace(long minFreeSpace) throws InterruptedException, IOException {
