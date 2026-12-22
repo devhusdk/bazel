@@ -211,6 +211,9 @@ Not filed yet:
   can block the deletion of another one's sandbox. For that case, a new worker skips IDs whose
   directory exists. On another drive or without a free hard link (NTFS allows 1024) the file is
   copied, with a warning in the server log.
+  With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
+  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
+  A worker's own files now stay in place while their contents are the same.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).

@@ -46,22 +46,27 @@ final class WorkerExecRoot {
   private static final PathFragment JVM_MODULES = PathFragment.create("lib/modules");
 
   /**
-   * Whether the {@link #JVM_MODULES} that a worker process runs from are hard linked into its
-   * sandbox. On Windows Server 2025, {@code stat()} of the C runtime returns a size of 0 for a
-   * symlink to that file, and the JVM doesn't start ("Unable to load ...lib/modules").
+   * Whether the files that a worker process runs from are staged in the way that Windows needs.
    *
-   * <p>All other files stay symlinks. A new hard link changes the source file's change time, so the
-   * next build has to check that file's contents again. And while any process has a file open,
-   * Windows deletes none of its hard links, not even one in the sandbox of another worker.
+   * <p>Windows doesn't delete a file that a process has open. A staged regular file with the right
+   * contents therefore stays in place for the next request. Without {@code
+   * --windows_enable_symlinks}, that is every file, since symlinks are emulated with copies.
+   *
+   * <p>The {@link #JVM_MODULES} are hard linked. On Windows Server 2025, {@code stat()} of the C
+   * runtime returns a size of 0 for a symlink to that file, and the JVM doesn't start ("Unable to
+   * load ...lib/modules"). All other files stay symlinks. A new hard link changes the source file's
+   * change time, so the next build has to check that file's contents again. And while any process
+   * has a file open, Windows deletes none of its hard links, not even one in the sandbox of another
+   * worker.
    */
-  private static final boolean HARD_LINK_JVM_MODULES = OS.getCurrent() == OS.WINDOWS;
+  private static final boolean STAGE_FOR_WINDOWS = OS.getCurrent() == OS.WINDOWS;
 
   private final Path workDir;
   private final Path execRoot;
   private final List<PathFragment> extraDirs;
 
   private final boolean useInMemoryTracking;
-  private final boolean hardLinkJvmModules;
+  private final boolean stageForWindows;
   @Nullable private SandboxContents sandboxContents;
   private long sandboxContentsTimestamp;
 
@@ -75,7 +80,7 @@ final class WorkerExecRoot {
    */
   public WorkerExecRoot(
       Path workDir, Path execRoot, List<PathFragment> extraDirs, boolean useInMemoryTracking) {
-    this(workDir, execRoot, extraDirs, useInMemoryTracking, HARD_LINK_JVM_MODULES);
+    this(workDir, execRoot, extraDirs, useInMemoryTracking, STAGE_FOR_WINDOWS);
   }
 
   @VisibleForTesting
@@ -84,12 +89,12 @@ final class WorkerExecRoot {
       Path execRoot,
       List<PathFragment> extraDirs,
       boolean useInMemoryTracking,
-      boolean hardLinkJvmModules) {
+      boolean stageForWindows) {
     this.workDir = workDir;
     this.execRoot = execRoot;
     this.extraDirs = extraDirs;
     this.useInMemoryTracking = useInMemoryTracking;
-    this.hardLinkJvmModules = hardLinkJvmModules;
+    this.stageForWindows = stageForWindows;
   }
 
   public void createFileSystem(
@@ -111,14 +116,11 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // These files must stay in place while the worker runs, since it has them open and Windows
-    // wouldn't delete them.
-    ImmutableSet<PathFragment> filesToHardLink =
-        hardLinkJvmModules ? getJvmModules(workerFiles) : ImmutableSet.of();
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
-          return filesToHardLink.contains(file)
+          return stageForWindows
+              && workerFiles.contains(file)
               && hasSameContents(path, inputs.getFiles().get(file));
         };
 
@@ -152,7 +154,11 @@ final class WorkerExecRoot {
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
     SandboxHelpers.createDirectories(dirsToCreate, workDir, /* strict= */ false);
-    createInputs(inputsToCreate, inputs, workDir, filesToHardLink);
+    createInputs(
+        inputsToCreate,
+        inputs,
+        workDir,
+        /* filesToHardLink= */ stageForWindows ? getJvmModules(workerFiles) : ImmutableSet.of());
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
     if (useInMemoryTracking) {
@@ -169,7 +175,7 @@ final class WorkerExecRoot {
         filesToCreate,
         inputs,
         dir,
-        HARD_LINK_JVM_MODULES ? getJvmModules(filesToCreate) : ImmutableSet.of());
+        STAGE_FOR_WINDOWS ? getJvmModules(filesToCreate) : ImmutableSet.of());
   }
 
   private static ImmutableSet<PathFragment> getJvmModules(Set<PathFragment> workerFiles) {

@@ -24,6 +24,7 @@ import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.testing.junit.testparameterinjector.TestParameter;
@@ -38,7 +39,7 @@ import org.junit.runner.RunWith;
 @RunWith(TestParameterInjector.class)
 public class WorkerExecRootTest {
 
-  private final HardLinkCountingFileSystem fileSystem = new HardLinkCountingFileSystem();
+  private final WindowsLikeFileSystem fileSystem = new WindowsLikeFileSystem();
 
   /** The global execroot directory, where real files live. */
   private Path execRoot;
@@ -224,7 +225,7 @@ public class WorkerExecRootTest {
             // The JDK that is compiled against, an input of the request.
             .addAndCreateInputFile("target_jdk/lib/modules", "target_jdk/lib/modules", "modules");
 
-    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+    createFileSystem(newExecRootForWindows(/* useInMemoryTracking= */ false), sandboxHelper);
 
     assertIsHardLink("jdk/lib/modules", execRoot.getRelative("jdk/lib/modules"));
     for (String symlink : ImmutableList.of("jdk/bin/java.exe", "target_jdk/lib/modules")) {
@@ -243,7 +244,7 @@ public class WorkerExecRootTest {
             .addInputFile("missing/lib/modules", "missing/lib/modules")
             .addWorkerFile("missing/lib/modules");
 
-    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+    createFileSystem(newExecRootForWindows(/* useInMemoryTracking= */ false), sandboxHelper);
 
     for (String symlink : ImmutableList.of("dir/lib/modules", "missing/lib/modules")) {
       assertThat(workDir.getRelative(symlink).readSymbolicLink())
@@ -261,7 +262,7 @@ public class WorkerExecRootTest {
     execRoot.getRelative("lib").createDirectory();
     execRoot.getRelative("lib/modules").createSymbolicLink(execRoot.getRelative("cache/modules"));
 
-    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+    createFileSystem(newExecRootForWindows(/* useInMemoryTracking= */ false), sandboxHelper);
 
     assertIsHardLink("lib/modules", execRoot.getRelative("cache/modules"));
   }
@@ -273,7 +274,7 @@ public class WorkerExecRootTest {
         new SandboxHelper(execRoot, workDir)
             .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
             .addWorkerFile("lib/modules");
-    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
     createFileSystem(workerExecRoot, sandboxHelper);
     // In-memory tracking only looks at the files of a directory that has changed.
     sandboxHelper.createExecRootFile("lib/hsperfdata", "leftover");
@@ -292,7 +293,7 @@ public class WorkerExecRootTest {
         new SandboxHelper(execRoot, workDir)
             .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
             .addWorkerFile("lib/modules");
-    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
     createFileSystem(workerExecRoot, sandboxHelper);
     Path staged = workDir.getRelative("lib/modules");
     staged.delete();
@@ -319,7 +320,7 @@ public class WorkerExecRootTest {
             .addWorkerFile("cfg/lib/modules");
     execRoot.getRelative("k8-opt-exec/lib/modules").setLastModifiedTimeNanos(1000);
     execRoot.getRelative("k8-opt-exec-ST-1/lib/modules").setLastModifiedTimeNanos(2000);
-    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
 
     for (SandboxHelper request : ImmutableList.of(first, second, second, first)) {
       createFileSystem(workerExecRoot, request);
@@ -330,13 +331,42 @@ public class WorkerExecRootTest {
   }
 
   @Test
+  public void keepsCopiedWorkerFilesForTheNextRequest(@TestParameter boolean useInMemoryTracking)
+      throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("bin/builder.jar", "bin/builder.jar", "builder")
+            .addWorkerFile("bin/builder.jar")
+            .addAndCreateInputFile("bin/A.java", "bin/A.java", "old");
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
+    createFileSystem(workerExecRoot, sandboxHelper);
+    Path staged = workDir.getRelative("bin/builder.jar");
+    assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
+    long nodeId = staged.stat(Symlinks.NOFOLLOW).getNodeId();
+    // In-memory tracking only looks at the files of a directory that has changed.
+    sandboxHelper.createExecRootFile("bin/leftover", "leftover");
+    sandboxHelper.createWorkspaceDirFile("bin/A.java", "new");
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    // The worker process has this file open, so it can't be replaced on Windows.
+    assertThat(staged.stat(Symlinks.NOFOLLOW).getNodeId()).isEqualTo(nodeId);
+    // An input of the request can have changed, so it is always staged again.
+    assertThat(
+            FileSystemUtils.readContent(
+                workDir.getRelative("bin/A.java"), Charset.defaultCharset()))
+        .isEqualTo("new");
+  }
+
+  @Test
   public void copiesAWorkerFileWithoutFreeHardLinks() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
             .addAndCreateInputFile("lib/modules", "lib/modules", "modules")
             .addWorkerFile("lib/modules");
     fileSystem.hardLinksFail = true;
-    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(/* useInMemoryTracking= */ false);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
@@ -363,7 +393,7 @@ public class WorkerExecRootTest {
         new SandboxHelper(execRoot, workDir)
             .addInputFile("lib/modules", "lib/modules")
             .addWorkerFile("lib/modules");
-    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(/* useInMemoryTracking= */ false);
 
     createFileSystem(workerExecRoot, sandboxHelper);
 
@@ -378,13 +408,13 @@ public class WorkerExecRootTest {
     assertThat(staged.stat().getNodeId()).isEqualTo(nodeId);
   }
 
-  private WorkerExecRoot newHardLinkingExecRoot(boolean useInMemoryTracking) {
+  private WorkerExecRoot newExecRootForWindows(boolean useInMemoryTracking) {
     return new WorkerExecRoot(
         workDir,
         execRoot,
         ImmutableList.of(),
         useInMemoryTracking,
-        /* hardLinkJvmModules= */ true);
+        /* stageForWindows= */ true);
   }
 
   private static void createFileSystem(WorkerExecRoot workerExecRoot, SandboxHelper sandboxHelper)
@@ -401,11 +431,13 @@ public class WorkerExecRootTest {
         .isEqualTo(source.stat(Symlinks.NOFOLLOW).getNodeId());
   }
 
-  private static final class HardLinkCountingFileSystem extends InMemoryFileSystem {
+  private static final class WindowsLikeFileSystem extends InMemoryFileSystem {
     private int hardLinksCreated = 0;
     private boolean hardLinksFail = false;
+    // As without --windows_enable_symlinks.
+    private boolean copiesInsteadOfSymlinks = false;
 
-    HardLinkCountingFileSystem() {
+    WindowsLikeFileSystem() {
       super(DigestHashFunction.SHA256);
     }
 
@@ -417,6 +449,19 @@ public class WorkerExecRootTest {
       }
       super.createFSDependentHardLink(linkPath, originalPath);
       hardLinksCreated++;
+    }
+
+    @Override
+    public void createSymbolicLink(
+        PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
+        throws IOException {
+      if (!copiesInsteadOfSymlinks) {
+        super.createSymbolicLink(linkPath, targetFragment, type);
+        return;
+      }
+      Path target = getPath(targetFragment);
+      Path link = getPath(linkPath);
+      FileSystemUtils.copyFile(target, link);
     }
   }
 }
