@@ -298,6 +298,10 @@ Not filed yet:
   the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
   otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
   stops with an error that names the path.
+- Limit glibc's malloc arenas of the server on Linux: the client sets `MALLOC_ARENA_MAX` for it
+  unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
+  there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
+  `bazel run` don't see the variable, and batch mode doesn't set it.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
