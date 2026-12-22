@@ -103,9 +103,11 @@ public final class GlobFunctionTest extends GlobTestBase {
   }
 
   @Override
-  protected Iterable<String> getSubpackagesMatches(String pattern) throws Exception {
-    return Iterables.transform(
-        runSingleGlob(pattern, Globber.Operation.SUBPACKAGES).getMatches(),
-        Functions.toStringFunction());
+  protected void assertSubpackageMatches(String pattern, String... expecteds) throws Exception {
+    assertThat(
+            Iterables.transform(
+                runSingleGlob(pattern, Globber.Operation.SUBPACKAGES).getMatches(),
+                Functions.toStringFunction()))
+        .containsExactlyElementsIn(ImmutableList.copyOf(expecteds));
   }
 }
