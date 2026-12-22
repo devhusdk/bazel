@@ -1638,30 +1638,39 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertGreater(mtimes['host_tool'], long_ago)
     self.assertEqual(mtimes['other_tool'], long_ago)
 
+  def queryOnlyEntries(self):
+    # LocalRepoContentsCacheTest checks that GC deletes these after a day.
+    names = []
+    for name, recorded_inputs in self.toolEntries().items():
+      marker = recorded_inputs[: -len('.recorded_inputs')] + '.query_only'
+      if (
+          os.path.exists(marker)
+          and os.stat(recorded_inputs).st_mtime_ns
+          <= os.stat(marker).st_mtime_ns
+      ):
+        names.append(name)
+    return names
+
   def testQueryMarksTheEntriesThatNoBuildUses(self):
     self.scratchToolRepos()
 
-    def query_only_entries():
-      # LocalRepoContentsCacheTest checks that GC deletes these after a day.
-      names = []
-      for name, recorded_inputs in self.toolEntries().items():
-        marker = recorded_inputs[: -len('.recorded_inputs')] + '.query_only'
-        if (
-            os.path.exists(marker)
-            and os.stat(recorded_inputs).st_mtime_ns
-            <= os.stat(marker).st_mtime_ns
-        ):
-          names.append(name)
-      return names
-
     # The query fetches the repos of both select() branches.
     self.RunBazel(['query', 'deps(//:tools)'])
-    self.assertCountEqual(query_only_entries(), ['host_tool', 'other_tool'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
 
     # The build uses only one of them.
     self.RunBazel(['build', '//:tools'])
     self.assertCountEqual(self.toolEntries(), ['host_tool', 'other_tool'])
-    self.assertCountEqual(query_only_entries(), ['other_tool'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
+
+  def testBuildWithoutIncrementalStateUsesTheEntriesOfAQuery(self):
+    self.scratchToolRepos()
+    self.RunBazel(['query', 'deps(//:tools)'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The graph of this build has no reverse edges.
+    self.RunBazel(['build', '--notrack_incremental_state', '//:tools'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
 
 
 if __name__ == '__main__':
