@@ -939,7 +939,9 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(args)
 
     # GC'd while server is alive: not cached, but also no crash
-    self.sleepUntilCacheEmpty()
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
@@ -987,7 +989,9 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertNotEqual(exit_code, 0)
     self.assertIn('No space left on device', '\n'.join(stderr))
-    self.sleepUntilCacheEmpty()
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
 
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
@@ -1689,6 +1693,11 @@ class RepoContentsCacheTest(test_base.TestBase):
     # fetches it again into a new entry, which the idle garbage collection
     # makes share the contents with the first one.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(['build', '@my_repo//:haha'])
+    # Garbage collection leaves the contents of recently used entries alone.
+    long_unused = time.time() - 4 * 60 * 60
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (long_unused, long_unused))
     self.RunBazel(
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )

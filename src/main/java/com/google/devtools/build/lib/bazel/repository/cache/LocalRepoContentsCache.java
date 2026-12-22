@@ -124,7 +124,8 @@ import javax.annotation.concurrent.GuardedBy;
  * directories, whose names start with {@link #READ_ONLY_PREFIX}. Garbage collection then makes
  * entries with identical read-only contents share one copy in {@link #SHARED_CONTENTS_DIR}, which
  * their contents directory becomes a symlink to: a change to a .bzl file that a repo rule loads
- * changes the predeclared inputs hash of its repos, even if it doesn't change what they contain. A
+ * changes the predeclared inputs hash of its repos, even if it doesn't change what they contain.
+ * Entries that a command used within {@link #SHARING_MIN_AGE} keep their own contents until then. A
  * shared copy is deleted once no entry links it. It counts once for the limit on the size and for
  * free space, which only delete it together with all entries that link it, once none of them is in
  * use.
@@ -296,6 +297,13 @@ public final class LocalRepoContentsCache {
   private static final Duration FREE_SPACE_MIN_AGE = TOUCH_INTERVAL.plusHours(2);
 
   /**
+   * How long ago the {@link #lastUseNanos} of an entry must be for its contents to be replaced by a
+   * symlink to identical shared ones. That moves its own contents away, which a program that {@code
+   * bazel run} started may still use, as with {@link #FREE_SPACE_MIN_AGE}.
+   */
+  private static final Duration SHARING_MIN_AGE = FREE_SPACE_MIN_AGE;
+
+  /**
    * How long ago the {@link #lastUseNanos} of an entry that no command that analyzes ever used must
    * be for it to be deleted. A query over all dependencies fetches the repos of every host and
    * every {@code select()} branch, although builds on this machine need only a few of them. A day
@@ -368,8 +376,8 @@ public final class LocalRepoContentsCache {
   /**
    * The contents directories of the entries whose last use this server couldn't record, for example
    * because the disk is full. They may look old although a repo of this server links them, so it
-   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}. Every
-   * command tries again when it starts and ends.
+   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}, and
+   * doesn't make them share contents. Every command tries again when it starts and ends.
    */
   private final Set<Path> unrecordedUses = ConcurrentHashMap.newKeySet();
 
@@ -1374,6 +1382,9 @@ public final class LocalRepoContentsCache {
     try (var freeSpaceLock =
         FileSystemLock.tryGet(root.getChild(FREE_SPACE_LOCK_PATH), LockMode.EXCLUSIVE)) {
       Path trashDir = ensureTrashDir();
+      if (!isOwnDirectory(trashDir) || !isOwnDirectory(sharedContentsDir())) {
+        return;
+      }
       Instant now = fileSystemNow();
       Instant stagedMarkerCutoff = now.minus(STAGED_MARKER_MAX_AGE);
       deleteTrash(trashDir, stagedMarkerCutoff);
@@ -1451,6 +1462,9 @@ public final class LocalRepoContentsCache {
     Instant queryOnlyCutoff = maxAge.isZero() ? Instant.MIN : now.minus(QUERY_ONLY_MAX_AGE);
     Instant stagedMarkerCutoff = now.minus(STAGED_MARKER_MAX_AGE);
     Path trashDir = ensureTrashDir();
+    if (!isOwnDirectory(trashDir) || !isOwnDirectory(sharedContentsDir())) {
+      return;
+    }
     // Going through all entries can take minutes on a busy machine, and a new command interrupts it.
     // Delete what an interrupted run moved to the trash first, so that a server that is never idle
     // for long enough to finish still frees disk space.
@@ -1527,7 +1541,7 @@ public final class LocalRepoContentsCache {
     if (readOnly && !leasesUnreadable) {
       // This reads entries of any size, and a new command interrupts it. So nothing else may wait
       // for it, although the limit on the size counts identical entries separately until then.
-      shareIdenticalContents(leases, trashDir);
+      shareIdenticalContents(leases, now.minus(SHARING_MIN_AGE), trashDir);
       deleteTrash(trashDir, stagedMarkerCutoff);
     }
   }
@@ -1583,8 +1597,13 @@ public final class LocalRepoContentsCache {
       throws InterruptedException, IOException {
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
     // Read each mtime once: other servers can touch entries meanwhile, and sorting by keys that
-    // change can throw.
-    record SortedRepo(CandidateRepo repo, boolean queryOnly, long lastAnalyzedNanos) {}
+    // change can throw. This also runs for every entry of the cache with the lock held.
+    record SortedRepo(CandidateRepo repo, long lastAnalyzedNanos, boolean queryOnly) {
+      static SortedRepo of(CandidateRepo repo) {
+        long lastAnalyzedNanos = LocalRepoContentsCache.lastAnalyzedNanos(repo);
+        return new SortedRepo(repo, lastAnalyzedNanos, isQueryOnly(repo, lastAnalyzedNanos));
+      }
+    }
     // Sort the entries by the descending mtime of their recorded inputs files, so that
     // deduplication keeps around the most recent one. Those that only queries used come last, since
     // garbage collection would delete them earlier than an identical one that a build used.
@@ -1592,24 +1611,22 @@ public final class LocalRepoContentsCache {
         entryDir.getDirectoryEntries().stream()
             .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
             .map(CandidateRepo::fromRecordedInputsFile)
-            .map(repo -> new SortedRepo(repo, isQueryOnly(repo), lastAnalyzedNanos(repo)))
+            .map(SortedRepo::of)
             .sorted(
                 comparing(SortedRepo::queryOnly)
                     .thenComparing(comparingLong(SortedRepo::lastAnalyzedNanos).reversed()))
-            .map(SortedRepo::repo)
             .collect(toImmutableList());
     var seen = new HashSet<HashCode>();
-    for (CandidateRepo candidate : candidates) {
+    for (SortedRepo sorted : candidates) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
+      CandidateRepo candidate = sorted.repo();
       try {
         boolean isLeased = leased.contains(candidate.id());
         if (!isLeased
-            && (isBefore(lastAnalyzedNanos(candidate), cutoff)
-                || (isQueryOnly(candidate)
-                    && !unrecordedUses.contains(candidate.contentsDir())
-                    && isBefore(lastUseNanos(candidate), queryOnlyCutoff))
+            && (isBefore(sorted.lastAnalyzedNanos(), cutoff)
+                || (sorted.queryOnly() && !usedSince(candidate, queryOnlyCutoff))
                 // Left by a garbage collection that died while it made the entry share its
                 // contents.
                 || !candidate.contentsDir().isDirectory())) {
@@ -1902,6 +1919,20 @@ public final class LocalRepoContentsCache {
   }
 
   /**
+   * Returns whether garbage collection may move files to and delete files from a directory of the
+   * cache, or creates it as it doesn't exist. If it is a symlink, what is in it may be someone
+   * else's, and moving entries there may not free any space in the cache.
+   */
+  private static boolean isOwnDirectory(Path dir) throws IOException {
+    if (!dir.exists(Symlinks.NOFOLLOW) || dir.isDirectory(Symlinks.NOFOLLOW)) {
+      return true;
+    }
+    logger.atWarning().atMostEvery(1, HOURS).log(
+        "Not collecting repo contents cache entries, since %s isn't a directory", dir);
+    return false;
+  }
+
+  /**
    * Deletes the entries of the layout older Bazel versions use, next to {@link #LAYOUT_DIR}, by
    * age, and their contents directories without recorded inputs. As they do, it holds the old
    * cache-wide lock exclusively, which their commands hold shared from start to end.
@@ -1924,6 +1955,9 @@ public final class LocalRepoContentsCache {
     }
     Path oldLock = path.getChild(LOCK_PATH);
     Path oldTrash = path.getChild(TRASH_PATH);
+    if (!isOwnDirectory(oldTrash)) {
+      return;
+    }
     for (String name : oldEntryDirs) {
       if (name.equals(TRASH_PATH)) {
         continue;
@@ -2216,8 +2250,10 @@ public final class LocalRepoContentsCache {
    * than a server is ever idle. So the entries of one size are linked before those of the next are
    * hashed, starting with the largest, which free the most space, and hashing an entry goes on
    * where it was interrupted.
+   *
+   * <p>Entries used since {@code usedCutoff} keep their own contents and aren't hashed.
    */
-  private void shareIdenticalContents(LeaseReader leases, Path trashDir)
+  private void shareIdenticalContents(LeaseReader leases, Instant usedCutoff, Path trashDir)
       throws InterruptedException, IOException {
     var entriesBySize = new TreeMap<Long, List<CandidateRepo>>(Comparator.reverseOrder());
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
@@ -2245,7 +2281,8 @@ public final class LocalRepoContentsCache {
         try {
           // Writable contents can't be shared, so they aren't measured.
           if (candidate.contentsDir().isDirectory(Symlinks.NOFOLLOW)
-              && isReadOnly(candidate.contentsDir())) {
+              && isReadOnly(candidate.contentsDir())
+              && !usedSince(candidate, usedCutoff)) {
             entriesBySize
                 .computeIfAbsent(getSize(candidate, trashDir), size -> new ArrayList<>())
                 .add(candidate);
@@ -2275,8 +2312,10 @@ public final class LocalRepoContentsCache {
           sharingsAmong(sameSize.getValue(), trashDir),
           leases,
           (sharing, leased) -> {
-            // A running command may read the contents, which would move away.
-            if (!leased.contains(sharing.entry().candidate().id())) {
+            // A running command may read the contents, which would move away, and so may a program
+            // started by one that used the entry since it was hashed.
+            CandidateRepo candidate = sharing.entry().candidate();
+            if (!leased.contains(candidate.id()) && !usedSince(candidate, usedCutoff)) {
               linkSharedContents(sharing.entry(), sharing.shared(), trashDir);
             }
           });
@@ -2872,22 +2911,32 @@ public final class LocalRepoContentsCache {
   private static long lastUseNanos(CandidateRepo candidate) {
     return Math.max(
         lastAnalyzedNanos(candidate),
-        getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), LOADED_SUFFIX)));
+        getSideFileTimeOrZero(candidate.contentsDir(), LOADED_SUFFIX));
+  }
+
+  /**
+   * Returns whether any command used an entry since {@code cutoff}, or this server uses it but
+   * couldn't record that.
+   */
+  private boolean usedSince(CandidateRepo candidate, Instant cutoff) {
+    return unrecordedUses.contains(candidate.contentsDir())
+        || !isBefore(lastUseNanos(candidate), cutoff);
   }
 
   /**
    * Returns whether a command that doesn't analyze added an entry and no command that analyzes has
-   * used it since. This compares two mtimes instead of having the first command that analyzes
-   * delete the file, which could fail and leave an entry that builds use looking like this one.
+   * used it since, given its {@link #lastAnalyzedNanos}. This compares two mtimes instead of having
+   * the first command that analyzes delete the file, which could fail and leave an entry that
+   * builds use looking like this one.
    *
    * <p>If a query of one user added the entry and builds of another use it, those can't update the
    * mtimes and it is still a query-only one. Garbage collection then deletes it once {@link
    * #QUERY_ONLY_MAX_AGE} has passed and no command leases it, and the next build fetches the repo
    * again.
    */
-  private static boolean isQueryOnly(CandidateRepo candidate) {
-    return lastAnalyzedNanos(candidate)
-        <= getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), QUERY_ONLY_SUFFIX));
+  private static boolean isQueryOnly(CandidateRepo candidate, long lastAnalyzedNanos) {
+    return lastAnalyzedNanos
+        <= getSideFileTimeOrZero(candidate.contentsDir(), QUERY_ONLY_SUFFIX);
   }
 
   /** An entry and when it was last used. */
@@ -3248,6 +3297,20 @@ public final class LocalRepoContentsCache {
       }
     }
     return size;
+  }
+
+  /**
+   * Like {@link #getLastModifiedTimeOrZero}, but for a file that most entries don't have. Garbage
+   * collection looks for it next to every entry of the cache, and a stat that throws costs several
+   * times as much as one that doesn't.
+   */
+  private static long getSideFileTimeOrZero(Path contentsDir, String suffix) {
+    try {
+      FileStatus status = sideFile(contentsDir, suffix).statIfFound();
+      return status == null ? 0L : status.getLastModifiedTimeNanos();
+    } catch (IOException e) {
+      return 0L;
+    }
   }
 
   private static long getLastModifiedTimeOrZero(Path path) {

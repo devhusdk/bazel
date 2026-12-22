@@ -3530,6 +3530,76 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_keepsAnEntryInsteadOfANewerIdenticalOneWithoutContents() throws Exception {
+    var cachePath = newCachePath();
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    letTimePass(entry, Duration.ofHours(1));
+    var incompleteEntry = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    incompleteEntry.contentsDir().deleteTree();
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(incompleteEntry.recordedInputsFile().exists()).isFalse();
+    assertThat(entry.recordedInputsFile().exists()).isTrue();
+    assertThat(entry.contentsDir().getRelative("sub/file").exists()).isTrue();
+  }
+
+  @Test
+  public void gc_deletesAndMovesNothingThroughATrashThatIsASymlink() throws Exception {
+    // Creating symlinks to directories needs a privilege on Windows.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    var cachePath = newCachePath();
+    Path repo = addRepo(cachePath, "first", "repo");
+    Path oldRepo = cachePath.getChild(hash('a')).getChild(uuidOf("old"));
+    oldRepo.createDirectoryAndParents();
+    oldRepo.setLastModifiedTimeNanos(1);
+    var outside = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var files = ImmutableList.of(outside.getChild("file"), outside.getChild("gc-file"));
+    for (Path file : files) {
+      FileSystemUtils.writeContentAsLatin1(file, "data");
+      file.setLastModifiedTimeNanos(1);
+    }
+    for (Path parent : ImmutableList.of(cachePath, root(cachePath))) {
+      parent.getChild(LocalRepoContentsCache.TRASH_PATH).createSymbolicLink(outside);
+    }
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 0);
+
+    cache.createGcIdleTask(Duration.ofDays(14), 1, Duration.ZERO).run();
+    cache.createFreeSpaceIdleTask(1).run();
+
+    assertThat(outside.getDirectoryEntries()).containsExactlyElementsIn(files);
+    assertThat(repo.exists()).isTrue();
+    assertThat(oldRepo.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_readsTheLastUseOfEachEntryOnce() throws Exception {
+    var reads = new ArrayList<String>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public long getLastModifiedTimeNanos(PathFragment path, boolean followSymlinks)
+                  throws IOException {
+                if (path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+                  reads.add(path.getBaseName());
+                }
+                return super.getLastModifiedTimeNanos(path, followSymlinks);
+              }
+            });
+    var first = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    var second = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    reads.clear();
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(reads)
+        .containsExactly(
+            first.recordedInputsFile().getBaseName(), second.recordedInputsFile().getBaseName());
+  }
+
+  @Test
   public void gc_deletesQueryOnlyFilesWithoutAnEntry() throws Exception {
     var cachePath = newCachePath();
     var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
@@ -3568,8 +3638,18 @@ public final class LocalRepoContentsCacheTest {
   /**
    * Fetches the repo of {@link #addFetchedRepo} again and moves it into the cache under the
    * predeclared inputs hash {@code hashLabel}, as after an edit to a .bzl file the repo rule loads.
+   * The entry looks unused for long enough to share its contents.
    */
   private static CandidateRepo fetchIntoCache(
+      LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
+      throws IOException, InterruptedException {
+    CandidateRepo entry = fetchIntoCacheNow(cache, outputBase, hashLabel, edit);
+    letTimePass(entry, Duration.ofHours(4));
+    return entry;
+  }
+
+  /** Like {@link #fetchIntoCache}, but the entry was used just now. */
+  private static CandidateRepo fetchIntoCacheNow(
       LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
       throws IOException, InterruptedException {
     Path repoDir = outputBase.getRelative("external/repo");
@@ -3990,6 +4070,76 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryForTwoHoursAfterItsLastUse() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+    // A program that `bazel run` started can still use these, although no lease lists them.
+    var built = fetchIntoCacheNow(cache, outputBase, "built", repoDir -> {});
+    var queried = fetchIntoCache(cache, outputBase, "queried");
+    FileSystemUtils.touchFile(loadedFile(queried.contentsDir()));
+
+    collectIdle(cache);
+
+    assertThat(ownsContents(built)).isTrue();
+    assertThat(ownsContents(queried)).isTrue();
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(ownsContents(second)).isFalse();
+
+    for (var entry : ImmutableList.of(built, queried)) {
+      letTimePass(entry, Duration.ofMinutes(119));
+    }
+    collectIdle(cache);
+    assertThat(ownsContents(built)).isTrue();
+    assertThat(ownsContents(queried)).isTrue();
+
+    for (var entry : ImmutableList.of(built, queried)) {
+      letTimePass(entry, Duration.ofHours(2));
+    }
+    collectIdle(cache);
+    assertThat(ownsContents(built)).isFalse();
+    assertThat(ownsContents(queried)).isFalse();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertIntact(first, second, built, queried);
+  }
+
+  @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryUsedSinceItWasHashed() throws Exception {
+    assumeUnixPermissions();
+    var used = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            if (path.getBaseName().equals("data")) {
+              PathFragment contentsDir = path.getParentDirectory().getParentDirectory();
+              if (used.compareAndSet(null, contentsDir)) {
+                // As a command of another server that ends before this entry is linked.
+                getPath(contentsDir)
+                    .replaceName(
+                        contentsDir.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                    .setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+              }
+            }
+            return super.getInputStream(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(used.get()).isNotNull();
+    var usedEntry = used.get().equals(first.contentsDir().asFragment()) ? first : second;
+    assertThat(ownsContents(usedEntry)).isTrue();
+    assertIntact(first, second);
+  }
+
+  @Test
   public void gc_readOnly_keepsTheContentsOfEntriesItCannotReadAndSharesTheOthers()
       throws Exception {
     assumeUnixPermissions();
@@ -4019,11 +4169,20 @@ public final class LocalRepoContentsCacheTest {
   public void gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsCannotBeCreated()
       throws Exception {
     assumeUnixPermissions();
-    Path outputBase = newCachePath();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createDirectoryAndParents(PathFragment path) throws IOException {
+            if (path.getBaseName().equals(LocalRepoContentsCache.SHARED_CONTENTS_DIR)) {
+              throw new IOException(path + " (Permission denied)");
+            }
+            super.createDirectoryAndParents(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
     var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
     var first = fetchIntoCache(cache, outputBase, "first");
     var second = fetchIntoCache(cache, outputBase, "second");
-    FileSystemUtils.writeContentAsLatin1(sharedContentsDir(outputBase), "not a directory");
 
     collectIdle(cache);
 
@@ -4218,6 +4377,88 @@ public final class LocalRepoContentsCacheTest {
     assertThat(recent.recordedInputsFile().exists()).isFalse();
     assertThat(sharedContentsDir(outputBase).getDirectoryEntries()).isEmpty();
     assertTrashIsEmpty(root(outputBase.getChild("cache")));
+  }
+
+  @Test
+  public void gc_deletesOnlyTheLinkOfAnEntryOnlyQueriesUsed() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    cache.setCommandAnalyzes(false);
+    var queried = fetchIntoCache(cache, outputBase, "queried");
+    cache.setCommandAnalyzes(true);
+    var built = fetchIntoCache(cache, outputBase, "built");
+    collectIdle(cache);
+    Path shared = linkedLongAgo(outputBase);
+    assertThat(queried.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    // Sharing the contents doesn't make the entry look like one that a build used.
+    assertThat(queryOnlyFile(queried).exists()).isTrue();
+    letTimePass(queried, Duration.ofDays(2));
+    letTimePass(built, Duration.ofDays(2));
+
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+
+    assertThat(queried.contentsDir().getParentDirectory().exists()).isFalse();
+    assertThat(sharedContents(outputBase)).containsExactly(shared);
+    assertThat(built.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    assertIntact(built);
+  }
+
+  @Test
+  public void useIdenticalEntry_ofABuildKeepsAnEntryOfAQueryWithSharedContents() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    Path cachePath = outputBase.getChild("cache");
+    var cache = newCache(cachePath, /* readOnly= */ true);
+    cache.setCommandAnalyzes(false);
+    var used = fetchIntoCache(cache, outputBase, "used");
+    var unused = fetchIntoCache(cache, outputBase, "unused");
+    collectIdle(cache);
+    Path shared = linkedLongAgo(outputBase);
+    var fetched = FetchedRepo.create(cachePath, "inputs");
+    var otherServer = newCache(cachePath, /* readOnly= */ true);
+    otherServer.setCommandAnalyzes(true);
+    otherServer.startCommand();
+
+    var entry =
+        otherServer.useIdenticalEntry(fetched.dir(), fetched.markerFile(), hashOf("used"));
+    otherServer.recordHit("repo", entry);
+    otherServer.endCommand();
+
+    assertThat(entry.contentsDir()).isEqualTo(used.contentsDir());
+    assertThat(fetched.dir().resolveSymbolicLinks()).isEqualTo(shared);
+    letTimePass(used, Duration.ofDays(2));
+    letTimePass(unused, Duration.ofDays(2));
+    otherServer.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+    assertThat(unused.contentsDir().getParentDirectory().exists()).isFalse();
+    assertThat(used.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+    assertIntact(used);
+  }
+
+  @Test
+  public void gc_deletesNothingInASharedContentsDirThatIsASymlink() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var a = fetchIntoCache(cache, outputBase, "a");
+    var b = fetchIntoCache(cache, outputBase, "b");
+    collectIdle(cache);
+    String name = sharedContents(outputBase).get(0).getBaseName();
+    // As if two caches had the same directory: the other one may use the contents.
+    Path outside = outputBase.getChild("outside");
+    sharedContentsDir(outputBase).renameTo(outside);
+    sharedContentsDir(outputBase).createSymbolicLink(outside);
+    for (var entry : ImmutableList.of(a, b)) {
+      entry.recordedInputsFile().setLastModifiedTimeNanos(1);
+    }
+    outside.getChild(name).setLastModifiedTimeNanos(1);
+    cache.setUsableSpace(path -> 0);
+
+    cache.createGcIdleTask(Duration.ofDays(1), 1, Duration.ZERO).run();
+    cache.createFreeSpaceIdleTask(1).run();
+
+    assertThat(outside.getChild(name).exists()).isTrue();
+    assertIntact(a, b);
   }
 
   @Test
@@ -5058,6 +5299,7 @@ public final class LocalRepoContentsCacheTest {
     Path shared = linkedLongAgo(outputBase);
     old.recordedInputsFile().setLastModifiedTimeNanos(100);
     other.recordedInputsFile().setLastModifiedTimeNanos(200);
+    recent.recordedInputsFile().setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
 
     freeSpace(cachePath, 1_000_000);
 

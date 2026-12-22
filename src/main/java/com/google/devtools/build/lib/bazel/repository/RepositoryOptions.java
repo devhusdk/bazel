@@ -218,16 +218,16 @@ public abstract class RepositoryOptions extends OptionsBase {
           can still write to them. Files with more than one hard link, such as those linked from the
           repository cache with `--experimental_repository_cache_hardlinks`, stay writable. Repos
           from the remote repo contents cache aren't made read-only. Garbage collection makes cached
-          repos with identical contents share one read-only copy. It ignores extended attributes and
-          ACLs, such as those of macOS, so repos that differ only in these share the copy of one of
-          them. Bazel versions without this flag neither use nor delete read-only entries. Has no
-          effect if the cache is on a filesystem without Unix file permissions, as on Windows, where
-          repos then use the same cache entries as without this flag. Read-only and writable copies
-          of a repo are separate cache entries, so workspaces that don't set this flag keep getting
-          writable repos. After a change of the flag, a cached repo is switched to an entry that
-          matches it, which is fetched if there is none, the next time Bazel checks the repo, for
-          example after a server restart. To delete the cache by hand, run `chmod -R u+w` on it
-          before `rm -rf`.
+          repos with identical contents share one read-only copy, except those used in the last two
+          to three hours. It ignores extended attributes and ACLs, such as those of macOS, so repos
+          that differ only in these share the copy of one of them. Bazel versions without this flag
+          neither use nor delete read-only entries. Has no effect if the cache is on a filesystem
+          without Unix file permissions, as on Windows, where repos then use the same cache entries
+          as without this flag. Read-only and writable copies of a repo are separate cache entries,
+          so workspaces that don't set this flag keep getting writable repos. After a change of the
+          flag, a cached repo is switched to an entry that matches it, which is fetched if there is
+          none, the next time Bazel checks the repo, for example after a server restart. To delete
+          the cache by hand, run `chmod -R u+w` on it before `rm -rf`.
           """)
   public abstract boolean getRepoContentsCacheReadOnly();
 
