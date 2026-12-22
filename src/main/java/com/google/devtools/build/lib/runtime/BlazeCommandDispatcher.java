@@ -550,7 +550,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
             env,
             new NoBuildEvent(
                 commandName, firstContactTime, false, true, env.getCommandId().toString()));
-        result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+        result = earlyExitResult(earlyExitCode, parseResults, env);
         return result;
       }
 
@@ -670,7 +670,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
       } catch (AbruptExitException e) {
         logger.atInfo().withCause(e).log("Error before command");
         reporter.handle(Event.error(e.getMessage()));
-        result = BlazeCommandResult.detailedExitCode(e.getDetailedExitCode());
+        result = earlyExitResult(e.getDetailedExitCode(), parseResults, env);
         return result;
       }
 
@@ -698,7 +698,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
           reporter.post(
               new NoBuildEvent(
                   commandName, firstContactTime, false, true, env.getCommandId().toString()));
-          result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+          result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
 
@@ -736,7 +736,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
           reporter.post(
               new NoBuildEvent(
                   commandName, firstContactTime, false, true, env.getCommandId().toString()));
-          result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+          result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
         try (SilentCloseable c =
@@ -760,7 +760,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
           reporter.post(
               new NoBuildEvent(
                   commandName, firstContactTime, false, true, env.getCommandId().toString()));
-          result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+          result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
 
@@ -773,7 +773,7 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
           reporter.post(
               new NoBuildEvent(
                   commandName, firstContactTime, false, true, env.getCommandId().toString()));
-          result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+          result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
       }
@@ -914,6 +914,25 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
 
       env.getTimestampGranularityMonitor().waitForTimestampGranularity(outErr);
     }
+  }
+
+  /**
+   * Returns the result of a command that fails between the calls to the modules' {@code
+   * beforeCommand} and its own execution.
+   *
+   * <p>The command keeps its idle tasks, since one of them may fix the reason for the failure, such
+   * as garbage collection on a full disk. But if the options failed to parse, the tasks were
+   * created from an arbitrary part of them, for example without those of any {@code --config}, and
+   * must not run.
+   *
+   * @param parseResults the results of parsing the options that the modules got
+   */
+  private static BlazeCommandResult earlyExitResult(
+      DetailedExitCode exitCode, DetailedParseResults parseResults, CommandEnvironment env) {
+    BlazeCommandResult result = BlazeCommandResult.detailedExitCode(exitCode);
+    return parseResults.detailedExitCode().isSuccess()
+        ? BlazeCommandResult.withIdleTasks(result, env.getIdleTasks())
+        : result;
   }
 
   private static class RemoteCacheTransientErrorException extends IOException {
