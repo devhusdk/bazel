@@ -180,6 +180,10 @@ One commit per PR, its head adapted to the base where needed.
   (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
   move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
   as used (#33448) after the move and before the upload.
+- Retry downloads after an unknown host (#32795, fixes #32743): if no URL of a file works and a host
+  couldn't be resolved, all are tried again after 11 s and after another 22 s. A host that doesn't
+  exist thus takes 33 s longer to fail. Adapted: there is no wait if the last URL reports the file as
+  missing, and `--experimental_repository_downloader_retries` doesn't repeat the wait.
 
 ## Fork patches
 
