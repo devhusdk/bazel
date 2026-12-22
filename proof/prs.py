@@ -7,7 +7,8 @@ with its tests and cases. If the new head has other commits, check the PR's case
 import dataclasses
 from typing import Dict, Optional, Sequence, Tuple, Union
 
-# dx-10.0.0-dx10.
+# dx-10.0.0-dx10 before the first merge of these PRs. It stays, because the cases take back a PR
+# from here to its head.
 BASE = "360174686bd18b524ac34b03db8fa9c3e8976eb7"
 
 # In merge order.
@@ -28,9 +29,9 @@ HEADS = {
     138: "ac99bd58c4a624532e9ff68d555ec5c45f6ac320",
     # Their own runs have the must-fail checks of 140, 141, 144 and 123.
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
-    141: "67b1e4ca1ec73d860b5b1b81d54af8db1c993147",
-    144: "5d30a362b107e7ab6915a248b5db0769f6b7b821",
-    123: "365364babfd9937fe2050065006fa4d611eeb7f1",
+    141: "6cfba0d72619120afe9acc19c779780a6dde8673",
+    144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
+    123: "cd70f2cfa9df32d10c1c97c8efc0243fb88659cb",
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
