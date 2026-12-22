@@ -79,6 +79,11 @@ public abstract class StarlarkTransition implements ConfigurationTransition {
     return this;
   }
 
+  /** Identifies the declared settings, never the result of applying a transition. */
+  public Object settingsCacheKey() {
+    return this;
+  }
+
   // Get the inputs of the starlark transition as a set of canonicalized Labels.
   private ImmutableSet<Label> getInputs() {
     return starlarkDefinedConfigTransition.getInputsCanonicalizedToGiven().keySet();
