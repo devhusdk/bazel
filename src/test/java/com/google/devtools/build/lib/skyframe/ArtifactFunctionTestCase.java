@@ -115,6 +115,7 @@ abstract class ArtifactFunctionTestCase {
                             .getOutputBase()
                             .getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION)))
                 .put(SkyFunctions.IGNORED_SUBDIRECTORIES, IgnoredSubdirectoriesFunction.NOOP)
+                .put(SkyFunctions.LOCAL_REPOSITORY_LOOKUP, new LocalRepositoryLookupFunction())
                 .put(
                     Artifact.ARTIFACT,
                     new ArtifactFunction(

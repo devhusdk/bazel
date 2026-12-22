@@ -710,6 +710,24 @@ public final class RecursiveFilesystemTraversalFunctionTest extends FoundationTe
   }
 
   @Test
+  public void testTraversalOfSymlinkToDirectoryWithEmptyDirectoryNodes() throws Exception {
+    Artifact linkArtifact = sourceArtifact("dir/link");
+    Artifact targetArtifact = sourceArtifact("target");
+    linkArtifact.getPath().getParentDirectory().createDirectoryAndParents();
+    PathFragment linkTarget = PathFragment.create("../target");
+    linkArtifact.getPath().createSymbolicLink(linkTarget);
+    childOf(targetArtifact, "empty_dir").asPath().createDirectoryAndParents();
+
+    // Expect the directory as if it was a child of the symlink, not of the actual directory.
+    traverseAndAssertFiles(
+        fileLikeRoot(
+            sourceArtifact("dir"), /* strictOutput= */ false, /* emitEmptyDirectoryNodes= */ true),
+        symlinkToDirectory(
+            rootedPath(targetArtifact), rootedPath(linkArtifact), linkTarget, EMPTY_METADATA),
+        ResolvedFileFactory.directory(childOf(linkArtifact, "empty_dir")));
+  }
+
+  @Test
   public void testTraversalOfTransitiveSymlinkToDirectory() throws Exception {
     Artifact directLinkArtifact = sourceArtifact("direct/dir.sym");
     Artifact transitiveLinkArtifact = sourceArtifact("transitive/sym.sym");

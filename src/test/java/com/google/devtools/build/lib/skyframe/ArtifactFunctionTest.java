@@ -40,6 +40,7 @@ import com.google.devtools.build.lib.actions.ArtifactRoot;
 import com.google.devtools.build.lib.actions.ArtifactRoot.RootType;
 import com.google.devtools.build.lib.actions.BasicActionLookupValue;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.actions.util.TestAction.DummyAction;
@@ -177,6 +178,21 @@ public class ArtifactFunctionTest extends ArtifactFunctionTestCase {
 
     assertThat(evaluateArtifactValue(createSourceArtifact("dir")))
         .isNotEqualTo(evaluateArtifactValue(createSourceArtifact("dir/sub")));
+  }
+
+  @Test
+  public void sourceDirectoryWithSymlinkToOutsideEmptyDirectory_hasMetadata() throws Throwable {
+    root.getRelative("outside/empty").createDirectoryAndParents();
+    root.getRelative("dir").createDirectory();
+    root.getRelative("dir/link").createSymbolicLink(PathFragment.create("../outside"));
+    root.getRelative("symlinked_dir").createSymbolicLink(root.getRelative("outside"));
+
+    var dirMetadata = evaluateArtifactValue(createSourceArtifact("dir"));
+    var symlinkedDirMetadata = evaluateArtifactValue(createSourceArtifact("symlinked_dir"));
+
+    assertThat(((FileArtifactValue) dirMetadata).getType()).isEqualTo(FileStateType.DIRECTORY);
+    assertThat(((FileArtifactValue) symlinkedDirMetadata).getType())
+        .isEqualTo(FileStateType.DIRECTORY);
   }
 
   @Test
