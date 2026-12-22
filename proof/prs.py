@@ -22,9 +22,10 @@ HEADS = {
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    154: "3ba9882d011c7c8dd0397d0a46ff3081245b9f01",
-    # Contains 154, and dx-10.0.0-dx10 with everything merged there up to 145.
-    130: "dd93064a892389a7fb6aa29c791916d58e901e0b",
+    # The approved 3ba9882d01, and dx-10.0.0-dx10 @1e168b9ffe with everything merged there.
+    154: "c5eb500fc95bf5f7035d1357c6593b8fd6d6f05b",
+    # Contains 154. The approved dd93064a89, the same merge, and one more note in DX_PATCHES.md.
+    130: "9541e297f104084a206cf9cc326b24f3909b24f7",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
     # Stacked on 137.
@@ -32,7 +33,7 @@ HEADS = {
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
     141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
-    # Contains the same dx-10.0.0-dx10 as 130.
+    # Contains dx-10.0.0-dx10 with everything merged there up to 145.
     135: "98bcc75a0b583162834515b91ce042813f91895d",
     145: "0e3caaf02d10add6839ee84a5ebb3c6f56a90ae4",
     148: "f315076aee2756f21a460b2249ed139065ef13b0",
