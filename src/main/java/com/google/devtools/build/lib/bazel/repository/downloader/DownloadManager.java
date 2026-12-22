@@ -27,6 +27,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.authandtls.StaticCredentials;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache;
 import com.google.devtools.build.lib.bazel.repository.cache.DownloadCache.KeyType;
@@ -52,6 +54,7 @@ import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 
 /**
@@ -61,6 +64,16 @@ import javax.annotation.Nullable;
  * to disk.
  */
 public class DownloadManager {
+  /**
+   * How many fetches may wait for a download without holding a Skyframe thread.
+   *
+   * <p>Each of them keeps its Starlark evaluation in memory and may have a request in flight. The
+   * HTTP downloader limits the connections per host, but the remote downloader sends every request
+   * right away, so without this limit both would grow with the number of repos.
+   */
+  @VisibleForTesting public static final int MAX_YIELDED_DOWNLOADS = 256;
+
+  private final Semaphore yieldPermits = new Semaphore(MAX_YIELDED_DOWNLOADS);
   private final DownloadCache downloadCache;
   private ImmutableList<Path> distdir = ImmutableList.of();
   private UrlRewriter rewriter;
@@ -121,7 +134,7 @@ public class DownloadManager {
     this.credentialFactory = credentialFactory;
   }
 
-  public Future<Path> startDownload(
+  public ListenableFuture<Path> startDownload(
       ExecutorService executorService,
       List<URI> originalUrls,
       Map<String, List<String>> headers,
@@ -133,7 +146,7 @@ public class DownloadManager {
       Map<String, String> clientEnv,
       String context,
       boolean mayHardlink) {
-    return executorService.submit(
+    return Futures.submit(
         () -> {
           try (SilentCloseable c = Profiler.instance().profile("fetching: " + context)) {
             return downloadInExecutor(
@@ -148,7 +161,20 @@ public class DownloadManager {
                 context,
                 mayHardlink);
           }
-        });
+        },
+        executorService);
+  }
+
+  /**
+   * Returns whether the caller may wait for a download without holding a Skyframe thread. If so, it
+   * has to call {@link #releaseYieldPermit} afterwards. If not, it keeps its thread while it waits.
+   */
+  public boolean tryAcquireYieldPermit() {
+    return yieldPermits.tryAcquire();
+  }
+
+  public void releaseYieldPermit() {
+    yieldPermits.release();
   }
 
   public Path finalizeDownload(Future<Path> download) throws IOException, InterruptedException {

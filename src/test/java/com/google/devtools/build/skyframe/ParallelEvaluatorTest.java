@@ -3488,7 +3488,8 @@ public class ParallelEvaluatorTest {
             /* keepGoing= */ Predicates.alwaysFalse());
     evaluatorRef.set(parallelEvaluator);
 
-    SkyValue result = parallelEvaluator.eval(ImmutableList.of(workerKey, dropperKey)).get(workerKey);
+    SkyValue result =
+        parallelEvaluator.eval(ImmutableList.of(workerKey, dropperKey)).get(workerKey);
 
     assertThat(result).isEqualTo(new StringValue("restarted"));
     assertThat(stateDuringCleanup.get()).isNotNull();

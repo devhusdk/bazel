@@ -29,6 +29,7 @@ import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Maps;
 import com.google.common.flogger.GoogleLogger;
 import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.bazel.debug.WorkspaceRuleEvent;
 import com.google.devtools.build.lib.bazel.repository.RepositoryFunctionException;
@@ -101,7 +102,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.Param;
 import net.starlark.java.annot.ParamType;
@@ -629,7 +629,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
     private final StarlarkPath outputPath;
     private final Optional<Checksum> checksum;
     private final RepositoryFunctionException checksumValidation;
-    private final Future<Path> future;
+    private final ListenableFuture<Path> future;
     private final Location location;
 
     private PendingDownload(
@@ -638,7 +638,7 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
         StarlarkPath outputPath,
         Optional<Checksum> checksum,
         RepositoryFunctionException checksumValidation,
-        Future<Path> future,
+        ListenableFuture<Path> future,
         Location location) {
       this.executable = executable;
       this.allowFail = allowFail;
@@ -687,11 +687,26 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
     }
   }
 
+  private Path waitForDownload(ListenableFuture<Path> download)
+      throws IOException, InterruptedException {
+    // Waiting for the network takes no CPU, so it shouldn't use up one of the few Skyframe threads:
+    // other repos can be fetched in the meantime. Unlike downloads, programs and extraction keep
+    // their Skyframe thread, which limits how many of them run at once.
+    if (downloadManager.tryAcquireYieldPermit()) {
+      try {
+        WorkerSkyKeyComputeState.yieldForFuture(env, download);
+      } finally {
+        downloadManager.releaseYieldPermit();
+      }
+    }
+    return downloadManager.finalizeDownload(download);
+  }
+
   private StructImpl completeDownload(PendingDownload pendingDownload)
       throws RepositoryFunctionException, InterruptedException {
     Path downloadedPath;
     try {
-      downloadedPath = downloadManager.finalizeDownload(pendingDownload.future);
+      downloadedPath = waitForDownload(pendingDownload.future);
       if (pendingDownload.executable) {
         pendingDownload.outputPath.getPath().setExecutable(true);
       }
@@ -895,7 +910,7 @@ When <code>sha256</code> or <code>integrity</code> is user specified, setting an
               thread.getCallerLocation());
     }
     if (download == null) {
-      Future<Path> downloadFuture =
+      ListenableFuture<Path> downloadFuture =
           downloadManager.startDownload(
               executorService,
               urls,
@@ -1162,7 +1177,7 @@ Strip the given number of leading components from file paths on extraction. Only
       // Download to temp directory inside the outputDirectory and delete it after extraction
       downloadDirectory = outputPath.getPath().createTempDirectory("temp");
 
-      Future<Path> pendingDownload =
+      ListenableFuture<Path> pendingDownload =
           downloadManager.startDownload(
               executorService,
               urls,
@@ -1189,7 +1204,7 @@ Strip the given number of leading components from file paths on extraction. Only
               pendingDownload,
               thread.getCallerLocation());
       registerAsyncTask(pendingTask);
-      downloadedPath = downloadManager.finalizeDownload(pendingDownload);
+      downloadedPath = waitForDownload(pendingDownload);
     } catch (IOException e) {
       env.getListener().post(w);
       if (allowFail) {
