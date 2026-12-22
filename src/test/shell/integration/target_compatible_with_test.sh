@@ -666,7 +666,7 @@ EOF
   # An incompatible dependency.
   expect_log "Target //target_skipping:uses_foo3_target ${skipped} //target_skipping:uses_foo3_target ${config}\\\\n    ${foo3_target}"
   # An output file, which is skipped because of the rule that generates it.
-  expect_log "Target //target_skipping:uses_foo3_target.txt ${skipped} //target_skipping:uses_foo3_target ${config}\\\\n    ${foo3_target}"
+  expect_log "Target //target_skipping:uses_foo3_target.txt ${skipped} //target_skipping:uses_foo3_target.txt ${config}\\\\n    //target_skipping:uses_foo3_target ${config}\\\\n    ${foo3_target}"
   # An alias.
   expect_log "Target //target_skipping:also_some_foo3_target ${skipped} //target_skipping:also_some_foo3_target ${config}\\\\n    ${foo3_target}"
   # Several constraints.
