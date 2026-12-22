@@ -130,16 +130,40 @@ public abstract sealed class RepoRecordedInput {
     return NeverUpToDateRepoRecordedInput.PARSE_FAILURE;
   }
 
-  /** A recorded input along with its recorded value. */
+  /**
+   * A recorded input along with its recorded value.
+   *
+   * @param requestedWithPrevious whether the fetch requested this input together with the one
+   *     recorded before it, that is, without knowing the value of that one
+   */
   @AutoCodec
-  public record WithValue(RepoRecordedInput input, @Nullable String value) {
+  public record WithValue(
+      RepoRecordedInput input, @Nullable String value, boolean requestedWithPrevious) {
+    /**
+     * Precedes an input with {@link #requestedWithPrevious}. A Bazel that doesn't know it fails to
+     * parse the input, which makes it fetch the repo again.
+     */
+    private static final String REQUESTED_WITH_PREVIOUS_PREFIX = "+";
+
+    @AutoCodec.Instantiator
+    public WithValue {}
+
+    public WithValue(RepoRecordedInput input, @Nullable String value) {
+      this(input, value, /* requestedWithPrevious= */ false);
+    }
+
     /** Parses a {@link WithValue} from its string representation. */
     public static Optional<RepoRecordedInput.WithValue> parse(String s) {
+      boolean requestedWithPrevious = s.startsWith(REQUESTED_WITH_PREVIOUS_PREFIX);
+      if (requestedWithPrevious) {
+        s = s.substring(REQUESTED_WITH_PREVIOUS_PREFIX.length());
+      }
       int sChar = s.indexOf(' ');
       if (sChar > 0) {
         var input = RepoRecordedInput.parse(s.substring(0, sChar));
         if (!input.equals(NeverUpToDateRepoRecordedInput.PARSE_FAILURE)) {
-          return Optional.of(new WithValue(input, unescape(s.substring(sChar + 1))));
+          return Optional.of(
+              new WithValue(input, unescape(s.substring(sChar + 1)), requestedWithPrevious));
         }
       }
       return Optional.empty();
@@ -150,7 +174,9 @@ public abstract sealed class RepoRecordedInput {
      * recorded inputs's {@link SkyKey}s can be requested together.
      *
      * <p>A batch is only requested after all inputs in the previous batches have been verified to
-     * be up to date.
+     * be up to date. Inputs that the fetch requested together share a batch that starts with the
+     * first of them: if the inputs in the previous batches are up to date, the fetch would request
+     * all of them again.
      */
     public static ImmutableList<ImmutableList<WithValue>> splitIntoBatches(
         List<WithValue> recordedInputValues) {
@@ -158,9 +184,15 @@ public abstract sealed class RepoRecordedInput {
       var currentBatch = new ArrayList<WithValue>();
       // The external repos that inputs in the current or previous batches depend on.
       var requestedRepos = new HashSet<RepositoryName>();
-      for (var recordedInputValue : recordedInputValues) {
+      for (int i = 0; i < recordedInputValues.size(); i++) {
+        var recordedInputValue = recordedInputValues.get(i);
         var input = recordedInputValue.input();
-        if (!input.canBeRequestedUnconditionally(requestedRepos) && !currentBatch.isEmpty()) {
+        boolean nextRequestedTogether =
+            i + 1 < recordedInputValues.size()
+                && recordedInputValues.get(i + 1).requestedWithPrevious();
+        if (!recordedInputValue.requestedWithPrevious()
+            && (nextRequestedTogether || !input.canBeRequestedUnconditionally(requestedRepos))
+            && !currentBatch.isEmpty()) {
           batches.add(ImmutableList.copyOf(currentBatch));
           currentBatch.clear();
         }
@@ -181,7 +213,10 @@ public abstract sealed class RepoRecordedInput {
     /** Converts this {@link WithValue} to a string in a format compatible with {@link #parse}. */
     @Override
     public String toString() {
-      return input + " " + escape(value);
+      return (requestedWithPrevious ? REQUESTED_WITH_PREVIOUS_PREFIX : "")
+          + input
+          + " "
+          + escape(value);
     }
   }
 
@@ -190,9 +225,15 @@ public abstract sealed class RepoRecordedInput {
    * reason for why that's not the case. If Skyframe values are missing, the return value should be
    * ignored; callers are responsible for checking {@code env.valuesMissing()} and triggering a
    * Skyframe restart if needed.
+   *
+   * @param includeEnvValues whether the reason may contain the values of environment variables,
+   *     which can be secret. Pass false if the reason ends up in a file that is kept or shared.
    */
   public static Optional<String> isAnyValueOutdated(
-      Environment env, BlazeDirectories directories, List<WithValue> recordedInputValues)
+      Environment env,
+      BlazeDirectories directories,
+      List<WithValue> recordedInputValues,
+      boolean includeEnvValues)
       throws InterruptedException {
     prefetch(env, directories, Collections2.transform(recordedInputValues, WithValue::input));
     if (env.valuesMissing()) {
@@ -200,7 +241,9 @@ public abstract sealed class RepoRecordedInput {
     }
     for (var recordedInput : recordedInputValues) {
       Optional<String> reason =
-          recordedInput.input().isOutdated(env, directories, recordedInput.value());
+          recordedInput
+              .input()
+              .isOutdated(env, directories, recordedInput.value(), includeEnvValues);
       if (reason.isPresent()) {
         return reason;
       }
@@ -237,7 +280,10 @@ public abstract sealed class RepoRecordedInput {
    * and will be reinvoked after a Skyframe restart.
    */
   private Optional<String> isOutdated(
-      Environment env, BlazeDirectories directories, @Nullable String oldValue)
+      Environment env,
+      BlazeDirectories directories,
+      @Nullable String oldValue,
+      boolean includeEnvValues)
       throws InterruptedException {
     MaybeValue wrappedNewValue = getValue(env, directories);
     if (env.valuesMissing()) {
@@ -245,10 +291,15 @@ public abstract sealed class RepoRecordedInput {
     }
     return switch (wrappedNewValue) {
       case MaybeValue.Invalid(String reason) -> Optional.of(reason);
-      case MaybeValue.Valid(String newValue) ->
-          Objects.equals(oldValue, newValue)
-              ? Optional.empty()
-              : Optional.of(describeChange(oldValue, newValue));
+      case MaybeValue.Valid(String newValue) -> {
+        if (Objects.equals(oldValue, newValue)) {
+          yield Optional.empty();
+        }
+        yield Optional.of(
+            this instanceof EnvVar envVar && !includeEnvValues
+                ? "environment variable %s changed".formatted(envVar.name)
+                : describeChange(oldValue, newValue));
+      }
     };
   }
 
@@ -374,18 +425,23 @@ public abstract sealed class RepoRecordedInput {
     public RepoCacheFriendlyPath {
       requireNonNull(repoName, "repoName");
       requireNonNull(path, "path");
+      if (repoName.isPresent()) {
+        Preconditions.checkArgument(
+            !path.isAbsolute() && !path.containsUplevelReferences(),
+            "the provided path should be relative to the repo root without uplevel references: %s",
+            path);
+      } else {
+        Preconditions.checkArgument(
+            path.isAbsolute(), "the provided path should be absolute in the filesystem: %s", path);
+      }
     }
 
     public static RepoCacheFriendlyPath createInsideWorkspace(
         RepositoryName repoName, PathFragment path) {
-      Preconditions.checkArgument(
-          !path.isAbsolute(), "the provided path should be relative to the repo root: %s", path);
       return new RepoCacheFriendlyPath(Optional.of(repoName), path);
     }
 
     public static RepoCacheFriendlyPath createOutsideWorkspace(PathFragment path) {
-      Preconditions.checkArgument(
-          path.isAbsolute(), "the provided path should be absolute in the filesystem: %s", path);
       return new RepoCacheFriendlyPath(Optional.empty(), path);
     }
 
@@ -399,12 +455,25 @@ public abstract sealed class RepoRecordedInput {
     public static RepoCacheFriendlyPath parse(String s) throws LabelSyntaxException {
       if (LabelValidator.isAbsolute(s)) {
         int doubleSlash = s.indexOf("//");
+        if (doubleSlash < 0) {
+          throw new LabelSyntaxException("invalid repo-relative path: " + s);
+        }
         int skipAts = s.startsWith("@@") ? 2 : s.startsWith("@") ? 1 : 0;
+        PathFragment path = PathFragment.create(s.substring(doubleSlash + 2));
+        if (path.isAbsolute() || path.containsUplevelReferences()) {
+          throw new LabelSyntaxException(
+              "the provided path should be relative to the repo root without uplevel references: "
+                  + s);
+        }
         return createInsideWorkspace(
-            RepositoryName.create(s.substring(skipAts, doubleSlash)),
-            PathFragment.create(s.substring(doubleSlash + 2)));
+            RepositoryName.create(s.substring(skipAts, doubleSlash)), path);
       }
-      return createOutsideWorkspace(PathFragment.create(s));
+      PathFragment path = PathFragment.create(s);
+      if (!path.isAbsolute()) {
+        throw new LabelSyntaxException(
+            "the provided path should be absolute in the filesystem: " + s);
+      }
+      return createOutsideWorkspace(path);
     }
 
     /** Returns the rooted path corresponding to this "repo-friendly path". */

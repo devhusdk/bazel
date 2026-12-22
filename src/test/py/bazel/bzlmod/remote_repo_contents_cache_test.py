@@ -15,10 +15,14 @@
 # pylint: disable=g-long-ternary
 # pylint: disable=g-bad-todo
 
+import hashlib
 import os
+import sys
 import tempfile
 from absl.testing import absltest
 from src.test.py.bazel.bzlmod import remote_repo_contents_cache_test_base
+from src.test.py.bazel.bzlmod.test_utils import read
+from src.test.py.bazel.bzlmod.test_utils import read_fetch_events
 
 # Whether repos containing symlinks that point out of the repo can be added to
 # the remote repo contents cache. If False, such repos are refetched instead of
@@ -273,6 +277,63 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
     self.assertTrue(os.path.exists(os.path.join(repo_dir, 'BUILD')))
 
+  def testFreshFetchIsMovedIntoLocalRepoContentsCache(self):
+    # Regression test: uploading a freshly fetched repo to the remote repo
+    # contents cache made the move into the local repo contents cache fall back
+    # to copying (and hashing) every file.
+    if self.IsWindows():
+      self.skipTest('uses ls to obtain the inode of a file')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.file("data.txt", "hello")',
+            '  result = rctx.execute(["ls", "-i", "data.txt"])',
+            '  inode = result.stdout.strip().split(" ")[0]',
+            '  print("JUST FETCHED, INODE=%s;" % inode)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+
+    repo_dir = self.RepoDir('my_repo')
+    repo_contents_cache = tempfile.mkdtemp(dir=os.environ['TEST_TMPDIR'])
+    _, _, stderr = self.RunBazel([
+        'build',
+        '@my_repo//:haha',
+        '--repo_contents_cache=' + repo_contents_cache,
+    ])
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    inode = int(stderr.split('INODE=')[1].split(';')[0])
+
+    # The repo has been moved into the local repo contents cache rather than
+    # copied.
+    self.assertTrue(os.path.islink(repo_dir))
+    cached_file = os.path.realpath(os.path.join(repo_dir, 'data.txt'))
+    self.assertTrue(
+        cached_file.startswith(os.path.realpath(repo_contents_cache) + os.sep)
+    )
+    self.assertEqual(os.stat(cached_file).st_ino, inode)
+
+    # The repo has also been uploaded to the remote repo contents cache.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel([
+        'build',
+        '@my_repo//:haha',
+        '--repo_contents_cache=' + repo_contents_cache + '2',
+    ])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
   def testNotCachedWhenPredeclaredInputsChange(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -411,6 +472,159 @@ class RemoteRepoContentsCacheTest(
     )
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
     self.assertFalse(os.path.exists(os.path.join(repo_dir, 'BUILD')))
+
+  def testProfileExplainsMiss(self):
+    if self.IsWindows():
+      # Otherwise the repo rule copies the file instead of linking to it.
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks'],
+          mode='a',
+      )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "linking", link_to = "//:data.txt")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile('data.txt')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.getenv("LOLOL")',
+            '  if rctx.attr.link_to:',
+            '    rctx.symlink(rctx.attr.link_to, "link")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl, environ=["DECLARED"],'
+            ' attrs={"link_to": attr.label()})',
+        ],
+    )
+    profile = self.Path('profile.json')
+
+    def build_and_get_events(repo, value):
+      self.RunBazel(['clean', '--expunge'])
+      self.RunBazel(
+          ['build', '@%s//:haha' % repo, '--profile=' + profile],
+          env_add={'LOLOL': value, 'DECLARED': 'secret_declared'},
+      )
+      # Values of environment variables can be secret.
+      self.assertNotIn(b'secret_', read(profile))
+      return [
+          e for e in read_fetch_events(profile) if '@@+repo+%s' % repo in e
+      ]
+
+    miss = 'Remote repo contents cache miss for @@+repo+my_repo: '
+    not_fetched = "Fetching @@+repo+my_repo: repo hasn't been fetched yet"
+    self.assertEqual(
+        build_and_get_events('my_repo', 'secret_one'),
+        [
+            miss
+            + 'no usable entry for the current Bazel version, flags, host OS'
+            ' and architecture, symlink support, repo rule definition, repo'
+            ' mapping, attributes, environment variables DECLARED',
+            not_fetched,
+        ],
+    )
+    self.assertEqual(build_and_get_events('my_repo', 'secret_one'), [])
+    self.assertEqual(
+        build_and_get_events('my_repo', 'secret_two'),
+        [
+            miss + 'no usable entry for the current value of ENV:LOLOL',
+            not_fetched,
+        ],
+    )
+
+    events = build_and_get_events('linking', 'secret_one')
+    self.assertLen(events, 3)
+    self.assertRegex(
+        events[2],
+        r'^Not caching @@\+repo\+linking remotely: symlink link -> .+data\.txt'
+        r" doesn't resolve within the repo$",
+    )
+
+  def testProfileDoesNotExplainDisabledUpload(self):
+    if self.IsWindows():
+      # Otherwise the repo rule copies the file instead of linking to it.
+      self.ScratchFile(
+          '.bazelrc',
+          ['startup --windows_enable_symlinks'],
+          mode='a',
+      )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'linking = use_repo_rule("//:repo.bzl", "linking")',
+            'linking(name = "linking")',
+            'local = use_repo_rule("//:repo.bzl", "local")',
+            'local(name = "local")',
+            'not_reproducible = use_repo_rule("//:repo.bzl",'
+            ' "not_reproducible")',
+            'not_reproducible(name = "not_reproducible")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile('data.txt')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _linking_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.symlink(Label("//:data.txt"), "link")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'linking = repository_rule(_linking_impl)',
+            '',
+            'def _not_reproducible_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            'local = repository_rule(_not_reproducible_impl, local=True)',
+            'not_reproducible = repository_rule(_not_reproducible_impl)',
+        ],
+    )
+    profile = self.Path('profile.json')
+
+    def build_and_get_repos_not_cached(startup_options=(), options=()):
+      self.RunBazel(['clean', '--expunge'])
+      self.RunBazel([
+          *startup_options,
+          'build',
+          '@linking//:haha',
+          '@local//:haha',
+          '@not_reproducible//:haha',
+          '--profile=' + profile,
+          *options,
+      ])
+      return [
+          repo
+          for repo in ('linking', 'local', 'not_reproducible')
+          if any(
+              e.startswith('Not caching @@+%s+%s' % (repo, repo))
+              for e in read_fetch_events(profile)
+          )
+      ]
+
+    self.assertEqual(
+        build_and_get_repos_not_cached(),
+        ['linking', 'local', 'not_reproducible'],
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            options=['--noremote_upload_local_results']
+        )
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            options=['--remote_cache=', '--disk_cache=' + self.Path('disk')]
+        )
+    )
+    self.assertEmpty(
+        build_and_get_repos_not_cached(
+            startup_options=['--noexperimental_remote_repo_contents_cache']
+        )
+    )
 
   def testRecordedInputs_differentValues(self):
     platform_file = self.ScratchFile('platform.txt')
@@ -582,6 +796,71 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # The refetch rewrote the entry, so it is found after expunging.
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testRecordedInputs_unknownType(self):
+    # A Bazel version with more types of recorded inputs may have written an
+    # intermediate cache entry.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel', ['exports_files(["input.txt"])'])
+    self.ScratchFile('input.txt', ['input'])
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", rctx.read(Label("//:input.txt")))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+
+    # Replace the entry's stdout with one of the same size, as the entry has the
+    # hash and the size.
+    old_hash = hashlib.sha256(b'FILE:@@//input.txt\n').hexdigest().encode()
+    new_stdout = b'NEW_:@@//input.txt\n'
+    new_hash = hashlib.sha256(new_stdout).hexdigest()
+    new_blob = os.path.join(self._cas_path, 'cas', new_hash[:2], new_hash)
+    os.makedirs(os.path.dirname(new_blob), exist_ok=True)
+    with open(new_blob, 'wb') as f:
+      f.write(new_stdout)
+    entries_with_old_stdout = []
+    for root, _, files in os.walk(os.path.join(self._cas_path, 'ac')):
+      for name in files:
+        path = os.path.join(root, name)
+        entry = read(path)
+        if old_hash in entry:
+          entries_with_old_stdout.append(path)
+          with open(path, 'wb') as f:
+            f.write(entry.replace(old_hash, new_hash.encode()))
+    self.assertLen(entries_with_old_stdout, 1)
+
+    self.RunBazel(['clean', '--expunge'])
+    profile = self.Path('profile.json')
+    _, _, stderr = self.RunBazel(
+        ['build', '@my_repo//:data.txt', '--profile=' + profile]
+    )
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertIn(
+        'Remote repo contents cache miss for @@+repo+my_repo: no usable entry'
+        " for the current value of an input that this Bazel version can't"
+        ' parse',
+        read_fetch_events(profile),
+    )
+
+    # The refetch added its inputs to the entry.
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@my_repo//:data.txt'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
@@ -3130,6 +3409,82 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('hello from my_bin', '\n'.join(stdout))
     self.assertFalse(os.path.exists(os.path.join(repo_dir, 'BUILD')))
 
+  def testRunWithSourceDirectoryInRunfiles(self):
+    if self.IsWindows():
+      self.skipTest('requires a shell script')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'dir\'])")',
+            '  rctx.file("dir/data.txt", "hello from a source directory")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'main/launcher.bzl',
+        [
+            'def _launcher_impl(ctx):',
+            '  exe = ctx.actions.declare_file(ctx.label.name + ".sh")',
+            '  ctx.actions.write(',
+            '    exe,',
+            '    "#!/bin/sh\\ncat \\"$0.runfiles/data/data.txt\\"\\n",',
+            '    is_executable = True,',
+            '  )',
+            '  return [DefaultInfo(',
+            '    executable = exe,',
+            (
+                '    runfiles = ctx.runfiles(root_symlinks = {"data":'
+                ' ctx.file.src}),'
+            ),
+            '  )]',
+            'launcher = rule(',
+            '  implementation = _launcher_impl,',
+            '  attrs = {"src": attr.label(allow_single_file = True)},',
+            '  executable = True,',
+            ')',
+        ],
+    )
+    self.ScratchFile(
+        'main/BUILD.bazel',
+        [
+            'load("//main:launcher.bzl", "launcher")',
+            'launcher(name = "launcher", src = "@my_repo//:dir")',
+        ],
+    )
+
+    # First fetch: not cached
+    _, stdout, stderr = self.RunBazel(['run', '//main:launcher'])
+    self.assertIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertIn('hello from a source directory', '\n'.join(stdout))
+
+    # After expunging: cached. Building the binary without downloading its
+    # outputs doesn't download the contents of the source directory.
+    repo_dir = self.RepoDir('my_repo')
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(
+        ['build', '--remote_download_minimal', '//main:launcher']
+    )
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertFalse(os.path.exists(os.path.join(repo_dir, 'dir/data.txt')))
+
+    # Running the binary downloads them since it has the source directory in
+    # its runfiles.
+    _, stdout, stderr = self.RunBazel(['run', '//main:launcher'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+    self.assertIn('hello from a source directory', '\n'.join(stdout))
+    self.assertTrue(os.path.exists(os.path.join(repo_dir, 'dir/data.txt')))
+
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two
     # builds but still reverse their dependency direction. Depending on how repo
@@ -3580,6 +3935,156 @@ class RemoteRepoContentsCacheTest(
           f.read().split('\n'),
       )
 
+  def testReposWatchedTogetherAreFetchedInParallel(self):
+    started_dir = tempfile.mkdtemp(dir=self._temp)
+    # Succeeds only if the other repo is fetched at the same time.
+    wait_for_other = self.ScratchFile(
+        'wait_for_other.py',
+        [
+            'import pathlib, sys, time',
+            'started = pathlib.Path(sys.argv[1])',
+            'started.joinpath(sys.argv[2]).touch()',
+            'deadline = time.monotonic() + 30',
+            'while not started.joinpath(sys.argv[3]).exists():',
+            '  if time.monotonic() > deadline:',
+            '    sys.exit(1)',
+            '  time.sleep(0.05)',
+        ],
+    )
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'dep = use_repo_rule("//:repo.bzl", "dep")',
+            'dep(name = "dep_a", id = "a", other_id = "b")',
+            'dep(name = "dep_b", id = "b", other_id = "a")',
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _dep_impl(rctx):',
+            '  started = %r + "/" + rctx.getenv("ROUND")' % started_dir,
+            '  ids = [rctx.attr.id, rctx.attr.other_id]',
+            '  result = rctx.execute([%r, %r, started] + ids)'
+            % (sys.executable, wait_for_other),
+            '  if result.return_code != 0:',
+            '    fail("fetched alone: " + rctx.attr.id + result.stderr)',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", rctx.attr.id)',
+            'dep = repository_rule(',
+            '  _dep_impl,',
+            '  attrs = {"id": attr.string(), "other_id": attr.string()},',
+            ')',
+            'def _repo_impl(rctx):',
+            '  deps = [Label("@dep_a//:data.txt"), Label("@dep_b//:data.txt")]',
+            '  rctx.watch(*deps)',
+            '  rctx.file("BUILD", "exports_files([\'data.txt\'])")',
+            '  rctx.file("data.txt", "".join([rctx.read(dep) for dep in deps]))',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+
+    def build(fetch_round, *flags):
+      os.mkdir(os.path.join(started_dir, fetch_round))
+      _, _, stderr = self.RunBazel(
+          [
+              'build',
+              '@my_repo//:data.txt',
+              '--repo_env=ROUND=' + fetch_round,
+              *flags,
+          ]
+      )
+      # The dependencies are fetched in every round.
+      self.assertCountEqual(
+          os.listdir(os.path.join(started_dir, fetch_round)), ['a', 'b']
+      )
+      return '\n'.join(stderr)
+
+    # First fetch: not cached
+    self.assertIn('JUST FETCHED', build('first'))
+
+    # After a restart: up to date, the marker file checks the dependencies.
+    # This has to follow the first fetch, since a repo from the remote cache has
+    # no marker file until it is materialized. Without the remote cache, the
+    # repo would be fetched again if the marker file weren't used.
+    self.RunBazel(['shutdown'])
+    self.assertNotIn('JUST FETCHED', build('restarted', '--remote_cache='))
+
+    # After expunging: cached, the remote cache checks the dependencies
+    self.RunBazel(['clean', '--expunge'])
+    self.assertNotIn('JUST FETCHED', build('expunged'))
+
+  def testReverseDependencyDirection_watchedTogether(self):
+    # A repo may only be requested together with the others it was watched with
+    # if the list of them is still the same.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "foo", deps_file = "//:foo_deps.txt")',
+            'repo(name = "bar", deps_file = "//:bar_deps.txt")',
+            'repo(name = "baz", deps_file = "//:baz_deps.txt")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  deps = rctx.read(rctx.attr.deps_file).splitlines()',
+            '  deps = [Label(dep) for dep in deps if dep]',
+            '  rctx.watch(*deps)',
+            '  rctx.file("output.txt", "".join([rctx.read(dep) for dep in deps]))',
+            '  rctx.file("BUILD", "exports_files([\'output.txt\'])")',
+            '  print("JUST FETCHED: %s" % rctx.original_name)',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '  _repo_impl,',
+            '  attrs = {"deps_file": attr.label()},',
+            ')',
+        ],
+    )
+    # Canonical labels, so that no repo mapping entry is recorded between the
+    # list and the repos on it.
+    forward = {
+        'foo_deps.txt': ['@@+repo+baz//:output.txt', '@@+repo+bar//:output.txt'],
+        'bar_deps.txt': [''],
+        'baz_deps.txt': [''],
+    }
+    backward = {
+        'foo_deps.txt': [''],
+        'bar_deps.txt': ['@@+repo+baz//:output.txt', '@@+repo+foo//:output.txt'],
+        'baz_deps.txt': [''],
+    }
+
+    def build(deps_files):
+      for name, deps in deps_files.items():
+        self.ScratchFile(name, deps)
+      _, _, stderr = self.RunBazel(
+          ['build', '@foo//:output.txt', '@bar//:output.txt']
+      )
+      return '\n'.join(stderr)
+
+    stderr = build(forward)
+    self.assertIn('JUST FETCHED: foo', stderr)
+
+    # The marker files of the first build are checked.
+    self.RunBazel(['shutdown'])
+    stderr = build(backward)
+    self.assertIn('JUST FETCHED: foo', stderr)
+    self.assertIn('JUST FETCHED: bar', stderr)
+
+    # The remote cache has entries for both directions.
+    self.RunBazel(['clean', '--expunge'])
+    self.assertNotIn('JUST FETCHED', build(forward))
+    self.RunBazel(['clean', '--expunge'])
+    self.assertNotIn('JUST FETCHED', build(backward))
+
   def testReadOrTemplateOfLabelDoesNotMaterializeRepo(self):
     self.ScratchFile(
         'MODULE.bazel',
@@ -3602,6 +4107,8 @@ class RemoteRepoContentsCacheTest(
             '  return rctx.repo_metadata(reproducible=True)',
             'repo = repository_rule(_repo_impl)',
             'def _reader_impl(rctx):',
+            '  other = rctx.attr.data.same_package_label("other.txt")',
+            '  rctx.watch(rctx.attr.data, other)',
             '  rctx.file("BUILD", "exports_files([\'copy.txt\'])")',
             '  rctx.file("copy.txt", rctx.read(rctx.attr.data))',
             (
@@ -3622,7 +4129,8 @@ class RemoteRepoContentsCacheTest(
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
 
     # After expunging: cached. Reading a file of the repo through its label,
-    # also as a template, doesn't require the other files of the repo.
+    # also as a template, doesn't require the other files of the repo. Neither
+    # does watching several labels, not even for the watched files.
     self.RunBazel(['clean', '--expunge'])
     _, _, stderr = self.RunBazel(['build', '@reader//:copy.txt'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))

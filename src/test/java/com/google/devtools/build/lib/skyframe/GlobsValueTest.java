@@ -17,6 +17,7 @@ import static com.google.common.truth.Truth.assertThat;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.testing.EqualsTester;
+import com.google.common.testing.GcFinalization;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.packages.Globber.Operation;
 import com.google.devtools.build.lib.skyframe.GlobsValue.GlobRequest;
@@ -24,6 +25,8 @@ import com.google.devtools.build.lib.skyframe.serialization.testutils.FsUtils;
 import com.google.devtools.build.lib.skyframe.serialization.testutils.SerializationTester;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import java.lang.ref.Reference;
+import java.lang.ref.WeakReference;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -51,6 +54,32 @@ public class GlobsValueTest {
 
   private static void verifyEquivalent(GlobsValue.Key orig, GlobsValue.Key deserialized) {
     assertThat(deserialized).isSameInstanceAs(orig);
+  }
+
+  @Test
+  public void testEquality_dependsOnMatchesButNotOnTheirOrder() {
+    PathFragment a = PathFragment.create("a");
+    PathFragment b = PathFragment.create("b");
+    PathFragment ab = PathFragment.create("ab");
+    new EqualsTester()
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of()))
+        .addEqualityGroup(
+            new GlobsValue(ImmutableSet.of(a, b)), new GlobsValue(ImmutableSet.of(b, a)))
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of(a)))
+        .addEqualityGroup(new GlobsValue(ImmutableSet.of(ab)))
+        .testEquals();
+  }
+
+  @Test
+  public void testDoesNotRetainMatches() {
+    PathFragment match = PathFragment.create("dir/file");
+    GlobsValue value = new GlobsValue(ImmutableSet.of(match));
+
+    var ref = new WeakReference<>(match);
+    match = null;
+    GcFinalization.awaitClear(ref);
+
+    Reference.reachabilityFence(value);
   }
 
   @Test

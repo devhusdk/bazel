@@ -149,6 +149,12 @@ public final class ProfilerTest {
   }
 
   @Test
+  public void testLogEventBeforeFirstStart() {
+    // There is no clock yet, for example since the path given to --profile isn't writable.
+    new TraceProfilerServiceImpl().logEvent(ProfilerTask.INFO, "should be ignored");
+  }
+
+  @Test
   public void testProfiler() throws Exception {
     ByteArrayOutputStream buffer = start(getAllProfilerTasks(), JSON_TRACE_FILE_FORMAT);
     profiler.logSimpleTask(BlazeClock.instance().nanoTime(), ProfilerTask.PHASE, "profiler start");
