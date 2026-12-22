@@ -260,6 +260,32 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
   }
 
   @Test
+  public void rewoundActionInterrupted_partialOutputCannotBeDeleted_buildInterrupted()
+      throws Exception {
+    Artifact foo = createDerivedArtifact("foo");
+    Artifact bar = createDerivedArtifact("bar");
+    registerAction(
+        new FakeAction(
+            emptyNestedSet,
+            foo,
+            (action, execution) -> {
+              if (execution == 1) {
+                write(foo, "foo");
+                return;
+              }
+              // With dynamic execution, a branch may still be writing after an interrupt.
+              write(foo, "fo");
+              undeletablePath = foo.getPath().asFragment();
+              throw new InterruptedException();
+            }));
+    registerAction(losesInputOnce(foo, bar));
+
+    assertThrows(InterruptedException.class, () -> buildArtifacts(amnesiacBuilder(), bar));
+
+    assertDoesNotContainEvent("failed to delete incomplete output files");
+  }
+
+  @Test
   public void actionFailsWithoutRewinding_partialOutputKept() throws Exception {
     Artifact foo = createDerivedArtifact("foo");
     registerAction(
@@ -301,7 +327,8 @@ public final class RewoundActionOutputsTest extends TimestampBuilderTestCase {
   /** An action whose behavior depends on how many times it has been executed. */
   private static final class FakeAction extends TestAction {
     interface Behavior {
-      void run(FakeAction action, int execution) throws ActionExecutionException, IOException;
+      void run(FakeAction action, int execution)
+          throws ActionExecutionException, InterruptedException, IOException;
     }
 
     private final Behavior behavior;
