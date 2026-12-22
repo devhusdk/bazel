@@ -429,6 +429,86 @@ MUTATIONS = [
         ],
         ["gc_keepsAnEntryInsteadOfANewerIdenticalOneWithoutContents"],
     ),
+    (
+        "warning: a disk smaller than the limit isn't noticed",
+        [("if (totalSpace > 0 && minFreeSpace > totalSpace) {", "if (totalSpace < 0) {")],
+        ["freeSpaceWarning_ifTheDiskIsSmallerThanTheLimit"],
+    ),
+    (
+        "warning: missing space isn't noticed",
+        [("spaceShortage = new SpaceShortage(path, minFreeSpace, missing);", "spaceShortage = null;")],
+        ["freeSpaceWarning_ifGarbageCollectionCannotFreeEnough"],
+    ),
+    (
+        "warning: also if enough was freed",
+        [("if (missing > 0) {\n      spaceShortage", "if (minFreeSpace > 0) {\n      spaceShortage")],
+        ["freeSpaceWarning_notIfGarbageCollectionFreedEnough"],
+    ),
+    (
+        "warning: about another cache",
+        [("        && shortage.path().equals(path)\n", "")],
+        ["freeSpaceWarning_isAboutTheCurrentCache"],
+    ),
+    (
+        "warning: only about the first of two caches",
+        [
+            (
+                "if (warning.equals(lastSpaceWarning)) {",
+                "if (lastSpaceWarning != null && lastSpaceWarning.minFreeSpace() == minFreeSpace) {",
+            )
+        ],
+        ["freeSpaceWarning_isAboutTheCurrentCache"],
+    ),
+    (
+        "warning: forgotten when a command sets the default path first",
+        [
+            (
+                "    this.path = path;\n    this.root = path == null",
+                "    if (!Objects.equals(path, this.path)) {\n      spaceShortage = null;\n"
+                "      lastSpaceWarning = null;\n    }\n"
+                "    this.path = path;\n    this.root = path == null",
+            )
+        ],
+        ["freeSpaceWarning_customPath_isGivenByTheNextCommandOnly"],
+    ),
+    (
+        "warning: although space has become free since",
+        [("return usableSpace.of(root) < minFreeSpace;", "return usableSpace.of(root) >= 0;")],
+        ["freeSpaceWarning_notIfTheUserHasFreedSpaceSince"],
+    ),
+    (
+        "trash: an entry is deleted without looking for interrupts",
+        [
+            (
+                "        deleteTreeInterruptibly(trashEntry);\n      } catch (IOException e) {\n"
+                "        // Another garbage collection may be deleting it.",
+                "        trashEntry.deleteTree();\n      } catch (IOException e) {\n"
+                "        // Another garbage collection may be deleting it.",
+            )
+        ],
+        ["deletingTheTrash_isInterruptedWithinAnEntry"],
+    ),
+    (
+        "trash: an entry that is a symlink is followed",
+        [("if (tree.isDirectory(Symlinks.NOFOLLOW)) {", "if (tree.isDirectory()) {")],
+        ["deletingTheTrash_deletesProtectedDirectoriesButNoSymlinkTargets"],
+    ),
+    (
+        "trash: symlinks in an entry are followed",
+        [
+            (
+                """      if (dirent.getType() != Dirent.Type.DIRECTORY) {
+        continue;
+      }
+      if (Thread.interrupted()) {""",
+                """      if (!dir.getChild(dirent.getName()).isDirectory()) {
+        continue;
+      }
+      if (Thread.interrupted()) {""",
+            )
+        ],
+        ["deletingTheTrash_deletesProtectedDirectoriesButNoSymlinkTargets"],
+    ),
 ]
 
 

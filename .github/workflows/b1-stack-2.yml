@@ -1,4 +1,5 @@
-# Tests of what changed in dx11-b1-stack and in the ports to master since run 51050438750. Not for
+# Tests of what changed in dx11-b1-stack and in the ports to master since run 51061368623,
+# and how long a garbage collection takes. Not for
 # upstream.
 name: b1 stack 2
 
@@ -14,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  HEAD: b31e3dbe1a6fa12152489395a23e6f245c9de3e8
+  HEAD: 55972a56477a7bf470731facafe57b8d1ebce331
   ANDROID_HOME: ""
   ANDROID_SDK_ROOT: ""
   ANDROID_NDK_HOME: ""
@@ -52,26 +53,135 @@ jobs:
       - name: Test
         working-directory: bazel
         run: |
-          targets=("$JAVA_TESTS" "$PY_TESTS" //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests)
+          targets=(
+            "$JAVA_TESTS"
+            "$PY_TESTS"
+            //src/test/java/com/google/devtools/build/lib/bazel:BazelRepositoryModuleTest
+            //src/test/java/com/google/devtools/build/lib/runtime:RuntimeTests
+          )
           code=0
           bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
           python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
-      - name: Test without the second lookup in the cache
-        if: ${{ !cancelled() }}
-        working-directory: bazel
-        run: |
-          file=src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java
-          sed -i 's/^            if (ignoreCachedContentsReason.isEmpty()) {$/            if (System.nanoTime() == 0) {/' "$file"
-          git diff --stat --exit-code && exit 1
-          code=0
-          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/without.json" "$PY_TESTS" || code=$?
-          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/without.json" "$code" "$PY_TESTS" \
-            --must-fail "$PY_TESTS" RepoContentsCacheTest#testConcurrentFetchesInTwoServersAddOneEntry
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: testlogs-stack
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/bazel
+          ref: ${{ env.HEAD }}
+          path: bazel
+      - uses: bazelbuild/setup-bazelisk@v3
+      - *mirror
+      - name: Show whether IPv6 works
+        run: |
+          netstat -rn -f inet6 | grep default || echo "no IPv6 default route"
+          for v in 4 6; do
+            curl -sS -$v -m 20 -o /dev/null -w "IPv$v: %{http_code}\n" https://bcr.bazel.build/bazel_registry.json || true
+          done
+      # test_base.py makes the tested Bazel prefer IPv6 if there is an IPv6 default route. In runs
+      # 51018906607 and 51050438750, all tests that need the registry failed, in the first of them
+      # with "No route to host". This test is also in the base. It is only here to show that cause.
+      - name: One test as it is (may fail)
+        working-directory: bazel
+        run: |
+          log="$RUNNER_TEMP/as-it-is.txt"
+          if bazel test $TEST_FLAGS --test_sharding_strategy=disabled \
+              --test_arg=RepoContentsCacheTest.testCachedRepoWithCopiedFiles "$PY_TESTS" > "$log" 2>&1; then
+            echo "RESULT as it is: passed"
+          else
+            echo "RESULT as it is: failed, $(grep -c 'No route to host' "$log" || true) times 'No route to host'"
+            grep -E '^(ERROR|FAIL|AssertionError)' "$log" | head -20 || true
+          fi
+      - name: Don't prefer IPv6 in the Python tests
+        working-directory: bazel
+        run: |
+          f=src/test/py/bazel/test_base.py
+          sed -i '' 's/if TestBase.IsDarwin() and _HasIpv6DefaultRoute():/if False:/' $f
+          git diff --exit-code $f && { echo "nothing to change in $f"; exit 1; }
+          true
+      - name: Test
+        working-directory: bazel
+        run: |
+          targets=("$JAVA_TESTS" "$PY_TESTS")
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-macos
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      # Bazel labels aren't paths.
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/bazel
+          ref: ${{ env.HEAD }}
+          path: bazel
+      - name: Prepare Windows
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - *mirror
+      - name: Test
+        working-directory: bazel
+        run: |
+          flags=(--copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME)
+          targets=("$JAVA_TESTS" "$PY_TESTS")
+          code=0
+          bazel --output_user_root=C:/b test $TEST_FLAGS "${flags[@]}" \
+            --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      # With a limit of 5 seconds, 15 of 240 runs failed.
+      - name: Repeat the tests of the free-space check, 8 at a time
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          flags=(--copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME)
+          code=0
+          bazel --output_user_root=C:/b test $TEST_FLAGS "${flags[@]}" \
+            --cache_test_results=no --runs_per_test=60 --local_test_jobs=8 \
+            --test_sharding_strategy=disabled \
+            --test_arg=RepoContentsCacheTest.testGc_minFreeSpace \
+            --test_arg=RepoContentsCacheTest.testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched \
+            --build_event_json_file="$RUNNER_TEMP/repeat.json" "$PY_TESTS" || code=$?
+          python ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/repeat.json" "$code" "$PY_TESTS"
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-windows
           path: bazel/bazel-testlogs/**/test.log
           if-no-files-found: ignore
 
@@ -92,7 +202,16 @@ jobs:
       - *mirror
       - run: >-
           python3 proof/proof/mutations.py bazel "$RUNNER_TEMP"
-          "a failure to set contents aside ends the garbage collection"
+          "warning: a disk smaller than the limit isn't noticed"
+          "warning: missing space isn't noticed"
+          "warning: also if enough was freed"
+          "warning: about another cache"
+          "warning: only about the first of two caches"
+          "warning: forgotten when a command sets the default path first"
+          "warning: although space has become free since"
+          "trash: an entry is deleted without looking for interrupts"
+          "trash: an entry that is a symlink is followed"
+          "trash: symlinks in an entry are followed"
 
   master:
     name: ${{ matrix.name }}
@@ -100,9 +219,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: min-free-space, ref: 357f47f4f7}
-          - {name: keep-used-entries, ref: ef8b18d6a0}
-          - {name: query-only, ref: 5de6c4ccc3}
+          - {name: min-free-space, ref: 33961dbd2fd1c643978ccf51c398603f4c41c03f}
+          - {name: keep-used-entries, ref: c707e949b008990e7a8f154355e92b3b37a02a3a}
+          - {name: query-only, ref: 9fd882ff8436bb51074d6424242125cd58cef3d9}
     runs-on: ubuntu-22.04
     timeout-minutes: 300
     steps:
@@ -137,3 +256,55 @@ jobs:
           name: testlogs-${{ matrix.name }}
           path: bazel/bazel-testlogs/**/test.log
           if-no-files-found: ignore
+
+  # The lines that start with RESULT are the result; it is never red because of a number.
+  benchmark:
+    name: benchmark ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: stack, repo: devhusdk, ref: 55972a56477a7bf470731facafe57b8d1ebce331}
+          - {name: query-only, repo: TrapsterDK, ref: 9fd882ff8436bb51074d6424242125cd58cef3d9}
+          - {name: master, repo: TrapsterDK, ref: 2758c863b39e5f7512068cef1efad33dc13492ed}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - name: Check out ${{ matrix.ref }}
+        run: |
+          git init -q bazel
+          cd bazel
+          git fetch -q --depth=1 https://github.com/${{ matrix.repo }}/bazel.git ${{ matrix.ref }}
+          git checkout -q FETCH_HEAD
+          python3 ../proof/proof/gcbenchmark/prepare.py .
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - *mirror
+      - name: Build
+        working-directory: bazel
+        run: |
+          bazel build --check_visibility=false \
+            //src/test/java/com/google/devtools/build/lib/bazel/repository/cache/gcbenchmark:GcBenchmark
+          bazel shutdown
+      - name: Measure
+        working-directory: bazel
+        run: |
+          nproc; free -m; df -h .
+          modes=(writable)
+          if [[ "${{ matrix.name }}" == stack ]]; then modes+=(read-only); fi
+          for mode in "${modes[@]}"; do
+            for what in time heap; do
+              echo "=== $mode, $what"
+              dir="$PWD/../benchmark-$mode-$what"
+              mkdir "$dir"
+              dir="$(realpath "$dir")"
+              bazel-bin/src/test/java/com/google/devtools/build/lib/bazel/repository/cache/gcbenchmark/GcBenchmark \
+                "$dir" "$PWD/../proof/proof/gcbenchmark/prober.py" 20000 50000 "$mode" "$what" \
+                | tee -a "$RUNNER_TEMP/result.txt"
+              chmod -R u+w "$dir" && rm -rf "$dir"
+            done
+          done
+          grep RESULT "$RUNNER_TEMP/result.txt" | sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY"
