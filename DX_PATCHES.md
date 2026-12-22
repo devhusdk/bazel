@@ -338,19 +338,10 @@ Carried on 9.4.0-dxN, not here:
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, parallel watched repo checks,
-  links, hardlink-sandbox execroot reuse, glob match digests,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
-  download cache GC at command end,
+  and their storage in the local repo contents cache and disk cache, shared copies for Windows
+  worker sandbox hard links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
-  and their storage in the local repo contents cache and disk cache, shared copies for Windows
-  worker sandbox hard links, hardlink-sandbox execroot reuse, glob match digests, parallel watched
-  repo checks, download cache GC at command end, subpackage lookups answered by globs
-  (devhusdk/bazel#115), concurrent `xcode_configure` queries (moved to apple_support#722), and the
-  8-way sharding of `remote_repo_contents_cache_test`.
 
 Not carried yet:
 
