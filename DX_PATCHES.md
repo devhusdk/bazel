@@ -147,6 +147,16 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
+  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
+  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns. Query resolves its patterns with 200 threads whatever the flag says, so it
+  can now run up to 400 fetches at once. `execute` in repo rules and module extensions gets no
+  spares: as before, no more programs run at once than the evaluation has threads without them.
+  `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
+  now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
 
 ## Fork patches
 
