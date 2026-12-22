@@ -204,8 +204,8 @@ public class ResourceManager implements ResourceEstimator {
   private static final int MAX_ACTIONS_PER_CPU = 3;
 
   /**
-   * How many requests may take a resource that the oldest blocked request is waiting for, before
-   * that resource is held back for it.
+   * How many younger requests may take a resource that the oldest blocked request is waiting for,
+   * before that resource is held back for it.
    *
    * <p>Holding back leaves resources idle until enough of them are free. As the count starts again
    * for the next blocked request, this happens at most once per this many passes, which keeps the
@@ -656,7 +656,7 @@ public class ResourceManager implements ResourceEstimator {
     if (passedRequest == null) {
       for (WaitingRequest waiting : localRequests) {
         if (waiting.getResourceLatch().getLatch().getCount() != 0
-            && takesMissingResource(granted, waiting.getResourceRequest())) {
+            && passes(granted, waiting.getResourceRequest())) {
           passedRequest = waiting;
           break;
         }
@@ -667,9 +667,20 @@ public class ResourceManager implements ResourceEstimator {
     }
     if (passedRequest.getResourceRequest() == granted) {
       clearPassedRequest();
-    } else if (takesMissingResource(granted, passedRequest.getResourceRequest())) {
+    } else if (passes(granted, passedRequest.getResourceRequest())) {
       passes++;
     }
+  }
+
+  /**
+   * Whether {@code granted} takes a resource that the older request {@code waiting} is missing.
+   *
+   * <p>Requests older than {@code waiting} don't count: it is their turn. If they did, resources
+   * could be held back while many of them are still in the queue. Each of these would then have to
+   * wait until {@code waiting} fits as well, which leaves resources idle all that time.
+   */
+  private synchronized boolean passes(ResourceRequest granted, ResourceRequest waiting) {
+    return granted.getId() > waiting.getId() && takesMissingResource(granted, waiting);
   }
 
   private synchronized void clearPassedRequest() {

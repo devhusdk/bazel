@@ -51,6 +51,7 @@ import com.google.devtools.build.lib.worker.WorkerTestUtils;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
@@ -613,6 +614,38 @@ public final class ResourceManagerTest {
     assertThat(wide.isGranted(/* waitCountIfBlocked= */ 2)).isTrue();
     assertThat(manager.getWaitCount()).isEqualTo(1);
 
+    wide.release();
+    runningAndWaiting.get(1).release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void wideRequestBehindOlderNarrowRequests_countsOnlyYoungerOnes() throws Exception {
+    setTwoCpus();
+    AsyncRequest running = new AsyncRequest(0, 1);
+    AsyncRequest ending = new AsyncRequest(0, 1);
+    assertThat(running.isGranted(1)).isTrue();
+    assertThat(ending.isGranted(1)).isTrue();
+    ArrayList<AsyncRequest> older = new ArrayList<>();
+    for (int i = 1; i <= ResourceManager.MAX_PASSES; i++) {
+      AsyncRequest narrow = new AsyncRequest(0, 1);
+      assertThat(narrow.isGranted(/* waitCountIfBlocked= */ i)).isFalse();
+      older.add(narrow);
+    }
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(/* waitCountIfBlocked= */ ResourceManager.MAX_PASSES + 1)).isFalse();
+
+    for (AsyncRequest narrow : older) {
+      ending.release();
+      ending = running;
+      running = narrow;
+    }
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+
+    // As many younger requests may pass as without the older ones.
+    ImmutableList<AsyncRequest> runningAndWaiting = passUntilHeldBack(running, ending);
+
+    runningAndWaiting.get(0).release();
     wide.release();
     runningAndWaiting.get(1).release();
     assertThat(manager.inUse()).isFalse();
