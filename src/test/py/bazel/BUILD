@@ -114,7 +114,7 @@ py_test(
 
 py_test(
     name = "bazel_windows_symlinks_test",
-    size = "medium",
+    size = "large",
     srcs = select({
         "//src/conditions:windows": ["bazel_windows_symlinks_test.py"],
         "//conditions:default": ["empty_test.py"],
@@ -127,6 +127,13 @@ py_test(
         "//src/conditions:windows": [":test_base"],
         "//conditions:default": [],
     }),
+)
+
+py_test(
+    name = "remote_worker_test",
+    size = "medium",
+    srcs = ["remote_worker_test.py"],
+    deps = [":test_base"],
 )
 
 py_test(
@@ -430,7 +437,10 @@ py_test(
     srcs = ["bzlmod/remote_repo_contents_cache_test.py"],
     shard_count = 8,
     tags = ["requires-network"],
-    deps = [":remote_repo_contents_cache_test_base"],
+    deps = [
+        ":bzlmod_test_utils",
+        ":remote_repo_contents_cache_test_base",
+    ],
 )
 
 py_test(

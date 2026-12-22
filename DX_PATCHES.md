@@ -20,6 +20,9 @@ Cherry-picked as they are; drop each once a release carries it.
 - Add ObjectToIntMap (2269710673).
 - Compute compact execution log entries outside the global lock (#32637).
 - Set JACOCO_MAIN_CLASS in the Windows Java launcher (#32480).
+- Print wide strings in the Windows launcher with `%ls` (8274078843). Without it, a launcher built
+  with `_CRT_STDIO_ISO_WIDE_SPECIFIERS`, which libc++ needs, prints one character of each path. The
+  commit also keeps singlejar off `_fwrite_nolock` in MinGW builds without the UCRT.
 - Deduplicate resolved execution platforms after alias expansion (62b93b56d1).
 - Retry deleting the working directory of a repo rule or module extension (#33092).
 - Tolerate a concurrent directory create in the Windows MakeDirectories (#33086).
@@ -53,6 +56,8 @@ Cherry-picked as they are; drop each once a release carries it.
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
 - Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
+- Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
+  file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -164,6 +169,15 @@ One commit per PR, its head adapted to the base where needed.
   spares: as before, no more programs run at once than the evaluation has threads without them.
   `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
   now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
+- Let the remote worker of the integration tests pick its own ports and report them (#33708). The
+  tests looked for a free port first, which a Bazel server of a parallel test could take or already
+  hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
+  fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
+  them with its output, after 120 s each, before the test's limit of 300 s.
+- Move a fresh fetch into the local repo contents cache before uploading it to the remote one
+  (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
+  move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
+  as used (#33448) after the move and before the upload.
 
 ## Fork patches
 
@@ -211,6 +225,9 @@ Filed upstream:
 
 Not filed yet:
 
+- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
+  event protocol names the dependency chain and the constraint that the target platform lacks, as
+  the error for an explicitly requested target does.
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
@@ -227,9 +244,60 @@ Not filed yet:
   reset the new name.
 - Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
   that the client's reaction to it is checked against.
+- On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
+  (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
+  `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
+  (rules_dx run 50936305232): `Error occurred during initialization of VM / Unable to load
+  ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime returns a size of 0
+  for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
+  50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
+  linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
+  link changes the ChangeTime of the source file, so the next build checks its contents again. On
+  another drive or without a free hard link (NTFS allows 1024) the file is copied, with a warning
+  in the server log.
+  With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
+  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
+  A worker's own files now stay in place while their contents are the same.
+  A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
+  server left and Windows didn't let Bazel delete (see below), and the first request would fail on
+  it too.
+  `DeleteFileW` on Server 2022 deletes no link to a file that a process has mapped, so a running JVM
+  kept Bazel from deleting the sandboxes of all other workers with the same JDK
+  (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
+  semantics, as it already does for read-only files. Server 2025 doesn't need that.
+  This covers every file that `DeleteFileW` may not delete, so on Server 2022 Bazel may now also
+  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did
+  that in the same run, for a `java.exe` with other links.
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
+  server deletes them only when it destroys its workers, so those of a killed or crashed server
+  stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
+  build of a server now passes them to the tree deleter one by one, and a worker also deletes the
+  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
+  deleted, for example because Windows has a file in them open, one warning has their number and
+  the first path.
+- Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
+  when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
+- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
+  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
+  every other fetch, downloads included.
+  Together with the spare threads for waiting fetches (#33285 above), the median time from the first
+  to the last fetch fell from 7.1 s to 6.5 s on a runner with 4 CPUs (devhusdk/bazel run
+  50983437881, 5 rounds, 8 archives of 300 MB and 200 small ones), with peak memory within 1%. The
+  longest pause of the small fetches varied too much between rounds to show a change.
+- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
+  threads through it, and with none left the fetch would hang and keep its place.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
+  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
+  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
+  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
+  stops with an error that names the path.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -260,10 +328,11 @@ Dropped in dx6, with what replaces them:
 - Key the caches on whether Windows symlinks are emulated with copies: dropped. Caches key inputs
   by contents, not by how they are staged (sandboxed and local spawns on Linux share keys too),
   cache hits recreate symlinks in the reader's own mode, and no failure was seen.
-- Windows worker sandbox hard links (TrapsterDK run 50638889985): peak disk 2140 MB to 277 MB,
-  but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a no-op build rose
-  from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose ChangeTime the links
-  change.
+- Hard links for all inputs of a Windows worker sandbox (TrapsterDK run 50638889985): peak disk
+  2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
+  no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
+  ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
+  which this list missed; a hard link for `lib/modules` (above) replaces it.
 
 ## Dropped on 10.0
 
@@ -291,8 +360,8 @@ Carried on 9.4.0-dxN, not here:
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, download cache GC at command end,
+  and their storage in the local repo contents cache and disk cache, shared copies for Windows
+  worker sandbox hard links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
 

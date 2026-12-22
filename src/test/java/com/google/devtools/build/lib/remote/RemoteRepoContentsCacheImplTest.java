@@ -45,6 +45,7 @@ import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.SkyFunction;
 import io.grpc.Status;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Set;
@@ -60,7 +61,7 @@ import org.junit.runners.JUnit4;
 public final class RemoteRepoContentsCacheImplTest {
   private static final PathFragment EXTERNAL_ROOT = PathFragment.create("/output/external");
 
-  /** A remote cache that fails every request with the given status and counts the requests. */
+  /** A remote cache that counts requests and, if a status is given, fails them with it. */
   private static final class FailingCacheClient extends InMemoryCacheClient {
     private final AtomicInteger requests = new AtomicInteger();
     @Nullable private volatile Status.Code failure;
@@ -72,14 +73,16 @@ public final class RemoteRepoContentsCacheImplTest {
         boolean inlineOutErr,
         Set<String> inlineOutputFiles) {
       requests.incrementAndGet();
-      return fail();
+      return failure != null
+          ? fail()
+          : super.downloadActionResult(context, actionKey, inlineOutErr, inlineOutputFiles);
     }
 
     @Override
     public ListenableFuture<Void> uploadBlobImpl(
         RemoteActionExecutionContext context, Digest digest, Blob blob) {
       requests.incrementAndGet();
-      return fail();
+      return failure != null ? fail() : super.uploadBlobImpl(context, digest, blob);
     }
 
     private <T> ListenableFuture<T> fail() {
@@ -137,11 +140,13 @@ public final class RemoteRepoContentsCacheImplTest {
   @Test
   public void lookupCache_unreachable_skipsRemoteCacheForRestOfCommand() throws Exception {
     cacheClient.failure = Status.Code.UNAVAILABLE;
+    assertThat(repoContentsCache.isUploadEnabled(repoDir("first"))).isTrue();
 
     var e = assertThrows(IOException.class, () -> lookup("first"));
     assertThat(e).hasMessageThat().contains("not using the remote repo contents cache");
     assertThat(cacheClient.requests.get()).isEqualTo(1);
 
+    assertThat(repoContentsCache.isUploadEnabled(repoDir("first"))).isFalse();
     // Neither further lookups nor uploads wait for the unreachable remote cache.
     assertThat(lookup("second")).isFalse();
     upload("third");
@@ -176,9 +181,35 @@ public final class RemoteRepoContentsCacheImplTest {
     assertThat(cacheClient.requests.get()).isEqualTo(2);
   }
 
+  @Test
+  public void addToCache_repoMovedIntoLocalCache_uploadsFiles() throws Exception {
+    var cacheEntry = overlay.getPath("/cache/hash/uuid");
+    var file = cacheEntry.getRelative("pkg/data.txt");
+    file.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(file, UTF_8, "data");
+    repoDir("repo").getParentDirectory().createDirectoryAndParents();
+    repoDir("repo").createSymbolicLink(cacheEntry);
+    var recordedInputs = overlay.getPath("/cache/hash/uuid.recorded_inputs");
+    FileSystemUtils.writeContent(recordedInputs, UTF_8, "predeclared-hash\n");
+
+    repoContentsCache.addToCache(
+        RepositoryName.create("repo"), cacheEntry, recordedInputs, "predeclared-hash", events);
+
+    assertThat(events.getEvents()).isEmpty();
+    var uploaded = new ByteArrayOutputStream();
+    cacheClient
+        .downloadBlob(/* context= */ null, digestUtil.compute("data".getBytes(UTF_8)), uploaded)
+        .get();
+    assertThat(uploaded.toString(UTF_8)).isEqualTo("data");
+  }
+
   private boolean lookup(String name) throws Exception {
     return repoContentsCache.lookupCache(
-        RepositoryName.create(name), repoDir(name), "predeclared-hash-" + name, env);
+        RepositoryName.create(name),
+        repoDir(name),
+        "predeclared-hash-" + name,
+        /* predeclaredInputs= */ "Bazel version",
+        env);
   }
 
   private void upload(String name) throws Exception {

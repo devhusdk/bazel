@@ -131,7 +131,9 @@ public class TaskGroup<T, R> implements AutoCloseable {
    * Forks a subtask to be executed in a new thread. The new thread execute the subtasks
    * concurrently with the current thread.
    *
-   * <p>If a new thread cannot be created, a {@link RejectedExecutionException} is thrown.
+   * <p>If a new thread cannot be created, a {@link RejectedExecutionException} is thrown. If it
+   * cannot be started, the error from {@link Thread#start} is thrown. Either way the group doesn't
+   * wait for the subtask.
    *
    * <p>If the task completes successfully, the result is available through {@link Subtask#get}. If
    * the task fails, the exception is available through {@link Subtask#exception}. If the task group
@@ -153,7 +155,17 @@ public class TaskGroup<T, R> implements AutoCloseable {
         throw new RejectedExecutionException("Rejected by thread factory");
       }
       latch.increment();
-      thread.start();
+      boolean started = false;
+      try {
+        thread.start();
+        started = true;
+      } finally {
+        if (!started) {
+          // The subtask will never run, so nothing else counts it down. This happens when the
+          // system is out of native threads.
+          latch.countDown();
+        }
+      }
     }
 
     state = TaskGroupState.FORKED;
