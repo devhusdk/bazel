@@ -1,0 +1,108 @@
+# Tests each port to master with its change and again without it. The ports are single commits.
+name: master batch B4
+
+on:
+  push:
+    branches: [test-master-b4]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  port:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: test-output-groups
+            ref: fec688ff29a0a56cf2ab97c633e97bd3ee5df526
+            tests: >-
+              //src/test/java/com/google/devtools/build/lib/analysis:BuildViewTest
+              //src/test/java/com/google/devtools/build/lib/analysis:OutputGroupProviderTest
+              //src/test/java/com/google/devtools/build/lib/analysis:TopLevelArtifactHelperTest
+              //src/test/java/com/google/devtools/build/lib/buildtool:OutputArtifactConflictTest
+              //src/test/java/com/google/devtools/build/lib/query2/cquery:FilesOutputFormatterCallbackTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:SequencedSkyframeExecutorTest
+              //src/test/shell/integration:build_event_stream_test
+              //src/test/shell/integration:test_test
+            without: //src/test/shell/integration:test_test
+            expected: >-
+              test_default_output_group_built_for_tested_targets_only_skymeld
+              test_default_output_group_built_for_tested_targets_only_no_skymeld
+              test_default_output_group_not_built_for_untested_targets_by_kind_of_test
+              test_default_output_group_of_aspect_not_built_for_tested_target
+              test_reported_output_groups_of_tested_and_untested_targets
+          - name: fetch-module-files-once
+            ref: 0e6006e3ff04a373969edc02a22074b579859d6b
+            tests: >-
+              //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+              //src/test/py/bazel:bazel_overrides_test
+            without: //src/test/java/com/google/devtools/build/lib/bazel/bzlmod:BzlmodTests
+            expected: >-
+              testSingleVersionOverridePatches_absentPatch
+              testSingleVersionOverridePatches_requestsModuleFileOnce
+          - name: watch-together
+            ref: e08f0c868a6480ff9cde5b092c5cda51b82a01f6
+            tests: >-
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
+              //src/test/java/com/google/devtools/build/lib/rules:rules_tests
+              //src/test/py/bazel:remote_repo_contents_cache_test
+            # RepoRecordedInputTest in rules_tests doesn't compile without the change.
+            without: >-
+              //src/test/java/com/google/devtools/build/lib/bazel/repository/starlark:StarlarkTests
+              //src/test/py/bazel:remote_repo_contents_cache_test
+            expected: >-
+              watchRequestsReposOfAllLabelsTogether
+              testReposWatchedTogetherAreFetchedInParallel
+              testReadOrTemplateOfLabelDoesNotMaterializeRepo
+          - name: toolchain-type-aliases
+            ref: 8055edfc903b1ba0d6ff704d6ba96dcf011f256e
+            tests: //src/test/java/com/google/devtools/build/lib/skyframe/toolchains/...
+            without: //src/test/java/com/google/devtools/build/lib/skyframe/toolchains/...
+            expected: >-
+              onlyRequestedTypeIsConfigured_typeAlias
+              editedTypeAliasIsFollowedAgain
+              typeAliasToMissingPackageReportsToolchain
+              typeAliasToMissingPackageReportsToolchainWithKeepGoing
+    defaults:
+      run:
+        # With pipefail.
+        shell: bash
+        working-directory: bazel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 2
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the change
+        run: bazel --output_user_root=/tmp/b test --keep_going --test_output=errors ${{ matrix.tests }}
+      - name: Exactly the expected tests fail without the change
+        if: success() || failure()
+        run: |
+          rm -rf "$(bazel --output_user_root=/tmp/b info bazel-testlogs)"
+          git checkout -q HEAD^ -- src/main
+          code=0
+          bazel --output_user_root=/tmp/b test --keep_going --test_output=errors \
+            ${{ matrix.without }} || code=$?
+          # 3 is failed tests, which failures.py compares with the expected ones.
+          [[ $code == 3 ]]
+          python3 ../proof/proof/failures.py "$(bazel --output_user_root=/tmp/b info bazel-testlogs)" \
+            ${{ matrix.expected }} | tee -a "$GITHUB_STEP_SUMMARY"
