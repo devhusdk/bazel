@@ -21,7 +21,6 @@ import com.google.common.eventbus.Subscribe;
 import com.google.devtools.build.lib.actions.ActionKeyContext;
 import com.google.devtools.build.lib.actions.ActionLookupKey;
 import com.google.devtools.build.lib.actions.Artifact;
-import com.google.devtools.build.lib.actions.Artifact.DerivedArtifact;
 import com.google.devtools.build.lib.actions.ArtifactFactory;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ConfiguredTarget;
@@ -167,15 +166,9 @@ public class BazelCoverageReportModule extends BlazeModule {
     private void addReport(BuildCompleteEvent event, String name, Artifact report)
         throws InterruptedException {
       // If a test or its coverage couldn't be built, the action that merges them doesn't run. Its
-      // output is then missing or left over from an earlier build. The artifact has no generating
-      // action key if the build ended before Skyframe got to the coverage actions. The evaluator is
-      // fetched only now because a command can replace it before it starts to build.
-      if (report instanceof DerivedArtifact derivedReport
-          && derivedReport.hasGeneratingActionKey()
-          && skyframeExecutor
-                  .getEvaluator()
-                  .getExistingValue(derivedReport.getGeneratingActionKey())
-              != null) {
+      // output is then missing or left over from an earlier build. The evaluator is fetched only now
+      // because a command can replace it before it builds.
+      if (skyframeExecutor.getEvaluator().getExistingValue(Artifact.key(report)) != null) {
         event.getResult().getBuildToolLogCollection().addLocalFile(name, report.getPath());
       }
     }
