@@ -496,7 +496,8 @@ public final class RemoteExternalOverlayFileSystemTest {
       overlay.ensureSubtreeMaterialized(file.getParentDirectory());
       assertThat(fileFetches.get()).isEqualTo(1);
 
-      // Injecting the repo again, e.g. after a refetch, deletes it.
+      // Injecting the same contents again keeps the downloaded files, but they have to be checked
+      // again before they are used.
       assertThat(
               overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "marker", env))
           .isTrue();
