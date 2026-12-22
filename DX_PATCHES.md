@@ -276,6 +276,9 @@ Not filed yet:
   parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
   deleted, for example because Windows has a file in them open, one warning has their number and
   the first path.
+- Leave the log out of the error of a worker that has none, because its process never started. The
+  stack trace of the failed read stood there as if it were the log (8,344 times in 8 runs of
+  rules_dx, e.g. 50992966862). A log that can't be read gives one line.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
