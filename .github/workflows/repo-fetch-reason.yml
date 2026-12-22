@@ -9,19 +9,27 @@ permissions:
   contents: read
 
 env:
-  CACHE_TESTS: >-
+  CHANGED_TESTS: >-
     //src/test/py/bazel:repo_contents_cache_test
     //src/test/py/bazel:remote_repo_contents_cache_test
-  OTHER_TESTS: >-
     //src/test/py/bazel:bazel_vendor_test
+  OTHER_TESTS: >-
     //src/test/py/bazel:bazel_lockfile_test
     //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
     //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
     //src/test/java/com/google/devtools/build/lib/rules:rules_tests
-  NEW_TESTS: >-
+  # The tests that the second commit, with the fixes from the review, adds or changes.
+  FIX_TESTS: >-
+    testBuildingOutOfDateVendoredRepo
+    testBuildingVendoredRepoWithNoFetch
+    testProfileDoesNotExplainDisabledUpload
     testProfileExplainsFetch
-    testProfileExplainsForcedFetch
+    testProfileExplainsFetchOfOutOfDateVendoredRepo
     testProfileExplainsMiss
+    testRecordedInputs_unknownType
+  # The other tests that the first commit adds.
+  FEATURE_TESTS: >-
+    testProfileExplainsForcedFetch
     testProfileExplainsWhyRepoIsNotCached
 
 jobs:
@@ -32,16 +40,19 @@ jobs:
       matrix:
         include:
           - name: dx10
-            ref: f44b8223e47ae6e7909b324018feded420e07e4a
+            ref: acfd54b1c8c10f167f45695fd13d962db45c0e0b
           - name: master
-            ref: 7861a42fcad6fae3d23a1bd460b6cf237504702c
-          # Exactly the new tests must fail with the sources of the parent commit.
-          - name: dx10, sources before
-            ref: f44b8223e47ae6e7909b324018feded420e07e4a
-            before: true
-          - name: master, sources before
-            ref: 7861a42fcad6fae3d23a1bd460b6cf237504702c
-            before: true
+            ref: 043d4989fa046066bcc437494d2d3f95e1374fb3
+          # Exactly the named tests must fail with the earlier sources.
+          - name: dx10, sources before the fixes
+            ref: acfd54b1c8c10f167f45695fd13d962db45c0e0b
+            before: HEAD^
+          - name: master, sources before the fixes
+            ref: 043d4989fa046066bcc437494d2d3f95e1374fb3
+            before: HEAD^
+          - name: master, sources before both commits
+            ref: 043d4989fa046066bcc437494d2d3f95e1374fb3
+            before: HEAD~2
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -51,29 +62,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
-          fetch-depth: 2
+          fetch-depth: 3
           path: bazel
-      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
-      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          # rules_android fails if these point to an SDK that isn't there.
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Put the earlier sources back
         if: matrix.before
         working-directory: bazel
         run: |
-          git checkout HEAD^ -- src/main
+          git checkout ${{ matrix.before }} -- src/main
           git diff --cached --stat
       - name: Test
         working-directory: bazel
         env:
           BEFORE: ${{ matrix.before }}
         run: |
-          targets=($CACHE_TESTS)
+          targets=($CHANGED_TESTS)
           expected=()
-          if [[ $BEFORE == true ]]; then
-            expected=($NEW_TESTS)
-          else
-            targets+=($OTHER_TESTS)
-          fi
+          case $BEFORE in
+            "") targets+=($OTHER_TESTS) ;;
+            HEAD^) expected=($FIX_TESTS) ;;
+            HEAD~2) expected=($FIX_TESTS $FEATURE_TESTS) ;;
+          esac
           code=0
           bazel test --keep_going --test_output=errors "${targets[@]}" || code=$?
           # 3 is failed tests, which failures.py compares with the expected ones.
@@ -82,8 +96,6 @@ jobs:
           exit "${PIPESTATUS[0]}"
 
   windows:
-    # Run 50947489318 has this job for the same commit.
-    if: false
     name: windows (dx10)
     runs-on: windows-2022
     timeout-minutes: 240
@@ -97,7 +109,7 @@ jobs:
           path: proof
       - uses: actions/checkout@v4
         with:
-          ref: f44b8223e47ae6e7909b324018feded420e07e4a
+          ref: acfd54b1c8c10f167f45695fd13d962db45c0e0b
           path: bazel
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
@@ -110,7 +122,7 @@ jobs:
           bazel --output_user_root=C:/b test --test_output=errors --keep_going \
             --build_tests_only --verbose_failures --copt=-w --host_copt=-w \
             --test_env=BAZEL_SH --test_env=BAZEL_VC \
-            $CACHE_TESTS //src/test/py/bazel:bazel_vendor_test || code=$?
+            $CHANGED_TESTS || code=$?
           [[ $code == 0 || $code == 3 ]]
           python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
           exit "${PIPESTATUS[0]}"
