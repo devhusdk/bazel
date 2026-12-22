@@ -50,6 +50,7 @@ import java.nio.channels.WritableByteChannel;
 import java.nio.charset.Charset;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.text.Normalizer;
 import java.time.Duration;
@@ -155,15 +156,17 @@ public abstract class FileSystemTest {
     if (!testFS.getPath(directoryToRemove.toAbsolutePath().toString()).startsWith(testDirPath)) {
       throw new IOException("trying to remove files outside of the testdata directory");
     }
-    // Some tests change permissions on directories, so override them.
-    Files.setPosixFilePermissions(
-        directoryToRemove,
-        Sets.union(
-            Files.getPosixFilePermissions(directoryToRemove),
-            ImmutableSet.of(
-                PosixFilePermission.OWNER_READ,
-                PosixFilePermission.OWNER_WRITE,
-                PosixFilePermission.OWNER_EXECUTE)));
+    // Some tests change permissions on directories, so override them. Windows has no POSIX view.
+    var posixView = Files.getFileAttributeView(directoryToRemove, PosixFileAttributeView.class);
+    if (posixView != null) {
+      posixView.setPermissions(
+          Sets.union(
+              posixView.readAttributes().permissions(),
+              ImmutableSet.of(
+                  PosixFilePermission.OWNER_READ,
+                  PosixFilePermission.OWNER_WRITE,
+                  PosixFilePermission.OWNER_EXECUTE)));
+    }
 
     java.nio.file.Path[] entries;
     try (var entriesStream = Files.list(directoryToRemove)) {
