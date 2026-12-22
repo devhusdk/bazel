@@ -13,6 +13,7 @@
 // limitations under the License.
 package com.google.devtools.build.lib.worker;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.exec.TreeDeleter;
@@ -20,10 +21,15 @@ import com.google.devtools.build.lib.sandbox.SandboxHelpers;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxContents;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+import com.google.devtools.build.lib.util.OS;
+import com.google.devtools.build.lib.vfs.DigestUtils;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -31,11 +37,22 @@ import javax.annotation.Nullable;
 
 /** Creates and manages the contents of a working directory of a persistent worker. */
 final class WorkerExecRoot {
+  /**
+   * Whether the files that a worker process runs from are hard linked into its sandbox. On Windows,
+   * a JVM can fail to start from a JDK whose files are symlinks ("Unable to load .../lib/modules").
+   *
+   * <p>The other inputs stay symlinks: a new hard link changes the source file's change time, so
+   * the next build has to check that file's contents again.
+   */
+  private static final boolean HARD_LINK_WORKER_FILES = OS.getCurrent() == OS.WINDOWS;
+
   private final Path workDir;
   private final Path execRoot;
   private final List<PathFragment> extraDirs;
 
   private final boolean useInMemoryTracking;
+  private final boolean hardLinkWorkerFiles;
+  private boolean deletedLeftovers = false;
   @Nullable private SandboxContents sandboxContents;
   private long sandboxContentsTimestamp;
 
@@ -49,10 +66,21 @@ final class WorkerExecRoot {
    */
   public WorkerExecRoot(
       Path workDir, Path execRoot, List<PathFragment> extraDirs, boolean useInMemoryTracking) {
+    this(workDir, execRoot, extraDirs, useInMemoryTracking, HARD_LINK_WORKER_FILES);
+  }
+
+  @VisibleForTesting
+  WorkerExecRoot(
+      Path workDir,
+      Path execRoot,
+      List<PathFragment> extraDirs,
+      boolean useInMemoryTracking,
+      boolean hardLinkWorkerFiles) {
     this.workDir = workDir;
     this.execRoot = execRoot;
     this.extraDirs = extraDirs;
     this.useInMemoryTracking = useInMemoryTracking;
+    this.hardLinkWorkerFiles = hardLinkWorkerFiles;
   }
 
   public void createFileSystem(
@@ -61,6 +89,13 @@ final class WorkerExecRoot {
       SandboxOutputs outputs,
       TreeDeleter treeDeleter)
       throws IOException, InterruptedException {
+    if (hardLinkWorkerFiles && !deletedLeftovers) {
+      // Worker IDs restart with the server, so a killed server can leave the directory of another
+      // worker here. Unlike a symlink, a hard link in it can be to an old version of a file, and
+      // its size and modification time don't always tell (many archives have fixed timestamps).
+      workDir.getParentDirectory().deleteTree();
+      deletedLeftovers = true;
+    }
     workDir.createDirectoryAndParents();
 
     // First compute all the inputs and directories that we need. This is based only on
@@ -74,12 +109,25 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
+    // The files must stay in place while the worker runs, since Windows doesn't delete a file that
+    // a process has open.
+    Set<PathFragment> filesToHardLink = hardLinkWorkerFiles ? workerFiles : ImmutableSet.of();
+    SandboxHelpers.StagedFileChecker stagedFileChecker =
+        path -> {
+          PathFragment file = path.relativeTo(workDir);
+          return filesToHardLink.contains(file)
+              && hasSameContents(path, inputs.getFiles().get(file));
+        };
+
     // If we have information about the previous contents of the sandbox, update it to reflect
     // filesystem changes that have happened in the interim, to speed up the cleanup process below.
     // TODO(tjgq): Consider doing this asynchronously in between worker invocations.
     if (sandboxContents != null) {
       SandboxHelpers.updateContentMap(
-          workDir.getParentDirectory(), sandboxContentsTimestamp, sandboxContents);
+          workDir.getParentDirectory(),
+          sandboxContentsTimestamp,
+          sandboxContents,
+          stagedFileChecker);
     }
 
     // Then do a full traversal of the parent directory of `workDir`. This will use what we computed
@@ -95,12 +143,13 @@ final class WorkerExecRoot {
         workDir,
         treeDeleter,
         execRoot,
-        sandboxContents);
+        sandboxContents,
+        stagedFileChecker);
 
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
     SandboxHelpers.createDirectories(dirsToCreate, workDir, /* strict= */ false);
-    createInputs(inputsToCreate, inputs, workDir);
+    createInputs(inputsToCreate, inputs, workDir, filesToHardLink);
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
     if (useInMemoryTracking) {
@@ -110,7 +159,24 @@ final class WorkerExecRoot {
     }
   }
 
+  /** Creates {@code filesToCreate}, which must all be worker files, in {@code dir}. */
+  static void createWorkerFiles(Set<PathFragment> filesToCreate, SandboxInputs inputs, Path dir)
+      throws IOException, InterruptedException {
+    createInputs(
+        filesToCreate, inputs, dir, HARD_LINK_WORKER_FILES ? filesToCreate : ImmutableSet.of());
+  }
+
+  /** Creates {@code inputsToCreate} in {@code dir}, all as symlinks. */
   static void createInputs(Iterable<PathFragment> inputsToCreate, SandboxInputs inputs, Path dir)
+      throws IOException, InterruptedException {
+    createInputs(inputsToCreate, inputs, dir, /* filesToHardLink= */ ImmutableSet.of());
+  }
+
+  private static void createInputs(
+      Iterable<PathFragment> inputsToCreate,
+      SandboxInputs inputs,
+      Path dir,
+      Set<PathFragment> filesToHardLink)
       throws IOException, InterruptedException {
     for (PathFragment fragment : inputsToCreate) {
       if (Thread.interrupted()) {
@@ -119,10 +185,12 @@ final class WorkerExecRoot {
       Path key = dir.getRelative(fragment);
       if (inputs.getFiles().containsKey(fragment)) {
         Path fileDest = inputs.getFiles().get(fragment);
-        if (fileDest != null) {
-          key.createSymbolicLink(fileDest);
-        } else {
+        if (fileDest == null) {
           FileSystemUtils.createEmptyFile(key);
+        } else if (filesToHardLink.contains(fragment)) {
+          createHardLink(key, fileDest);
+        } else {
+          key.createSymbolicLink(fileDest);
         }
       } else if (inputs.getSymlinks().containsKey(fragment)) {
         PathFragment symlinkDest = inputs.getSymlinks().get(fragment);
@@ -131,6 +199,52 @@ final class WorkerExecRoot {
         }
       }
     }
+  }
+
+  /** Creates {@code link} as a hard link to {@code target} if that is an existing file. */
+  private static void createHardLink(Path link, Path target) throws IOException {
+    FileStatus stat = target.statIfFound();
+    if (stat == null || !stat.isFile()) {
+      link.createSymbolicLink(target);
+      return;
+    }
+    // A hard link to a symlink would be another symlink.
+    Path source = target.resolveSymbolicLinks();
+    if (!source.asFragment().getDriveStr().equals(link.asFragment().getDriveStr())) {
+      FileSystemUtils.copyFile(source, link);
+      return;
+    }
+    try {
+      source.createHardLink(link);
+    } catch (IOException e) {
+      // NTFS allows 1024 links per file. With that many workers, copies could fill the disk.
+      link.createSymbolicLink(target);
+    }
+  }
+
+  /**
+   * Returns whether the worker file {@code path}, which this worker staged for an earlier request,
+   * can stay in the place of {@code target}.
+   *
+   * <p>All requests to a worker have worker files with the same digests, so the size and
+   * modification time are enough to tell whether a request has replaced the file. They differ
+   * without that if path mapping sends requests with tools from two exec configurations to the same
+   * worker, since these are different files with the same contents.
+   */
+  private static boolean hasSameContents(Path path, @Nullable Path target) throws IOException {
+    FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
+    FileStatus targetStat = target == null ? null : target.statIfFound();
+    if (stat == null
+        || !stat.isFile()
+        || targetStat == null
+        || !targetStat.isFile()
+        || stat.getSize() != targetStat.getSize()) {
+      return false;
+    }
+    return stat.getLastModifiedTimeNanos() == targetStat.getLastModifiedTimeNanos()
+        || Arrays.equals(
+            DigestUtils.manuallyComputeDigest(path, stat),
+            DigestUtils.manuallyComputeDigest(target, targetStat));
   }
 
   public void copyOutputs(Path execRoot, SandboxOutputs outputs)

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import os
 
 from absl.testing import absltest
@@ -95,6 +96,56 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     link = self.Path('bazel-bin/foo/link')
     self.AssertPathIsSymlink(link)
     self.assertTrue(os.readlink(link).endswith('\\foo\\sample'))
+
+  def testJavacWorkerStartsInWorkerSandbox(self):
+    self.ScratchFile('MODULE.bazel')
+    self.AddBazelDep('rules_java')
+    self.ScratchFile(
+        'foo/BUILD',
+        [
+            'load("@rules_java//java:java_library.bzl", "java_library")',
+            'java_library(',
+            '    name = "a",',
+            '    srcs = ["A.java"],',
+            ')',
+            'java_library(',
+            '    name = "b",',
+            '    srcs = ["B.java"],',
+            '    deps = [":a"],',
+            ')',
+        ],
+    )
+    self.ScratchFile('foo/A.java', ['package foo; class A {}'])
+    self.ScratchFile('foo/B.java', ['package foo; class B extends A {}'])
+    # A server with other startup options would delete the worker sandbox.
+    _, stdout, _ = self.RunBazel(
+        ['--windows_enable_symlinks', 'info', 'output_base']
+    )
+    # Path mapped actions always run in a worker sandbox. With one worker, the
+    # second action reuses the sandbox while the JVM has files in it open.
+    _, _, stderr = self.RunBazel([
+        '--windows_enable_symlinks',
+        'build',
+        '--experimental_output_paths=strip',
+        '--strategy=Javac=worker',
+        '--worker_max_instances=Javac=1',
+        '//foo:b',
+    ])
+    self.assertIn('2 worker', '\n'.join(stderr))
+    # Some JVMs also start from a symlinked JDK, so check how it was staged.
+    # Only the JDK that the worker runs from has a java.exe. The sandbox also
+    # has the lib/modules of the JDK that Javac compiles against, which is an
+    # ordinary input and stays a symlink.
+    java_binaries = glob.glob(
+        os.path.join(
+            stdout[0], 'bazel-workers/*Javac*/_main/external/*/bin/java.exe'
+        )
+    )
+    self.assertLen(java_binaries, 1)
+    jdk = os.path.dirname(os.path.dirname(java_binaries[0]))
+    for path in [java_binaries[0], os.path.join(jdk, 'lib', 'modules')]:
+      self.assertTrue(os.path.isfile(path), path)
+      self.assertFalse(self.IsReparsePoint(path), path)
 
 
 if __name__ == '__main__':
