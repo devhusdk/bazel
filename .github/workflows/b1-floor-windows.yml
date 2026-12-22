@@ -1,0 +1,89 @@
+# Why testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched failed on Windows. Not for upstream.
+name: b1 floor windows
+
+on:
+  push:
+    branches: [test-b1-floor-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+  # Bazel labels aren't paths.
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  repeat:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: floor
+            ref: 575d1e30c216f5acb8dda34958c473817e52a21e
+          - name: floor and sharing
+            ref: 2a71f1c844abab159abf31591da18058d79004c4
+    runs-on: windows-2022
+    timeout-minutes: 300
+    steps:
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: bazel
+      - name: Prepare Windows
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+          Get-MpComputerStatus -ErrorAction Continue | Select-Object RealTimeProtectionEnabled, AMServiceEnabled | Format-List
+          Get-Service WSearch -ErrorAction Continue | Format-List Name, Status
+      - uses: bazelbuild/setup-bazelisk@v3
+      # Maven Central answers runners with "429 Too Many Requests" at times.
+      - name: Download from a mirror of Maven Central first
+        working-directory: bazel
+        run: |
+          echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
+          echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - run: python proof/proof/instrument.py bazel/src/test/py/bazel/bzlmod/repo_contents_cache_test.py
+      - name: Repeat the tests with 4 and with 8 at a time
+        working-directory: bazel
+        run: |
+          code=0
+          for jobs in 4 8; do
+            echo "=== $jobs at a time"
+            bazel --output_user_root=C:/b test --test_output=all --keep_going --build_tests_only \
+              --verbose_failures --copt=-w --host_copt=-w \
+              --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME \
+              --cache_test_results=no --runs_per_test=30 --local_test_jobs=$jobs \
+              --test_sharding_strategy=disabled \
+              --test_arg=RepoContentsCacheTest.testGc_minFreeSpace \
+              --test_arg=RepoContentsCacheTest.testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched \
+              //src/test/py/bazel:repo_contents_cache_test || code=1
+          done
+          exit "$code"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: testlogs ${{ matrix.name }}
+          path: bazel/bazel-testlogs/**/test.log
+          if-no-files-found: ignore
