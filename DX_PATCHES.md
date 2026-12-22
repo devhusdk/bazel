@@ -268,6 +268,8 @@ Not filed yet:
   prefetch and after a command without a cache. Files that were added to the directory, e.g. a
   `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
   changed contents), but moves the directory away first; drop this once it lands.
+- Let an interrupt end the wait for the remote cache's capabilities. A cancelled build no longer
+  prints "Remote Cache: java.lang.InterruptedException".
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
