@@ -579,7 +579,11 @@ public class GrpcCacheClient extends RemoteCacheClient implements MissingDigests
               public void onNext(ReadResponse readResponse) {
                 ByteString data = readResponse.getData();
                 try {
-                  data.writeTo(out);
+                  // Once the digest has been computed, the output stream doesn't even accept an
+                  // empty write.
+                  if (!data.isEmpty()) {
+                    data.writeTo(out);
+                  }
                 } catch (IOException e) {
                   // The output stream either refused to accept more bytes than expected for the
                   // digest or was closed due to cancellation (e.g. dynamic execution choosing the
