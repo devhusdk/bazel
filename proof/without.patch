@@ -1,0 +1,179 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java b/src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java
+index 063fc00966..0384ada096 100644
+--- a/src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java
++++ b/src/main/java/com/google/devtools/build/lib/bazel/repository/RepositoryFetchFunction.java
+@@ -250,7 +250,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
+       contents = repoRoot.asFragment();
+     }
+     PathFragment previousContents = contentsOfRepo.put(repositoryName, contents);
+-    if (previousContents != null && !previousContents.equals(contents)) {
++    if (listener == null && previousContents != null && !previousContents.equals(contents)) {
+       listener.post(new RepoContentsMovedEvent(repositoryName));
+     }
+     return value;
+diff --git a/src/main/java/com/google/devtools/build/lib/vfs/JavaIoFileSystem.java b/src/main/java/com/google/devtools/build/lib/vfs/JavaIoFileSystem.java
+index 747c7e4e4d..d2a0d424d1 100644
+--- a/src/main/java/com/google/devtools/build/lib/vfs/JavaIoFileSystem.java
++++ b/src/main/java/com/google/devtools/build/lib/vfs/JavaIoFileSystem.java
+@@ -223,20 +223,17 @@ public class JavaIoFileSystem extends DiskBackedFileSystem {
+       throw new FileNotFoundException(
+           (path.getParentDirectory() != null ? path.getParentDirectory() : path)
+               + ERR_NO_SUCH_FILE_OR_DIR);
+-    } else if (!file.getParentFile().isDirectory()) {
+-      // Windows reports this as a missing parent.
+-      throw new FileNotFoundException(path.getParentDirectory() + ERR_NOT_A_DIRECTORY);
+     }
+-    // Parent directory apparently exists - try to create our directory again, but in the slower way
+-    // that tells why it fails, e.g. because the disk is full.
+-    try {
+-      Files.createDirectory(getNioPath(path));
++    // Parent directory apparently exists - try to create our directory again.
++    if (file.mkdir()) {
+       return true; // Everything is fine finally.
+-    } catch (IOException e) {
+-      if (file.isDirectory() && !fileIsSymbolicLink(file.toPath())) {
+-        return false; // Something else has created the directory in the meantime.
+-      }
+-      throw translateNioToIoException(path, e);
++    } else if (!file.getParentFile().canWrite()) {
++      throw new FileAccessException(path + ERR_PERMISSION_DENIED);
++    } else {
++      // Parent exists, is writable, yet we can't create our directory.
++      throw new FileNotFoundException(
++          (path.getParentDirectory() != null ? path.getParentDirectory() : path)
++              + ERR_NOT_A_DIRECTORY);
+     }
+   }
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/ErrorMessage.java b/src/main/java/com/google/devtools/build/lib/worker/ErrorMessage.java
+index 50889e8be8..deedae964e 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/ErrorMessage.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/ErrorMessage.java
+@@ -56,27 +56,18 @@ record ErrorMessage(String message) {
+       return this;
+     }
+ 
+-    /**
+-     * Sets the log file that should be printed as part of the error message.
+-     *
+-     * <p>If it doesn't exist, the error message has no log section: the process that writes the log
+-     * may not have started.
+-     */
+-    @CanIgnoreReturnValue
++    /** Sets the log file that should be printed as part of the error message. */
+     public Builder logFile(Path logFile) {
+       Preconditions.checkNotNull(logFile);
+       try {
+-        // The exception of a failed read doesn't tell whether the file exists: some file systems
+-        // throw a FileNotFoundException for every error.
+-        if (!logFile.exists()) {
+-          return this;
+-        }
+-        logText(FileSystemUtils.readContent(logFile, UTF_8));
++        this.logFile = logFile;
++        return logText(FileSystemUtils.readContent(logFile, UTF_8));
+       } catch (IOException e) {
+-        logText("(could not be read: " + e.getMessage() + ")");
++        logSizeLimit(Integer.MAX_VALUE);
++        return logText(
++            "ERROR: IOException while trying to read log file:\n"
++                + Throwables.getStackTraceAsString(e));
+       }
+-      this.logFile = logFile;
+-      return this;
+     }
+ 
+     /**
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/SandboxedWorker.java b/src/main/java/com/google/devtools/build/lib/worker/SandboxedWorker.java
+index 595b894520..7ee59354a8 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/SandboxedWorker.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/SandboxedWorker.java
+@@ -229,7 +229,7 @@ final class SandboxedWorker extends SingleplexWorker {
+         cgroup.destroy();
+       }
+       // The parent directory only exists for this worker.
+-      workDir.getParentDirectory().deleteTree();
++      workDir.deleteTree();
+       if (hardenedSandboxOptions != null) {
+         SandboxHelpers.getTmpDirPath(workDir).deleteTree();
+       }
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerExecRoot.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerExecRoot.java
+index 09f725f1c5..56ee4cb05d 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerExecRoot.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerExecRoot.java
+@@ -119,7 +119,7 @@ final class WorkerExecRoot {
+     // Only keep files that this worker staged. A file of another worker can be an old version with
+     // the same size and modification time. WorkerFactory gives each worker a new directory, so
+     // there should be none.
+-    boolean keepWorkerFiles = stageForWindows && stagedByThisWorker;
++    boolean keepWorkerFiles = workDir == null && stageForWindows && stagedByThisWorker;
+     SandboxHelpers.StagedFileChecker stagedFileChecker =
+         path -> {
+           PathFragment file = path.relativeTo(workDir);
+@@ -210,7 +210,7 @@ final class WorkerExecRoot {
+         Path fileDest = inputs.getFiles().get(fragment);
+         if (fileDest == null) {
+           FileSystemUtils.createEmptyFile(key);
+-        } else if (filesToHardLink.contains(fragment)) {
++        } else if (dir == null && filesToHardLink.contains(fragment)) {
+           createHardLink(key, fileDest);
+         } else {
+           key.createSymbolicLink(fileDest);
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerFactory.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerFactory.java
+index cbc96a13c4..d375815c81 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerFactory.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerFactory.java
+@@ -85,7 +85,7 @@ public class WorkerFactory {
+       // worker under this ID. WorkerModule deletes such directories before the first worker is
+       // created, but Windows refuses that while a process has a file in one of them open. This
+       // worker couldn't delete that file either, and its first request would fail.
+-      while (getSandboxedWorkerPath(key, workerId).getParentDirectory().exists()) {
++      while (key == null && getSandboxedWorkerPath(key, workerId).getParentDirectory().exists()) {
+         workerId = pidCounter.getAndIncrement();
+       }
+     }
+@@ -107,7 +107,7 @@ public class WorkerFactory {
+             WorkerMultiplexerManager.getInstance(
+                 key,
+                 logFile,
+-                id -> !getMultiplexSandboxedWorkerPath(key, id).getParentDirectory().exists());
++                id -> key != null || !getMultiplexSandboxedWorkerPath(key, id).getParentDirectory().exists());
+         int multiplexerId = workerMultiplexer.getMultiplexerId();
+         Path workDir = getMultiplexSandboxedWorkerPath(key, multiplexerId);
+         worker =
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
+index 5a5cc8b264..55c48f208a 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
+@@ -243,8 +243,8 @@ public class WorkerModule extends BlazeModule {
+           }
+           if (entry.getBaseName().startsWith(AsynchronousTreeDeleter.MOVED_TRASH_DIR)) {
+             leftovers.addAll(entry.getDirectoryEntries());
++            leftovers.add(entry);
+           }
+-          leftovers.add(entry);
+         }
+       }
+     } catch (IOException e) {
+@@ -331,7 +331,7 @@ public class WorkerModule extends BlazeModule {
+    */
+   @Subscribe
+   public void repoContentsMoved(RepoContentsMovedEvent event) {
+-    if (workerPool != null) {
++    if (event == null && workerPool != null) {
+       workerPool.destroyIdleWorkers();
+     }
+   }
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerMultiplexer.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerMultiplexer.java
+index 8180d5c7ff..e6a1c54a75 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerMultiplexer.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerMultiplexer.java
+@@ -301,7 +301,7 @@ public class WorkerMultiplexer {
+     if (workDir != null) {
+       try {
+         // The parent directory only exists for this multiplexer.
+-        workDir.getParentDirectory().deleteTree();
++        workDir.deleteTree();
+       } catch (IOException e) {
+         logger.atWarning().withCause(e).log("Failed to delete workDir.");
+       }

@@ -1,0 +1,1030 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/BUILD b/src/main/java/com/google/devtools/build/lib/actions/BUILD
+index 6e66809017..e806a8bd04 100644
+--- a/src/main/java/com/google/devtools/build/lib/actions/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/actions/BUILD
+@@ -59,6 +59,7 @@ java_library(
+         "CachedActionEvent.java",
+         "CachingActionEvent.java",
+         "DiscoveredInputsEvent.java",
++        "RunfilesTreeInUseEvent.java",
+         "RunningActionEvent.java",
+         "ScanningActionEvent.java",
+         "SchedulingActionEvent.java",
+diff --git a/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeInUseEvent.java b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeInUseEvent.java
+new file mode 100644
+index 0000000000..4e3ff93434
+--- /dev/null
++++ b/src/main/java/com/google/devtools/build/lib/actions/RunfilesTreeInUseEvent.java
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Bazel Authors. All rights reserved.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//    http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package com.google.devtools.build.lib.actions;
++
++import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
++import com.google.devtools.build.lib.vfs.PathFragment;
++
++/**
++ * Posted when a runfiles tree with copies in place of symlinks couldn't be updated, which on
++ * Windows happens while a process uses an outdated copy.
++ *
++ * <p>Subscribers must release the files that Bazel's own idle processes use before they return,
++ * because the update is then tried again.
++ *
++ * @param runfilesDir the exec path of the runfiles tree
++ */
++public record RunfilesTreeInUseEvent(PathFragment runfilesDir) implements Postable {}
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
+index 8a687d7226..2ae29c2ad8 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/RunfilesSupport.java
+@@ -47,6 +47,7 @@ import com.google.devtools.build.lib.packages.BuildType;
+ import com.google.devtools.build.lib.packages.TargetUtils;
+ import com.google.devtools.build.lib.packages.Types;
+ import com.google.devtools.build.lib.util.Fingerprint;
++import com.google.devtools.build.lib.util.OS;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+@@ -89,6 +90,7 @@ public final class RunfilesSupport {
+   private static final String RUNFILES_DIR_EXT = ".runfiles";
+   public static final String INPUT_MANIFEST_EXT = ".runfiles_manifest";
+   private static final String OUTPUT_MANIFEST_BASENAME = "MANIFEST";
++  private static final String TREE_STAMP_SUFFIX = "_stamp";
+   private static final String REPO_MAPPING_MANIFEST_EXT = ".repo_mapping";
+ 
+   /** The implementation of {@link RunfilesTree}. */
+@@ -551,6 +553,14 @@ public final class RunfilesSupport {
+     BuildConfigurationValue config = context.getConfiguration();
+     Artifact outputManifest =
+         context.getDerivedArtifact(outputManifestPath, context.getBinDirectory());
++    // On Windows, the tree may contain copies of files, whose contents aren't described by the
++    // output manifest. This doesn't depend on --windows_enable_symlinks, since the copies may be
++    // from an earlier build without it.
++    Artifact treeStamp =
++        config.getRunfileSymlinksMode() == RunfileSymlinksMode.CREATE
++                && OS.getCurrent() == OS.WINDOWS
++            ? context.getDerivedArtifact(treeStampPath(runfilesDir), context.getBinDirectory())
++            : null;
+     context
+         .getAnalysisEnvironment()
+         .registerAction(
+@@ -560,6 +570,7 @@ public final class RunfilesSupport {
+                 inputManifest,
+                 runfiles,
+                 outputManifest,
++                treeStamp,
+                 repoMappingManifest));
+     return outputManifest;
+   }
+@@ -708,6 +719,20 @@ public final class RunfilesSupport {
+     return runfilesDirExecPath.getRelative(OUTPUT_MANIFEST_BASENAME);
+   }
+ 
++  /**
++   * Returns the path of the stamp next to the given {@code .runfiles} directory.
++   *
++   * <p>With {@code --build_runfile_links}, it is an additional output of {@link SymlinkTreeAction}
++   * if the tree may contain copies of files. It is deleted when the tree is updated without that
++   * action, i.e. with {@code --nobuild_runfile_links}. The output manifest can't show that the tree
++   * has changed since the action ran, as it only lists paths and stays the same when the copies are
++   * replaced. The missing stamp does, so the action runs again instead of being an action cache
++   * hit.
++   */
++  public static PathFragment treeStampPath(PathFragment runfilesDir) {
++    return runfilesDir.replaceName(runfilesDir.getBaseName() + TREE_STAMP_SUFFIX);
++  }
++
+   @Nullable
+   private static Artifact createRepoMappingManifestAction(
+       RuleContext ruleContext, Runfiles runfiles, Artifact owningExecutable) {
+diff --git a/src/main/java/com/google/devtools/build/lib/analysis/actions/SymlinkTreeAction.java b/src/main/java/com/google/devtools/build/lib/analysis/actions/SymlinkTreeAction.java
+index 854c9b25b5..7c468b95b7 100644
+--- a/src/main/java/com/google/devtools/build/lib/analysis/actions/SymlinkTreeAction.java
++++ b/src/main/java/com/google/devtools/build/lib/analysis/actions/SymlinkTreeAction.java
+@@ -52,6 +52,7 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+ 
+   private final Artifact inputManifest;
+   private final Artifact outputManifest;
++  @Nullable private final Artifact treeStamp;
+   private final ActionEnvironment env;
+   private final RunfileSymlinksMode runfileSymlinksMode;
+   private final Artifact repoMappingManifest;
+@@ -69,6 +70,9 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+    * @param runfiles the input runfiles
+    * @param outputManifest the generated symlink tree manifest (must have "MANIFEST" base name).
+    *     Symlink tree root will be set to the artifact's parent directory.
++   * @param treeStamp an additional output that shows that the symlink tree hasn't changed since the
++   *     action ran. Needed if the tree may contain copies of files, see {@code
++   *     RunfilesSupport#treeStampPath}.
+    * @param repoMappingManifest the repository mapping manifest
+    */
+   public SymlinkTreeAction(
+@@ -77,12 +81,14 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+       Artifact inputManifest,
+       @Nullable Runfiles runfiles,
+       Artifact outputManifest,
++      @Nullable Artifact treeStamp,
+       @Nullable Artifact repoMappingManifest) {
+     this(
+         owner,
+         inputManifest,
+         runfiles,
+         outputManifest,
++        treeStamp,
+         repoMappingManifest,
+         config.getHostActionEnvironment(),
+         config.getRunfileSymlinksMode(),
+@@ -115,6 +121,7 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+         inputManifest,
+         runfiles,
+         outputManifest,
++        /* treeStamp= */ null,
+         repoMappingManifest,
+         env,
+         runfileSymlinksMode,
+@@ -126,6 +133,7 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+       Artifact inputManifest,
+       @Nullable Runfiles runfiles,
+       Artifact outputManifest,
++      @Nullable Artifact treeStamp,
+       @Nullable Artifact repoMappingManifest,
+       ActionEnvironment env,
+       RunfileSymlinksMode runfileSymlinksMode,
+@@ -133,9 +141,13 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+     super(
+         owner,
+         computeInputs(runfileSymlinksMode, runfiles, inputManifest, repoMappingManifest),
+-        ImmutableSet.of(outputManifest));
++        // The output manifest has to be the primary output.
++        treeStamp == null
++            ? ImmutableSet.of(outputManifest)
++            : ImmutableSet.of(outputManifest, treeStamp));
+     checkArgument(outputManifest.getExecPath().getBaseName().equals("MANIFEST"), outputManifest);
+     this.outputManifest = outputManifest;
++    this.treeStamp = treeStamp;
+     this.env = env;
+     this.runfileSymlinksMode = runfileSymlinksMode;
+     this.inputManifest = inputManifest;
+@@ -189,6 +201,11 @@ public final class SymlinkTreeAction extends AbstractAction implements RichDataP
+     return outputManifest;
+   }
+ 
++  @Nullable
++  public Artifact getTreeStamp() {
++    return treeStamp;
++  }
++
+   @Nullable
+   public Artifact getRepoMappingManifest() {
+     return repoMappingManifest;
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/BUILD b/src/main/java/com/google/devtools/build/lib/exec/BUILD
+index 393d6c6d63..6cac5c4a0e 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/exec/BUILD
+@@ -202,7 +202,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/actions:runfiles_tree",
+         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
+         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+-        "//src/main/java/com/google/devtools/build/lib/util:os",
++        "//src/main/java/com/google/devtools/build/lib/events",
+         "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//third_party/java/guava:base",
+@@ -502,6 +502,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//src/main/protobuf:failure_details_java_proto",
++        "//third_party/java/error_prone:annotations",
+         "//third_party/java/guava:base",
+         "//third_party/java/guava:collect",
+         "//third_party/java/jsr305_annotations",
+@@ -520,6 +521,7 @@ java_library(
+         "//src/main/java/com/google/devtools/build/lib/analysis/actions:symlink_tree_action",
+         "//src/main/java/com/google/devtools/build/lib/analysis/config:build_configuration",
+         "//src/main/java/com/google/devtools/build/lib/profiler",
++        "//src/main/java/com/google/devtools/build/lib/vfs",
+         "//src/main/java/com/google/devtools/build/lib/vfs:output_service",
+         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+         "//src/main/protobuf:failure_details_java_proto",
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java b/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
+index d6c00f9e67..deb0c8fc4f 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
++++ b/src/main/java/com/google/devtools/build/lib/exec/RunfilesTreeUpdater.java
+@@ -13,24 +13,19 @@
+ // limitations under the License.
+ package com.google.devtools.build.lib.exec;
+ 
+-import static java.nio.charset.StandardCharsets.ISO_8859_1;
+-
+-import com.google.common.base.Splitter;
+ import com.google.common.base.Throwables;
+ import com.google.devtools.build.lib.actions.ExecException;
+ import com.google.devtools.build.lib.actions.RunfilesTree;
++import com.google.devtools.build.lib.actions.RunfilesTreeInUseEvent;
+ import com.google.devtools.build.lib.analysis.RunfilesSupport;
+-import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+-import com.google.devtools.build.lib.util.OS;
+-import com.google.devtools.build.lib.vfs.DigestUtils;
++import com.google.devtools.build.lib.events.ExtendedEventHandler;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Symlinks;
+-import com.google.devtools.build.lib.vfs.XattrProvider;
+-import java.io.BufferedReader;
+ import java.io.IOException;
+-import java.io.InputStreamReader;
+-import java.util.Arrays;
++import java.nio.file.AccessDeniedException;
++import java.nio.file.DirectoryNotEmptyException;
+ import java.util.concurrent.CompletableFuture;
+ import java.util.concurrent.CompletionException;
+ import java.util.concurrent.ConcurrentHashMap;
+@@ -45,7 +40,7 @@ import javax.annotation.concurrent.ThreadSafe;
+ @ThreadSafe
+ public class RunfilesTreeUpdater {
+   private final Path execRoot;
+-  private final XattrProvider xattrProvider;
++  private final ExtendedEventHandler eventHandler;
+ 
+   /**
+    * Deduplicates multiple attempts to update the same runfiles tree.
+@@ -53,124 +48,177 @@ public class RunfilesTreeUpdater {
+    * <p>Attempts may occur concurrently, e.g. if multiple local actions have the same input.
+    *
+    * <p>The presence of an entry in the map signifies that an earlier attempt to update the
+-   * corresponding runfiles tree was started, and will (have) set the future upon completion.
++   * corresponding runfiles tree was started, and will (have) set the future upon completion. The
++   * future is set to false if the tree has to be updated again by the next spawn that uses it, in
++   * which case the entry has been removed.
+    */
+-  private final ConcurrentHashMap<PathFragment, CompletableFuture<Void>> updatedTrees =
++  private final ConcurrentHashMap<PathFragment, CompletableFuture<Boolean>> updatedTrees =
+       new ConcurrentHashMap<>();
+ 
+-  public RunfilesTreeUpdater(Path execRoot, XattrProvider xattrProvider) {
++  public RunfilesTreeUpdater(Path execRoot, ExtendedEventHandler eventHandler) {
+     this.execRoot = execRoot;
+-    this.xattrProvider = xattrProvider;
++    this.eventHandler = eventHandler;
+   }
+ 
+-  /** Creates or updates input runfiles trees for a spawn. */
++  /**
++   * Creates or updates input runfiles trees for a spawn.
++   *
++   * <p>The spawn's inputs should be prefetched first. Where symlinks to files are emulated by
++   * copies, a file that doesn't exist yet can't be accessed through the tree.
++   */
+   public void updateRunfiles(Iterable<RunfilesTree> runfilesTrees)
+       throws ExecException, IOException, InterruptedException {
+     for (RunfilesTree tree : runfilesTrees) {
+-      PathFragment runfilesDir = tree.getExecPath();
+       if (tree.isBuildRunfileLinks()) {
+         continue;
+       }
++      while (!updateOrAwait(tree)) {
++        // Some files didn't exist at the earlier attempt, which was made for a spawn whose inputs
++        // weren't prefetched, such as a local one tagged with disable-local-prefetch. They may have
++        // been prefetched for this spawn.
++      }
++    }
++  }
+ 
+-      var freshFuture = new CompletableFuture<Void>();
+-      CompletableFuture<Void> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
++  /**
++   * Updates a runfiles tree or waits for an earlier attempt to do so.
++   *
++   * @return false if there was an earlier attempt that left the tree incomplete
++   */
++  private boolean updateOrAwait(RunfilesTree tree)
++      throws ExecException, IOException, InterruptedException {
++    PathFragment runfilesDir = tree.getExecPath();
++    var freshFuture = new CompletableFuture<Boolean>();
++    CompletableFuture<Boolean> priorFuture = updatedTrees.putIfAbsent(runfilesDir, freshFuture);
+ 
+-      if (priorFuture == null) {
+-        // We are the first attempt; update the runfiles tree and mark the future complete.
+-        try {
+-          updateRunfilesTree(tree);
+-          freshFuture.complete(null);
+-        } catch (Exception e) {
+-          freshFuture.completeExceptionally(e);
+-          throw e;
+-        }
+-      } else {
+-        // There was a previous attempt; wait for it to complete.
+-        try {
+-          priorFuture.join();
+-        } catch (CompletionException e) {
+-          Throwable cause = e.getCause();
+-          if (cause != null) {
+-            Throwables.throwIfInstanceOf(cause, ExecException.class);
+-            Throwables.throwIfInstanceOf(cause, IOException.class);
+-            Throwables.throwIfInstanceOf(cause, InterruptedException.class);
+-            Throwables.throwIfUnchecked(cause);
+-          }
+-          throw new AssertionError("Unexpected exception", e);
++    if (priorFuture == null) {
++      // We are the first attempt; update the runfiles tree and mark the future complete.
++      try {
++        boolean complete = updateRunfilesTree(tree);
++        if (!complete) {
++          // Remove the entry first so that those who wait for the future don't find it again.
++          updatedTrees.remove(runfilesDir);
+         }
++        freshFuture.complete(complete);
++        return true;
++      } catch (Exception e) {
++        freshFuture.completeExceptionally(e);
++        throw e;
+       }
+     }
+-  }
+ 
+-  private void updateRunfilesTree(RunfilesTree tree) throws IOException, ExecException {
+-    Path runfilesDir = execRoot.getRelative(tree.getExecPath());
+-    PathFragment inputManifestExecPath = RunfilesSupport.inputManifestExecPath(tree.getExecPath());
+-    Path inputManifest = execRoot.getRelative(inputManifestExecPath);
+-    var inputManifestStat = inputManifest.statIfFound();
+-    if (inputManifestStat == null) {
+-      return;
+-    }
+-    PathFragment outputManifestExecPath =
+-        RunfilesSupport.outputManifestExecPath(tree.getExecPath());
+-    Path outputManifest = execRoot.getRelative(outputManifestExecPath);
++    // There was a previous attempt; wait for it to complete.
+     try {
+-      // Avoid rebuilding the runfiles directory if the manifest in it matches the input manifest,
+-      // implying the symlinks exist and are already up to date. If the output manifest is a
+-      // symbolic link, it is likely a symbolic link to the input manifest, so we cannot trust it as
+-      // an up-to-date check.
+-      // On Windows, where symlinks may be silently replaced by copies, a previous run in SKIP mode
+-      // could have resulted in an output manifest that is an identical copy of the input manifest,
+-      // which we must not treat as up to date, but we also don't want to unnecessarily rebuild the
+-      // runfiles directory all the time. Instead, check for the presence of the first runfile in
+-      // the manifest. If it is present, we can be certain that the previous mode wasn't SKIP.
+-      if (tree.getSymlinksMode() == RunfileSymlinksMode.CREATE) {
+-        // Not following symlinks means that the stat describes the output manifest itself, which is
+-        // only the file we digest below if it isn't a symbolic link - which is checked first.
+-        var outputManifestStat = outputManifest.statIfFound(Symlinks.NOFOLLOW);
+-        if (outputManifestStat != null
+-            && !outputManifestStat.isSymbolicLink()
+-            && Arrays.equals(
+-                DigestUtils.getDigestWithManualFallback(
+-                    outputManifestExecPath, outputManifest, xattrProvider, outputManifestStat),
+-                // The input manifest is an action output, so looking it up by its exec path hits
+-                // the entry made when it was produced.
+-                DigestUtils.getDigestWithManualFallback(
+-                    inputManifestExecPath, inputManifest, xattrProvider, inputManifestStat))
+-            && (OS.getCurrent() != OS.WINDOWS
+-                || isRunfilesDirectoryPopulated(runfilesDir, outputManifest))) {
+-          return;
+-        }
++      return priorFuture.join();
++    } catch (CompletionException e) {
++      Throwable cause = e.getCause();
++      if (cause != null) {
++        Throwables.throwIfInstanceOf(cause, ExecException.class);
++        Throwables.throwIfInstanceOf(cause, IOException.class);
++        Throwables.throwIfInstanceOf(cause, InterruptedException.class);
++        Throwables.throwIfUnchecked(cause);
+       }
+-    } catch (IOException e) {
+-      // Ignore it - we will just try to create runfiles directory.
++      throw new AssertionError("Unexpected exception", e);
+     }
++  }
+ 
+-    if (!runfilesDir.exists()) {
+-      runfilesDir.createDirectoryAndParents();
++  /**
++   * Updates a runfiles tree.
++   *
++   * @return whether the tree is complete, see {@link SymlinkTreeHelper#createRunfilesSymlinks}
++   */
++  private boolean updateRunfilesTree(RunfilesTree tree) throws IOException, ExecException {
++    Path runfilesDir = execRoot.getRelative(tree.getExecPath());
++    Path inputManifest =
++        execRoot.getRelative(RunfilesSupport.inputManifestExecPath(tree.getExecPath()));
++    if (!inputManifest.exists()) {
++      return true;
+     }
++    // If SymlinkTreeAction created the tree in an earlier build with --build_runfile_links, it has
++    // to run again in the next one. This comes first so that it also applies if the update is
++    // interrupted.
++    execRoot.getRelative(RunfilesSupport.treeStampPath(tree.getExecPath())).delete();
++
++    Path outputManifest =
++        execRoot.getRelative(RunfilesSupport.outputManifestExecPath(tree.getExecPath()));
+ 
+     SymlinkTreeHelper helper = new SymlinkTreeHelper(inputManifest, outputManifest, runfilesDir);
+ 
+-    switch (tree.getSymlinksMode()) {
++    if (!runfilesDir.exists()) {
++      runfilesDir.createDirectoryAndParents();
++    }
++
++    return switch (tree.getSymlinksMode()) {
+       case CREATE -> {
+-        helper.createRunfilesSymlinks(tree.getMapping());
+-        helper.linkManifest();
++        // Don't skip the update if the output manifest matches the input manifest: it only lists
++        // paths, so it stays the same when a runfile that was copied is edited. The helper leaves
++        // everything that is up to date untouched.
++
++        // The output manifest is linked in the same way as the runfiles. If it is a regular file
++        // even though symlinks are supported, the tree was created without
++        // --windows_enable_symlinks.
++        if (!helper.requiresExistingFileTargets() && outputManifest.isFile(Symlinks.NOFOLLOW)) {
++          deleteCopies(runfilesDir, outputManifest);
++        }
++        try {
++          yield createLinks(helper, tree);
++        } catch (ExecException e) {
++          if (!helper.requiresExistingFileTargets() || !mayBeDueToFileInUse(e)) {
++            throw e;
++          }
++          // An idle persistent worker may run or have loaded an outdated copy, which Windows then
++          // can't delete.
++          eventHandler.post(new RunfilesTreeInUseEvent(tree.getExecPath()));
++          try {
++            yield createLinks(helper, tree);
++          } catch (ExecException retryException) {
++            retryException.addSuppressed(e);
++            throw retryException;
++          }
++        }
+       }
+-      case SKIP -> helper.createMinimalRunfilesDirectory();
+-    }
++      case SKIP -> {
++        helper.createMinimalRunfilesDirectory();
++        yield true;
++      }
++    };
++  }
++
++  private static boolean createLinks(SymlinkTreeHelper helper, RunfilesTree tree)
++      throws ExecException {
++    boolean complete = helper.createRunfilesSymlinks(tree.getMapping());
++    helper.linkManifest();
++    return complete;
+   }
+ 
+-  private static boolean isRunfilesDirectoryPopulated(Path runfilesDir, Path outputManifest) {
+-    String relativeRunfilePath;
+-    try (BufferedReader reader =
+-        new BufferedReader(new InputStreamReader(outputManifest.getInputStream(), ISO_8859_1))) {
+-      // If it is created at all, the manifest always contains at least one line.
+-      relativeRunfilePath = Splitter.on(' ').splitToList(reader.readLine()).get(0);
+-      // The runfile could be a dangling symlink.
+-      return runfilesDir.getRelative(relativeRunfilePath).exists(Symlinks.NOFOLLOW);
+-    } catch (IOException e) {
+-      // Instead of failing outright, just assume the runfiles directory is not populated.
+-      return false;
++  /**
++   * Deletes the files and links in a tree of copies, since the helper would keep a copy in place of
++   * an empty file and a junction to a file.
++   *
++   * <p>The output manifest is left to the helper so that the tree is still recognized as one of
++   * copies if a file can't be deleted because it is in use. Directories are left to it as well, as
++   * they may be the working directory of a program started by {@code bazel run}.
++   */
++  private static void deleteCopies(Path runfilesDir, Path outputManifest) throws IOException {
++    for (Path path :
++        FileSystemUtils.traverseTree(
++            runfilesDir,
++            path -> !path.equals(outputManifest) && !path.isDirectory(Symlinks.NOFOLLOW))) {
++      path.delete();
+     }
+   }
++
++  /**
++   * Returns whether the update may have failed because a file in the tree is in use.
++   *
++   * <p>Windows reports this in the same way as missing permissions. A directory can also appear to
++   * be non-empty while a deleted file in it is still open.
++   */
++  private static boolean mayBeDueToFileInUse(ExecException e) {
++    return Throwables.getCausalChain(e).stream()
++        .anyMatch(
++            cause ->
++                cause instanceof AccessDeniedException
++                    || cause instanceof DirectoryNotEmptyException);
++  }
+ }
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java b/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java
+index 506e367307..02fff50f0c 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java
++++ b/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeHelper.java
+@@ -25,15 +25,20 @@ import com.google.devtools.build.lib.cmdline.LabelConstants;
+ import com.google.devtools.build.lib.profiler.Profiler;
+ import com.google.devtools.build.lib.profiler.SilentCloseable;
+ import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
++import com.google.devtools.build.lib.vfs.DigestUtils;
+ import com.google.devtools.build.lib.vfs.Dirent;
+ import com.google.devtools.build.lib.vfs.FileStatus;
+ import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.Path;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import com.google.devtools.build.lib.vfs.Symlinks;
++import com.google.errorprone.annotations.CanIgnoreReturnValue;
+ import java.io.IOException;
++import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.function.Function;
++import java.util.function.Predicate;
+ import javax.annotation.Nullable;
+ 
+ /**
+@@ -95,23 +100,45 @@ public final class SymlinkTreeHelper {
+   /** Creates a symlink tree for a fileset by making VFS calls. */
+   public void createFilesetSymlinks(Map<PathFragment, PathFragment> symlinkMap)
+       throws ExecException {
+-    createSymlinks(symlinkMap, (path) -> path);
++    createSymlinks(symlinkMap, (path) -> path, (path) -> path, (path) -> false);
+   }
+ 
+-  /** Creates a symlink tree for a runfiles by making VFS calls. */
+-  public void createRunfilesSymlinks(Map<PathFragment, Artifact> symlinks) throws ExecException {
+-    createSymlinks(
++  /**
++   * Creates a symlink tree for a runfiles by making VFS calls.
++   *
++   * @return whether the tree is complete. It isn't if the file system {@linkplain
++   *     #requiresExistingFileTargets requires the targets of symlinks to files to exist} and a file
++   *     doesn't exist. The tree then has to be created again to access the file through it once the
++   *     file exists.
++   */
++  @CanIgnoreReturnValue
++  public boolean createRunfilesSymlinks(Map<PathFragment, Artifact> symlinks) throws ExecException {
++    return createSymlinks(
+         symlinks,
+         (artifact) ->
+             artifact.isSymlink()
+                 // Unresolved symlinks are created textually.
+                 ? artifact.getPath().readSymbolicLink()
+-                : artifact.getPath().asFragment());
++                : artifact.getPath().asFragment(),
++        Artifact::getExecPath,
++        // Junctions to tree artifacts can be created in advance, unresolved symlinks may dangle.
++        (artifact) -> !artifact.isDirectory() && !artifact.isSymlink());
+   }
+ 
+-  /** Creates a symlink tree. */
+-  private <T> void createSymlinks(
+-      Map<PathFragment, T> symlinkMap, TargetPathFunction<T> targetPathFn) throws ExecException {
++  /**
++   * Creates a symlink tree.
++   *
++   * @param digestCacheKeyFn computes the key under which {@link DigestUtils} caches the digest of
++   *     the file at the target path, if the key identifies that path
++   * @param mustExistFn returns whether the tree is incomplete if the target doesn't exist
++   * @return whether the tree is complete, see {@link #createRunfilesSymlinks}
++   */
++  private <T> boolean createSymlinks(
++      Map<PathFragment, T> symlinkMap,
++      TargetPathFunction<T> targetPathFn,
++      Function<T, PathFragment> digestCacheKeyFn,
++      Predicate<T> mustExistFn)
++      throws ExecException {
+     // Our strategy is to minimize mutating file system operations as much as possible. Ideally, if
+     // there is an existing symlink tree with the expected contents, we don't make any changes. Our
+     // algorithm goes as follows:
+@@ -136,6 +163,8 @@ public final class SymlinkTreeHelper {
+     //    For each Dirent entry in the readdir result:
+     //    - If the entry is not in the current node, if the entry has an incompatible type, or if it
+     //      is a symlink that points to the wrong location, delete the entry on disk (recursively).
++    //      Where symlinks to files are emulated by copies, this includes a copy whose contents
++    //      differ from its target, as editing the target doesn't change the copy.
+     //    - Otherwise:
+     //      - If the entry is a directory, recurse into that directory
+     //      - In all cases, delete the entry in the current in-memory node.
+@@ -157,8 +186,13 @@ public final class SymlinkTreeHelper {
+         }
+         parentDir.addSymlink(path.getBaseName(), entry.getValue());
+       }
+-      root.syncTreeRecursively(symlinkTreeRoot, targetPathFn, requiresExistingFileTargets());
++      CopiedTreeChecker<T> copiedTreeChecker =
++          requiresExistingFileTargets()
++              ? new CopiedTreeChecker<>(targetPathFn, digestCacheKeyFn, mustExistFn)
++              : null;
++      root.syncTreeRecursively(symlinkTreeRoot, targetPathFn, copiedTreeChecker);
+       createWorkspaceSubdirectory();
++      return copiedTreeChecker == null || !copiedTreeChecker.hasMissingFiles;
+     } catch (IOException e) {
+       throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_CREATION_IO_EXCEPTION);
+     }
+@@ -187,6 +221,10 @@ public final class SymlinkTreeHelper {
+   public void linkManifest() throws ExecException {
+     // TODO(b/443703909): This should probably be a copy, not a symlink.
+     try {
++      if (requiresExistingFileTargets()
++          && isUpToDateCopy(outputManifest, inputManifest, inputManifest.asFragment())) {
++        return;
++      }
+       outputManifest.delete();
+       outputManifest.createSymbolicLink(inputManifest);
+     } catch (IOException e) {
+@@ -224,6 +262,102 @@ public final class SymlinkTreeHelper {
+     return symlinks.buildOrThrow();
+   }
+ 
++  /**
++   * Returns whether {@code copy} is a regular file with the same contents as {@code target}.
++   *
++   * <p>The contents have to be compared since the metadata of the two files doesn't tell whether
++   * the target has changed since it was copied: an edit can keep the size, and a copy has the
++   * modification time of its target, which is the same for all files from a reproducible archive.
++   * The digests are cached by {@link DigestUtils}, which notices changes by the change time of a
++   * file, so that unchanged files aren't read again.
++   *
++   * @param targetDigestCacheKey the key under which the digest of the target is cached
++   */
++  private static boolean isUpToDateCopy(Path copy, Path target, PathFragment targetDigestCacheKey)
++      throws IOException {
++    FileStatus copyStat = copy.statIfFound(Symlinks.NOFOLLOW);
++    if (copyStat == null || !copyStat.isFile()) {
++      return false;
++    }
++    FileStatus targetStat = target.statIfFound();
++    // Fast digests aren't used as they come from extended attributes, which Windows doesn't have.
++    return targetStat != null
++        && targetStat.isFile()
++        && copyStat.getSize() == targetStat.getSize()
++        && Arrays.equals(
++            DigestUtils.manuallyComputeDigest(copy, copyStat),
++            DigestUtils.manuallyComputeDigest(targetDigestCacheKey, target, targetStat));
++  }
++
++  /**
++   * Determines which entries of an existing tree can be kept on a file system that emulates
++   * symlinks to regular files with copies (see {@link #requiresExistingFileTargets}).
++   */
++  private final class CopiedTreeChecker<T> {
++    private final TargetPathFunction<T> targetPathFn;
++    private final Function<T, PathFragment> digestCacheKeyFn;
++    private final Predicate<T> mustExistFn;
++
++    /**
++     * Whether the links in the tree are known to be junctions. The output manifest is linked in the
++     * same way as the files in the tree and thus only a regular file if the tree was last updated
++     * by copying files. Otherwise the tree may contain symlinks to files, which can't be told apart
++     * from junctions but don't work if their target has become a directory.
++     */
++    private final boolean linksAreJunctions;
++
++    /** Whether there is a junction in place of a file that doesn't exist. */
++    private boolean hasMissingFiles = false;
++
++    CopiedTreeChecker(
++        TargetPathFunction<T> targetPathFn,
++        Function<T, PathFragment> digestCacheKeyFn,
++        Predicate<T> mustExistFn)
++        throws IOException {
++      this.targetPathFn = targetPathFn;
++      this.digestCacheKeyFn = digestCacheKeyFn;
++      this.mustExistFn = mustExistFn;
++      this.linksAreJunctions = outputManifest.isFile(Symlinks.NOFOLLOW);
++    }
++
++    /** Returns whether an entry is what would be created for the given value. */
++    boolean isUpToDate(Path entry, Dirent.Type type, @Nullable T value) throws IOException {
++      if (value == null) {
++        // The file may be a copy from when there was a target.
++        return type == Dirent.Type.FILE && entry.getFileSize(Symlinks.NOFOLLOW) == 0;
++      }
++      if (type != Dirent.Type.FILE && !(type == Dirent.Type.SYMLINK && linksAreJunctions)) {
++        return false;
++      }
++      Path target = entry.getParentDirectory().getRelative(targetPathFn.get(value));
++      if (type == Dirent.Type.FILE) {
++        PathFragment key = digestCacheKeyFn.apply(value);
++        // The exec path of an unresolved symlink doesn't identify the file it points to.
++        return isUpToDateCopy(
++            entry, target, target.asFragment().endsWith(key) ? key : target.asFragment());
++      }
++      // A junction to a file was created while the file didn't exist yet and can't be used to
++      // access it.
++      if (!entry.readSymbolicLink().equals(target.asFragment()) || target.isFile()) {
++        return false;
++      }
++      checkLinked(entry, value);
++      return true;
++    }
++
++    /** Checks whether an entry that was created or kept can be used to access its target. */
++    void checkLinked(Path entry, T value) throws IOException {
++      if (mustExistFn.test(value) && entry.isSymbolicLink() && !entry.isDirectory()) {
++        hasMissingFiles = true;
++      }
++    }
++
++    /** Returns whether an entry is a copied output manifest, which is up to linkManifest. */
++    boolean isCopiedManifest(Path entry, Dirent.Type type) {
++      return type == Dirent.Type.FILE && entry.equals(outputManifest);
++    }
++  }
++
+   private static final class Directory<T> {
+     private final Map<String, T> symlinks = new HashMap<>();
+     private final Map<String, Directory<T>> directories = new HashMap<>();
+@@ -248,13 +382,13 @@ public final class SymlinkTreeHelper {
+      * Makes the directory at the given path match this node.
+      *
+      * @param targetPathFn computes the target path of a symlink from its value
+-     * @param fileSymlinksAreCopies whether the file system emulates symlinks to regular files with
+-     *     copies (see {@link SymlinkTreeHelper#requiresExistingFileTargets}). In this case, an
+-     *     existing symlink (or junction) is replaced rather than kept as-is, as it may be a
+-     *     junction to a file that was created while the file didn't exist yet.
++     * @param copiedTreeChecker checks the entries if the file system emulates symlinks to regular
++     *     files with copies, null if it supports symlinks
+      */
+     void syncTreeRecursively(
+-        Path at, TargetPathFunction<T> targetPathFn, boolean fileSymlinksAreCopies)
++        Path at,
++        TargetPathFunction<T> targetPathFn,
++        @Nullable CopiedTreeChecker<T> copiedTreeChecker)
+         throws IOException {
+       FileStatus stat = at.statIfFound(Symlinks.NOFOLLOW);
+       if (stat == null || !stat.isDirectory()) {
+@@ -262,7 +396,7 @@ public final class SymlinkTreeHelper {
+           at.deleteTree();
+         }
+         at.createDirectoryAndParents();
+-        createMissingEntries(at, targetPathFn);
++        createMissingEntries(at, targetPathFn, copiedTreeChecker);
+         return;
+       }
+       // If the directory already exists, ensure it has appropriate permissions.
+@@ -277,14 +411,19 @@ public final class SymlinkTreeHelper {
+         Path next = at.getChild(basename);
+         if (symlinks.containsKey(basename)) {
+           T value = symlinks.get(basename);
+-          if (value == null && dirent.getType() == Dirent.Type.FILE) {
++          if (copiedTreeChecker != null) {
++            if (copiedTreeChecker.isUpToDate(next, dirent.getType(), value)) {
++              symlinks.remove(basename);
++            } else {
++              // Leave deleted entries in the map for createMissingEntries.
++              next.deleteTree();
++            }
++          } else if (value == null && dirent.getType() == Dirent.Type.FILE) {
+             // For historical reasons, we don't truncate the file if one exists.
+             // TODO(tjgq): Ponder whether this is still necessary to preserve the intentional
+             // non-hermeticity of symlink trees under source edits.
+             symlinks.remove(basename);
+-          } else if (value != null
+-              && dirent.getType() == Dirent.Type.SYMLINK
+-              && !fileSymlinksAreCopies) {
++          } else if (value != null && dirent.getType() == Dirent.Type.SYMLINK) {
+             FileSystemUtils.ensureSymbolicLink(next, targetPathFn.get(value));
+             symlinks.remove(basename);
+           } else {
+@@ -292,18 +431,21 @@ public final class SymlinkTreeHelper {
+             next.deleteTree();
+           }
+         } else if (directories.containsKey(basename) && dirent.getType() == Dirent.Type.DIRECTORY) {
+-          directories
+-              .remove(basename)
+-              .syncTreeRecursively(next, targetPathFn, fileSymlinksAreCopies);
+-        } else {
++          directories.remove(basename).syncTreeRecursively(next, targetPathFn, copiedTreeChecker);
++        } else if (copiedTreeChecker == null
++            || !copiedTreeChecker.isCopiedManifest(next, dirent.getType())) {
+           next.deleteTree();
+         }
+       }
+ 
+-      createMissingEntries(at, targetPathFn);
++      createMissingEntries(at, targetPathFn, copiedTreeChecker);
+     }
+ 
+-    void createMissingEntries(Path at, TargetPathFunction<T> targetPathFn) throws IOException {
++    void createMissingEntries(
++        Path at,
++        TargetPathFunction<T> targetPathFn,
++        @Nullable CopiedTreeChecker<T> copiedTreeChecker)
++        throws IOException {
+       for (Map.Entry<String, T> entry : symlinks.entrySet()) {
+         Path next = at.getChild(entry.getKey());
+         T value = entry.getValue();
+@@ -311,12 +453,15 @@ public final class SymlinkTreeHelper {
+           FileSystemUtils.createEmptyFile(next);
+         } else {
+           next.createSymbolicLink(targetPathFn.get(value));
++          if (copiedTreeChecker != null) {
++            copiedTreeChecker.checkLinked(next, value);
++          }
+         }
+       }
+       for (Map.Entry<String, Directory<T>> entry : directories.entrySet()) {
+         Path next = at.getChild(entry.getKey());
+         next.createDirectory();
+-        entry.getValue().createMissingEntries(next, targetPathFn);
++        entry.getValue().createMissingEntries(next, targetPathFn, copiedTreeChecker);
+       }
+     }
+   }
+diff --git a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeStrategy.java b/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeStrategy.java
+index ac17ee6c9a..5201d028d2 100644
+--- a/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeStrategy.java
++++ b/src/main/java/com/google/devtools/build/lib/exec/SymlinkTreeStrategy.java
+@@ -35,6 +35,7 @@ import com.google.devtools.build.lib.analysis.actions.SymlinkTreeActionContext;
+ import com.google.devtools.build.lib.analysis.config.BuildConfigurationValue.RunfileSymlinksMode;
+ import com.google.devtools.build.lib.profiler.Profiler;
+ import com.google.devtools.build.lib.server.FailureDetails.Execution.Code;
++import com.google.devtools.build.lib.vfs.FileSystemUtils;
+ import com.google.devtools.build.lib.vfs.OutputService;
+ import com.google.devtools.build.lib.vfs.PathFragment;
+ import java.io.IOException;
+@@ -66,9 +67,9 @@ public final class SymlinkTreeStrategy implements SymlinkTreeActionContext {
+       SymlinkTreeHelper helper = createSymlinkTreeHelper(action, actionExecutionContext);
+       // TODO(tjgq): Respect RunfileSymlinksMode.SKIP even in the presence of an OutputService.
+       try {
+-        // Note that the output manifest must always be created last, as its presence ascertains
+-        // that the runfiles tree has been updated (only the output manifest is an action output,
+-        // so Skyframe cannot invalidate the symlink tree).
++        // Note that the output manifest must always be created after the runfiles, as its presence
++        // ascertains that the runfiles tree has been updated (only the output manifest and the tree
++        // stamp are action outputs, so Skyframe cannot invalidate the symlink tree).
+         if (outputService.canCreateSymlinkTree()) {
+           Map<PathFragment, PathFragment> symlinks;
+           if (action.isFilesetTree()) {
+@@ -99,12 +100,34 @@ public final class SymlinkTreeStrategy implements SymlinkTreeActionContext {
+           }
+           helper.linkManifest();
+         }
++        createTreeStamp(action, actionExecutionContext);
+       } catch (ExecException e) {
+         throw ActionExecutionException.fromExecException(e, action);
+       }
+     }
+   }
+ 
++  /**
++   * Creates the tree stamp if the action has one.
++   *
++   * <p>This must come last, as the presence of the stamp shows that the tree is complete and hasn't
++   * been changed since.
++   */
++  private static void createTreeStamp(
++      SymlinkTreeAction action, ActionExecutionContext actionExecutionContext)
++      throws ExecException {
++    if (action.getTreeStamp() == null) {
++      return;
++    }
++    try {
++      // Like the tree, the stamp is always on the host file system.
++      FileSystemUtils.createEmptyFile(
++          actionExecutionContext.getInputPath(action.getTreeStamp()).forHostFileSystem());
++    } catch (IOException e) {
++      throw new EnvironmentalExecException(e, Code.SYMLINK_TREE_CREATION_IO_EXCEPTION);
++    }
++  }
++
+   /**
+    * Ensures that the runfiles that are regular files are present on disk.
+    *
+diff --git a/src/main/java/com/google/devtools/build/lib/runtime/CommandEnvironment.java b/src/main/java/com/google/devtools/build/lib/runtime/CommandEnvironment.java
+index 0e8d3045d0..defc7301ed 100644
+--- a/src/main/java/com/google/devtools/build/lib/runtime/CommandEnvironment.java
++++ b/src/main/java/com/google/devtools/build/lib/runtime/CommandEnvironment.java
+@@ -777,7 +777,7 @@ public class CommandEnvironment {
+   public RunfilesTreeUpdater getRunfilesTreeUpdater() {
+     synchronized (runfilesTreeUpdaterLock) {
+       if (runfilesTreeUpdater == null) {
+-        runfilesTreeUpdater = new RunfilesTreeUpdater(getExecRoot(), getXattrProvider());
++        runfilesTreeUpdater = new RunfilesTreeUpdater(getExecRoot(), getReporter());
+       }
+       return runfilesTreeUpdater;
+     }
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/rewinding/ActionRewindStrategy.java b/src/main/java/com/google/devtools/build/lib/skyframe/rewinding/ActionRewindStrategy.java
+index 8d6c4714c0..4b81c8ab70 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/rewinding/ActionRewindStrategy.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/rewinding/ActionRewindStrategy.java
+@@ -451,9 +451,9 @@ public final class ActionRewindStrategy {
+ 
+       // The only non-aggregator action that propagates insensitively and has a non-flat nested set
+       // of inputs is a SymlinkTreeAction on Windows, where it takes all runfiles as inputs.
+-      // Encountering it here would require its only output, the runfiles manifest, to be lost, but
+-      // the action always runs locally. If this ever changes, we would require separate accounting
+-      // of which nested sets have been visited.
++      // Encountering it here would require its only output that is an input of other actions, the
++      // runfiles manifest, to be lost, but the action always runs locally. If this ever changes, we
++      // would require separate accounting of which nested sets have been visited.
+       checkState(
+           root.actionAnalysisMetadata().isAggregator(),
+           "Unexpected non-aggregator %s while preparing rewind plan for %s",
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/BUILD b/src/main/java/com/google/devtools/build/lib/worker/BUILD
+index 01e9692d96..d5bf1010de 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/BUILD
++++ b/src/main/java/com/google/devtools/build/lib/worker/BUILD
+@@ -118,6 +118,7 @@ java_library(
+         ":worker_pool_impl",
+         ":worker_process_metrics",
+         ":worker_spawn_runner",
++        "//src/main/java/com/google/devtools/build/lib/actions:action_events",
+         "//src/main/java/com/google/devtools/build/lib/buildtool:build_request",
+         "//src/main/java/com/google/devtools/build/lib/buildtool:build_result",
+         "//src/main/java/com/google/devtools/build/lib/events",
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
+index 153f128362..5ba34628af 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerModule.java
+@@ -20,6 +20,8 @@ import com.google.common.base.Preconditions;
+ import com.google.common.collect.ImmutableList;
+ import com.google.common.collect.ImmutableMap;
+ import com.google.common.collect.ImmutableSet;
++import com.google.common.eventbus.Subscribe;
++import com.google.devtools.build.lib.actions.RunfilesTreeInUseEvent;
+ import com.google.devtools.build.lib.buildtool.BuildRequest;
+ import com.google.devtools.build.lib.buildtool.BuildResult;
+ import com.google.devtools.build.lib.events.Event;
+@@ -247,6 +249,18 @@ public class WorkerModule extends BlazeModule {
+         new WorkerSpawnStrategy(spawnRunner, executionOptions), "worker");
+   }
+ 
++  /**
++   * Destroys the idle workers, since a worker from an earlier build may run or have loaded an
++   * outdated file in the runfiles tree. Such a worker is idle, because outdated files are replaced
++   * before the first action of a build that uses the tree.
++   */
++  @Subscribe
++  public void runfilesTreeInUse(RunfilesTreeInUseEvent event) {
++    if (workerPool != null) {
++      workerPool.destroyIdleWorkers();
++    }
++  }
++
+   @Override
+   public void buildComplete(BuildResult result) {
+     WorkerOptions options = env != null ? env.getOptions().getOptions(WorkerOptions.class) : null;
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerPool.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerPool.java
+index b309e0044a..609763183e 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerPool.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerPool.java
+@@ -64,6 +64,12 @@ public interface WorkerPool {
+   ImmutableSet<Integer> evictWorkers(ImmutableSet<Integer> workerIdsToEvict)
+       throws InterruptedException;
+ 
++  /**
++   * Destroys all idle workers without shrinking the pool. The process of a multiplex worker is only
++   * destroyed with the last of its workers.
++   */
++  void destroyIdleWorkers();
++
+   /** Returns the idle workers in the pool (note that these workers can still become active). */
+   ImmutableSet<Integer> getIdleWorkers() throws InterruptedException;
+ 
+diff --git a/src/main/java/com/google/devtools/build/lib/worker/WorkerPoolImpl.java b/src/main/java/com/google/devtools/build/lib/worker/WorkerPoolImpl.java
+index 25df6aba97..e6008a2db9 100644
+--- a/src/main/java/com/google/devtools/build/lib/worker/WorkerPoolImpl.java
++++ b/src/main/java/com/google/devtools/build/lib/worker/WorkerPoolImpl.java
+@@ -106,6 +106,13 @@ public class WorkerPoolImpl implements WorkerPool {
+     return workerIdsToEvict.stream().filter(evictedWorkerIds::contains).collect(toImmutableSet());
+   }
+ 
++  @Override
++  public void destroyIdleWorkers() {
++    for (WorkerKeyPool pool : pools.values()) {
++      pool.destroyIdleWorkers();
++    }
++  }
++
+   @Override
+   public ImmutableSet<Integer> getIdleWorkers() throws InterruptedException {
+     return pools.values().stream()
+@@ -241,6 +248,17 @@ public class WorkerPoolImpl implements WorkerPool {
+       return evictedWorkerIds;
+     }
+ 
++    private synchronized void destroyIdleWorkers() {
++      for (Worker worker : idleWorkers) {
++        invalidateWorker(worker, /* shouldShrinkPool= */ false);
++        logger.atInfo().log(
++            "Destroyed idle %s worker (id %d, key hash %d).",
++            worker.getWorkerKey().getMnemonic(),
++            worker.getWorkerId(),
++            worker.getWorkerKey().hashCode());
++      }
++    }
++
+     private synchronized int getNumActive() {
+       return acquired.get();
+     }
