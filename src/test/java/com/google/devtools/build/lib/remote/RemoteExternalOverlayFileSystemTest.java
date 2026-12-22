@@ -177,9 +177,9 @@ public final class RemoteExternalOverlayFileSystemTest {
                 .setName(name)
                 .setDigest(digestUtil.compute("contents".getBytes(UTF_8))));
       }
+      var tree = Tree.newBuilder().setRoot(root).build();
       assertThat(
-              overlay.injectRemoteRepo(
-                  repo, Tree.newBuilder().setRoot(root).build(), "marker", env))
+              overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "marker", env))
           .isTrue();
       // The repo is still served from memory, but some of its files have been downloaded, e.g. as
       // inputs of an action.
@@ -235,9 +235,9 @@ public final class RemoteExternalOverlayFileSystemTest {
                 .setName(name)
                 .setDigest(digestUtil.compute("contents".getBytes(UTF_8))));
       }
+      var tree = Tree.newBuilder().setRoot(root).build();
       assertThat(
-              overlay.injectRemoteRepo(
-                  repo, Tree.newBuilder().setRoot(root).build(), "marker", env))
+              overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "marker", env))
           .isTrue();
       // The repo is still served from memory, but some of its files have been downloaded, e.g. as
       // inputs of an action.
@@ -283,7 +283,14 @@ public final class RemoteExternalOverlayFileSystemTest {
         Duration.ofMinutes(1));
     try {
       var repo = RepositoryName.create("repo");
-      assertThat(overlay.injectRemoteRepo(repo, Tree.getDefaultInstance(), "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(
+                  repo,
+                  digestUtil.compute(Tree.getDefaultInstance()),
+                  Tree.getDefaultInstance(),
+                  "marker",
+                  env))
+          .isTrue();
       var delayedRepo = mock(RepositoryName.class);
       when(delayedRepo.getMarkerFileName()).thenReturn(repo.getMarkerFileName());
       var calls = new AtomicInteger();
@@ -373,10 +380,22 @@ public final class RemoteExternalOverlayFileSystemTest {
         Duration.ofMinutes(1));
     try {
       var repo = RepositoryName.create("repo");
-      assertThat(overlay.injectRemoteRepo(repo, Tree.getDefaultInstance(), "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(
+                  repo,
+                  digestUtil.compute(Tree.getDefaultInstance()),
+                  Tree.getDefaultInstance(),
+                  "marker",
+                  env))
+          .isTrue();
       var otherRepo = RepositoryName.create("other_repo");
       assertThat(
-              overlay.injectRemoteRepo(otherRepo, Tree.getDefaultInstance(), "other_marker", env))
+              overlay.injectRemoteRepo(
+                  otherRepo,
+                  digestUtil.compute(Tree.getDefaultInstance()),
+                  Tree.getDefaultInstance(),
+                  "other_marker",
+                  env))
           .isTrue();
 
       overlay.ensureMaterialized(repo, "repository @@requester");
@@ -451,10 +470,15 @@ public final class RemoteExternalOverlayFileSystemTest {
                   DirectoryNode.newBuilder().setName("bin").setDigest(digestUtil.compute(binDir)))
               .build();
       var tree = Tree.newBuilder().setRoot(rootDir).addChildren(binDir).build();
-      assertThat(overlay.injectRemoteRepo(cachedRepo, tree, "cached_marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(
+                  cachedRepo, digestUtil.compute(tree), tree, "cached_marker", env))
+          .isTrue();
 
       var unrelatedCachedRepo = RepositoryName.create("unrelated_cached_repo");
-      assertThat(overlay.injectRemoteRepo(unrelatedCachedRepo, tree, "unrelated_marker", env))
+      assertThat(
+              overlay.injectRemoteRepo(
+                  unrelatedCachedRepo, digestUtil.compute(tree), tree, "unrelated_marker", env))
           .isTrue();
 
       // Non-existent repo directory is ignored.
@@ -558,7 +582,11 @@ public final class RemoteExternalOverlayFileSystemTest {
     try {
       assertThat(
               overlay.injectRemoteRepo(
-                  RepositoryName.create("trailing_dots"), tree, "marker", env))
+                  RepositoryName.create("trailing_dots"),
+                  digestUtil.compute(tree),
+                  tree,
+                  "marker",
+                  env))
           .isTrue();
       var repo = overlay.getPath("/output/external/trailing_dots");
       assertThat(repo.getRelative("._.").isFile()).isTrue();
@@ -581,10 +609,14 @@ public final class RemoteExternalOverlayFileSystemTest {
     try {
       if (OS.getCurrent() == OS.WINDOWS) {
         var error =
-            assertThrows(IOException.class, () -> overlay.injectRemoteRepo(repo, tree, "", env));
+            assertThrows(
+                IOException.class,
+                () -> overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "", env));
         assertThat(error).hasMessageThat().contains("invalid remote repo tree node name: " + name);
       } else {
-        assertThat(overlay.injectRemoteRepo(repo, tree, "marker", env)).isTrue();
+        assertThat(
+                overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "marker", env))
+            .isTrue();
         assertThat(overlay.getPath("/output/external/systemd_unit").getChild(name).isFile())
             .isTrue();
       }
@@ -626,7 +658,9 @@ public final class RemoteExternalOverlayFileSystemTest {
           var tree = Tree.newBuilder().setRoot(root).addChildren(child).build();
           var repo = RepositoryName.create("unsafe_" + index++);
           var error =
-              assertThrows(IOException.class, () -> overlay.injectRemoteRepo(repo, tree, "", env));
+              assertThrows(
+                  IOException.class,
+                  () -> overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "", env));
           assertThat(error)
               .hasMessageThat()
               .contains("invalid remote repo tree node name: " + name);
@@ -648,7 +682,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(FileSystemUtils.readContent(nativeFs.getPath(FILE_IN_USE), UTF_8))
           .isEqualTo("contents");
@@ -672,14 +708,17 @@ public final class RemoteExternalOverlayFileSystemTest {
     try {
       Thread.currentThread().interrupt();
       assertThrows(
-          InterruptedException.class, () -> overlay.injectRemoteRepo(REPO, tree, "marker", env));
+          InterruptedException.class,
+          () -> overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env));
     } finally {
       overlay.afterCommand();
     }
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
     } finally {
@@ -698,7 +737,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil, immediateFailedFuture(new IOException("unavailable")));
     try {
-      assertThrows(IOException.class, () -> overlay.injectRemoteRepo(REPO, tree, "marker", env));
+      assertThrows(
+          IOException.class,
+          () -> overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env));
       // The repo is fetched instead, which starts with deleting its directory.
       assertThrows(IOException.class, () -> overlay.deleteTree(REPO_DIR));
     } finally {
@@ -707,7 +748,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
     } finally {
@@ -728,7 +771,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(nativeFs.getPath(FILE_IN_USE).exists()).isTrue();
     } finally {
@@ -748,7 +793,9 @@ public final class RemoteExternalOverlayFileSystemTest {
     startCommand(overlay, digestUtil);
     try {
       var tree = treeWithFile(digestUtil, "new", "contents");
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "new_marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "new_marker", env))
+          .isTrue();
 
       assertThat(nativeFs.getPath(REPO_DIR.getChild("old")).exists()).isFalse();
       assertThat(overlay.getPath(REPO_DIR.getChild("old")).exists()).isFalse();
@@ -773,7 +820,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(fetchedFile.exists()).isFalse();
     } finally {
@@ -791,7 +840,9 @@ public final class RemoteExternalOverlayFileSystemTest {
     var addedFile = nativeFs.getPath(REPO_DIR.getChild("added"));
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
       overlay.ensureMaterialized(REPO, /* requester= */ null);
       FileSystemUtils.writeContent(addedFile, UTF_8, "contents");
     } finally {
@@ -800,7 +851,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(addedFile.exists()).isFalse();
     } finally {
@@ -826,7 +879,9 @@ public final class RemoteExternalOverlayFileSystemTest {
 
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
 
       assertThat(nativeFs.getPath(REPO_DIR).isSymbolicLink()).isFalse();
       assertThat(vendoredDir.getChild("data").exists()).isTrue();
@@ -863,7 +918,9 @@ public final class RemoteExternalOverlayFileSystemTest {
       throws Exception {
     startCommand(overlay, digestUtil);
     try {
-      assertThat(overlay.injectRemoteRepo(REPO, tree, "marker", env)).isTrue();
+      assertThat(
+              overlay.injectRemoteRepo(REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
       FileSystemUtils.writeContent(nativeFs.getPath(REPO_DIR.getChild(file)), UTF_8, "contents");
     } finally {
       overlay.afterCommand();
@@ -943,9 +1000,9 @@ public final class RemoteExternalOverlayFileSystemTest {
                   FileNode.newBuilder()
                       .setName("file")
                       .setDigest(digestUtil.compute("contents".getBytes(UTF_8))));
+      var tree = Tree.newBuilder().setRoot(root).build();
       assertThat(
-              overlay.injectRemoteRepo(
-                  repo, Tree.newBuilder().setRoot(root).build(), "marker", env))
+              overlay.injectRemoteRepo(repo, digestUtil.compute(tree), tree, "marker", env))
           .isTrue();
       var repoDir = externalRoot.getChild(repo.getName());
       // A download that is moving the file into the repo when it is cancelled. Like with the real

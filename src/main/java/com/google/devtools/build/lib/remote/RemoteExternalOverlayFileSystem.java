@@ -292,14 +292,18 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    * Injects the given remote contents, possibly prefetching some files, and returns true on
    * success.
    *
+   * @param treeDigest the digest under which the cache stores {@code remoteContents}
    * @param env the environment of the repo's fetch, whose Skyframe thread is free to do other work
    *     during the prefetch
    */
   public boolean injectRemoteRepo(
-      RepositoryName repo, Tree remoteContents, String markerFile, SkyFunction.Environment env)
+      RepositoryName repo,
+      Digest treeDigest,
+      Tree remoteContents,
+      String markerFile,
+      SkyFunction.Environment env)
       throws IOException, InterruptedException {
     var repoDir = externalDirectory.getChild(repo.getName());
-    var treeDigest = cache.digestUtil().compute(remoteContents);
     deleteExcludingMaterializations(
         repoDir,
         () -> {
