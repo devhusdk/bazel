@@ -26,7 +26,7 @@ jobs:
       matrix:
         include:
           - name: all commits
-            ref: 269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4
+            ref: 365364babfd9937fe2050065006fa4d611eeb7f1
             java: true
             module: true
             worker: true
@@ -100,6 +100,17 @@ jobs:
               disabledRepoContentsCache_marksTheEntriesUsedByAnalysis
               useLinkedEntry_usesAnEntryInAnotherCacheThatCannotBeLocked
               startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible
+          - name: early exits, sources before
+            ref: 5d0d3741fb0673f4a84540acf3e1ac249a5f7586
+            module: true
+            py: true
+            before: HEAD^
+            expected: >-
+              idleTasks_keptIfTheCommandFailsOnceTheModulesAreSetUp
+              idleTasks_keptIfPackageLoadingIsInterrupted
+              idleTasks_keptIfTheMainRepoMappingIsInterrupted
+              idleTasks_droppedIfTheOptionsAreInvalid
+              testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -153,7 +164,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: 269b9f00e98d5a99f1fdef0ff2b42091daa8b0d4
+          ref: 365364babfd9937fe2050065006fa4d611eeb7f1
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
