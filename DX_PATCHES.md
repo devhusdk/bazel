@@ -171,6 +171,10 @@ One commit per PR, its head adapted to the base where needed.
   hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
   fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
   them with its output, after 120 s each, before the test's limit of 300 s.
+- Move a fresh fetch into the local repo contents cache before uploading it to the remote one
+  (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
+  move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
+  as used (#33448) after the move and before the upload.
 
 ## Fork patches
 

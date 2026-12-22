@@ -241,6 +241,7 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
       }
       remoteFs.injectUploadedRepo(
           repoName,
+          fetchedRepoDir.asFragment(),
           manifest.getDirectoryTree(result.getOutputDirectories(0).getTreeDigest()),
           markerFileContent);
     } catch (ExecException | IOException e) {
@@ -703,11 +704,14 @@ public final class RemoteRepoContentsCacheImpl implements RemoteRepoContentsCach
 
     @Override
     public PathFragment localPathToExecPath(PathFragment localPath) {
-      // The marker file is outside the exec root and thus identified by its absolute path.
-      if (localPath.equals(fetchedRepoMarkerFile.asFragment())) {
+      PathFragment repoExecPath = repoName.getExecPath();
+      // The marker file is outside the exec root and thus identified by its absolute path. So are
+      // the files of a repo that is uploaded from its entry in the local repo contents cache.
+      if (localPath.equals(fetchedRepoMarkerFile.asFragment())
+          || !fetchedRepoDir.asFragment().endsWith(repoExecPath)) {
         return localPath;
       }
-      return repoName.getExecPath().getRelative(localPath.relativeTo(fetchedRepoDir.asFragment()));
+      return repoExecPath.getRelative(localPath.relativeTo(fetchedRepoDir.asFragment()));
     }
   }
 }
