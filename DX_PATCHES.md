@@ -51,13 +51,18 @@ Cherry-picked as they are; drop each once a release carries it.
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
 - Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
-- Don't depend on each discovered input that is also a scheduling dependency (92bf1f5ae7): a C++
-  compile action keeps one Skyframe edge to the nested set of its headers instead of one more edge
-  per header it includes. The base reverted the previous fix (#31767, #31882) because of its cost:
-  it built a new nested set for each action. This one doesn't. Adapted: the base's action cache has
-  string keys and no delta encoding, so its format gets a version of its own, 2601. The first build
-  after switching from or to a Bazel without this starts with an empty action cache. Not measured
-  here. Replaces the early version of the fix that 9.4.0-dx47 carried.
+- Don't depend on each discovered input that is also a scheduling dependency (92bf1f5ae7). Without
+  include scanning, a C++ compile action requested every header its dependencies declare, one
+  Skyframe edge each, before it compiled. It now uses its edge to the nested set of those headers.
+  With include scanning, the headers the scanner finds keep an edge each. The action cache stores
+  the two kinds of inputs apart, so a cache hit after a server restart adds no edges for the
+  headers in the nested set. An action that is evaluated again after such a hit, for example
+  because a shared header changed, still requests each recorded header, as in the base. The base
+  reverted the previous fix (#31767, #31882) because of its cost: it built a new nested set for each
+  action. This one doesn't. Adapted: the base's action cache has string keys and no delta encoding,
+  so its format gets a version of its own, 2601. The first build after switching from or to a Bazel
+  without this starts with an empty action cache. Not measured here. Replaces the early version of
+  the fix that 9.4.0-dx47 carried.
 - Close an action's stdout and stderr files before the Skyframe restart that looks up an input
   found after execution (b8742c07c7). They stayed open until garbage collection, and on Windows the
   next build could fail with "Couldn't delete action output directory".
