@@ -688,12 +688,8 @@ public abstract class StarlarkBaseExternalContext implements AutoCloseable, Star
     // Waiting for the network takes no CPU, so it shouldn't use up one of the few Skyframe threads:
     // other repos can be fetched in the meantime. Unlike downloads, programs and extraction keep
     // their Skyframe thread, which limits how many of them run at once.
-    if (downloadManager.tryAcquireYieldPermit()) {
-      try {
-        WorkerSkyKeyComputeState.yieldForFuture(env, download);
-      } finally {
-        downloadManager.releaseYieldPermit();
-      }
+    if (downloadManager.tryAcquireYieldPermit(download)) {
+      WorkerSkyKeyComputeState.yieldForFuture(env, download);
     }
     return downloadManager.finalizeDownload(download);
   }

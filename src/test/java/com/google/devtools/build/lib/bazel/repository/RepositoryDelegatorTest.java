@@ -343,6 +343,10 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
 
   /** Lets repo rules and module extensions download files that contain a BUILD file's text. */
   private void setDownloader(DownloadBody body) {
+    setDownloader(body, /* maxBackgroundDownloads= */ 256);
+  }
+
+  private void setDownloader(DownloadBody body, int maxBackgroundDownloads) {
     Downloader downloader =
         (urls,
             headers,
@@ -360,6 +364,7 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     DownloadManager downloadManager =
         new DownloadManager(
             new DownloadCache(), downloader, new HttpDownloader(), new StoredEventHandler());
+    downloadManager.setMaxBackgroundDownloads(maxBackgroundDownloads);
     delegatorFunction.setDownloadManager(downloadManager);
     singleExtensionEvalFunction.setDownloadManager(downloadManager);
   }
@@ -388,10 +393,15 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
 
   private EvaluationResult<SkyValue> evaluateWithOneThread(ImmutableList<SkyKey> keys)
       throws InterruptedException {
+    return evaluateWithOneThread(keys, /* keepGoing= */ true);
+  }
+
+  private EvaluationResult<SkyValue> evaluateWithOneThread(
+      ImmutableList<SkyKey> keys, boolean keepGoing) throws InterruptedException {
     return evaluator.evaluate(
         keys,
         EvaluationContext.newBuilder()
-            .setKeepGoing(true)
+            .setKeepGoing(keepGoing)
             .setParallelism(1)
             .setEventHandler(new StoredEventHandler())
             .build());
@@ -442,6 +452,38 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
         .contains("no such file");
     assertThat(result.get(keys.get(1))).isInstanceOf(Success.class);
     assertThat(result.get(keys.get(2))).isInstanceOf(Success.class);
+  }
+
+  @Test
+  public void download_oneThread_noKeepGoing_failureStopsOtherDownloads() throws Exception {
+    ImmutableList<SkyKey> keys = defineDownloadingRepos(3);
+    CountDownLatch started = new CountDownLatch(3);
+    CountDownLatch interrupted = new CountDownLatch(2);
+    setDownloader(
+        fileName -> {
+          awaitOthers(started);
+          if (fileName.equals("repo0")) {
+            throw new IOException("no such file");
+          }
+          try {
+            // Only an interrupt ends this early.
+            SECONDS.sleep(60);
+          } catch (InterruptedException e) {
+            interrupted.countDown();
+            throw e;
+          }
+        });
+
+    EvaluationResult<SkyValue> result = evaluateWithOneThread(keys, /* keepGoing= */ false);
+
+    assertThat(result.getError().getException()).hasMessageThat().contains("no such file");
+    // No download outlives the evaluation, as it would write to the directory of the next fetch.
+    assertThat(interrupted.getCount()).isEqualTo(0);
+
+    // The stopped fetches didn't fail, so they can be done again.
+    setDownloader(unused -> {});
+    result = evaluateWithOneThread(keys.subList(1, 3), /* keepGoing= */ false);
+    assertThat(result.hasError()).isFalse();
   }
 
   @Test
@@ -515,12 +557,11 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     }
   }
 
-  @Test
-  public void download_oneThread_limitsDownloads() throws Exception {
-    // With all permits taken, the only thread waits for one more download, and so can its spare.
-    int limit = DownloadManager.MAX_YIELDED_DOWNLOADS + 1;
-    ImmutableList<SkyKey> keys = defineDownloadingRepos(limit + 50);
-    CountDownLatch started = new CountDownLatch(limit);
+  /** Fetches repos with one thread and returns how many downloads were running at once. */
+  private int countDownloadsAtTheSameTime(int maxBackgroundDownloads, int expected)
+      throws Exception {
+    ImmutableList<SkyKey> keys = defineDownloadingRepos(3 * expected);
+    CountDownLatch started = new CountDownLatch(expected);
     AtomicInteger running = new AtomicInteger();
     AtomicInteger maxRunning = new AtomicInteger();
     setDownloader(
@@ -530,12 +571,24 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
           // Gives a download over the limit the time to start.
           Thread.sleep(100);
           running.decrementAndGet();
-        });
+        },
+        maxBackgroundDownloads);
 
-    EvaluationResult<SkyValue> result = evaluateWithOneThread(keys);
+    assertThat(evaluateWithOneThread(keys).hasError()).isFalse();
+    return maxRunning.get();
+  }
 
-    assertThat(result.hasError()).isFalse();
-    assertThat(maxRunning.get()).isIn(Range.closed(limit, limit + 1));
+  @Test
+  public void download_oneThread_limitsDownloads() throws Exception {
+    // Once the limit is reached, the only thread waits for one more download, and so can its spare.
+    assertThat(countDownloadsAtTheSameTime(/* maxBackgroundDownloads= */ 4, /* expected= */ 5))
+        .isIn(Range.closed(5, 6));
+  }
+
+  @Test
+  public void download_oneThread_noBackgroundDownloads_holdsThread() throws Exception {
+    assertThat(countDownloadsAtTheSameTime(/* maxBackgroundDownloads= */ 0, /* expected= */ 1))
+        .isAtMost(2);
   }
 
   @Test
