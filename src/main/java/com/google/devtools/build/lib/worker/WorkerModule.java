@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.eventbus.Subscribe;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
+import com.google.devtools.build.lib.actions.RunfilesTreeInUseEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildCompleteEvent;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
 import com.google.devtools.build.lib.events.Event;
@@ -297,6 +298,18 @@ public class WorkerModule extends BlazeModule {
    */
   @Subscribe
   public void actionOutputsInUse(ActionOutputsInUseEvent event) {
+    if (workerPool != null) {
+      workerPool.destroyIdleWorkers();
+    }
+  }
+
+  /**
+   * Destroys the idle workers, since a worker from an earlier build may run or have loaded an
+   * outdated file in the runfiles tree. Such a worker is idle, because the tree is only updated
+   * before the first action of a build that uses it.
+   */
+  @Subscribe
+  public void runfilesTreeInUse(RunfilesTreeInUseEvent event) {
     if (workerPool != null) {
       workerPool.destroyIdleWorkers();
     }
