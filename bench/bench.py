@@ -1,6 +1,6 @@
 """Measures cold fetches of many small repos with different Bazel binaries.
 
-Usage: bench.py BIN_DIR OUT_DIR [--rounds N] [--delay SECONDS]
+Usage: bench.py BIN_DIR OUT_DIR [--rounds N] [--delay SECONDS] [--hosts N]
 
 A local server sends each archive after a fixed delay, which stands for the network. Every run has a
 new server and output base. The order of the arms turns around from round to round.
@@ -20,17 +20,21 @@ HERE = pathlib.Path(__file__).resolve().parent
 PORT, GRPC_PORT = 18765, 18766
 # Name, binary and how many fetches may wait without a thread.
 ARMS = {"old": ("old", 0), "limit 64": ("new", 64), "limit 256": ("new", 256), "no limit": ("new", 10**6)}
-# Protocol, loading threads, repos, maximum heap. All on 8 hosts, with 8 connections per host for
-# HTTP. "auto" is Bazel's default, the number of CPUs.
+# Protocol, hosts, loading threads, repos, maximum heap. HTTP has 8 connections per host. "auto" is
+# Bazel's default, the number of CPUs.
 CASES = [
-    ("http", "16", 400, "4096m"),
-    ("http", "64", 400, "4096m"),
-    ("http", "16", 2000, "4096m"),
-    ("http", "64", 2000, "4096m"),
-    ("http", "auto", 400, "4096m"),
-    ("grpc", "16", 2000, "4096m"),
-    ("grpc", "32", 2000, "4096m"),
-    ("grpc", "32", 2000, "256m"),
+    ("http", 8, "16", 400, "4096m"),
+    ("http", 8, "64", 400, "4096m"),
+    ("http", 8, "16", 2000, "4096m"),
+    ("http", 8, "64", 2000, "4096m"),
+    ("http", 8, "auto", 400, "4096m"),
+    # Here the 8 connections are the limit as soon as 8 repos are fetched at once. On dx10, the
+    # spare threads may be enough for that.
+    ("http", 1, "16", 400, "4096m"),
+    ("http", 1, "auto", 400, "4096m"),
+    ("grpc", 8, "16", 2000, "4096m"),
+    ("grpc", 8, "32", 2000, "4096m"),
+    ("grpc", 8, "32", 2000, "256m"),
 ]
 METRICS = [
     ("wall time (s)", "{:.1f}"),
@@ -43,7 +47,7 @@ METRICS = [
 HEAP = re.compile(r"\) (\d+)M->(\d+)M\(\d+M\)")
 
 
-def run(bin_dir, work, delay, arm, proto, threads, repos, heap, tag):
+def run(bin_dir, work, delay, arm, proto, hosts, threads, repos, heap, tag):
     """Returns the metrics, or None if the fetch failed."""
     base, gc_log, stats = work / "ob", work / "gc.log", work / "stats"
     gc_log.unlink(missing_ok=True)
@@ -55,7 +59,7 @@ def run(bin_dir, work, delay, arm, proto, threads, repos, heap, tag):
         f"--host_jvm_args=-Dbench.yield={limit}",
         f"--host_jvm_args=-Xlog:gc:file={gc_log}:tags:filecount=0",
     ]
-    env = dict(os.environ, BENCH_N=str(repos), BENCH_HOSTS="8", BENCH_PORT=str(PORT))
+    env = dict(os.environ, BENCH_N=str(repos), BENCH_HOSTS=str(hosts), BENCH_PORT=str(PORT))
     options = []
     server = ["server.py", str(PORT)]
     if proto == "grpc":
@@ -112,8 +116,8 @@ def run(bin_dir, work, delay, arm, proto, threads, repos, heap, tag):
 
 def summary(results, rounds):
     lines = [f"Medians of {rounds} rounds, with their range.", "",
-             "| protocol | loading threads | repos | heap | metric | " + " | ".join(ARMS) + " |",
-             "|---" * (5 + len(ARMS)) + "|"]
+             "| protocol | hosts | loading threads | repos | heap | metric | " + " | ".join(ARMS) + " |",
+             "|---" * (6 + len(ARMS)) + "|"]
     for case in CASES:
         for i, (metric, form) in enumerate(METRICS):
             cells = []
@@ -137,9 +141,11 @@ def main():
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--delay", default="0.2")
     parser.add_argument("--smoke", action="store_true", help="only few repos in each case")
+    parser.add_argument("--hosts", type=int, help="only the cases with this many hosts")
     args = parser.parse_args()
     if args.smoke:
-        CASES[:] = [("http", "16", 20, "4096m"), ("grpc", "16", 20, "4096m"), ("grpc", "16", 20, "256m")]
+        CASES[:] = [("http", 1, "16", 20, "4096m"), ("grpc", 8, "16", 20, "4096m"), ("grpc", 8, "16", 20, "256m")]
+    CASES[:] = [c for c in CASES if args.hosts in (None, c[1])]
     args.out.mkdir(parents=True, exist_ok=True)
     work = args.out.parent / "bench-work"
     work.mkdir(exist_ok=True)
@@ -147,7 +153,7 @@ def main():
     # Not measured: the first start of each binary unpacks it. Shows mistakes early, too.
     for arm in ARMS:
         for proto in ("http", "grpc"):
-            print("warm-up", arm, proto, *run(args.bin, work, args.delay, arm, proto, "16", 20, "4096m",
+            print("warm-up", arm, proto, *run(args.bin, work, args.delay, arm, proto, 8, "16", 20, "4096m",
                                               "warm-up"), flush=True)
     with open(args.out / "results.tsv", "w") as tsv:
         for number in range(1, args.rounds + 1):

@@ -30,10 +30,10 @@ jobs:
         include:
           - name: master
             base: b011f937ab02c46acfbef0932334c6cfad6f21ef
-            change: c78ac4c96e7fa6a4fc28d185ddb604f8496897b7
+            change: b132847c13887f5c2409f3bffae878dcca9db347
           - name: dx10
             base: 6ee9013a8a3664c5e4f8d3752c146f7ad98c3782
-            change: 9d7de9669283c4afc85975fec60975f4b87fb705
+            change: e4bcad5535c2a1afe004761fbcac009e7f208e25
     env:
       BASE: ${{ matrix.base }}
       CHANGE: ${{ matrix.change }}
@@ -93,7 +93,7 @@ jobs:
         run: |
           nproc; free -m
           chmod +x "$RUNNER_TEMP"/bin/*
-          "$RUNNER_TEMP/venv/bin/python" bench/bench.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/venv/bin/python" bench/bench.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" --hosts 1
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
