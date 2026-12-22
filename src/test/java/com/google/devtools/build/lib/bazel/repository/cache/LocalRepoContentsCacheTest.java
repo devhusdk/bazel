@@ -3604,6 +3604,46 @@ public final class LocalRepoContentsCacheTest {
         .isEqualTo(second.contentsDir().resolveSymbolicLinks());
   }
 
+  @Test
+  public void gc_readOnly_hashesAnEntryAgainAfterAnOlderDirectoryReplacedOneOfIts()
+      throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    // From another cache, so that its permissions are those of the directory it replaces.
+    var older =
+        fetchIntoCache(
+            newCache(outputBase.getChild("other-cache"), /* readOnly= */ true),
+            outputBase,
+            "older",
+            withData("DATA"));
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second", withData("DATA"));
+    // The newest change in the entry stays the same when the directory is replaced.
+    Path sub = first.contentsDir().getChild("sub");
+    Path tool = first.contentsDir().getChild("tool.sh");
+    do {
+      tool.setWritable(true);
+      tool.setWritable(false);
+    } while (changeTime(tool).compareTo(changeTime(sub.getChild("data"))) <= 0);
+    collectIdle(cache);
+    assertThat(sharedContents(outputBase)).isEmpty();
+
+    Path olderSub = older.contentsDir().getChild("sub");
+    for (Path dir : ImmutableList.of(first.contentsDir(), sub, older.contentsDir(), olderSub)) {
+      dir.setWritable(true);
+    }
+    sub.renameTo(outputBase.getChild("replaced"));
+    olderSub.renameTo(sub);
+    sub.setWritable(false);
+    first.contentsDir().setWritable(false);
+    collectIdle(cache);
+
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(first.contentsDir().resolveSymbolicLinks())
+        .isEqualTo(second.contentsDir().resolveSymbolicLinks());
+  }
+
   /** Changes the contents of the repo of {@link #addFetchedRepo} and their size. */
   private static RepoEdit withData(String data) {
     return repoDir -> FileSystemUtils.writeContentAsLatin1(repoDir.getRelative("sub/data"), data);
@@ -3660,21 +3700,41 @@ public final class LocalRepoContentsCacheTest {
     assertTrashIsEmpty(root(cachePath));
   }
 
+  /** Returns a file system that interrupts each garbage collection that starts to hash a repo. */
+  private static JavaIoFileSystem interruptingHashing() {
+    return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      @Override
+      public InputStream getInputStream(PathFragment path) throws IOException {
+        if (path.getBaseName().equals("data")) {
+          // As a new command does.
+          Thread.currentThread().interrupt();
+        }
+        return super.getInputStream(path);
+      }
+    };
+  }
+
+  @Test
+  public void gc_readOnly_collectsTheOldLayoutEvenIfItNeverFinishesHashing() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = TestUtils.createUniqueTmpDir(interruptingHashing());
+    Path cachePath = outputBase.getChild("cache");
+    var cache = newCache(cachePath, /* readOnly= */ true);
+    fetchIntoCache(cache, outputBase, "first");
+    fetchIntoCache(cache, outputBase, "second");
+    var old = addOldLayoutEntry(cachePath, "old", 1);
+
+    assertThrows(
+        InterruptedException.class,
+        () -> cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run());
+
+    assertThat(old.exists()).isFalse();
+  }
+
   @Test
   public void gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing() throws Exception {
     assumeUnixPermissions();
-    var fileSystem =
-        new JavaIoFileSystem(DigestHashFunction.SHA256) {
-          @Override
-          public InputStream getInputStream(PathFragment path) throws IOException {
-            if (path.getBaseName().equals("data")) {
-              // As a new command does.
-              Thread.currentThread().interrupt();
-            }
-            return super.getInputStream(path);
-          }
-        };
-    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    Path outputBase = TestUtils.createUniqueTmpDir(interruptingHashing());
     Path cachePath = outputBase.getChild("cache");
     var cache = newCache(cachePath, /* readOnly= */ true);
     var oldest = fetchIntoCache(cache, outputBase, "oldest");
@@ -3811,6 +3871,70 @@ public final class LocalRepoContentsCacheTest {
     assertThat(ownsContents(third)).isTrue();
     assertIntact(third);
     assertThat(first.contentsDir().resolveSymbolicLinks()).isEqualTo(shared);
+  }
+
+  @Test
+  public void gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed() throws Exception {
+    assumeUnixPermissions();
+    var hashed = new ArrayList<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            if (path.getBaseName().equals("data")) {
+              hashed.add(path);
+              if (hashed.size() == 2) {
+                // As a user could while the garbage collection hashes the next entry.
+                overwriteData(getPath(hashed.get(0)).getParentDirectory().getParentDirectory());
+              }
+            }
+            return super.getInputStream(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(hashed).hasSize(2);
+    var changed = hashed.get(0).startsWith(first.contentsDir().asFragment()) ? first : second;
+    var unchanged = changed.equals(first) ? second : first;
+    assertThat(ownsContents(changed)).isTrue();
+    assertIntact(unchanged);
+  }
+
+  @Test
+  public void gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed()
+      throws Exception {
+    assumeUnixPermissions();
+    var toChange = new AtomicReference<Path>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void createDirectoryAndParents(PathFragment path) throws IOException {
+            super.createDirectoryAndParents(path);
+            if (path.getBaseName().equals(LocalRepoContentsCache.SHARED_CONTENTS_DIR)
+                && toChange.get() != null) {
+              // The garbage collection is about to link the contents that it hashed.
+              overwriteData(toChange.getAndSet(null));
+            }
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    fetchIntoCache(cache, outputBase, "first");
+    fetchIntoCache(cache, outputBase, "second");
+    collectIdle(cache);
+    var third = fetchIntoCache(cache, outputBase, "third");
+    toChange.set(sharedContents(outputBase).get(0));
+
+    collectIdle(cache);
+
+    assertThat(toChange.get()).isNull();
+    assertThat(ownsContents(third)).isTrue();
+    assertIntact(third);
   }
 
   @Test

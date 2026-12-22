@@ -1350,13 +1350,13 @@ public final class LocalRepoContentsCache {
       }
     }
     deleteTrash(trashDir, stagedMarkerCutoff);
+    collectOldLayout(cutoff, orphanCutoff);
     if (readOnly && !leasesUnreadable) {
-      // This reads entries of any size, and a new command interrupts it. So the limit on the size
-      // must not wait for it, although that counts identical entries separately until then.
+      // This reads entries of any size, and a new command interrupts it. So nothing else may wait
+      // for it, although the limit on the size counts identical entries separately until then.
       shareIdenticalContents(leases, trashDir);
       deleteTrash(trashDir, stagedMarkerCutoff);
     }
-    collectOldLayout(cutoff, orphanCutoff);
   }
 
   /**
@@ -2100,10 +2100,14 @@ public final class LocalRepoContentsCache {
    * #deleteOrphanedContents} deletes; or shared contents that no entry links, which {@link
    * #deleteUnusedSharedContents} deletes.
    *
+   * <p>Does nothing if the entry or the shared contents changed since they were hashed. That can be
+   * long ago, since all entries of one size are hashed before the first of them is linked.
+   *
    * <p>The caller must hold the cache-wide lock exclusively. Then no other server links or deletes
    * shared contents, or leases this entry, meanwhile.
    */
-  private void linkSharedContents(CandidateRepo candidate, String name, Path trashDir) {
+  private void linkSharedContents(CandidateRepo candidate, String name, Path trashDir)
+      throws InterruptedException {
     Path contentsDir = candidate.contentsDir();
     Path shared = sharedContentsDir().getChild(name);
     boolean create;
@@ -2114,10 +2118,13 @@ public final class LocalRepoContentsCache {
       if (!candidate.recordedInputsFile().exists() || !contentsDir.isDirectory(Symlinks.NOFOLLOW)) {
         return;
       }
+      if (!isStillDigestOf(contentsDir, name)) {
+        return;
+      }
       sharedContentsDir().createDirectoryAndParents();
       create = !shared.exists(Symlinks.NOFOLLOW);
-      // They are writable if a server died while it moved them there since this one looked.
-      if (!create && !(shared.isDirectory(Symlinks.NOFOLLOW) && isReadOnly(shared))) {
+      // They are also writable if a server died while it moved them there since this one looked.
+      if (!create && !isStillDigestOf(shared, name)) {
         return;
       }
       ownContents = create ? shared : sideFile(contentsDir, UNSHARED_CONTENTS_SUFFIX);
@@ -2305,34 +2312,24 @@ public final class LocalRepoContentsCache {
    * mustExist} exists, so this goes on after the last chunk that an interrupted garbage collection
    * finished, and reads nothing if that was the last one.
    *
-   * <p>It starts again if the digest of everything but the file contents or the newest ctime of a
-   * file changed. Any change to a file sets its ctime to the current time, and no process can set
-   * it back. Moving {@code contentsDir} to the shared contents and linking them changes neither.
+   * <p>It starts again if the digest of everything but the file contents changed, or the ctime of a
+   * file or directory below {@code contentsDir}. Any change to one of them sets its ctime to the
+   * current time, and no process can set it back. Moving {@code contentsDir} to the shared contents
+   * and linking them changes neither.
+   *
+   * <p>Extended attributes and ACLs are not part of the digest.
    */
   @Nullable
   private String digestOfContents(Path contentsDir, Path mustExist, Path trashDir)
       throws InterruptedException, IOException {
-    var tree = new DigestedTree(CONTENTS_HASH.newHasher());
-    if (!addTreeToDigest(contentsDir, tree)) {
+    DigestSoFar soFar = readDigestSoFar(contentsDir);
+    if (soFar == null) {
       return null;
     }
-    HashCode digest = tree.hasher.hash();
-    long hashed = 0;
+    DigestedTree tree = soFar.tree();
+    HashCode digest = soFar.digest();
+    long hashed = soFar.hashed();
     Path digestFile = sideFile(contentsDir, CONTENTS_DIGEST_SUFFIX);
-    String key = digest + " " + tree.newestChangeNanos;
-    try {
-      List<String> lines =
-          new String(FileSystemUtils.readContent(digestFile), ISO_8859_1).lines().toList();
-      if (lines.size() == 3
-          && lines.get(0).equals(key)
-          && lines.get(2).length() == CONTENTS_HASH.bits() / 4) {
-        HashCode digestSoFar = HashCode.fromString(lines.get(2));
-        hashed = Long.parseLong(lines.get(1));
-        digest = digestSoFar;
-      }
-    } catch (FileNotFoundException | IllegalArgumentException e) {
-      // Not hashed yet, or the machine crashed before the file was on disk.
-    }
 
     long chunkEnd = Math.min(hashed + hashChunkSize, tree.size);
     Hasher hasher = CONTENTS_HASH.newHasher().putBytes(digest.asBytes());
@@ -2363,7 +2360,7 @@ public final class LocalRepoContentsCache {
           if (hashed == chunkEnd) {
             digest = hasher.hash();
             writeSideFileIfExists(
-                mustExist, digestFile, key + "\n" + hashed + "\n" + digest, trashDir);
+                mustExist, digestFile, soFar.key() + "\n" + hashed + "\n" + digest, trashDir);
             chunkEnd = Math.min(hashed + hashChunkSize, tree.size);
             hasher = CONTENTS_HASH.newHasher().putBytes(digest.asBytes());
           }
@@ -2373,13 +2370,74 @@ public final class LocalRepoContentsCache {
     return digest.toString();
   }
 
+  /**
+   * Returns whether {@code name} was the result of {@link #digestOfContents} for a directory that
+   * didn't change since. This reads no file contents, so that the caller can hold the cache-wide
+   * lock, and so returns false if the digest file could not be written.
+   */
+  private static boolean isStillDigestOf(Path contentsDir, String name)
+      throws InterruptedException, IOException {
+    DigestSoFar soFar = readDigestSoFar(contentsDir);
+    return soFar != null
+        && soFar.hashed() == soFar.tree().size
+        && soFar.digest().toString().equals(name);
+  }
+
+  /**
+   * The digest of a tree and the first {@code hashed} bytes of its files.
+   *
+   * @param key differs after any change to the tree
+   */
+  private record DigestSoFar(DigestedTree tree, String key, HashCode digest, long hashed) {}
+
+  /**
+   * Reads the metadata of a tree and how far {@link #digestOfContents} got since it last changed.
+   * Returns null if the tree can't be shared.
+   */
+  @Nullable
+  private static DigestSoFar readDigestSoFar(Path contentsDir)
+      throws InterruptedException, IOException {
+    var tree = new DigestedTree(contentsDir);
+    if (!addTreeToDigest(contentsDir, tree)) {
+      return null;
+    }
+    HashCode metadata = tree.metadata.hash();
+    String key = metadata + " " + tree.changeTimes.hash();
+    try {
+      List<String> lines =
+          new String(
+                  FileSystemUtils.readContent(sideFile(contentsDir, CONTENTS_DIGEST_SUFFIX)),
+                  ISO_8859_1)
+              .lines()
+              .toList();
+      if (lines.size() == 3
+          && lines.get(0).equals(key)
+          && lines.get(2).length() == CONTENTS_HASH.bits() / 4) {
+        return new DigestSoFar(
+            tree, key, HashCode.fromString(lines.get(2)), Long.parseLong(lines.get(1)));
+      }
+    } catch (FileNotFoundException | IllegalArgumentException e) {
+      // Not hashed yet, or the machine crashed before the file was on disk.
+    }
+    return new DigestSoFar(tree, key, metadata, /* hashed= */ 0);
+  }
+
   /** A file and its size when its metadata was added to the digest. */
   private record DigestedFile(Path path, long size) {}
 
   /** What {@link #addTreeToDigest} found below a tree so far. */
   private static final class DigestedTree {
+    final Path root;
+
     /** Hashes everything but the contents of {@link #files}. */
-    final Hasher hasher;
+    final Hasher metadata = CONTENTS_HASH.newHasher();
+
+    /**
+     * Hashes the ctimes of all files and directories below {@link #root}, whose own ctime changes
+     * when it is moved. The newest one isn't enough: a change that sets an older one goes unnoticed
+     * then, as after the clock was set back, or if a directory replaces another.
+     */
+    final Hasher changeTimes = CONTENTS_HASH.newHasher();
 
     /** The files whose contents follow in the digest, in that order. */
     final List<DigestedFile> files = new ArrayList<>();
@@ -2387,11 +2445,8 @@ public final class LocalRepoContentsCache {
     /** The total size of {@link #files}. */
     long size = 0;
 
-    /** The newest ctime of {@link #files}. */
-    long newestChangeNanos = 0;
-
-    DigestedTree(Hasher hasher) {
-      this.hasher = hasher;
+    DigestedTree(Path root) {
+      this.root = root;
     }
   }
 
@@ -2406,9 +2461,13 @@ public final class LocalRepoContentsCache {
     if (Thread.interrupted()) {
       throw new InterruptedException();
     }
-    int dirMode = (int) unixAttributes(dir).get("mode");
+    Map<String, Object> dirAttributes = unixAttributes(dir);
+    int dirMode = (int) dirAttributes.get("mode");
     if ((dirMode & 0222) != 0) {
       return false;
+    }
+    if (!dir.equals(tree.root)) {
+      tree.changeTimes.putLong(changeNanos(dirAttributes));
     }
     var metadata = ByteStreams.newDataOutput();
     metadata.writeShort(dirMode & 07555);
@@ -2430,12 +2489,7 @@ public final class LocalRepoContentsCache {
           if ((mode & 0222) != 0 || (int) attributes.get("nlink") > 1) {
             return false;
           }
-          // The ctimes of directories don't matter: a change in one changes the metadata or, if a
-          // file replaces another of the same size, the newest ctime of a file.
-          tree.newestChangeNanos =
-              Math.max(
-                  tree.newestChangeNanos,
-                  ((FileTime) attributes.get("ctime")).to(TimeUnit.NANOSECONDS));
+          tree.changeTimes.putLong(changeNanos(attributes));
           long size = (long) attributes.get("size");
           metadata.writeByte('f');
           metadata.writeShort(mode & 07555);
@@ -2453,7 +2507,7 @@ public final class LocalRepoContentsCache {
         }
       }
     }
-    tree.hasher.putBytes(metadata.toByteArray());
+    tree.metadata.putBytes(metadata.toByteArray());
     for (Path subdir : subdirs) {
       if (!addTreeToDigest(subdir, tree)) {
         return false;
@@ -2472,6 +2526,10 @@ public final class LocalRepoContentsCache {
         path.getFileSystem().getNioPath(path.asFragment()),
         "unix:mode,nlink,size,ctime",
         LinkOption.NOFOLLOW_LINKS);
+  }
+
+  private static long changeNanos(Map<String, Object> unixAttributes) {
+    return ((FileTime) unixAttributes.get("ctime")).to(TimeUnit.NANOSECONDS);
   }
 
   /** Writes a string of Bazel's internal encoding, whose chars are the bytes of a name on disk. */
