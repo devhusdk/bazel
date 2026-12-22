@@ -26,6 +26,8 @@ TARGET = "//src/test/java/com/google/devtools/build/lib/bazel/repository/cache:R
 
 FILE_CHECK = '''if ((mode & 0222) != 0 || (int) attributes.get("nlink") > 1) {'''
 DIR_CHECK = "if ((dirMode & 0222) != 0) {"
+UNCHANGED_CHECK = "? isUnchanged(name, trashDir)"
+LOCKED_CHECK = "if (!create && !(shared.isDirectory(Symlinks.NOFOLLOW) && isReadOnly(shared))) {"
 
 # (what is undone, [(old, new), ...], [test that must fail, ...])
 MUTATIONS = [
@@ -65,14 +67,20 @@ MUTATIONS = [
         "read-only and writable entries are in the same directory",
         [
             (
-                "if (!readOnly) {\n      return root.getChild(predeclaredInputHash);",
-                "if (!readOnly || root != null) {\n      return root.getChild(predeclaredInputHash);",
+                '(readOnly ? READ_ONLY_PREFIX : "") + predeclaredInputHash',
+                '(readOnly && root == null ? READ_ONLY_PREFIX : "") + predeclaredInputHash',
             )
         ],
         [
             "moveToCache_readOnlyAndWritableEntriesAreSeparate",
             "isLinkedToEntryWithOtherReadOnlySetting",
+            "readOnlyEntries_areInDirectoriesThatOlderReleasesSkip",
         ],
+    ),
+    (
+        "read-only entries are where older releases collect entries",
+        [('READ_ONLY_PREFIX = "_read_only_";', 'READ_ONLY_PREFIX = "read_only_";')],
+        ["readOnlyEntries_areInDirectoriesThatOlderReleasesSkip"],
     ),
     (
         "the targets of symlinks are made read-only",
@@ -151,10 +159,10 @@ MUTATIONS = [
     (
         "writable entries are shared without the flag",
         [
-            ("if (readOnly) {\n        shareIdenticalContents", "{\n        shareIdenticalContents"),
+            ("if (readOnly && !leasesUnreadable) {", "if (!leasesUnreadable) {"),
             (
-                '''((int) unixAttributes(candidate.contentsDir()).get("mode") & 0222) == 0''',
-                '''((int) unixAttributes(candidate.contentsDir()).get("mode") & 0222) >= 0''',
+                '''((int) unixAttributes(path).get("mode") & 0222) == 0''',
+                '''((int) unixAttributes(path).get("mode") & 0222) >= 0''',
             ),
             (DIR_CHECK, "if ((dirMode & 0222) < 0) {"),
             (FILE_CHECK, "if (mode < 0) {"),
@@ -219,18 +227,91 @@ MUTATIONS = [
     ),
     (
         "digests are never remembered",
-        [("if (lines.size() == 2\n", "if (lines.size() == 3\n")],
-        ["gc_readOnly_hashesAnEntryOnceWhileItIsUnchanged"],
+        [("if (lines.size() == 3\n", "if (lines.size() == 4\n")],
+        [
+            "gc_readOnly_hashesAnEntryOnceWhileItIsUnchanged",
+            "gc_readOnly_goesOnHashingAnEntryWhereItWasInterrupted",
+        ],
     ),
     (
         "digests are remembered after a change",
         [
             (
-                '''String key = tree.files.size() + " " + tree.newestChangeNanos;''',
-                '''String key = tree.files.size() + "";''',
+                '''String key = digest + " " + tree.newestChangeNanos;''',
+                '''String key = digest + "";''',
             )
         ],
-        ["gc_readOnly_hashesAnEntryAgainAfterItChanged"],
+        [
+            "gc_readOnly_hashesAnEntryAgainAfterItChanged",
+            "gc_readOnly_neverSharesChangedContentsWithMoreEntries",
+        ],
+    ),
+    (
+        "digests of shared contents are forgotten",
+        [
+            (
+                "ImmutableList.of(SIZE_SUFFIX, CONTENTS_DIGEST_SUFFIX)) {",
+                "ImmutableList.of(SIZE_SUFFIX)) {",
+            )
+        ],
+        [
+            "gc_readOnly_sharesTheContentsOfIdenticalEntries",
+            "gc_readOnly_hashesAnEntryOnceWhileItIsUnchanged",
+        ],
+    ),
+    (
+        "the limit on the size waits for the sharing",
+        [
+            (
+                "if (maxSize > 0) {\n        collectLeastRecentlyUsed",
+                "if (maxSize > 0) {\n        shareIdenticalContents(leases, trashDir);\n"
+                "        collectLeastRecentlyUsed",
+            )
+        ],
+        ["gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing"],
+    ),
+    # Checks that keep entries from getting shared contents that something wrote to.
+    (
+        "changed shared contents are linked",
+        [(UNCHANGED_CHECK, UNCHANGED_CHECK + " || name != null")],
+        ["gc_readOnly_neverSharesChangedContentsWithMoreEntries"],
+    ),
+    (
+        "shared contents are only checked before the lock is taken",
+        [(LOCKED_CHECK, "if (!create && !shared.isDirectory(Symlinks.NOFOLLOW)) {")],
+        ["gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsAppearWritable"],
+    ),
+    (
+        "writable shared contents are linked",
+        [
+            (UNCHANGED_CHECK, UNCHANGED_CHECK + " || name != null"),
+            (LOCKED_CHECK, "if (!create && !shared.isDirectory(Symlinks.NOFOLLOW)) {"),
+        ],
+        ["gc_readOnly_neverSharesWritableContentsWithMoreEntries"],
+    ),
+    (
+        "shared contents that no entry links stay",
+        [
+            (
+                "deleteUnusedSharedContents(leases, trashDir);",
+                "if (maxAge == null) {\n        deleteUnusedSharedContents(leases, trashDir);\n"
+                "      }",
+            )
+        ],
+        [
+            "gc_readOnly_deletesSharedContentsThatACrashLeftWritable",
+            "gc_readOnly_recoversFromACrashBetweenMovingContentsAndLinkingThem",
+        ],
+    ),
+    (
+        "contents aren't moved back when they can't be made read-only",
+        [
+            (
+                "if (moved) {\n          target.renameTo(dir);",
+                "if (moved && dir == null) {\n          target.renameTo(dir);",
+            )
+        ],
+        ["gc_readOnly_movesTheContentsBackWhenTheyCannotBeMadeReadOnlyAgain"],
     ),
 ]
 
