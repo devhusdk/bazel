@@ -15,7 +15,7 @@ defaults:
 
 env:
   # dx10-toolchain-type-aliases.
-  FIX: 82fc7b8bec3c1782112f3a4e4ee60e2a100a48ef
+  FIX: 0e3caaf02d10add6839ee84a5ebb3c6f56a90ae4
   # Its base, dx-10.0.0-dx10.
   BASE: 360174686bd18b524ac34b03db8fa9c3e8976eb7
   # A commit of rules_dx's main that pins 10.0.0-dx9.
@@ -54,7 +54,7 @@ jobs:
           [[ $code == 0 || $code == 3 ]]
           echo "### With the change" >> "$GITHUB_STEP_SUMMARY"
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
-      # Exactly this test must fail.
+      # Exactly these tests must fail.
       - name: Test without the change
         if: ${{ !cancelled() }}
         working-directory: bazel
@@ -69,7 +69,10 @@ jobs:
           [[ $code == 0 || $code == 3 ]]
           echo "### Without the change" >> "$GITHUB_STEP_SUMMARY"
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" \
-            onlyRequestedTypeIsConfigured_typeAlias | tee -a "$GITHUB_STEP_SUMMARY"
+            onlyRequestedTypeIsConfigured_typeAlias \
+            editedTypeAliasIsFollowedAgain \
+            typeAliasToMissingPackageReportsToolchain \
+            typeAliasToMissingPackageReportsToolchainWithKeepGoing | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Build both binaries
         id: build
         if: ${{ !cancelled() }}
@@ -120,59 +123,4 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         with:
           name: measurements
-          path: ${{ runner.temp }}/out
-
-  # Which commits of rules_dx raised the count, over the packages of 17780-measure.sh. The commits
-  # are main before and after the move to 10.0.0-rc4dx6 (18485), before and after 18890, and before
-  # and after the move to 10.0.0-dx9 (19166). 18485 also dropped the two flags that are off below.
-  bisect:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: proof
-      - uses: actions/checkout@v4
-        with:
-          repository: devhusdk/rules_dx
-          ref: 4b69438f1b4a43a093a9bf9a78af6c9053e60fd9
-          path: rules_dx
-      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-      - uses: bazelbuild/setup-bazelisk@v3
-      - name: Measure nine language packages
-        working-directory: rules_dx
-        env:
-          ACTIONS: 0
-        run: |
-          export OUT="$RUNNER_TEMP/out"
-          mkdir "$OUT"
-          {
-            echo "### Configured targets of nine language packages"
-            echo "| run | configured | without aspects | actions | analysis ms | configurations |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          targets=()
-          for lang in go java rust python zig ocaml cc swift erlang; do targets+=("//$lang/tests/..."); done
-          failed=()
-          run() {
-            git fetch -q --depth=1 origin "$2"
-            git checkout -q --force --detach "$2"
-            ../proof/proof/measure.sh "$1" bazel "${targets[@]}" || failed+=("$1")
-          }
-          before=4b69438f1b4a43a093a9bf9a78af6c9053e60fd9
-          run 9.4 "$before"
-          FLAGS=--noexperimental_analyze_toolchain_declarations_once run 9.4-declarations-per-configuration "$before"
-          FLAGS=--noexperimental_resolve_platform_aliases run 9.4-platform-aliases-unresolved "$before"
-          # The version in this commit's .bazelversion doesn't resolve.
-          USE_BAZEL_VERSION=devhusdk/10.0.0-rc4dx6 run rc4dx6 3d856a38e2add3c8e3b0a61b1df671c445108546
-          run before-18890 c706d5368a0ab673278b6f33bf8289537f9b5f4b
-          run after-18890 4549016a533d112d5c8476c623bc81e182ac5343
-          run before-dx9 59e0e5dee4dfc00eac5814387309b34b0d45b091
-          run dx9 62803f429c79fb30e61b145d50264c8f5fa5994d
-          echo "failed: ${failed[*]}"
-          [[ ${#failed[@]} == 0 ]]
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: bisect
           path: ${{ runner.temp }}/out
