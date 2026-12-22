@@ -18,23 +18,23 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 PORT, GRPC_PORT = 18765, 18766
-# Name, binary and how many fetches may wait without a thread.
-ARMS = {"old": ("old", 0), "limit 64": ("new", 64), "limit 256": ("new", 256), "no limit": ("new", 10**6)}
+# Name, binary, startup options and fetch options.
+FLAG = "--experimental_max_background_repo_downloads"
+ARMS = {
+    "old": ("old", [], []),
+    "256, place held until there is a thread": ("held", ["--host_jvm_args=-Dbench.yield=256"], []),
+    "256": ("new", [], []),
+    "no limit": ("new", [], [f"{FLAG}=1000000"]),
+}
 # Protocol, hosts, loading threads, repos, maximum heap. HTTP has 8 connections per host. "auto" is
 # Bazel's default, the number of CPUs.
 CASES = [
-    ("http", 8, "16", 400, "4096m"),
-    ("http", 8, "64", 400, "4096m"),
+    ("http", 8, "auto", 2000, "4096m"),
     ("http", 8, "16", 2000, "4096m"),
-    ("http", 8, "64", 2000, "4096m"),
-    ("http", 8, "auto", 400, "4096m"),
-    # Here the 8 connections are the limit as soon as 8 repos are fetched at once. On dx10, the
-    # spare threads may be enough for that.
-    ("http", 1, "16", 400, "4096m"),
-    ("http", 1, "auto", 400, "4096m"),
+    ("grpc", 8, "auto", 2000, "4096m"),
     ("grpc", 8, "16", 2000, "4096m"),
     ("grpc", 8, "32", 2000, "4096m"),
-    ("grpc", 8, "32", 2000, "256m"),
+    ("grpc", 8, "auto", 2000, "256m"),
 ]
 METRICS = [
     ("wall time (s)", "{:.1f}"),
@@ -52,11 +52,11 @@ def run(bin_dir, work, delay, arm, proto, hosts, threads, repos, heap, tag):
     base, gc_log, stats = work / "ob", work / "gc.log", work / "stats"
     gc_log.unlink(missing_ok=True)
     stats.unlink(missing_ok=True)
-    binary, limit = ARMS[arm]
+    binary, startup, fetch_options = ARMS[arm]
     bazel = [
         str(bin_dir / f"bazel-{binary}"), "--nohome_rc", "--nosystem_rc", f"--output_base={base}",
         f"--output_user_root={work / 'user'}", f"--host_jvm_args=-Xmx{heap}",
-        f"--host_jvm_args=-Dbench.yield={limit}",
+        *startup,
         f"--host_jvm_args=-Xlog:gc:file={gc_log}:tags:filecount=0",
     ]
     env = dict(os.environ, BENCH_N=str(repos), BENCH_HOSTS=str(hosts), BENCH_PORT=str(PORT))
@@ -78,7 +78,7 @@ def run(bin_dir, work, delay, arm, proto, hosts, threads, repos, heap, tag):
         pid = info("server_pid")
         command = bazel + [
             "fetch", f"--loading_phase_threads={threads}", "--repository_cache=",
-            "--repo_contents_cache=", "--lockfile_mode=off", *options, "@hub//:all",
+            "--repo_contents_cache=", "--lockfile_mode=off", *options, *fetch_options, "@hub//:all",
         ]
         start = time.monotonic()
         try:

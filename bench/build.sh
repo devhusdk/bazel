@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Usage: build.sh OUT_DIR
-# Builds $BASE as bazel-old and $CHANGE as bazel-new into OUT_DIR. In bazel-new, the limit can be set
-# with --host_jvm_args=-Dbench.yield=N.
+# Builds $CHANGE as bazel-new into OUT_DIR.
 set -euo pipefail
 out=$1
 mkdir -p "$out"
@@ -19,12 +18,5 @@ build() {
   bazel build //src:bazel
   cp bazel-bin/src/bazel "$out/bazel-$1"
 }
-git checkout -q --detach "$BASE"
-build old
 git checkout -q -f --detach "$CHANGE"
-manager=src/main/java/com/google/devtools/build/lib/bazel/repository/downloader/DownloadManager.java
-sed -i 's/new Semaphore(MAX_YIELDED_DOWNLOADS)/new Semaphore(Integer.getInteger("bench.yield", MAX_YIELDED_DOWNLOADS))/' "$manager"
-[[ $(git diff --numstat -- "$manager") == "1"$'\t'"1"$'\t'"$manager" ]]
 build new
-# The change has to be in the second binary.
-if cmp -s "$out/bazel-old" "$out/bazel-new"; then exit 1; fi
