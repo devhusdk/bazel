@@ -153,6 +153,78 @@ public final class StarlarkAttrTransitionProviderTest extends BuildViewTestCase 
   }
 
   @Test
+  public void transitionsDifferOnlyByAttributesTheyRead() throws Exception {
+    scratch.file(
+        "read_attrs/defs.bzl",
+        """
+        def _reads_nothing_impl(settings, attr):
+            return {"//command_line_option:foo": "constant"}
+
+        def _reads_mode_impl(settings, attr):
+            return {"//command_line_option:foo": attr.mode}
+
+        def _passes_attr_on_impl(settings, attr):
+            return {"//command_line_option:foo": _mode(attr)}
+
+        def _mode(attr):
+            return attr.mode
+
+        def _change(impl):
+            return transition(implementation = impl,
+                inputs = [], outputs = ["//command_line_option:foo"])
+
+        reads_nothing = _change(_reads_nothing_impl)
+        reads_mode = _change(_reads_mode_impl)
+        passes_attr_on = _change(_passes_attr_on_impl)
+
+        leaf = rule(implementation = lambda ctx: [])
+        owner = rule(implementation = lambda ctx: [], attrs = {
+            "reads_nothing": attr.label(cfg = reads_nothing),
+            "reads_mode": attr.label(cfg = reads_mode),
+            "passes_attr_on": attr.label(cfg = passes_attr_on),
+            "mode": attr.string(),
+        })
+        """);
+    scratch.file(
+        "read_attrs/BUILD",
+        """
+        load(":defs.bzl", "leaf", "owner")
+        leaf(name = "dep")
+        [owner(
+            name = name,
+            mode = mode,
+            reads_nothing = ":dep",
+            reads_mode = ":dep",
+            passes_attr_on = ":dep",
+        ) for name, mode in [("a", "x"), ("b", "x"), ("c", "y")]]
+        """);
+
+    // Reads no attribute: one transition for all targets.
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_nothing"))
+        .isEqualTo(createAttributeTransition("//read_attrs:c", "reads_nothing"));
+
+    // Reads one attribute: one transition per value of it.
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_mode"))
+        .isEqualTo(createAttributeTransition("//read_attrs:b", "reads_mode"));
+    assertThat(createAttributeTransition("//read_attrs:a", "reads_mode"))
+        .isNotEqualTo(createAttributeTransition("//read_attrs:c", "reads_mode"));
+
+    // Passes attr to another function, which may read anything, such as the name.
+    assertThat(createAttributeTransition("//read_attrs:a", "passes_attr_on"))
+        .isNotEqualTo(createAttributeTransition("//read_attrs:b", "passes_attr_on"));
+  }
+
+  private ConfigurationTransition createAttributeTransition(String target, String attribute)
+      throws Exception {
+    ConfiguredAttributeMapper mapper =
+        getConfiguredTargetAndData(target).getAttributeMapperForTesting();
+    return mapper
+        .getAttributeDefinition(attribute)
+        .getTransitionFactory()
+        .create(AttributeTransitionData.builder().attributes(mapper).build());
+  }
+
+  @Test
   public void transitionCannotReadPrivateAttributeByNativeName() throws Exception {
     scratch.file(
         "private_attr/defs.bzl",
