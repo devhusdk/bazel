@@ -131,7 +131,7 @@ py_test(
 
 py_test(
     name = "remote_worker_test",
-    size = "small",
+    size = "medium",
     srcs = ["remote_worker_test.py"],
     deps = [":test_base"],
 )

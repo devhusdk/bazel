@@ -145,8 +145,8 @@ One commit per PR, its head adapted to the base where needed.
 - Let the remote worker of the integration tests pick its own ports and report them (#33708). The
   tests looked for a free port first, which a Bazel server of a parallel test could take or already
   hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
-  fork's test for it. The Python helper waits 30 s for the worker instead of the PR's 120 s, so
-  that a worker that hangs fails this test with its output before the test's limit of 60 s.
+  fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
+  them with its output, after 120 s each, before the test's limit of 300 s.
 
 ## Fork patches
 
