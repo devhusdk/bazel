@@ -79,6 +79,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis:TargetCompleteEventTest
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
               //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:RewoundActionOutputsTest
               //src/test/java/com/google/devtools/build/skyframe:SkyframeTests
               //src/test/java/com/google/devtools/build/lib/collect/nestedset:NestedSetTests
               //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleContextTest

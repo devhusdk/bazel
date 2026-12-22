@@ -223,11 +223,11 @@ Not filed yet:
 - Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
   next command took a server for gone once its main thread was a zombie, although other threads
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
-- Don't consume a partial output that a failed rewound action left behind. With `--keep_going` and
-  the remote cache losing an output, an action rewound twice could fail the second time while
-  another action, which had read its metadata before that, used the partial file. Its wrong result
-  was then cached under the digest of the complete input. Such a file is now checked against its
-  metadata and downloaded again or reported as lost.
+- Delete the outputs of a rewound action that fails or loses an input. With `--keep_going` and the
+  remote cache losing an output, an action rewound twice could fail the second time while another
+  action, which had read the output's metadata before that, used the partial file. Its wrong result
+  was then cached under the digest of the complete input. Now it downloads the missing file again or
+  reports it as lost, also if a symlink output leads to it.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
