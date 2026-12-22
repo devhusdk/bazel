@@ -32,7 +32,9 @@ import com.google.devtools.build.lib.buildtool.BuildRequest;
 import com.google.devtools.build.lib.buildtool.buildevent.BuildStartingEvent;
 import com.google.devtools.build.lib.buildtool.util.BuildIntegrationTestCase.RecordingExceptionHandler;
 import com.google.devtools.build.lib.clock.BlazeClock;
+import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.EventBusEventHandler;
+import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.Reporter;
 import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.exec.BinTools;
@@ -342,7 +344,15 @@ public class WorkerModuleTest {
     module.buildStarting(buildStartingEvent(request));
     module.treeDeleter.shutdown();
 
-    assertThat(storedEventHandler.getEvents()).isEmpty();
+    // One warning for both, and none for the old trash directory that one of them is in.
+    assertThat(storedEventHandler.getEvents()).hasSize(1);
+    Event warning = storedEventHandler.getEvents().get(0);
+    assertThat(warning.getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(warning.getMessage())
+        .matches(
+            "Could not delete old worker directories \\(2\\), the first is"
+                + " '(.*/worker-2-Javac|.*/_moved_trash_dir/1)':"
+                + " \\1/locked \\(Permission denied\\)");
     assertThat(getFilesAndEmptyDirs(workerDir))
         .containsExactly(
             workerDir.getRelative("worker-2-Javac/locked"),
@@ -355,6 +365,7 @@ public class WorkerModuleTest {
     module.buildStarting(buildStartingEvent(request));
     module.treeDeleter.shutdown();
 
+    assertThat(storedEventHandler.getEvents()).hasSize(1);
     assertThat(getFilesAndEmptyDirs(workerDir))
         .containsExactly(workerDir.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR + "-2"));
   }

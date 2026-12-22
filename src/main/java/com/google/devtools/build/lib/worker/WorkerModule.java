@@ -240,12 +240,29 @@ public class WorkerModule extends BlazeModule {
                   String.format("Could not trash dir in '%s': %s", workerDir, e.getMessage())));
     }
     AsynchronousTreeDeleter deleter = new AsynchronousTreeDeleter(trashBase);
+    List<Path> undeletable = new ArrayList<>();
+    String firstError = null;
     for (Path leftover : leftovers) {
       try {
         deleter.deleteTree(leftover);
       } catch (IOException e) {
         logger.atWarning().withCause(e).log("Could not delete %s of an earlier server", leftover);
+        if (undeletable.isEmpty()) {
+          firstError = e.getMessage();
+        }
+        // An old trash directory comes after its entries, and stays if one of them does.
+        if (undeletable.stream().noneMatch(path -> path.startsWith(leftover))) {
+          undeletable.add(leftover);
+        }
       }
+    }
+    if (!undeletable.isEmpty()) {
+      env.getReporter()
+          .handle(
+              Event.warn(
+                  String.format(
+                      "Could not delete old worker directories (%d), the first is '%s': %s",
+                      undeletable.size(), undeletable.getFirst(), firstError)));
     }
     return deleter;
   }
