@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Usage: build.sh OUT_DIR
-# Builds $CHANGE as bazel-younger into OUT_DIR. In it, the limit can be set
-# with --host_jvm_args=-Dbench.passes=N.
+# Builds $CHANGE as bazel-fixed into OUT_DIR.
 set -euo pipefail
 out=$1
 mkdir -p "$out"
@@ -20,7 +19,4 @@ build() {
   cp bazel-bin/src/bazel "$out/bazel-$1"
 }
 git checkout -q -f --detach "$CHANGE"
-manager=src/main/java/com/google/devtools/build/lib/actions/ResourceManager.java
-sed -i 's/static final int MAX_PASSES = 100;/static final int MAX_PASSES = Integer.getInteger("bench.passes", 100);/' "$manager"
-[[ $(git diff --numstat -- "$manager") == "1"$'\t'"1"$'\t'"$manager" ]]
-build younger
+build fixed
