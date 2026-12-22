@@ -217,8 +217,9 @@ final class WorkerExecRoot {
     try {
       source.createHardLink(link);
     } catch (IOException e) {
-      // NTFS allows 1024 links per file. With that many workers, copies could fill the disk.
-      link.createSymbolicLink(target);
+      // NTFS allows 1024 links per file, which the workers of all output bases with the same repo
+      // contents cache share. A JVM may not start from a symlink, so copy the file.
+      FileSystemUtils.copyFile(source, link);
     }
   }
 

@@ -132,7 +132,8 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
         '//foo:b',
     ])
     self.assertIn('2 worker', '\n'.join(stderr))
-    # Some JVMs also start from a symlinked JDK, so check how it was staged.
+    # On Windows Server 2022 the JVM also starts from a symlinked JDK, so check
+    # how it was staged.
     # Only the JDK that the worker runs from has a java.exe. The sandbox also
     # has the lib/modules of the JDK that Javac compiles against, which is an
     # ordinary input and stays a symlink.

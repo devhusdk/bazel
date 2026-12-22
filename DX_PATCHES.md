@@ -197,12 +197,13 @@ Not filed yet:
   Javac actions always run in a worker sandbox, and with `--windows_enable_symlinks` their JVM
   couldn't start from a JDK staged through symlinks (rules_dx run 50936305232): `Error occurred
   during initialization of VM / Unable to load ...\lib\modules`. The JVM finds that file but can't
-  open it through the symlink; why isn't known. 9.4.0-dx24 to dx51 hard linked all inputs for this,
-  and dx6 to dx9 had nothing. Only the worker's own files are hard links now, because every new
-  link changes the ChangeTime of the source file, so the next build checks its contents again. A
-  file without a free hard link (NTFS allows 1024) stays a symlink, one on another drive is copied.
-  A new worker first deletes the sandbox that a killed server left under its ID, and a staged file
-  stays if the next request has one with the same contents, since the JVM has it open.
+  open it through the symlink; why isn't known. That was on Windows Server 2025, and on Server 2022
+  the same JVM starts. 9.4.0-dx24 to dx51 hard linked all inputs for this, and dx6 to dx9 had
+  nothing. Only the worker's own files are hard links now, because every new link changes the
+  ChangeTime of the source file, so the next build checks its contents again. A file on another
+  drive or without a free hard link (NTFS allows 1024) is copied. A new worker first deletes the
+  sandbox that a killed server left under its ID, and a staged file stays if the next request has
+  one with the same contents, since the JVM has it open.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

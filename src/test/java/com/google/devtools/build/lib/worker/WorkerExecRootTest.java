@@ -328,17 +328,25 @@ public class WorkerExecRootTest {
   }
 
   @Test
-  public void symlinksAWorkerFileWithoutFreeHardLinks() throws Exception {
+  public void copiesAWorkerFileWithoutFreeHardLinks() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
             .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
             .addWorkerFile("jdk/modules");
     fileSystem.hardLinksFail = true;
+    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
 
-    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+    createFileSystem(workerExecRoot, sandboxHelper);
 
-    assertThat(workDir.getRelative("jdk/modules").readSymbolicLink())
-        .isEqualTo(execRoot.getRelative("jdk/modules").asFragment());
+    // Not a symlink, since a JVM can fail to start from one.
+    Path staged = workDir.getRelative("jdk/modules");
+    assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(FileSystemUtils.readContent(staged, Charset.defaultCharset())).isEqualTo("modules");
+    long nodeId = staged.stat().getNodeId();
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    assertThat(staged.stat(Symlinks.NOFOLLOW).getNodeId()).isEqualTo(nodeId);
   }
 
   @Test
