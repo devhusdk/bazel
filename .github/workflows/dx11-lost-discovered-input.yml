@@ -1,0 +1,93 @@
+# Tests of dx11-lost-discovered-input. Not for upstream.
+name: dx11 lost discovered input
+
+on:
+  push:
+    branches: [test-dx11-lost-discovered-input]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  FIX: 8361702f77de5a0aa403bd5655d2a04c7ffa6bbd
+  BASE: bcc8be0b38981910bba98283462d37a27572cb10
+
+jobs:
+  linux:
+    name: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    # Named explicitly to get pipefail, without which tee hides the result of failures.py.
+    defaults:
+      run:
+        shell: bash
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+      TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
+      REMOTE: //src/test/java/com/google/devtools/build/lib/remote
+      E2E: actionRewinding_localExecution_rewoundActionFailsWithPartialOutput
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+          path: bazel
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test with the fix
+        working-directory: bazel
+        run: |
+          code=0
+          bazel test $TEST_FLAGS \
+            $REMOTE:RemoteTests \
+            $REMOTE:BuildWithoutTheBytesIntegrationTest \
+            //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest \
+            //src/test/shell/bazel/remote:build_without_the_bytes_test \
+            //src/test/py/bazel:remote_repo_contents_cache_rewinding_test || code=$?
+          # 3 is failed tests, which failures.py lists.
+          [[ $code == 0 || $code == 3 ]]
+          echo "### With the fix" >> "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The test orders the actions of a build with events, so it must not be flaky.
+      - name: Repeat the end-to-end test
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          testlogs="$(bazel info bazel-testlogs)"
+          rm -rf "$testlogs"
+          code=0
+          bazel test $TEST_FLAGS --runs_per_test=20 --test_sharding_strategy=disabled \
+            --test_filter="$E2E" $REMOTE:BuildWithoutTheBytesIntegrationTest || code=$?
+          [[ $code == 0 || $code == 3 ]]
+          echo "### End-to-end test, 20 runs" >> "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$testlogs" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Exactly the tests for the fix must fail with the sources from before it.
+      - name: Test without the fix
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git fetch --depth=1 origin "$BASE"
+          git restore --source="$BASE" -- src/main
+          git status --short
+          testlogs="$(bazel info bazel-testlogs)"
+          rm -rf "$testlogs"
+          code=0
+          bazel test $TEST_FLAGS \
+            $REMOTE:RemoteTests \
+            $REMOTE:BuildWithoutTheBytesIntegrationTest || code=$?
+          [[ $code == 3 ]]
+          echo "### Without the fix" >> "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$testlogs" \
+            "$E2E" \
+            rewoundActionOutput_localWithPartialContents_redownloaded \
+            rewoundActionOutput_localWithPartialContentsNotInCache_lost \
+            rewoundActionOutput_consumedThroughSymlinkArtifact_redownloaded \
+            getInputStream_forLocalInput_letsPrefetcherRestoreContents | tee -a "$GITHUB_STEP_SUMMARY"
