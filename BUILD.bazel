@@ -1,0 +1,9 @@
+filegroup(
+    name = "deep",
+    srcs = ["@deep//:hdrs"],
+)
+
+filegroup(
+    name = "wide",
+    srcs = ["@wide//:hdrs"],
+)

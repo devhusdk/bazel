@@ -1,0 +1,19 @@
+module(name = "glob_memory_bench")
+
+header_tree = use_repo_rule("//bench:header_tree.bzl", "header_tree")
+
+# 8 + 64 + 512 + 4096 = 4680 directories with 4 headers each: a toolchain sysroot's shape.
+header_tree(
+    name = "deep",
+    depth = 4,
+    fanout = 8,
+    files_per_dir = 4,
+)
+
+# 8 + 64 + 512 = 584 directories with 64 headers each: 37376 files.
+header_tree(
+    name = "wide",
+    depth = 3,
+    fanout = 8,
+    files_per_dir = 64,
+)

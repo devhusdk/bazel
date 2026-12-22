@@ -1,0 +1,73 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/packages/producers/DirectoryDirentProducer.java b/src/main/java/com/google/devtools/build/lib/packages/producers/DirectoryDirentProducer.java
+index 341d81c0b5..3f485b14e5 100644
+--- a/src/main/java/com/google/devtools/build/lib/packages/producers/DirectoryDirentProducer.java
++++ b/src/main/java/com/google/devtools/build/lib/packages/producers/DirectoryDirentProducer.java
+@@ -126,8 +126,8 @@ final class DirectoryDirentProducer implements StateMachine, Consumer<SkyValue>
+    * subpackage, and the glob lists that directory anyway when it is not a subpackage.
+    *
+    * <p>Only external repositories qualify: they have a single root, which is {@link
+-   * GlobDetail#packageRoot()}. In the main repository, the package can also come from another
+-   * package path entry.
++   * GlobDetail#packageRoot()}. In the main repository, {@link PackageLookupValue} also consults
++   * other package path entries and local repository boundaries.
+    */
+   private boolean nextFragmentListsDirent() {
+     if (globDetail.packageIdentifier().getRepository().isMain()) {
+diff --git a/src/main/java/com/google/devtools/build/lib/skyframe/PackageFunction.java b/src/main/java/com/google/devtools/build/lib/skyframe/PackageFunction.java
+index 8b39593caa..8486843bc0 100644
+--- a/src/main/java/com/google/devtools/build/lib/skyframe/PackageFunction.java
++++ b/src/main/java/com/google/devtools/build/lib/skyframe/PackageFunction.java
+@@ -619,36 +619,12 @@ public abstract class PackageFunction implements SkyFunction {
+     }
+ 
+     try {
+-      try {
+-        handleGlobDepsAndPropagateFilesystemExceptions(
+-            packageId,
+-            packageLookupValue.getRoot(),
+-            state.loadedPackage,
+-            env,
+-            pkgBuilder.containsErrors());
+-      } catch (InternalInconsistentFilesystemException e) {
+-        if (state.globResultDirectories.isEmpty() || pfeFromNonSkyframeGlobbing != null) {
+-          throw e;
+-        }
+-        // Non-Skyframe globbing takes a BUILD file it cannot stat, such as a symlink cycle, for a
+-        // missing one, while Skyframe globbing fails on it. That is a problem with the package, not
+-        // an inconsistency, and the lookups skipped above are what reports it.
+-        handleLabelsCrossingSubpackagesAndPropagateInconsistentFilesystemExceptions(
+-            packageLookupValue.getRoot(),
+-            packageId,
+-            pkgBuilder,
+-            /* globResultDirectories= */ ImmutableSet.of(),
+-            env);
+-        if (env.valuesMissing()) {
+-          return null;
+-        }
+-        handleGlobDepsAndPropagateFilesystemExceptions(
+-            packageId,
+-            packageLookupValue.getRoot(),
+-            state.loadedPackage,
+-            env,
+-            pkgBuilder.containsErrors());
+-      }
++      handleGlobDepsAndPropagateFilesystemExceptions(
++          packageId,
++          packageLookupValue.getRoot(),
++          state.loadedPackage,
++          env,
++          pkgBuilder.containsErrors());
+     } catch (InternalInconsistentFilesystemException e) {
+       throw e.throwPackageFunctionException();
+     } catch (FileSymlinkException e) {
+@@ -1359,9 +1335,7 @@ public abstract class PackageFunction implements SkyFunction {
+       }
+ 
+       long loadTimeNanos = Math.max(BlazeClock.nanoTime() - startTimeNanos, 0L);
+-      // Without Skyframe globbing there are no glob deps to stand in for the lookups.
+-      state.globResultDirectories =
+-          globber == nonSkyframeGlobber ? ImmutableSet.of() : recordingGlobber.directories;
++      state.globResultDirectories = recordingGlobber.directories;
+       return newLoadedPackage(
+           pkgBuilder,
+           globber,
