@@ -420,11 +420,11 @@ public final class LocalRepoContentsCache {
     commandLeases = leases;
     for (var entriesPathAndEntries : linkedEntries.entrySet()) {
       Path entriesPath = entriesPathAndEntries.getKey();
-      if (!entriesPath.exists()) {
-        // Don't create a cache that was deleted since again.
-        continue;
-      }
       try {
+        if (!entriesPath.exists()) {
+          // Don't create a cache that was deleted since again.
+          continue;
+        }
         leases.put(entriesPath, startLease(entriesPath, entriesPathAndEntries.getValue()));
       } catch (IOException e) {
         // The command may not need these repos.
@@ -673,7 +673,10 @@ public final class LocalRepoContentsCache {
 
   /** Whether a repo can use what it links to in the cache. */
   public enum LinkedEntry {
-    /** The repo links to an entry that is now leased, or doesn't link into a cache. */
+    /**
+     * The repo links to an entry that is now leased, or to one in another cache, which is only
+     * leased if possible, or doesn't link into a cache.
+     */
     USABLE,
     /**
      * The repo links to an entry in the layout of older Bazel versions. They protect those entries
@@ -682,8 +685,8 @@ public final class LocalRepoContentsCache {
      */
     OLD_LAYOUT,
     /**
-     * The repo links to an entry that garbage collection deleted or that can't be leased, so it
-     * must be set up again.
+     * The repo links to an entry that garbage collection deleted or, in the current cache, that
+     * can't be leased, so it must be set up again.
      */
     UNUSABLE,
   }
@@ -701,7 +704,8 @@ public final class LocalRepoContentsCache {
       // Not a symlink, so not a cache entry.
       return LinkedEntry.USABLE;
     }
-    if (path != null && contentsDir.startsWith(path)) {
+    boolean inCurrentCache = path != null && contentsDir.startsWith(path);
+    if (inCurrentCache) {
       if (!contentsDir.startsWith(root)) {
         return LinkedEntry.OLD_LAYOUT;
       }
@@ -717,15 +721,26 @@ public final class LocalRepoContentsCache {
           FileSystemLock.get(entriesPathOf(contentsDir).getChild(LOCK_PATH), LockMode.SHARED)) {
         // Garbage collection deletes entries while it holds the lock exclusively, so an entry
         // that exists now stays until the lease ends.
-        if (!candidate.recordedInputsFile().exists()
-            || !contentsDir.isDirectory(Symlinks.NOFOLLOW)) {
+        if (!isComplete(candidate)) {
           return LinkedEntry.UNUSABLE;
         }
         addToLease(candidate);
       } catch (IOException e) {
+        boolean usable = false;
+        if (!inCurrentCache) {
+          // The other cache may be read-only, for example one of another user. With --nofetch, the
+          // repo couldn't be set up again.
+          try {
+            usable = isComplete(candidate);
+          } catch (IOException unreadable) {
+            e.addSuppressed(unreadable);
+          }
+        }
         logger.atWarning().withCause(e).log(
             "Could not lease repo contents cache entry %s", contentsDir);
-        return LinkedEntry.UNUSABLE;
+        if (!usable) {
+          return LinkedEntry.UNUSABLE;
+        }
       }
     }
     Path previous = entryOfRepo.put(repoName, contentsDir);
@@ -737,6 +752,12 @@ public final class LocalRepoContentsCache {
       notRefreshedEntryOfRepo.put(repoName, candidate);
     }
     return LinkedEntry.USABLE;
+  }
+
+  /** Returns whether both the contents and the recorded inputs file of an entry exist. */
+  private static boolean isComplete(CandidateRepo candidate) throws IOException {
+    return candidate.recordedInputsFile().exists()
+        && candidate.contentsDir().isDirectory(Symlinks.NOFOLLOW);
   }
 
   /**

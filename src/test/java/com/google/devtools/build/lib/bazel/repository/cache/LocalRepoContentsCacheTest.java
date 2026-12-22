@@ -791,6 +791,68 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void useLinkedEntry_usesAnEntryInAnotherCacheThatCannotBeLocked() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var collected = addRepo(cachePath, "first", "collected");
+    recordedInputs(collected).delete();
+    // As in a read-only cache, but this also fails for root and on Windows.
+    root(cachePath).getChild(LocalRepoContentsCache.LOCK_PATH).createDirectory();
+    var repoRoots = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var usedLink = repoRoots.getChild("used");
+    usedLink.createSymbolicLink(used);
+    var collectedLink = repoRoots.getChild("collected");
+    collectedLink.createSymbolicLink(collected);
+
+    // With --nofetch, the repo can't be fetched instead.
+    for (Path otherPath : Arrays.asList(newCachePath(), null)) {
+      var cache = newCache(otherPath);
+      cache.startCommand();
+
+      assertThat(cache.useLinkedEntry("used", usedLink)).isEqualTo(LinkedEntry.USABLE);
+      assertThat(cache.useLinkedEntry("collected", collectedLink))
+          .isEqualTo(LinkedEntry.UNUSABLE);
+
+      cache.endCommand();
+      // Nor does the entry fail a later command.
+      cache.startCommand();
+      cache.endCommand();
+    }
+
+    // In the current cache, an entry that can't be leased is a miss.
+    assertThat(newCache(cachePath).useLinkedEntry("used", usedLink))
+        .isEqualTo(LinkedEntry.UNUSABLE);
+  }
+
+  @Test
+  public void startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible() throws Exception {
+    var accessible = new AtomicBoolean(true);
+    var earlierPath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public boolean exists(PathFragment path, boolean followSymlinks) throws IOException {
+                if (!accessible.get()) {
+                  throw new IOException(path + " (Permission denied)");
+                }
+                return super.exists(path, followSymlinks);
+              }
+            });
+    var used = addRepo(earlierPath, "first", "used");
+    var cache = newCache(earlierPath);
+    cache.startCommand();
+    var candidate = candidate(cache, "first", used);
+    assertThat(cache.useEntry(candidate)).isTrue();
+    cache.recordHit("used", candidate);
+    cache.endCommand();
+
+    accessible.set(false);
+    cache.setPath(null);
+    cache.startCommand();
+    cache.endCommand();
+  }
+
+  @Test
   public void startCommand_doesNotLeaseAnEntryARepoNoLongerLinks() throws Exception {
     var cachePath = newCachePath();
     var used = addRepo(cachePath, "first", "used");
