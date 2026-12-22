@@ -206,8 +206,9 @@ Not filed yet:
   the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
   name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
   on file systems that free space late.
-- Run the idle tasks of a command that a module aborted before it started. On a full disk, no
-  command can write its lease in the repo contents cache, so without it the free space limit above
+- Run the idle tasks of a command that fails between the setup of the modules and its own start,
+  unless its options failed to parse. On a full disk, no command can write its lease in the repo
+  contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
   never runs. Needs none of the patches above.
 - Restart idle persistent workers when a repo links to another directory than before, because its
   entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
