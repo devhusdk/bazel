@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FIX: 8361702f77de5a0aa403bd5655d2a04c7ffa6bbd
+  FIX: 2584224512448ee6eba3e0c45420732e65cfea66
   BASE: bcc8be0b38981910bba98283462d37a27572cb10
 
 jobs:
@@ -30,7 +30,8 @@ jobs:
       ANDROID_NDK_HOME: ""
       TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
       REMOTE: //src/test/java/com/google/devtools/build/lib/remote
-      E2E: actionRewinding_localExecution_rewoundActionFailsWithPartialOutput
+      SKYFRAME: //src/test/java/com/google/devtools/build/lib/skyframe
+      E2E: actionRewinding_rewoundActionFailsWithPartialOutput
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,13 +50,15 @@ jobs:
           bazel test $TEST_FLAGS \
             $REMOTE:RemoteTests \
             $REMOTE:BuildWithoutTheBytesIntegrationTest \
-            //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest \
+            $SKYFRAME:RewoundActionOutputsTest \
+            $SKYFRAME:ParallelBuilderTest \
+            $SKYFRAME:TimestampBuilderTest \
+            $SKYFRAME/rewinding:RewindingTest \
             //src/test/shell/bazel/remote:build_without_the_bytes_test \
             //src/test/py/bazel:remote_repo_contents_cache_rewinding_test || code=$?
-          # 3 is failed tests, which failures.py lists.
-          [[ $code == 0 || $code == 3 ]]
-          echo "### With the fix" >> "$GITHUB_STEP_SUMMARY"
+          echo "### With the fix: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == 0 ]]
       # The test orders the actions of a build with events, so it must not be flaky.
       - name: Repeat the end-to-end test
         if: ${{ !cancelled() }}
@@ -66,9 +69,11 @@ jobs:
           code=0
           bazel test $TEST_FLAGS --runs_per_test=20 --test_sharding_strategy=disabled \
             --test_filter="$E2E" $REMOTE:BuildWithoutTheBytesIntegrationTest || code=$?
-          [[ $code == 0 || $code == 3 ]]
-          echo "### End-to-end test, 20 runs" >> "$GITHUB_STEP_SUMMARY"
-          python3 ../proof/proof/failures.py "$testlogs" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "### End-to-end test, 20 runs: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$testlogs" | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/repeat.txt"
+          [[ $code == 0 ]]
+          # 20 runs with a local and 20 with a remote consumer. Runs with a disk cache are skipped.
+          grep '^40 test cases passed' "$RUNNER_TEMP/repeat.txt"
       # Exactly the tests for the fix must fail with the sources from before it.
       - name: Test without the fix
         if: ${{ !cancelled() }}
@@ -82,12 +87,18 @@ jobs:
           code=0
           bazel test $TEST_FLAGS \
             $REMOTE:RemoteTests \
-            $REMOTE:BuildWithoutTheBytesIntegrationTest || code=$?
-          [[ $code == 3 ]]
-          echo "### Without the fix" >> "$GITHUB_STEP_SUMMARY"
+            $REMOTE:BuildWithoutTheBytesIntegrationTest \
+            $SKYFRAME:RewoundActionOutputsTest || code=$?
+          echo "### Without the fix: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The end-to-end test must fail on the wrong output of the local consumer and on the failed
+          # upload of the remote one, not on a timeout.
           python3 ../proof/proof/failures.py "$testlogs" \
-            "$E2E" \
-            rewoundActionOutput_localWithPartialContents_redownloaded \
-            rewoundActionOutput_localWithPartialContentsNotInCache_lost \
-            rewoundActionOutput_consumedThroughSymlinkArtifact_redownloaded \
-            getInputStream_forLocalInput_letsPrefetcherRestoreContents | tee -a "$GITHUB_STEP_SUMMARY"
+            "$E2E=but was : fofoo" \
+            "$E2E=Executing genrule //a:qux failed" \
+            rewoundActionOutput_localDeletedAndConsumedThroughSymlinkArtifact_redownloaded \
+            rewoundActionFails_partialOutputDeleted \
+            rewoundActionFails_partialTreeDeleted \
+            rewoundActionLosesInput_partialOutputDeletedBeforeInputIsRecreated \
+            rewoundActionFails_partialOutputCannotBeDeleted_stopsBuildWithKeepGoing |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == 3 ]]
