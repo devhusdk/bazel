@@ -24,3 +24,22 @@ header_tree = repository_rule(
         "files_per_dir": attr.int(mandatory = True),
     },
 )
+
+def _small_globs_impl(rctx):
+    result = rctx.execute(["bash", "-c", """
+set -eu
+for p in $(seq 1 %d); do
+  mkdir -p "p$p/data"
+  for f in a.txt b.txt c.txt data/d.txt; do echo "$p" > "p$p/$f"; done
+  echo 'filegroup(name = "files", srcs = glob(["*.txt", "data/**"]), visibility = ["//visibility:public"])' > "p$p/BUILD.bazel"
+done
+""" % rctx.attr.packages], timeout = 1800)
+    if result.return_code:
+        fail("generating the packages failed: " + result.stderr)
+    rctx.file("BUILD.bazel", "filegroup(name = \"files\", srcs = [\"//p%%d:files\" %% i for i in range(1, %d)], visibility = [\"//visibility:public\"])\n" % (rctx.attr.packages + 1))
+
+small_globs = repository_rule(
+    doc = "Generates many packages whose globs match four files each.",
+    implementation = _small_globs_impl,
+    attrs = {"packages": attr.int(mandatory = True)},
+)

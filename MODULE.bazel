@@ -17,3 +17,19 @@ header_tree(
     fanout = 8,
     files_per_dir = 64,
 )
+
+# For proof/refetch.sh.
+header_tree(
+    name = "small",
+    depth = 2,
+    fanout = 2,
+    files_per_dir = 2,
+)
+
+small_globs = use_repo_rule("//bench:header_tree.bzl", "small_globs")
+
+# The opposite shape: the cost per GLOBS node counts, not the number of matches.
+small_globs(
+    name = "packages",
+    packages = 5000,
+)

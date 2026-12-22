@@ -1,5 +1,5 @@
 # Tests and A/B medians for two glob memory changes. Not for upstream.
-# base: bazelbuild/bazel master. lookups: bazelbuild/bazel#33654 rebased. digest: globs-value-digest.
+# base: bazelbuild/bazel master. lookups: bazelbuild/bazel#33654 reworked. digest: globs-value-digest.
 name: glob memory
 
 on:
@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
-env:
-  BASE: 47637dd5bb
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:
@@ -19,24 +21,41 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Jobs with "before" run the new tests with those sources. Exactly the "expected" tests have
+          # to fail, with a message that matches the regex.
           - name: lookups on master
             repository: TrapsterDK/bazel
-            ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
+            ref: 968973d63527946d03da213fa070348678e27849
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
-          # The tests must fail with master's sources.
           - name: lookups, sources of master
             repository: TrapsterDK/bazel
-            ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
-            before: base
-            targets: skyframe:GlobsFunctionTest skyframe:PackageFunctionTest
-            expected: testGlobs_externalRepoSkipsPackageLookupWhenListingHasNoBuildFile testLabelsCrossesSubpackageBoundaries_skipsLookupsForGlobResultDirectories
-          # The symlink cycle tests must fail with the sources that #33654 had before.
-          - name: lookups, sources of the earlier 33654
+            ref: 968973d63527946d03da213fa070348678e27849
+            before: 47637dd5bb15c356b8f72c2731332315bb14e40e
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
+            expected: |
+              GlobsFunctionTest#testGlobs_externalRepoSkipsPackageLookupOfDirectoryWithoutBuildFile ~ expected *: null
+              PackageFunctionTest#testLabelsCrossesSubpackageBoundaries_skipsLookupsForGlobResultDirectories ~ expected to contain none of
+          - name: lookups, sources before the review
             repository: TrapsterDK/bazel
-            ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
-            before: patch
-            targets: skyframe:GlobsFunctionTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
-            expected: testSymlinkCycleEncounteredInGlobResultDirectory buildFileSymlinkCycleInGlobbedDirectory
+            ref: 968973d63527946d03da213fa070348678e27849
+            before: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
+            expected: |
+              GlobsFunctionTest#testGlobs_externalRepoBuildFileAddedLater ~ expected not to be *: null
+              GlobsFunctionTest#testGlobs_externalRepoUnreadableSubpackage ~ Permission denied
+              PackageFunctionTest#testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError ~ Event 'no such package 'pkg/sub'.*not found
+          - name: lookups, sources of 33654 today
+            repository: TrapsterDK/bazel
+            ref: 968973d63527946d03da213fa070348678e27849
+            before: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
+            patch: 33654-before.patch
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
+            expected: |
+              GlobsFunctionTest#testGlobs_externalRepoBuildFileAddedLater ~ expected not to be *: null
+              GlobsFunctionTest#testGlobs_externalRepoUnreadableSubpackage ~ Permission denied
+              PackageFunctionTest#testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError ~ Event 'no such package 'pkg/sub'.*not found
+              PackageFunctionTest#testSymlinkCycleEncounteredInGlobResultDirectory ~ didn't encounter it when doing the same thing earlier|expected to have no error
+              BazelPackageLoaderTest#buildFileSymlinkCycleInGlobbedDirectory ~ didn't encounter it when doing the same thing earlier|expected to have no error
           - name: digest on master
             repository: TrapsterDK/bazel
             ref: d7a6c5c2aee6ac685efe052dafdae976a40878b8
@@ -44,16 +63,30 @@ jobs:
           - name: digest, sources of master
             repository: TrapsterDK/bazel
             ref: d7a6c5c2aee6ac685efe052dafdae976a40878b8
-            before: base
-            targets: skyframe:GlobsFunctionTest skyframe:GlobsValueTest
-            expected: testDoesNotRetainMatches
+            before: 47637dd5bb15c356b8f72c2731332315bb14e40e
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest
+            expected: |
+              GlobsValueTest#testDoesNotRetainMatches ~ second timeout
           - name: lookups on release-10.0.0
             repository: devhusdk/bazel
-            ref: c1ee752f441d30b85f62d90f9328f667ba478020
+            ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
+          - name: lookups on release-10.0.0, sources before the review
+            repository: devhusdk/bazel
+            ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0
+            before: c1ee752f441d30b85f62d90f9328f667ba478020
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
+            expected: |
+              GlobsFunctionTest#testGlobs_externalRepoBuildFileAddedLater ~ expected not to be *: null
+              GlobsFunctionTest#testGlobs_externalRepoUnreadableSubpackage ~ Permission denied
+              PackageFunctionTest#testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError ~ Event 'no such package 'pkg/sub'.*not found
+          - name: digest on release-10.0.0
+            repository: devhusdk/bazel
+            ref: 3a39b91f39804a995f59cecb55fbed300677b2ce
+            targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest
           - name: lookups and digest on release-10.0.0
             repository: devhusdk/bazel
-            ref: dx10-glob-memory
+            ref: d249dec3b00a1ed056c2452e108cca2728bca3c7
             targets: skyframe:GlobFunctionTest skyframe:GlobsFunctionTest skyframe:GlobsValueTest skyframe:PackageFunctionTest skyframe/packages:BazelPackageLoaderTest
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -65,62 +98,74 @@ jobs:
         with:
           repository: ${{ matrix.repository }}
           ref: ${{ matrix.ref }}
-          fetch-depth: 2
           path: bazel
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Put the earlier sources back
         if: matrix.before
         working-directory: bazel
         run: |
-          git rev-parse HEAD^ | grep "^$BASE"
-          if [[ "${{ matrix.before }}" == base ]]; then
-            git checkout HEAD^ -- src/main
-          else
-            git apply --index ../proof/proof/33654-before.patch
-          fi
+          git fetch --depth 1 origin ${{ matrix.before }}
+          git checkout FETCH_HEAD -- src/main
+          if [[ -n "${{ matrix.patch }}" ]]; then git apply --index "../proof/proof/${{ matrix.patch }}"; fi
           git diff --cached --stat
       - name: Test
         working-directory: bazel
+        env:
+          EXPECTED: ${{ matrix.expected }}
         run: |
           targets=()
           for t in ${{ matrix.targets }}; do targets+=("//src/test/java/com/google/devtools/build/lib/$t"); done
+          # On its own, so that sources that do not compile cannot pass for failing tests.
           bazel build "${targets[@]}"
           code=0
           bazel test --keep_going --test_output=errors "${targets[@]}" || code=$?
           # 3 is failed tests, which failures.py compares with the expected ones.
           [[ $code == 0 || $code == 3 ]]
-          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" ${{ matrix.expected }} | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "${PIPESTATUS[0]}"
+          python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   build:
+    name: build (${{ matrix.variant }})
     strategy:
       fail-fast: false
       matrix:
+        # refetch: what proof/refetch.sh has to see with this binary.
         include:
-          - variant: base
-            ref: 47637dd5bb15c356b8f72c2731332315bb14e40e
-          - variant: lookups
-            ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6
-          - variant: digest
-            ref: d7a6c5c2aee6ac685efe052dafdae976a40878b8
+          - {variant: base, repository: TrapsterDK/bazel, ref: 47637dd5bb15c356b8f72c2731332315bb14e40e, refetch: refetched}
+          - {variant: lookups, repository: TrapsterDK/bazel, ref: 968973d63527946d03da213fa070348678e27849, refetch: refetched}
+          - {variant: digest, repository: TrapsterDK/bazel, ref: d7a6c5c2aee6ac685efe052dafdae976a40878b8, refetch: refetched}
+          - {variant: before-review, repository: TrapsterDK/bazel, ref: 98f119b696f80fbe79cf021b3b6b858c0f3167e6, refetch: missed}
+          - {variant: release-lookups, repository: devhusdk/bazel, ref: c61b1265218d6cbbc480dd602c458a9bbbce58e0, refetch: refetched}
+          - {variant: release-before-review, repository: devhusdk/bazel, ref: c1ee752f441d30b85f62d90f9328f667ba478020, refetch: missed}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: TrapsterDK/bazel
+          path: proof
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repository }}
           ref: ${{ matrix.ref }}
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          path: bazel
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
-      - run: bazel build //src:bazel && cp bazel-bin/src/bazel "$RUNNER_TEMP/bazel-${{ matrix.variant }}"
+      - working-directory: bazel
+        run: bazel build //src:bazel && cp bazel-bin/src/bazel "$RUNNER_TEMP/bazel-${{ matrix.variant }}"
       - uses: actions/upload-artifact@v4
         with:
           name: bazel-${{ matrix.variant }}
           path: ${{ runner.temp }}/bazel-${{ matrix.variant }}
+      - name: Add a BUILD file to a fetched repository
+        run: |
+          proof/proof/refetch.sh "$RUNNER_TEMP/bazel-${{ matrix.variant }}" ${{ matrix.refetch }} | tee "$RUNNER_TEMP/refetch"
+          tail -n 1 "$RUNNER_TEMP/refetch" >>"$GITHUB_STEP_SUMMARY"
 
   bench:
     needs: build
+    # The refetch check of another variant must not cost the measurements.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -139,7 +184,7 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP"/bin/bazel-*
           for variant in base lookups digest; do
-            for workload in deep wide; do
+            for workload in deep wide packages; do
               bench/run.sh "$RUNNER_TEMP/bin/bazel-$variant" "$variant" "$workload" -
             done
           done
@@ -153,7 +198,7 @@ jobs:
             1) order=(lookups digest base) ;;
             2) order=(digest base lookups) ;;
           esac
-          for workload in deep wide; do
+          for workload in deep wide packages; do
             for variant in "${order[@]}"; do
               bench/run.sh "$RUNNER_TEMP/bin/bazel-$variant" "$variant" "$workload" "$out"
             done

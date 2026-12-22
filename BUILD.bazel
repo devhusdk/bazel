@@ -7,3 +7,13 @@ filegroup(
     name = "wide",
     srcs = ["@wide//:hdrs"],
 )
+
+filegroup(
+    name = "small",
+    srcs = ["@small//:hdrs"],
+)
+
+filegroup(
+    name = "packages",
+    srcs = ["@packages//:files"],
+)

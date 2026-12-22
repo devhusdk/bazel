@@ -8,9 +8,9 @@ import sys
 data = collections.defaultdict(list)
 for path in pathlib.Path(sys.argv[1]).glob("*/results.tsv"):
     for row in path.read_text().splitlines():
-        workload, variant, ms, nodes, heap = row.split("\t")
-        for metric, value in (("load wall time (ms)", int(ms)), ("Skyframe nodes", int(nodes)),
-                              ("live heap (MB)", int(heap) / 1e6)):
+        workload, variant, ms, cpu, nodes, heap = row.split("\t")
+        for metric, value in (("load wall time (ms)", int(ms)), ("load CPU time (ms)", int(cpu)),
+                              ("Skyframe nodes", int(nodes)), ("live heap (MB)", int(heap) / 1e6)):
             data[workload, metric, variant].append(value)
 
 print("| workload | metric | variant | runs | median | min to max | change |")
