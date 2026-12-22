@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.bazel.repository.cache;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static java.util.Comparator.comparing;
 import static java.util.Comparator.comparingLong;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -89,7 +90,9 @@ import javax.annotation.concurrent.GuardedBy;
  * its file system has less free space than {@code --repo_contents_cache_gc_min_free_space}, and
  * contents directories that have no recorded inputs file. For free space, the last use in a command
  * that doesn't analyze counts too (see {@link #LOADED_SUFFIX}), and only those are deleted that no
- * command used within {@link #FREE_SPACE_MIN_AGE}.
+ * command used within {@link #FREE_SPACE_MIN_AGE}. It also counts for the repos that no command
+ * that analyzes ever used (see {@link #QUERY_ONLY_SUFFIX}). They are garbage collected once no
+ * server that links them has run a command for {@link #QUERY_ONLY_MAX_AGE}.
  *
  * <p>While a command runs, its server lists the entries it uses in a lease file in {@link
  * #LEASES_PATH} and holds an exclusive lock on the lease's lock file. Garbage collection skips the
@@ -113,10 +116,23 @@ public final class LocalRepoContentsCache {
 
   /**
    * The suffix of the empty file next to a cache entry whose mtime is when a command that doesn't
-   * analyze last used the entry. Only the check for free disk space reads it. The limits on the age
-   * and the size go by the mtime of the recorded inputs file, which such a command doesn't update.
+   * analyze last used the entry. Only the check for free disk space and {@link #QUERY_ONLY_MAX_AGE}
+   * go by it. The limits on the age and the size go by the mtime of the recorded inputs file, which
+   * such a command doesn't update.
    */
   private static final String LOADED_SUFFIX = ".loaded";
+
+  /**
+   * The suffix of the empty file next to a cache entry that a command that doesn't analyze added.
+   * It never changes. The first command that analyzes and uses the entry makes the recorded inputs
+   * file newer than this one, which tells that not only queries use the entry (see {@link
+   * #isQueryOnly}). Bazel versions that don't know this file do that too.
+   */
+  @VisibleForTesting static final String QUERY_ONLY_SUFFIX = ".query_only";
+
+  /** The suffixes of the files next to a cache entry that only garbage collection reads. */
+  private static final ImmutableList<String> SIDE_FILE_SUFFIXES =
+      ImmutableList.of(SIZE_SUFFIX, LOADED_SUFFIX, QUERY_ONLY_SUFFIX);
 
   /**
    * The path to a "lock" file, relative to {@link #LAYOUT_DIR}. Commands hold it shared while they
@@ -211,6 +227,15 @@ public final class LocalRepoContentsCache {
    */
   private static final Duration FREE_SPACE_MIN_AGE = TOUCH_INTERVAL.plusHours(2);
 
+  /**
+   * How long ago the {@link #lastUseNanos} of an entry that no command that analyzes ever used must
+   * be for it to be deleted. A query over all dependencies fetches the repos of every host and
+   * every {@code select()} branch, although builds on this machine need only a few of them. A day
+   * is long enough for repeated queries to share them. The recorded last use can be up to {@link
+   * #TOUCH_INTERVAL} older than the actual one, so an entry can go after 23 hours without use.
+   */
+  private static final Duration QUERY_ONLY_MAX_AGE = Duration.ofDays(1);
+
   private final Clock clock;
 
   @Nullable private Path path;
@@ -258,8 +283,9 @@ public final class LocalRepoContentsCache {
 
   /**
    * The contents directories of the entries whose last use this server couldn't record, for example
-   * because the disk is full. They may look old although a repo of this server links them, so its
-   * check for free disk space keeps them. Every command tries again when it starts and ends.
+   * because the disk is full. They may look old although a repo of this server links them, so it
+   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}. Every
+   * command tries again when it starts and ends.
    */
   private final Set<Path> unrecordedUses = ConcurrentHashMap.newKeySet();
 
@@ -417,8 +443,9 @@ public final class LocalRepoContentsCache {
    * Starts the leases of a command. They list the entries that the repos of this server linked in
    * earlier commands, so that garbage collection keeps them while the command runs, and marks them
    * as used, since Skyframe may reuse those repos without looking them up again. This includes
-   * entries in the cache of an earlier path, also if the cache is disabled now. Entries that only
-   * commands without analysis got from the cache are left to {@link #refreshEntriesUsedBy}.
+   * entries in the cache of an earlier path, also if the cache is disabled now. For entries that
+   * only commands without analysis used, this only updates the {@link #LOADED_SUFFIX} file and
+   * leaves the rest to {@link #refreshEntriesUsedBy}.
    */
   public synchronized void startCommand() throws IOException, InterruptedException {
     Preconditions.checkState(commandLeases == null, "a command is already running");
@@ -618,7 +645,8 @@ public final class LocalRepoContentsCache {
 
   /**
    * Marks the leased entries that the repos of this server link as used. For those that are left to
-   * {@link #refreshEntriesUsedBy}, only the check for free disk space counts this.
+   * {@link #refreshEntriesUsedBy}, only the check for free disk space and {@link
+   * #QUERY_ONLY_MAX_AGE} count this.
    */
   @GuardedBy("this")
   private void touchLinkedEntries() {
@@ -868,6 +896,17 @@ public final class LocalRepoContentsCache {
           logger.atInfo().withCause(e).log("Could not write %s", sizeFile(newEntry));
         }
       }
+      if (!commandAnalyzes) {
+        Path queryOnlyFile = sideFile(cacheRepoDir, QUERY_ONLY_SUFFIX);
+        try {
+          // Before other servers can find the entry, so that this file is older than the first use
+          // in a command that analyzes.
+          FileSystemUtils.createEmptyFile(queryOnlyFile);
+        } catch (IOException e) {
+          // The entry is kept as if a command that analyzes had added it.
+          logger.atInfo().withCause(e).log("Could not write %s", queryOnlyFile);
+        }
+      }
       temporaryMarker.renameTo(cacheRecordedInputsFile);
     } catch (IOException e) {
       // Don't keep contents without recorded inputs. If this fails too, garbage collection collects
@@ -876,7 +915,7 @@ public final class LocalRepoContentsCache {
         if (cacheRepoDir.exists(Symlinks.NOFOLLOW)) {
           moveToTrash(cacheRepoDir, trashDir);
         }
-        sizeFile(newEntry).delete();
+        deleteSideFiles(cacheRepoDir);
       } catch (IOException suppressed) {
         e.addSuppressed(suppressed);
       }
@@ -891,8 +930,9 @@ public final class LocalRepoContentsCache {
 
   /**
    * Creates a garbage collection {@link IdleTask} that deletes cached repos who are last accessed
-   * more than {@code maxAge} ago as well as duplicated repos, with an idle delay of {@code
-   * idleDelay}. Repos leased by running commands are kept.
+   * more than {@code maxAge} ago, or more than {@link #QUERY_ONLY_MAX_AGE} ago if no command that
+   * analyzes ever used them, as well as duplicated repos, with an idle delay of {@code idleDelay}.
+   * Repos leased by running commands are kept.
    *
    * @param maxAge the maximum age of cached repos to keep in the cache. If zero, no repo will be
    *     garbage collected due to age.
@@ -1121,6 +1161,7 @@ public final class LocalRepoContentsCache {
     root.createDirectoryAndParents();
     Instant now = fileSystemNow();
     Instant cutoff = maxAge.isZero() ? Instant.MIN : now.minus(maxAge);
+    Instant queryOnlyCutoff = maxAge.isZero() ? Instant.MIN : now.minus(QUERY_ONLY_MAX_AGE);
     Instant stagedMarkerCutoff = now.minus(STAGED_MARKER_MAX_AGE);
     Path trashDir = ensureTrashDir();
     // Going through all entries can take minutes on a busy machine, and a new command interrupts it.
@@ -1158,7 +1199,7 @@ public final class LocalRepoContentsCache {
             }
             Path entryDir = root.getChild(entryDirName);
             try {
-              collect(entryDir, cutoff, leased, trashDir);
+              collect(entryDir, cutoff, queryOnlyCutoff, leased, trashDir);
               deleteOrphanedContents(entryDir, orphanCutoff, leased, trashDir);
               deleteIfUnused(entryDir, leases.leasedHashes());
             } catch (FileNotFoundException e) {
@@ -1199,39 +1240,61 @@ public final class LocalRepoContentsCache {
    * Moves the old and duplicate entries of one predeclared inputs hash to the trash, except those
    * in {@code leased}. The caller must hold the cache-wide lock exclusively.
    */
-  private void collect(Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
+  private void collect(
+      Path entryDir, Instant cutoff, Instant queryOnlyCutoff, Set<String> leased, Path trashDir)
       throws InterruptedException, IOException {
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
-    // Sort all recorded input files by descending mtime, so that deduplication keeps around the
-    // most recent entry.
-    var recordedInputsFiles =
+    // Read each mtime once: other servers can touch entries meanwhile, and sorting by keys that
+    // change can throw.
+    record SortedRepo(CandidateRepo repo, boolean queryOnly, long lastAnalyzedNanos) {}
+    // Sort the entries by the descending mtime of their recorded inputs files, so that
+    // deduplication keeps around the most recent one. Those that only queries used come last, since
+    // garbage collection would delete them earlier than an identical one that a build used.
+    var candidates =
         entryDir.getDirectoryEntries().stream()
             .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
-            .sorted(comparingLong(LocalRepoContentsCache::getLastModifiedTimeOrZero).reversed())
+            .map(CandidateRepo::fromRecordedInputsFile)
+            .map(repo -> new SortedRepo(repo, isQueryOnly(repo), lastAnalyzedNanos(repo)))
+            .sorted(
+                comparing(SortedRepo::queryOnly)
+                    .thenComparing(comparingLong(SortedRepo::lastAnalyzedNanos).reversed()))
+            .map(SortedRepo::repo)
             .collect(toImmutableList());
     var seen = new HashSet<HashCode>();
-    for (Path recordedInputsFile : recordedInputsFiles) {
+    for (CandidateRepo candidate : candidates) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
-      var candidate = CandidateRepo.fromRecordedInputsFile(recordedInputsFile);
+      boolean isLeased = leased.contains(candidate.id());
+      if (!isLeased
+          && (isBefore(lastAnalyzedNanos(candidate), cutoff)
+              || (isQueryOnly(candidate)
+                  && !unrecordedUses.contains(candidate.contentsDir())
+                  && isBefore(lastUseNanos(candidate), queryOnlyCutoff)))) {
+        // Without recording its inputs as seen, so that no identical entry that is still in use is
+        // deleted in favor of this one.
+        deleteEntry(candidate, trashDir);
+        continue;
+      }
       // In addition to deleting old entries, also remove identical entries. These may be created
       // when multiple Bazel servers fetch the same repo at the same time. The servers that have
       // their referenced entry deleted will roll over to the next entry on the next build.
       boolean duplicate;
       try {
-        duplicate = !seen.add(sha256.hashBytes(FileSystemUtils.readContent(recordedInputsFile)));
+        duplicate =
+            !seen.add(
+                sha256.hashBytes(FileSystemUtils.readContent(candidate.recordedInputsFile())));
       } catch (FileNotFoundException e) {
         continue;
       }
-      if (leased.contains(candidate.id())) {
-        continue;
-      }
-      if (Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(recordedInputsFile)).isBefore(cutoff)
-          || duplicate) {
+      if (duplicate && !isLeased) {
         deleteEntry(candidate, trashDir);
       }
     }
+  }
+
+  private static boolean isBefore(long epochNanos, Instant cutoff) {
+    return Instant.ofEpochSecond(0, epochNanos).isBefore(cutoff);
   }
 
   /**
@@ -1283,7 +1346,7 @@ public final class LocalRepoContentsCache {
 
   /** Deletes the files next to an entry that only garbage collection reads. */
   private static void deleteSideFiles(Path contentsDir) {
-    for (String suffix : ImmutableList.of(SIZE_SUFFIX, LOADED_SUFFIX)) {
+    for (String suffix : SIDE_FILE_SUFFIXES) {
       Path file = sideFile(contentsDir, suffix);
       try {
         file.delete();
@@ -1298,10 +1361,9 @@ public final class LocalRepoContentsCache {
    * Moves the contents directories of one predeclared inputs hash that have no recorded inputs
    * file, aren't in {@code leased} and haven't changed since {@code cutoff} to the trash. Only
    * directories named like the UUIDs {@link #moveToCache} creates are considered. Their {@link
-   * #SIZE_SUFFIX} and {@link #LOADED_SUFFIX} files go with them, and so do those of such entries
-   * that have neither recorded inputs nor contents, so that they never keep the directory of a
-   * predeclared inputs hash from being deleted. The caller must hold the cache-wide lock
-   * exclusively.
+   * #SIDE_FILE_SUFFIXES} files go with them, and so do those of such entries that have neither
+   * recorded inputs nor contents, so that they never keep the directory of a predeclared inputs
+   * hash from being deleted. The caller must hold the cache-wide lock exclusively.
    */
   private void deleteOrphanedContents(
       Path entryDir, Instant cutoff, Set<String> leased, Path trashDir)
@@ -1310,7 +1372,7 @@ public final class LocalRepoContentsCache {
       String name = dirent.getName();
       boolean sideFile =
           dirent.getType() == Dirent.Type.FILE
-              && (name.endsWith(SIZE_SUFFIX) || name.endsWith(LOADED_SUFFIX));
+              && SIDE_FILE_SUFFIXES.stream().anyMatch(name::endsWith);
       if (sideFile) {
         name = name.substring(0, name.lastIndexOf('.'));
       } else if (dirent.getType() != Dirent.Type.DIRECTORY) {
@@ -1502,7 +1564,8 @@ public final class LocalRepoContentsCache {
         oldTrash.createDirectoryAndParents();
         Path entryDir = path.getChild(name);
         if (!cutoff.equals(Instant.MIN)) {
-          collect(entryDir, cutoff, ImmutableSet.of(), oldTrash);
+          // The old layout has no query-only files.
+          collect(entryDir, cutoff, /* queryOnlyCutoff= */ cutoff, ImmutableSet.of(), oldTrash);
         }
         // Only look for orphans in directories that the old layout creates. Any other directory,
         // such as one of a different layout sharing this root, is not ours to delete.
@@ -1721,6 +1784,21 @@ public final class LocalRepoContentsCache {
     return Math.max(
         lastAnalyzedNanos(candidate),
         getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), LOADED_SUFFIX)));
+  }
+
+  /**
+   * Returns whether a command that doesn't analyze added an entry and no command that analyzes has
+   * used it since. This compares two mtimes instead of having the first command that analyzes
+   * delete the file, which could fail and leave an entry that builds use looking like this one.
+   *
+   * <p>If a query of one user added the entry and builds of another use it, those can't update the
+   * mtimes and it is still a query-only one. Garbage collection then deletes it once {@link
+   * #QUERY_ONLY_MAX_AGE} has passed and no command leases it, and the next build fetches the repo
+   * again.
+   */
+  private static boolean isQueryOnly(CandidateRepo candidate) {
+    return lastAnalyzedNanos(candidate)
+        <= getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), QUERY_ONLY_SUFFIX));
   }
 
   /** An entry and when it was last used. */
