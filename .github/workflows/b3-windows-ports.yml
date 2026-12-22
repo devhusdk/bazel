@@ -14,6 +14,8 @@ concurrency:
 
 env:
   BASE_SHA: b011f937ab02c46acfbef0932334c6cfad6f21ef
+  # windows-process-terminate-race: the fix of the crash without the error texts per thread.
+  TERMINATE_SHA: b16094396a1bc2a926628192a2ff02de2343bce2
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
   LIB: //src/test/java/com/google/devtools/build/lib
@@ -93,6 +95,46 @@ jobs:
             --must-fail //src/test/native/windows:file_test \
               WindowsFileOperationsTest#TestDeletingReadOnlyHardLinkKeepsOtherLinksReadOnly \
               WindowsFileOperationsTest#TestCanDeleteOtherHardLinkOfMappedFile
+
+  # The crash fix is meant for upstream without the commit after it, so it has to build and pass alone.
+  terminate-race-alone:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - *line-endings
+      - uses: actions/checkout@v4
+      - *prepare
+      - name: Switch to the crash fix alone
+        run: |
+          cp -r proof "$RUNNER_TEMP/proof"
+          git fetch -q --no-tags --depth=1 origin "$TERMINATE_SHA"
+          git checkout -q --force --detach "$TERMINATE_SHA"
+          git log -1 --format='%H %s'
+          # It isn't tracked, so it is still there.
+          test -f user.bazelrc
+      - *mirror
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the crash fix alone, process_test passes
+        run: python "$RUNNER_TEMP/proof/check.py" "Crash fix alone (no failures)" process
+      - name: With the crash fix alone, the Java tests pass
+        if: ${{ !cancelled() }}
+        run: |
+          targets=("$LIB/windows:windows-tests")
+          code=0
+          bazel --output_user_root=C:/b test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/alone.json" "${targets[@]}" || code=$?
+          python "$RUNNER_TEMP/proof/bazel-verdict.py" "$RUNNER_TEMP/alone.json" "$code" "${targets[@]}"
+      - name: With the crash fix alone, the new test passes 20 times
+        if: ${{ !cancelled() }}
+        run: |
+          python "$RUNNER_TEMP/proof/check.py" --only ProcessTest.TerminateDuringWaitFor --runs 20 \
+            "Crash fix alone: the new test passes 20 times" process
+      - name: Without the crash fix, the new test fails
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch -q --no-tags --depth=1 origin "$BASE_SHA"
+          git restore --source="$BASE_SHA" -- src/main/native/windows
+          python "$RUNNER_TEMP/proof/check.py" --only ProcessTest.TerminateDuringWaitFor --runs 20 \
+            --expect ProcessTest#TerminateDuringWaitFor "Without the crash fix: the new test fails" process
 
   workers:
     # A JVM on Windows Server 2025 doesn't start if its lib/modules is a symlink. The test checks how the
