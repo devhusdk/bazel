@@ -2360,6 +2360,44 @@ public class ModuleFileFunctionTest extends FoundationTestCase {
   }
 
   @Test
+  public void testSingleVersionOverridePatches_requestsModuleFileOnce() throws Exception {
+    FakeRegistry registry = registryFactory.newFakeRegistry("/foo");
+    ModuleFileFunction.REGISTRIES.set(differencer, ImmutableList.of(registry.getUrl()));
+    ModuleKey bbb = createModuleKey("bbb", "1.0");
+    registry.addModule(bbb, "module(name='bbb',version='1.0')");
+
+    scratch.file("BUILD");
+    scratch.file(
+        "patch.diff",
+        """
+        --- a/MODULE.bazel
+        +++ b/MODULE.bazel
+        @@ -1,1 +1,2 @@
+         module(name='bbb',version='1.0')
+        +bazel_dep(name='ccc',version='3.0')
+        """);
+    scratch.overwriteFile(
+        rootDirectory.getRelative("MODULE.bazel").getPathString(),
+        """
+        single_version_override(
+          module_name="bbb",
+          patches = ["//:patch.diff"],
+          patch_strip = 1,
+        )
+        """);
+
+    var moduleFileKey = ModuleFileValue.key(bbb);
+    EvaluationResult<ModuleFileValue> result =
+        evaluator.evaluate(ImmutableList.of(moduleFileKey), evaluationContext);
+    if (result.hasError()) {
+      throw result.getError().getException();
+    }
+    assertThat(result.get(moduleFileKey).module().getDeps())
+        .containsExactly("ccc", new ModuleKey("ccc", Version.parse("3.0")));
+    assertThat(registry.getModuleFileRequestCount(bbb)).isEqualTo(1);
+  }
+
+  @Test
   public void testSingleVersionOverridePatches_defaultPatchStripForGitPatch() throws Exception {
     FakeRegistry registry = registryFactory.newFakeRegistry("/foo");
     ModuleFileFunction.REGISTRIES.set(differencer, ImmutableList.of(registry.getUrl()));
