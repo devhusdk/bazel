@@ -22,6 +22,7 @@ from absl.testing import absltest
 from src.test.py.bazel import test_base
 from src.test.py.bazel.bzlmod.test_utils import BazelRegistry
 from src.test.py.bazel.bzlmod.test_utils import Module
+from src.test.py.bazel.bzlmod.test_utils import read_fetch_events
 
 
 class BazelVendorTest(test_base.TestBase):
@@ -456,7 +457,8 @@ class BazelVendorTest(test_base.TestBase):
     # external and not a symlink
     self.assertIn(
         "WARNING: Vendored repository '+ext+justRepo' is out-of-date"
-        ' (Bazel version, flags, repo rule definition or attributes changed).'
+        ' (one of these changed: Bazel version, flags, host OS and'
+        ' architecture, repo rule definition, attributes).'
         ' The up-to-date version will be fetched into the external cache and'
         ' used. To update the repo in the vendor directory, run the bazel'
         ' vendor command',
@@ -473,6 +475,46 @@ class BazelVendorTest(test_base.TestBase):
     )
     stderr = '\n'.join(stderr)
     self.assertNotIn('out-of-date', stderr)
+
+  def testProfileExplainsFetchOfOutOfDateVendoredRepo(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  rctx.getenv("LOLOL")',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(
+        ['vendor', '--vendor_dir=vendor', '--repo=@my_repo'],
+        env_add={'LOLOL': 'one'},
+    )
+
+    self.RunBazel(['clean', '--expunge'])
+    profile = self.Path('profile.json')
+    self.RunBazel(
+        [
+            'build',
+            '@my_repo//:haha',
+            '--vendor_dir=vendor',
+            '--profile=' + profile,
+        ],
+        env_add={'LOLOL': 'two'},
+    )
+    self.assertIn(
+        'Fetching @@+repo+my_repo: vendored repo is out-of-date: environment'
+        " variable LOLOL changed; repo hasn't been fetched yet",
+        read_fetch_events(profile),
+    )
 
   def testBuildingVendoredRepoWithNoFetch(self):
     self.ScratchFile(
@@ -551,7 +593,8 @@ class BazelVendorTest(test_base.TestBase):
     )
     self.assertIn(
         "WARNING: Vendored repository '+ext+venRepo' is out-of-date"
-        ' (Bazel version, flags, repo rule definition or attributes changed)'
+        ' (one of these changed: Bazel version, flags, host OS and'
+        ' architecture, repo rule definition, attributes)'
         " and fetching is disabled. Run build without the '--nofetch' option or"
         ' run the bazel vendor command to update it',
         stderr,

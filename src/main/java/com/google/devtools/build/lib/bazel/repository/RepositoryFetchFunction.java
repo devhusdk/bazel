@@ -72,7 +72,9 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -229,6 +231,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
       return null;
     }
 
+    var fetchReasons = new ArrayList<String>();
     boolean excludeRepoFromVendoring = true;
     if (RepositoryDirectoryValue.VENDOR_DIRECTORY.get(env).isPresent()) { // If vendor mode is on
       VendorFileValue vendorFile = (VendorFileValue) env.getValue(VendorFileValue.KEY);
@@ -239,7 +242,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
       if (!excludeRepoByDefault && !vendorFile.ignoredRepos().contains(repositoryName)) {
         RepositoryDirectoryValue repositoryDirectoryValue =
             tryGettingValueUsingVendoredRepo(
-                env, repoRoot, repositoryName, digestWriter, vendorFile);
+                env, repoRoot, repositoryName, digestWriter, vendorFile, fetchReasons);
         if (env.valuesMissing()) {
           return null;
         }
@@ -253,11 +256,10 @@ public final class RepositoryFetchFunction implements SkyFunction {
               || vendorFile.pinnedRepos().contains(repositoryName);
     }
 
-    String fetchReason;
     Optional<String> ignoreCachedContentsReason =
         getIgnoreCachedRepoContentsReason(env, repoDefinition);
     if (ignoreCachedContentsReason.isPresent()) {
-      fetchReason = ignoreCachedContentsReason.get();
+      fetchReasons.add(ignoreCachedContentsReason.get());
     } else {
       // Make sure marker file is up-to-date; correctly describes the current repository state
       Optional<String> outdatedReason = digestWriter.areRepositoryAndMarkerFileConsistent(env);
@@ -275,7 +277,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
       if (env.valuesMissing()) {
         return null;
       }
-      fetchReason = outdatedReason.get();
+      fetchReasons.add(outdatedReason.get());
 
       // Then check if the local repo contents cache has this.
       if (repoContentsCache.isEnabled()) {
@@ -315,23 +317,23 @@ public final class RepositoryFetchFunction implements SkyFunction {
           missReasons.add(candidateOutdatedReason.get());
         }
         if (missReasons.isEmpty()) {
-          missReasons.add(
-              "no entry for this Bazel version, flags, repo rule definition and attributes");
+          missReasons.add("no entry for the current " + digestWriter.predeclaredInputs);
         }
-        String missReason = "local repo contents cache: " + String.join(", ", missReasons);
         // The marker file of a repo in this cache is stored in the cache. Without a marker file in
         // the output base, only the cache knows whether the repo has been fetched before.
-        fetchReason =
-            fetchReason.equals(DigestWriter.NOT_FETCHED_YET)
-                ? missReason
-                : fetchReason + "; " + missReason;
+        fetchReasons.remove(DigestWriter.NOT_FETCHED_YET);
+        fetchReasons.add("local repo contents cache: " + String.join(", ", missReasons));
       }
 
       if (remoteRepoContentsCache != null) {
         try {
           boolean cacheHit =
               remoteRepoContentsCache.lookupCache(
-                  repositoryName, repoRoot, digestWriter.predeclaredInputHash, env);
+                  repositoryName,
+                  repoRoot,
+                  digestWriter.predeclaredInputHash,
+                  digestWriter.predeclaredInputs,
+                  env);
           if (env.valuesMissing()) {
             return null;
           }
@@ -359,14 +361,15 @@ public final class RepositoryFetchFunction implements SkyFunction {
       DigestWriter.clearMarkerFile(directories, repositoryName);
       // Fetching replaces the state that explains why it was necessary, so that a later command
       // can't find out. The profile is written by default and keeps the reason.
-      logFetchEvent("Fetching %s: %s".formatted(repositoryName, fetchReason));
+      logFetchEvent("Fetching %s: %s".formatted(repositoryName, String.join("; ", fetchReasons)));
       FetchResult result = fetchAndHandleEvents(repoDefinition, repoRoot, env, repositoryName);
       if (result == null) {
         return null;
       }
       digestWriter.writeMarkerFile(result.recordedInputValues());
-      boolean contentsCacheEnabled =
-          repoContentsCache.isEnabled() || remoteRepoContentsCache != null;
+      boolean uploadEnabled =
+          remoteRepoContentsCache != null && remoteRepoContentsCache.isUploadEnabled(repoRoot);
+      boolean contentsCacheEnabled = repoContentsCache.isEnabled() || uploadEnabled;
       if (repoDefinition.repoRule().local()) {
         if (contentsCacheEnabled) {
           logFetchEvent("Not caching %s: the repo rule is local".formatted(repositoryName));
@@ -437,7 +440,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
                     : digestWriter.markerPath,
                 digestWriter.predeclaredInputHash,
                 env.getListener());
-          } else {
+          } else if (uploadEnabled) {
             logFetchEvent(
                 "Not caching %s remotely: %s"
                     .formatted(repositoryName, replantSymlinksResult.remoteCacheObstacle().get()));
@@ -510,7 +513,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
       Path repoRoot,
       RepositoryName repositoryName,
       DigestWriter digestWriter,
-      VendorFileValue vendorFile)
+      VendorFileValue vendorFile,
+      List<String> fetchReasons)
       throws RepositoryFunctionException, InterruptedException {
     Path vendorPath = RepositoryDirectoryValue.VENDOR_DIRECTORY.get(env).get();
     Path vendorRepoPath = vendorPath.getRelative(repositoryName.getName());
@@ -575,6 +579,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
                             + " in the vendor directory, run the bazel vendor command",
                         repositoryName.getName(), vendoredRepoOutOfDateReason.get())));
       }
+      fetchReasons.add("vendored repo is out-of-date: " + vendoredRepoOutOfDateReason.get());
     } else if (vendorFile.pinnedRepos().contains(repositoryName)) {
       throw new RepositoryFunctionException(
           new IOException(

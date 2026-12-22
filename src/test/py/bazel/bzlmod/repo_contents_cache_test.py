@@ -413,16 +413,16 @@ class RepoContentsCacheTest(test_base.TestBase):
             '  rctx.getenv("LOLOL")',
             '  rctx.watch(Label("@//:data.txt"))',
             '  return rctx.repo_metadata(reproducible=True)',
-            'repo = repository_rule(_repo_impl,'
+            'repo = repository_rule(_repo_impl, environ=["DECLARED"],'
             ' attrs={"value": attr.string()})',
         ],
     )
     profile = self.Path('profile.json')
 
-    def build_and_get_events(value, *args):
+    def build_and_get_events(value, *args, declared='secret_a'):
       _, _, stderr = self.RunBazel(
           ['build', '@my_repo//:haha', '--profile=' + profile, *args],
-          env_add={'LOLOL': value},
+          env_add={'LOLOL': value, 'DECLARED': declared},
       )
       # The reasons are only in the profile, and values of environment variables
       # aren't even there since they can be secret.
@@ -432,13 +432,13 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     prefix = 'Fetching @@+repo+my_repo: '
     cache_prefix = prefix + 'local repo contents cache: '
+    predeclared_inputs = (
+        'Bazel version, flags, host OS and architecture, repo rule definition,'
+        ' attributes, environment variables DECLARED'
+    )
     self.assertEqual(
         build_and_get_events('secret_one'),
-        [
-            cache_prefix
-            + 'no entry for this Bazel version, flags, repo rule definition and'
-            ' attributes'
-        ],
+        [cache_prefix + 'no entry for the current ' + predeclared_inputs],
     )
     self.assertEqual(
         build_and_get_events('secret_two'),
@@ -477,10 +477,11 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertEqual(
         build_and_get_events('secret_two', no_cache),
-        [
-            prefix
-            + 'Bazel version, flags, repo rule definition or attributes changed'
-        ],
+        [prefix + 'one of these changed: ' + predeclared_inputs],
+    )
+    self.assertEqual(
+        build_and_get_events('secret_two', no_cache, declared='secret_b'),
+        [prefix + 'one of these changed: ' + predeclared_inputs],
     )
 
   def testProfileExplainsForcedFetch(self):
