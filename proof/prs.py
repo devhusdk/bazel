@@ -24,7 +24,7 @@ HEADS = {
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
     154: "3ba9882d011c7c8dd0397d0a46ff3081245b9f01",
     # Contains 154, and dx-10.0.0-dx10 with everything merged there up to 145.
-    130: "4e81312c813b74e8aa1d1de962092f8bef448486",
+    130: "dd93064a892389a7fb6aa29c791916d58e901e0b",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
     # Stacked on 137.
@@ -216,9 +216,10 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
         157: (f"{_LIB}/skyframe:LocalRepositoryLookupFunctionTest",),
     },
     "windows": {
+        # Without windows_remote_test, which is manual: its Java tests can't load java_test on the base
+        # either.
         134: (
             f"{_PY}:remote_worker_test",
-            f"{_PY}:windows_remote_test",
             f"{_PY}:py_test",
             # With 134, a release needs all Windows tests of dx-release.yml.
             f"{_PY}:launcher_test",
@@ -246,15 +247,16 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/worker:WorkerTests",
             f"{_LIB}/sandbox:SmallTests",
             f"{_PY}:bazel_windows_symlinks_test",
+            "//src/test/native/windows:file_test",
         ),
         137: _LAUNCHER_TESTS,
         138: _LAUNCHER_TESTS,
-        # repository_abort_test has the tag no_windows.
+        # repository_abort_test has the tag no_windows. starlark_repository_test can't run on this
+        # image, with or without the PRs: "cannot find @bazel_tools//tools/bash/runfiles:runfiles.bash".
         140: (
             f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
             f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            "//src/test/shell/bazel:starlark_repository_test",
         ),
         141: (
             "//src/test/java/com/google/devtools/build/skyframe:SkyframeTests",
@@ -263,7 +265,6 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/bazel/bzlmod:BzlmodTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
             f"{_LIB}/bazel/repository/starlark:StarlarkTests",
-            "//src/test/shell/bazel:starlark_repository_test",
         ),
         144: (
             f"{_LIB}/bazel/repository/starlark:StarlarkTests",
@@ -394,6 +395,9 @@ MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
             "BazelWindowsSymlinksTest",
             "testJavacWorkerStartsInWorkerSandbox",
             "testWorkerStartsIfSandboxOfEarlierServerCannotBeDeleted",
+        ),
+        "//src/test/native/windows:file_test": _tests(
+            "WindowsFileOperationsTest", "TestCanDeleteOtherHardLinkOfMappedFile"
         ),
     },
     132: {
@@ -589,18 +593,7 @@ SKIPPED: Dict[str, Sequence[str]] = {
 
 # Failures that one PR causes on the merged tree, as test -> (PR, regex). They count against that
 # PR, but not against others with the same test target.
-KNOWN = {
-    # Bazel crashed because the key that 129 used for a file of the local repo contents cache wasn't
-    # part of its path. Its second commit should fix that, but no run has tested it yet.
-    "RemoteRepoContentsCacheTest#testFreshFetchIsMovedIntoLocalRepoContentsCache": (
-        129,
-        r"digest cache key .* does not identify",
-    ),
-    "RemoteRepoContentsCacheTest#testLocalRepoContentsCacheInteraction": (
-        129,
-        r"digest cache key .* does not identify",
-    ),
-}
+KNOWN: Dict[str, Tuple[int, str]] = {}
 
 
 @dataclasses.dataclass(frozen=True)

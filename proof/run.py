@@ -66,6 +66,8 @@ if WINDOWS:
         "--test_env=JAVA_HOME",
         # With four at a time, a shard of remote_repo_contents_cache_test took more than its 900 s.
         "--local_test_jobs=2",
+        # For runfiles_test, which has 900 s and no shards: it was through 12 of its 19 tests by then.
+        "--test_timeout=-1,-1,1800,-1",
     ]
 
 
