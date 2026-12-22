@@ -241,6 +241,9 @@ One commit per PR, its head adapted to the base where needed.
   them excludes directories, an incremental build reused the package with the target of the old
   match. The node now keeps a digest over the sorted matches of each glob instead of every path.
   Replaces the fork's own digest of the union (devhusdk/bazel#131), which had this bug too.
+- Prefer IPv6 in the Python integration tests on macOS only if there is a route to IPv6 addresses
+  (#33836). macOS lists a default route for each tunnel interface, so tests that need the registry
+  failed with "No route to host" on GitHub's macOS runners.
 
 ## Fork patches
 
