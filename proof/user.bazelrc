@@ -3,7 +3,11 @@
 common --extra_toolchains=//tools/res:all
 common --extra_toolchains=@local_config_cc_toolchains//:all
 
+# Also the value that rules_python sets for a py_test on Windows, see "One output directory" in the workflow.
+common --enable_runfiles
+
 build --copt=-w --host_copt=-w
 build --verbose_failures
 build --test_output=errors
 build --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
+test --keep_going --build_tests_only

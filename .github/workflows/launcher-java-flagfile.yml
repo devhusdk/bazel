@@ -8,8 +8,12 @@ on:
 permissions:
   contents: read
 
+# A push waits for the running run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
 env:
-  FIX: 580ebf654d639db61fcaea94b7baf06347dfba9b
+  FIX: be45e492482467ea259f759c3ff5130222ad0047
   # The upstream master that the branch is on.
   MASTER: ceccd7c3304b8b86ea4050b50a9ff344024e8129
 
@@ -33,8 +37,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.FIX }}
-          # The two commits of the branch and master.
-          fetch-depth: 3
+          # The three commits of the branch and master.
+          fetch-depth: 4
           path: bazel
       - name: Install MSYS2 tools
         shell: pwsh
@@ -55,41 +59,74 @@ jobs:
         run: |
           cp ../proof/proof/user.bazelrc .
           mkdir -p C:/proof
-          git log -3 --format='%h %s'
+          git log -4 --format='%h %s'
           git diff --stat "$MASTER" HEAD
-      - name: Test with the new launcher
-        working-directory: bazel
-        run: |
-          code=0
-          bazel --output_user_root=C:/b test --keep_going --build_tests_only \
-            //src/tools/launcher:launcher_test \
-            //src/tools/launcher/util:util_test \
-            //src/test/py/bazel:launcher_test || code=$?
-          # 3 is failed tests, which failures.py lists.
-          [[ $code == 0 || $code == 3 ]]
-          cp "$(bazel --output_user_root=C:/b info bazel-bin)/src/bazel" C:/proof/bazel-new.exe
-          echo "### New launcher" >> "$GITHUB_STEP_SUMMARY"
-          python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Long path of java.exe, with and without the prefix
-        if: ${{ !cancelled() }}
+      # rules_python builds a py_test on Windows with --enable_runfiles. Without this flag in user.bazelrc, the
+      # Python test and the //src:bazel it runs would be in another output directory, which nothing below reads.
+      - name: One output directory
+        id: output
         working-directory: bazel
         run: |
           bin="$(bazel --output_user_root=C:/b info bazel-bin)"
+          files="$(MSYS2_ARG_CONV_EXCL='*' bazel --output_user_root=C:/b cquery --output=files \
+            'filter(//src:bazel$,deps(//src/test/py/bazel:launcher_test))' | tr -d '\r')"
+          echo "bazel-bin is $bin, the Bazel of the Python test is:"
+          echo "$files"
+          grep -Fxq "bazel-out/${bin##*/bazel-out/}/src/bazel" <<< "$files"
+      # Each step starts with the sources of the branch, also after a step that failed halfway.
+      - name: Test with the change
+        if: ${{ !cancelled() && steps.output.outcome == 'success' }}
+        working-directory: bazel
+        run: |
+          code=0
+          bazel --output_user_root=C:/b test //src/tools/launcher:launcher_test \
+            //src/tools/launcher/util:util_test //src/test/py/bazel:launcher_test || code=$?
+          # 3 is failed tests, which failures.py lists.
+          [[ $code == 0 || $code == 3 ]]
+          cp "$(bazel --output_user_root=C:/b info bazel-bin)/src/bazel" C:/proof/bazel-new.exe
+          echo "### With the change" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" change \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      # Exactly the unit tests for the parts of the encoding must fail. What Windows does with a manifest
+      # in another language isn't known, so its test is left out.
+      - name: Test without the parts of the flagfile encoding
+        if: ${{ !cancelled() && steps.output.outcome == 'success' }}
+        working-directory: bazel
+        run: |
+          git checkout HEAD -- src
+          python ../proof/proof/mutate.py encoding src/tools/launcher/util/launcher_util.cc
+          git diff
+          testlogs="$(bazel --output_user_root=C:/b info bazel-testlogs)"
+          rm -rf "$testlogs"
+          code=0
+          bazel --output_user_root=C:/b test --test_filter='*-LauncherCodePageTest.TreatsManifestInOtherLanguageLikeWindows' \
+            //src/tools/launcher:launcher_test //src/tools/launcher/util:util_test || code=$?
+          git checkout HEAD -- src
+          [[ $code == 3 ]]
+          echo "### Without the parts of the flagfile encoding" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/failures.py "$testlogs" encoding | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Long path of java.exe, with and without the prefix
+        if: ${{ !cancelled() && steps.output.outcome == 'success' }}
+        working-directory: bazel
+        run: |
+          git checkout HEAD -- src
+          bin="$(bazel --output_user_root=C:/b info bazel-bin)"
           bazel --output_user_root=C:/b build //src/tools/launcher:launcher_test
           cp "$bin/src/tools/launcher/launcher_test.exe" C:/proof/prefix.exe
-          python ../proof/proof/plain_path.py src/tools/launcher/util/launcher_util.cc
+          python ../proof/proof/mutate.py prefix src/tools/launcher/util/launcher_util.cc
           git diff
           bazel --output_user_root=C:/b build //src/tools/launcher:launcher_test
           cp "$bin/src/tools/launcher/launcher_test.exe" C:/proof/plain.exe
           git checkout HEAD -- src
-          if cmp -s C:/proof/prefix.exe C:/proof/plain.exe; then echo "The two builds are the same."; exit 1; fi
           echo "### Long path of java.exe" >> "$GITHUB_STEP_SUMMARY"
-          python ../proof/proof/long_paths.py C:/proof/prefix.exe C:/proof/plain.exe | tee -a "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/long_paths.py LauncherCodePageTest.ReadsManifestOfLongExePath \
+            'GetAnsiCodePageOf(exe)' C:/proof/prefix.exe C:/proof/plain.exe | tee -a "$GITHUB_STEP_SUMMARY"
       # The Python test of the branch with the launcher of master.
-      - name: Test with the old launcher
-        if: ${{ !cancelled() }}
+      - name: Test with the launcher before
+        if: ${{ !cancelled() && steps.output.outcome == 'success' }}
         working-directory: bazel
         run: |
+          git checkout HEAD -- src
           git checkout "$MASTER" -- src/tools/launcher
           git diff --stat HEAD
           testlogs="$(bazel --output_user_root=C:/b info bazel-testlogs)"
@@ -101,11 +138,10 @@ jobs:
           git checkout HEAD -- src
           [[ $code == 3 ]]
           cp "$(bazel --output_user_root=C:/b info bazel-bin)/src/bazel" C:/proof/bazel-old.exe
-          echo "### Old launcher" >> "$GITHUB_STEP_SUMMARY"
-          python ../proof/proof/failures.py "$testlogs" \
-            testWindowsJavaLauncherNonAsciiClasspathInFlagfile | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "### With the launcher before" >> "$GITHUB_STEP_SUMMARY"
+          python ../proof/proof/failures.py "$testlogs" before | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Reproduction of the issue
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.output.outcome == 'success' }}
         run: |
           echo "### Reproduction of the issue" >> "$GITHUB_STEP_SUMMARY"
           python proof/proof/reproduce.py C:/proof/bazel-old.exe C:/proof/bazel-new.exe | tee -a "$GITHUB_STEP_SUMMARY"
