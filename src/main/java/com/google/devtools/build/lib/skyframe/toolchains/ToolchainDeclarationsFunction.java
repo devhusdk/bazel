@@ -17,6 +17,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.bazel.bzlmod.BazelDepGraphValue;
+import com.google.devtools.build.lib.bazel.bzlmod.ModuleKey;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.cmdline.SignedTargetPattern;
 import com.google.devtools.build.lib.cmdline.TargetParsingException;
@@ -64,7 +65,8 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
     }
 
     // Get registered toolchains from the external dep graph.
-    ImmutableList<TargetPattern> bzlmodToolchains = getBzlmodToolchains(env);
+    ImmutableList<TargetPattern> bzlmodToolchains =
+        getBzlmodToolchains(env, key.restrictToModule());
     if (bzlmodToolchains == null) {
       return null;
     }
@@ -86,7 +88,8 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
   }
 
   @Nullable
-  private static ImmutableList<TargetPattern> getBzlmodToolchains(Environment env)
+  private static ImmutableList<TargetPattern> getBzlmodToolchains(
+      Environment env, @Nullable ModuleKey restrictToModule)
       throws InterruptedException, RegisteredToolchainsFunctionException {
     var bazelDepGraphValue = (BazelDepGraphValue) env.getValue(BazelDepGraphValue.KEY);
     if (bazelDepGraphValue == null) {
@@ -94,7 +97,11 @@ public class ToolchainDeclarationsFunction implements SkyFunction {
     }
     var repoMappingKeyToModule =
         bazelDepGraphValue.getDepGraph().values().stream()
-            .filter(module -> !module.getToolchainsToRegister().isEmpty())
+            .filter(module ->
+                !module.getToolchainsToRegister().isEmpty()
+                    && (restrictToModule == null
+                        || module.getKey().equals(restrictToModule)
+                        || bazelDepGraphValue.isRootOrInjected(module.getKey())))
             .collect(
                 toImmutableMap(
                     module ->

@@ -186,6 +186,41 @@ public class DiskCacheClientTest {
   }
 
   @Test
+  public void uploadFile_whenMissing_syncsFileOpenedForWriting() throws Exception {
+    // On Windows, syncing a file that is only open for reading has no effect. A test can't tell
+    // whether the contents reached the disk, so check how the file is opened instead.
+    var openedForAppend = new ArrayList<PathFragment>();
+    var recordingFs =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public synchronized OutputStream getOutputStream(
+              PathFragment path, boolean append, boolean internal) throws IOException {
+            if (append) {
+              openedForAppend.add(path);
+            }
+            return super.getOutputStream(path, append, internal);
+          }
+        };
+    Path recordingRoot = recordingFs.getPath("/disk_cache");
+    var recordingClient =
+        new DiskCacheClient(recordingRoot, DIGEST_UTIL, /* checkActionResultIntegrity= */ true);
+    try {
+      Path file = recordingFs.getPath("/file");
+      FileSystemUtils.writeContent(file, UTF_8, "contents");
+      Digest digest = getDigest("contents");
+
+      var unused = getFromFuture(recordingClient.uploadFile(digest, file));
+
+      assertThat(openedForAppend).hasSize(1);
+      assertThat(openedForAppend.get(0).startsWith(recordingRoot.asFragment())).isTrue();
+      assertThat(FileSystemUtils.readContent(recordingClient.toPath(digest, Store.CAS), UTF_8))
+          .isEqualTo("contents");
+    } finally {
+      recordingClient.close();
+    }
+  }
+
+  @Test
   public void uploadBlob_whenMissing_populatesCas() throws Exception {
     ByteString blob = ByteString.copyFromUtf8("contents");
     Digest digest = getDigest("contents");
@@ -227,6 +262,49 @@ public class DiskCacheClientTest {
 
     assertThat(FileSystemUtils.readContent(path, UTF_8)).isEqualTo("existing contents");
     assertThat(path.getLastModifiedTimeNanos()).isNotEqualTo(0);
+  }
+
+  @Test
+  public void uploadActionResult_inlineOutputAndLogs_canReadWithoutRemote() throws Exception {
+    var key = new ActionKey(getDigest("compile"));
+    var contents = ByteString.copyFromUtf8("deps");
+    var result =
+        ActionResult.newBuilder()
+            .addOutputFiles(
+                OutputFile.newBuilder()
+                    .setPath("a.d")
+                    .setDigest(getDigest("deps"))
+                    .setContents(contents))
+            .setStdoutDigest(getDigest("out"))
+            .setStdoutRaw(ByteString.copyFromUtf8("out"))
+            .setStderrDigest(getDigest("err"))
+            .setStderrRaw(ByteString.copyFromUtf8("err"))
+            .build();
+
+    var unused = getFromFuture(client.uploadActionResult(key, result));
+
+    assertThat(getFromFuture(client.downloadActionResult(key))).isEqualTo(result);
+    var blob = ByteString.newOutput();
+    var unusedDownload = getFromFuture(client.downloadBlob(getDigest("deps"), blob));
+    assertThat(blob.toByteString()).isEqualTo(contents);
+  }
+
+  @Test
+  public void uploadActionResult_incorrectInlineContents_cannotPopulateCas() throws Exception {
+    var key = new ActionKey(getDigest("compile"));
+    var digest = getDigest("abc");
+    var result =
+        ActionResult.newBuilder()
+            .addOutputFiles(
+                OutputFile.newBuilder()
+                    .setPath("a.d")
+                    .setDigest(digest)
+                    .setContents(ByteString.copyFromUtf8("bad")))
+            .build();
+
+    assertThrows(IOException.class, () -> getFromFuture(client.uploadActionResult(key, result)));
+    assertThat(client.toPath(digest, Store.CAS).exists()).isFalse();
+    assertThat(client.toPath(key.digest(), Store.AC).exists()).isFalse();
   }
 
   @Test

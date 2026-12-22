@@ -86,7 +86,8 @@ public class RegisteredToolchainsFunction implements SkyFunction {
           (ToolchainDeclarationsValue)
               env.getValueOrThrow(
                   ToolchainDeclarationsValue.Key.create(
-                      configuration.getFragment(PlatformConfiguration.class).getExtraToolchains()),
+                      configuration.getFragment(PlatformConfiguration.class).getExtraToolchains(),
+                      key.restrictToModule()),
                   InvalidToolchainLabelException.class);
     } catch (InvalidToolchainLabelException e) {
       throw new RegisteredToolchainsFunctionException(e, Transience.PERSISTENT);

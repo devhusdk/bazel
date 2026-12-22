@@ -43,7 +43,6 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.ExtensionRegistryLite;
 import java.io.BufferedOutputStream;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -75,6 +74,7 @@ public class DiskCacheClient {
 
   private final ImmutableMap<Store, Path> storeRootMap;
   private final Path tmpRoot;
+  private final DigestUtil digestUtil;
   private final boolean checkActionResultIntegrity;
 
   // Disk cache operations are almost entirely I/O-bound as digests are only computed as part of
@@ -92,6 +92,7 @@ public class DiskCacheClient {
    */
   public DiskCacheClient(Path root, DigestUtil digestUtil, boolean checkActionResultIntegrity)
       throws IOException {
+    this.digestUtil = digestUtil;
     this.checkActionResultIntegrity = checkActionResultIntegrity;
     Path fnRoot =
         isOldStyleDigestFunction(digestUtil.getDigestFunction())
@@ -339,11 +340,32 @@ public class DiskCacheClient {
   public ListenableFuture<Void> uploadActionResult(ActionKey actionKey, ActionResult actionResult) {
     return executorService.submit(
         () -> {
+          // An inline output can be consumed without a blob download. Store it in CAS too so
+          // a subsequent disk hit can materialize the file without the remote cache.
+          for (var file : actionResult.getOutputFilesList()) {
+            saveInlineBlob(file.getDigest(), file.getContents());
+          }
+          if (actionResult.hasStdoutDigest()) {
+            saveInlineBlob(actionResult.getStdoutDigest(), actionResult.getStdoutRaw());
+          }
+          if (actionResult.hasStderrDigest()) {
+            saveInlineBlob(actionResult.getStderrDigest(), actionResult.getStderrRaw());
+          }
           try (InputStream data = actionResult.toByteString().newInput()) {
             saveFile(actionKey.digest(), Store.AC, data);
           }
           return null;
         });
+  }
+
+  private void saveInlineBlob(Digest digest, ByteString contents) throws IOException {
+    if (contents.isEmpty()) {
+      return;
+    }
+    Utils.verifyBlobContents(digest, digestUtil.compute(contents));
+    try (InputStream data = contents.newInput()) {
+      saveFile(digest, Store.CAS, data);
+    }
   }
 
   public void close() {
@@ -472,9 +494,11 @@ public class DiskCacheClient {
 
   /** Flushes a file's contents to stable storage, where the filesystem supports it. */
   private static void syncFile(Path path) throws IOException {
-    try (InputStream in = path.getInputStream()) {
-      if (in instanceof FileInputStream fileInputStream) {
-        fileInputStream.getFD().sync();
+    // Nothing is written here, but Windows only flushes a file through a writable handle, and
+    // FileDescriptor#sync doesn't report the failure.
+    try (OutputStream out = path.getOutputStream(/* append= */ true)) {
+      if (out instanceof FileOutputStream fileOutputStream) {
+        fileOutputStream.getFD().sync();
       }
     }
   }

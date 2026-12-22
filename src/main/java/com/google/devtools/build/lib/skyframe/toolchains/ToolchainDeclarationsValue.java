@@ -16,12 +16,14 @@ package com.google.devtools.build.lib.skyframe.toolchains;
 import static java.util.Objects.requireNonNull;
 
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.bazel.bzlmod.ModuleKey;
 import com.google.devtools.build.lib.cmdline.Label;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
+import javax.annotation.Nullable;
 
 /**
  * The registered toolchain declarations, in order of precedence.
@@ -45,9 +47,12 @@ public record ToolchainDeclarationsValue(ImmutableList<Label> labels) implements
    *
    * @param extraToolchains the value of {@code --extra_toolchains}, in the order given on the
    *     command line
+   * @param restrictToModule if not null, the value excludes toolchains registered by modules other
+   *     than this one, the root module and modules added with {@code --inject_module}
    */
   @AutoCodec
-  public record Key(ImmutableList<String> extraToolchains) implements SkyKey {
+  public record Key(ImmutableList<String> extraToolchains, @Nullable ModuleKey restrictToModule)
+      implements SkyKey {
     private static final SkyKeyInterner<Key> interner = SkyKey.newInterner();
 
     /**
@@ -59,8 +64,9 @@ public record ToolchainDeclarationsValue(ImmutableList<Label> labels) implements
     }
 
     @AutoCodec.Instantiator
-    public static Key create(ImmutableList<String> extraToolchains) {
-      return interner.intern(new Key(extraToolchains));
+    public static Key create(
+        ImmutableList<String> extraToolchains, @Nullable ModuleKey restrictToModule) {
+      return interner.intern(new Key(extraToolchains, restrictToModule));
     }
 
     @Override

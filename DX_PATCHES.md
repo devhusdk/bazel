@@ -5,7 +5,7 @@ Releases are tagged `10.0.0-dxN`, which Bazelisk accepts; the build label is the
 `bazel_compatibility` check reads it as release 10.0.0 with the suffix `-dxN`. Up to dx8, releases
 were based on 10.0.0rc4 and tagged `10.0.0-rc4dxN`.
 
-Base: the upstream branch `release-10.0.0` at 641a074fbc, 114 commits after 10.0.0rc4 and before
+Base: the upstream branch `release-10.0.0` at 3aa13ffe25, 121 commits after 10.0.0rc4 and before
 any later release candidate.
 
 This fork carries only general fixes and improvements: commits from upstream master that the base
@@ -31,15 +31,28 @@ Cherry-picked as they are; drop each once a release carries it.
 - Take the hidden lockfile out of Skyframe (#33334).
 - Replace the tree artifact directory when reusing a deduplicated spawn's outputs (#33412).
 - Keep the real paths of files in cached repos stable (#32446), which reverts the base's #32391.
-- Expand registered toolchains once instead of per configuration (#31592).
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
 - Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
 - Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
+- Bound the backlog of asynchronous sandbox deletions to 256 trees (#31886); past that, an action
+  deletes its own tree.
+- Store targets in in-memory sandbox stash contents relative to the exec root (#32392).
+- Update a stash's in-memory contents before moving it (545428cda1). A move changes the ctimes of a
+  directory on APFS, so without this the update above lists every directory again on the action
+  thread on macOS.
+- Hand Skyframe's dirty keys to the evaluator when all of them are deleted (#32506).
+- Keep no `Depset`s in computed template substitutions (#32895).
+- Reuse the maps of a finished Skyframe evaluation (#32870).
+- Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
+- Intern the sets of transitive packages (#32896). Adapted: the base's sets have no owner, so the
+  method is called `internSet` and doesn't check for one.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
 #32391, #31563 with #32887 and #32975, #32831 (as #33117), #31609 (as #32943), and the fix for a
-negative `--cache_computed_file_digests` (f09cb507af).
+negative `--cache_computed_file_digests` (f09cb507af). Since 3aa13ffe25 it also has #31592 (as
+#33752), which dx9 picked, and waits for all Merkle subtrees before it reports a failed one (#32567,
+as #33541).
 
 ## Open upstream PRs
 
@@ -60,7 +73,9 @@ One commit per PR, its head adapted to the base where needed.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Garbage collection for the repository cache; lookups and stores no longer recreate or age
   entries (#33000).
-- Filter toolchain declarations by requested type (#31046).
+- Filter toolchain declarations by requested type (#31046), adapted to the base's
+  `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
+  has both the requested type and the module that owns it.
 - Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
   running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
   the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
@@ -118,6 +133,15 @@ One commit per PR, its head adapted to the base where needed.
   directory and conflict; the baseline platform keeps the bare name.
 - Report a failed repo fetch behind a source symlink as an I/O error (#33758, fixes #33757),
   not a crash with exit code 37.
+- Keep no completion contexts in Skyframe: replayed target and aspect events rebuild theirs from
+  the graph (#32757). Its author measured 14.97 GiB of live heap before and 10.90 GiB after, with
+  72,138 top-level targets. A replayed event also gets its file system, and with it the prefetcher,
+  from the running build's output service, so #33621 above is redundant and can be dropped.
+  The test depends on `actions`, because the base has no `completion_context` target.
+- Store blobs that the remote cache inlined in an action result in the disk cache too, so its
+  entries also work without the remote (#33676).
+- Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
+  empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
 
 ## Fork patches
 
@@ -163,8 +187,12 @@ Filed upstream:
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
   GC fell from 6.5 GiB to 0.65 GiB.
 
-To be filed upstream:
+Not filed yet:
 
+- Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
+  share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
+  which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
+  reset the new name.
 - Delete what an interrupted garbage collection of the repo contents cache left in the trash
   before looking at the entries. Without it, a server that is never idle for long enough to finish
   a run moves entries to the trash without freeing disk space. Goes on top of #33173.
@@ -180,6 +208,9 @@ To be filed upstream:
   entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
   a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
   directory, also after garbage collection deleted it. Needs none of the patches above.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them. Goes on top of #33172.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -232,11 +263,12 @@ Carried on 9.4.0-dxN, not here:
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403),
-  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
+  user transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
   `--experimental_strict_java_deps` (general version: #33253),
   `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
-  and shared identical entries (#33528), `--repo_contents_cache_gc_keep_recent`, holding entry
-  locks only during commands, the
+  (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
+  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
+  during commands, the
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
@@ -245,3 +277,8 @@ Carried on 9.4.0-dxN, not here:
   download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
+
+Not carried yet:
+
+- Allocate cached repository inodes on first lookup (#33745): opened on 2026-12-21 and not reviewed
+  upstream. Look at it again once it is.
