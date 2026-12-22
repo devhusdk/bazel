@@ -197,6 +197,13 @@ Filed upstream:
 
 Not filed yet:
 
+- Update copied runfiles when their contents change (Windows without `--windows_enable_symlinks`)
+  (devhusdk/bazel#146). With `--nobuild_runfile_links`, a tree was trusted if its manifest, which
+  only lists paths, hadn't changed. Copies are now compared with their targets by digest and only
+  those that differ are replaced, after releasing idle workers that hold one open. #29566 instead
+  copies the whole tree once per command, behind a flag that is off by default. A stamp file, which
+  is deleted by such an update, makes the action behind `--build_runfile_links` run again after it.
+  #33718 instead evaluates that action for every tree in every build, on all platforms.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
