@@ -47,6 +47,9 @@ public class DigestWriter {
   // when we decide to update the format.
   private static final int MARKER_FILE_VERSION = 8;
 
+  /** Returned by {@link #areRepositoryAndMarkerFileConsistent} if there is no marker file. */
+  static final String NOT_FETCHED_YET = "repo hasn't been fetched yet";
+
   private final BlazeDirectories directories;
   final String predeclaredInputHash;
   final Path markerPath;
@@ -108,7 +111,7 @@ public class DigestWriter {
   /**
    * Checks if the state of the repo in the filesystem is consistent with its current definition.
    * Returns {@link Optional#empty()} if they are consistent; otherwise, returns a description of
-   * why they are not.
+   * why they are not, which names changed environment variables but doesn't contain their values.
    *
    * <p>This method treats a missing Skyframe dependency as if the repo is not up to date. The
    * caller is responsible for checking {@code env.valuesMissing()}.
@@ -117,7 +120,7 @@ public class DigestWriter {
       throws RepositoryFunctionException, InterruptedException {
     try {
       if (!markerPath.exists()) {
-        return Optional.of("repo hasn't been fetched yet");
+        return Optional.of(NOT_FETCHED_YET);
       }
       String content = FileSystemUtils.readContent(markerPath, ISO_8859_1);
       Optional<ImmutableList<RepoRecordedInput.WithValue>> recordedInputValues =
@@ -129,7 +132,8 @@ public class DigestWriter {
       for (ImmutableList<RepoRecordedInput.WithValue> batch :
           RepoRecordedInput.WithValue.splitIntoBatches(recordedInputValues.get())) {
         Optional<String> outdatedReason =
-            RepoRecordedInput.isAnyValueOutdated(env, directories, batch);
+            RepoRecordedInput.isAnyValueOutdated(
+                env, directories, batch, /* includeEnvValues= */ false);
         if (outdatedReason.isPresent()) {
           return outdatedReason;
         }
