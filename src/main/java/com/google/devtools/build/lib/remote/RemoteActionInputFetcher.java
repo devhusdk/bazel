@@ -27,16 +27,26 @@ import com.google.devtools.build.lib.actions.ActionOutputDirectoryHelper;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileStateType;
 import com.google.devtools.build.lib.actions.VirtualActionInput;
+import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.Reporter;
+import com.google.devtools.build.lib.remote.Retrier.CircuitBreakerException;
+import com.google.devtools.build.lib.remote.Retrier.ResultClassifier.Result;
 import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
+import com.google.devtools.build.lib.remote.common.OutputDigestMismatchException;
 import com.google.devtools.build.lib.remote.common.RemoteActionExecutionContext;
+import com.google.devtools.build.lib.remote.http.HttpCacheClient;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
+import com.google.devtools.build.lib.remote.util.Utils;
 import com.google.devtools.build.lib.util.TempPathGenerator;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 /**
@@ -51,6 +61,7 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
   private final String buildRequestId;
   private final String commandId;
   private final CombinedCache combinedCache;
+  private final Set<String> reportedCacheErrors = ConcurrentHashMap.newKeySet();
 
   RemoteActionInputFetcher(
       Reporter reporter,
@@ -121,10 +132,9 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
 
     Digest digest = DigestUtil.buildDigest(metadata.getDigest(), metadata.getSize());
 
-    // Treat other download error as CacheNotFoundException so that Bazel can
-    // correctly rewind the action/build.
-    // Intentionally, do not transform IOExceptions directly thrown by downloadFile rather than in
-    // the returned future, as those are likely to be caused by local FS issues.
+    // If the cache can't provide the blob, treat it as lost so that Bazel recreates it by rewinding
+    // the action or the build. All other errors, in particular those from writing the file, would
+    // only be hidden by that and are likely to affect the rewound action as well.
     return Futures.catchingAsync(
         combinedCache.downloadFile(
             context,
@@ -147,12 +157,40 @@ public class RemoteActionInputFetcher extends AbstractActionInputPrefetcher {
                 switch (e) {
                   case CacheNotFoundException cacheNotFoundException -> cacheNotFoundException;
                   default -> {
-                    var cacheNotFoundException =
-                        new CacheNotFoundException(digest, input.getExecPath());
-                    cacheNotFoundException.addSuppressed(e);
-                    yield cacheNotFoundException;
+                    if (!isCacheFailure(e)) {
+                      yield e;
+                    }
+                    // Recovering from a lost input doesn't mention why it was lost.
+                    String error = Utils.grpcAwareErrorMessage(e, /* verboseFailures= */ false);
+                    if (reportedCacheErrors.add(error)) {
+                      reporter.handle(
+                          Event.warn(
+                              "Remote Cache: "
+                                  + error
+                                  + "\nFiles that can't be downloaded are recreated instead."));
+                    }
+                    yield new CacheNotFoundException(digest, input.getExecPath(), e);
                   }
                 }),
         directExecutor());
+  }
+
+  /**
+   * Returns whether a download failed because the cache couldn't be reached, even after retries, or
+   * returned the wrong contents.
+   */
+  private static boolean isCacheFailure(IOException e) {
+    for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+      if (cause instanceof OutputDigestMismatchException
+          || cause instanceof CircuitBreakerException
+          // Not classified as transient below since the HTTP cache doesn't retry them.
+          || cause instanceof ConnectException
+          || cause instanceof UnknownHostException) {
+        return true;
+      }
+    }
+    // The error doesn't tell which protocol the cache uses.
+    return RemoteRetrier.EXPERIMENTAL_GRPC_RESULT_CLASSIFIER.test(e) == Result.TRANSIENT_FAILURE
+        || HttpCacheClient.HTTP_RESULT_CLASSIFIER.test(e) == Result.TRANSIENT_FAILURE;
   }
 }

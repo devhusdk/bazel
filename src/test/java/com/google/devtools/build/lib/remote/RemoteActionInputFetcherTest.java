@@ -16,6 +16,7 @@ package com.google.devtools.build.lib.remote;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
@@ -35,12 +36,16 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.FileContentsProxy;
 import com.google.devtools.build.lib.actions.FileStatusWithMetadata;
+import com.google.devtools.build.lib.actions.StaticInputMetadataProvider;
 import com.google.devtools.build.lib.actions.VirtualActionInput;
 import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.events.EventBusEventHandler;
+import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.events.Reporter;
+import com.google.devtools.build.lib.events.StoredEventHandler;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.OutputDigestMismatchException;
 import com.google.devtools.build.lib.remote.options.RemoteOutputsMode;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.InMemoryCacheClient;
@@ -54,14 +59,18 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.SkyFunction;
+import io.grpc.Status;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -187,6 +196,139 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
     assertThat(error)
         .hasMessageThat()
         .contains(String.format("%s/%s", digest.getHash(), digest.getSizeBytes()));
+  }
+
+  @Test
+  public void prefetchFiles_unavailableCache_reportsLostInputsAndCauseOnce() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
+    Artifact b = createRemoteArtifact("file2", "goodbye world", metadata, /* cas= */ null);
+    var events = new StoredEventHandler();
+
+    var error =
+        prefetchWithDownloadFailure(
+            metadata,
+            events,
+            new IOException(
+                Status.UNAVAILABLE.withDescription("connection lost").asRuntimeException()));
+
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
+        .containsExactly(a, b);
+    assertThat(error).hasMessageThat().contains("UNAVAILABLE: connection lost");
+    assertThat(events.getEvents()).hasSize(1);
+    assertThat(events.getEvents().getFirst().getKind()).isEqualTo(EventKind.WARNING);
+    assertThat(events.getEvents().getFirst().getMessage())
+        .contains("Remote Cache: UNAVAILABLE: connection lost");
+  }
+
+  @Test
+  public void prefetchFiles_unreachableHttpCache_reportsLostInputs() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
+
+    var error =
+        prefetchWithDownloadFailure(
+            metadata, new StoredEventHandler(), new ConnectException("Connection refused"));
+
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
+        .containsExactly(a);
+  }
+
+  @Test
+  public void prefetchFiles_corruptedBlob_reportsLostInputs() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Artifact a = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
+
+    var error =
+        prefetchWithDownloadFailure(
+            metadata,
+            new StoredEventHandler(),
+            new OutputDigestMismatchException(
+                digestUtil.computeAsUtf8("hello world"), digestUtil.computeAsUtf8("other")));
+
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).byDigest().values())
+        .containsExactly(a);
+  }
+
+  @Test
+  public void prefetchFiles_permissionDenied_keepsError() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    var unused = createRemoteArtifact("file1", "hello world", metadata, /* cas= */ null);
+    var events = new StoredEventHandler();
+    var failure = new IOException(Status.PERMISSION_DENIED.asRuntimeException());
+
+    var error = prefetchWithDownloadFailure(metadata, events, failure);
+
+    assertThat(error.getSuppressed()).asList().containsExactly(failure);
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).isEmpty()).isTrue();
+    assertThat(events.getEvents()).isEmpty();
+  }
+
+  @Test
+  public void prefetchFiles_localDiskFull_keepsError() throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    Artifact a = createRemoteArtifact("file1", "hello world", metadata, cas);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    var failure = new IOException("No space left on device");
+    doAnswer(
+            invocation ->
+                new OutputStream() {
+                  @Override
+                  public void write(int b) throws IOException {
+                    throw failure;
+                  }
+                })
+        .when(fs)
+        .getOutputStream(any(), anyBoolean(), anyBoolean());
+
+    var error =
+        assertThrows(
+            BulkTransferException.class,
+            () ->
+                wait(
+                    prefetcher.prefetchFilesInterruptibly(
+                        action,
+                        ImmutableList.of(a),
+                        metadata::get,
+                        Priority.MEDIUM,
+                        Reason.INPUTS)));
+
+    assertThat(error.getSuppressed()).asList().containsExactly(failure);
+    assertThat(error.getLostArtifacts(inputResolver(metadata)).isEmpty()).isTrue();
+  }
+
+  /** Prefetches the given files from a cache that fails to download each of them. */
+  private BulkTransferException prefetchWithDownloadFailure(
+      Map<ActionInput, FileArtifactValue> metadata,
+      StoredEventHandler events,
+      IOException failure) {
+    var cacheClient = new InMemoryCacheClient();
+    for (var m : metadata.values()) {
+      cacheClient.addDownloadFailure(DigestUtil.buildDigest(m.getDigest(), m.getSize()), failure);
+    }
+    var prefetcher =
+        new RemoteActionInputFetcher(
+            new Reporter(events),
+            "none",
+            "none",
+            newCombinedCache(digestUtil, cacheClient),
+            execRoot,
+            tempPathGenerator,
+            DUMMY_REMOTE_OUTPUT_CHECKER,
+            ActionOutputDirectoryHelper.createForTesting(),
+            OutputPermissions.READONLY);
+    return assertThrows(
+        BulkTransferException.class,
+        () ->
+            wait(
+                prefetcher.prefetchFilesInterruptibly(
+                    action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS)));
+  }
+
+  private static Function<PathFragment, ActionInput> inputResolver(
+      Map<ActionInput, FileArtifactValue> metadata) {
+    return new StaticInputMetadataProvider(metadata)::getInput;
   }
 
   @Test
@@ -418,8 +560,13 @@ public class RemoteActionInputFetcherTest extends ActionInputPrefetcherTestBase 
           DigestUtil.buildDigest(entry.getKey().asBytes(), entry.getValue().length),
           entry.getValue());
     }
+    return newCombinedCache(digestUtil, new InMemoryCacheClient(cacheEntries));
+  }
+
+  private static CombinedCache newCombinedCache(
+      DigestUtil digestUtil, InMemoryCacheClient cacheClient) {
     return new CombinedCache(
-        new InMemoryCacheClient(cacheEntries),
+        cacheClient,
         /* diskCacheClient= */ null,
         /* symlinkTemplate= */ null,
         digestUtil,
