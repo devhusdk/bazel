@@ -193,6 +193,9 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- Use the repo contents cache entry that another server added while this one fetched the same repo
+  (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
+  collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
