@@ -230,7 +230,9 @@ Not filed yet:
   repo served from memory was looked up again and its directory deleted. On Windows, that fails if
   a process uses a file in it, and so did the fetch that followed (rules_dx run 50992966862:
   `java.dll (Permission denied)` in the JDK's repo). This also holds after an interrupted or failed
-  prefetch and after a command without a cache.
+  prefetch and after a command without a cache. Files that were added to the directory, e.g. a
+  `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
+  changed contents), but moves the directory away first; drop this once it lands.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
   event protocol names the dependency chain and the constraint that the target platform lacks, as
   the error for an explicitly requested target does.
