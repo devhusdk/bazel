@@ -389,6 +389,13 @@ def main():
     bazel = Bazel(sources, logs)
 
     sources.check_out(sources.merged)
+    for pr, targets in prs.BUILDS.get(options.job, {}).items():
+        try:
+            bazel.fetch(targets, [])
+            problems = [] if bazel.run("build", *targets) == 0 else [f"{' '.join(targets)} doesn't build"]
+        except RuntimeError as error:
+            problems = [str(error)]
+        report.result(f"PR {pr} builds", problems)
     results = {}
     # The last ones first: the tests of 134 take the longest.
     for pr, targets in reversed(list(tests.items())):

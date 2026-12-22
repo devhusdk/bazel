@@ -1,10 +1,10 @@
-# Tests #148 and #150 on dx10, and that their tests fail without them. Not for a release.
+# Builds and tests #135 on dx10, and that its tests fail without it. Not for a release.
 # proof/prs.py lists the PR heads, tests and expected failures.
-name: dx10 source directory runfiles
+name: dx10 skipped target reason
 
 on:
   push:
-    branches: [test-dx10-source-dir-runfiles]
+    branches: [test-dx10-skipped-target-reason]
 
 permissions:
   contents: read
@@ -20,16 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Every PR's tests on the merged tree.
+          # The tests on the merged tree, then on the merged tree without the change.
           - job: linux
             os: ubuntu-24.04
-          - job: windows
-            os: windows-2022
-          # The merged tree without one change at a time: the change's tests have to fail.
-          - job: linux-cases
-            os: ubuntu-24.04
-          - job: windows-cases
-            os: windows-2022
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:
@@ -46,15 +39,6 @@ jobs:
           printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
           # Without user namespaces, remote_execution_sandboxing_test skips its tests.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: Prepare Windows
-        if: runner.os == 'Windows'
-        run: |
-          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
-          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
-          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
-          # Not for the whole job: Bazel uses BAZEL_SH as the shell of its actions on Linux too.
-          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
-          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Test
         shell: bash
