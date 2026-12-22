@@ -28,7 +28,6 @@ import static com.google.devtools.build.lib.vfs.FileSystemUtils.readContent;
 import static com.google.devtools.build.lib.vfs.FileSystemUtils.writeContent;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Comparator.naturalOrder;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.function.Function.identity;
@@ -314,9 +313,12 @@ public class RemoteExecutionServiceTest {
   @Test
   public void buildRemoteAction_cacheCheckIsNotQueuedBehindSourceDirectoriesBeingRead()
       throws Exception {
-    // One spawn for each permit of the semaphore that throttles the building of remote actions.
-    int permits = Runtime.getRuntime().availableProcessors();
-    var directoryLookups = new CountDownLatch(permits);
+    // Enough spawns to take every permit of the semaphore that throttles the building of remote
+    // actions, and every thread of the pool that reads source directories.
+    int directoryCount =
+        Math.max(
+            Runtime.getRuntime().availableProcessors(), MerkleTreeComputer.MERKLE_TREE_POOL_SIZE);
+    var directoryLookups = new CountDownLatch(directoryCount);
     Set<ActionInput> lookedUpDirectories = ConcurrentHashMap.newKeySet();
     fakeFileCache =
         new FakeActionInputFileCache(execRoot) {
@@ -331,7 +333,7 @@ public class RemoteExecutionServiceTest {
     var digestUtil = new BlockingDigestUtil();
     var service = newRemoteExecutionService(remoteOptions, digestUtil);
     var directorySpawns = new ArrayList<Spawn>();
-    for (int i = 0; i < permits; i++) {
+    for (int i = 0; i < directoryCount; i++) {
       var directory =
           ActionsTestUtil.createArtifactWithExecPath(
               sourceRoot, PathFragment.create("held_dir" + i));
@@ -355,7 +357,7 @@ public class RemoteExecutionServiceTest {
       // Every spawn is past the semaphore once it has looked up its directory, so none of them can
       // take or return a permit from here on. The directories keep the pool that reads them busy.
       assertThat(directoryLookups.await(1, MINUTES)).isTrue();
-      digestUtil.awaitHeld(Math.min(MerkleTreeComputer.MERKLE_TREE_POOL_SIZE, permits));
+      digestUtil.awaitHeld(MerkleTreeComputer.MERKLE_TREE_POOL_SIZE);
 
       var action = executor.submit(() -> buildRemoteActionForCacheCheck(service, spawn));
       assertThat(action.get(60, SECONDS).getInputFiles()).isEqualTo(0);
@@ -411,7 +413,12 @@ public class RemoteExecutionServiceTest {
 
       // While the directory is being read, the tool is only looked up for the signatures.
       assertThat(toolLookups.tryAcquire(permits, 1, MINUTES)).isTrue();
-      assertThat(toolLookups.tryAcquire(100, MILLISECONDS)).isFalse();
+      // The remaining build either queues for a permit or, without a throttle, looks up the tool.
+      while (!service.remoteActionBuildingSemaphore.hasQueuedThreads()) {
+        assertThat(toolLookups.tryAcquire()).isFalse();
+        Thread.yield();
+      }
+      assertThat(toolLookups.tryAcquire()).isFalse();
     } finally {
       digestUtil.release();
       executor.shutdown();

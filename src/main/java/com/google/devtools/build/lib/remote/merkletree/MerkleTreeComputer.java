@@ -158,9 +158,12 @@ public final class MerkleTreeComputer {
 
   @VisibleForTesting
   public static final int MERKLE_TREE_POOL_SIZE =
-      // Run with reduced parallelism in tests to reproduce potential deadlocks more easily.
-      Math.min(
-          TestType.isInTest() ? 4 : Integer.MAX_VALUE, Runtime.getRuntime().availableProcessors());
+      // Run with reduced parallelism in tests to reproduce potential deadlocks more easily, but
+      // with a second thread even on a single CPU: a test that holds a subtree on one thread needs
+      // another one to have a spawn join that subtree.
+      TestType.isInTest()
+          ? Math.clamp(Runtime.getRuntime().availableProcessors(), 2, 4)
+          : Runtime.getRuntime().availableProcessors();
 
   // Building Merkle trees mostly involves computing hashes of protos and is thus CPU-bound.
   private static final ExecutorService MERKLE_TREE_BUILD_POOL =

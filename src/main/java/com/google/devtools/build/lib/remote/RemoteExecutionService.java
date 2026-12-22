@@ -441,7 +441,8 @@ public class RemoteExecutionService {
    * tree artifact, runfiles tree and source directory among its inputs. Spawns with a {@link
    * ToolSignature} need a permit, as it holds the paths of all tool inputs outside of those pools.
    */
-  private final Semaphore remoteActionBuildingSemaphore =
+  @VisibleForTesting
+  final Semaphore remoteActionBuildingSemaphore =
       new Semaphore(Runtime.getRuntime().availableProcessors(), true);
 
   /**
