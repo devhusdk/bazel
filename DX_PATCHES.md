@@ -176,6 +176,10 @@ To be filed upstream:
   use their files after the command ends. Goes on top of #33173. Replaces the flag of the same name
   on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache on
   file systems that free space late.
+- Restart idle persistent workers when a repo links to another directory than before, because its
+  entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
+  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
+  directory, also after garbage collection deleted it. Needs none of the patches above.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
