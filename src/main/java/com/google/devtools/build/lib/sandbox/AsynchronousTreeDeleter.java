@@ -25,7 +25,8 @@ import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.vfs.Path;
 import java.io.IOException;
-import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -41,7 +42,8 @@ import javax.annotation.Nullable;
  * finished, this number should be raised to quickly go through any pending deletions.
  *
  * <p>The backlog is bounded: once {@link #MAX_PENDING_DELETIONS} trees are waiting, the caller
- * deletes its own tree synchronously until the backlog drains.
+ * deletes its own tree synchronously until the backlog drains. Trees passed to {@link
+ * #deleteTreeLater} don't count towards that.
  */
 public class AsynchronousTreeDeleter implements TreeDeleter {
 
@@ -56,6 +58,9 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
 
   /** Thread pool used to execute asynchronous tree deletions; null in synchronous mode. */
   @Nullable private ThreadPoolExecutor service;
+
+  /** One permit for each tree that may still be queued by {@link #deleteTree}. */
+  private final Semaphore queueSlots;
 
   private final Path trashBase;
 
@@ -77,20 +82,19 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
             .setPriority(Thread.MIN_PRIORITY)
             .build();
 
-    // A single thread can fall behind a build indefinitely, and every pending tree keeps its
-    // disk space, inodes and hardlinks to sandbox inputs. Once the queue is full, run the deletion
-    // on the caller instead of queueing it. Unlike CallerRunsPolicy, this also runs it after
-    // shutdown, so a deletion racing with shutdown is not dropped.
+    // The queue itself is unbounded for deleteTreeLater. Unlike an AbortPolicy, this handler also
+    // runs a deletion after shutdown, so one that races with shutdown is not dropped.
     service =
         new ThreadPoolExecutor(
             1,
             1,
             10L,
             TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(maxPendingDeletions),
+            new LinkedBlockingQueue<>(),
             threadFactory,
             (deletion, executor) -> deletion.run());
 
+    this.queueSlots = new Semaphore(maxPendingDeletions);
     this.trashBase = trashBase;
   }
 
@@ -124,11 +128,7 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
       path.deleteTree();
       return;
     }
-    if (!trashBaseCreated) {
-      trashBase.createDirectoryAndParents();
-      trashBaseCreated = true;
-    }
-    Path trashPath = trashBase.getRelative(Integer.toString(trashCount.getAndIncrement()));
+    Path trashPath = newTrashPath();
     try {
       path.renameTo(trashPath);
     } catch (IOException | IllegalArgumentException e) {
@@ -138,16 +138,47 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
       path.deleteTree();
       return;
     }
-    checkNotNull(service, "Cannot call deleteTree after shutdown")
-        .execute(
-            () -> {
-              try (SilentCloseable c = Profiler.instance().profile("trashPath.deleteTree")) {
-                trashPath.deleteTree();
-              } catch (IOException e) {
-                logger.atWarning().withCause(e).log(
-                    "Failed to delete tree %s (originally %s) asynchronously", trashPath, path);
-              }
-            });
+    ThreadPoolExecutor pool = checkNotNull(service, "Cannot call deleteTree after shutdown");
+    // A single thread can fall behind a build indefinitely, and every pending tree keeps its
+    // disk space, inodes and hardlinks to sandbox inputs. Once too many are waiting, run the
+    // deletion on the caller instead of queueing it.
+    if (queueSlots.tryAcquire()) {
+      pool.execute(
+          () -> {
+            queueSlots.release();
+            deleteTrash(trashPath, path);
+          });
+    } else {
+      deleteTrash(trashPath, path);
+    }
+  }
+
+  @Override
+  public void deleteTreeLater(Path path) throws IOException {
+    if (!path.exists()) {
+      return;
+    }
+    Path trashPath = newTrashPath();
+    path.renameTo(trashPath);
+    checkNotNull(service, "Cannot call deleteTreeLater after shutdown")
+        .execute(() -> deleteTrash(trashPath, path));
+  }
+
+  private Path newTrashPath() throws IOException {
+    if (!trashBaseCreated) {
+      trashBase.createDirectoryAndParents();
+      trashBaseCreated = true;
+    }
+    return trashBase.getRelative(Integer.toString(trashCount.getAndIncrement()));
+  }
+
+  private static void deleteTrash(Path trashPath, Path originalPath) {
+    try (SilentCloseable c = Profiler.instance().profile("trashPath.deleteTree")) {
+      trashPath.deleteTree();
+    } catch (IOException e) {
+      logger.atWarning().withCause(e).log(
+          "Failed to delete tree %s (originally %s) asynchronously", trashPath, originalPath);
+    }
   }
 
   @Override

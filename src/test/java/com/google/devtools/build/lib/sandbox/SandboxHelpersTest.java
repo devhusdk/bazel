@@ -1357,7 +1357,7 @@ public class SandboxHelpersTest {
               many.getChild("8"), many.getChild("9"), many.getChild("10"), many.getChild("11"));
       scratch.file(many.getChild(".DS_Store").getPathString());
 
-      SandboxStash.trim(2, new SynchronousTreeDeleter());
+      SandboxStash.trim(2, deleteLaterOnly());
 
       assertThat(many.getDirectoryEntries())
           .containsExactly(many.getChild("10"), many.getChild("11"), many.getChild(".DS_Store"));
@@ -1416,7 +1416,7 @@ public class SandboxHelpersTest {
       }
       assertThat(stash.getStashPathToRunfilesDirForTesting()).hasSize(2);
 
-      SandboxStash.trim(1, new SynchronousTreeDeleter());
+      SandboxStash.trim(1, deleteLaterOnly());
 
       assertThat(stash.getStashPathToRunfilesDirForTesting().values())
           .containsExactly("ws/second.runfiles");
@@ -1433,6 +1433,24 @@ public class SandboxHelpersTest {
           Options.parse(SandboxOptions.class, "--noreuse_sandbox_directories").getOptions(),
           null);
     }
+  }
+
+  /** Fails if it is asked for a deletion that may happen on the calling thread. */
+  private static TreeDeleter deleteLaterOnly() {
+    return new TreeDeleter() {
+      @Override
+      public void deleteTree(Path path) {
+        throw new AssertionError("may delete on the calling thread: " + path);
+      }
+
+      @Override
+      public void deleteTreeLater(Path path) throws IOException {
+        path.deleteTree();
+      }
+
+      @Override
+      public void shutdown() {}
+    };
   }
 
   private static SandboxOptions stashOptions(boolean inMemoryStashes) throws Exception {
