@@ -1597,8 +1597,13 @@ public final class LocalRepoContentsCache {
       throws InterruptedException, IOException {
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
     // Read each mtime once: other servers can touch entries meanwhile, and sorting by keys that
-    // change can throw.
-    record SortedRepo(CandidateRepo repo, boolean queryOnly, long lastAnalyzedNanos) {}
+    // change can throw. This also runs for every entry of the cache with the lock held.
+    record SortedRepo(CandidateRepo repo, long lastAnalyzedNanos, boolean queryOnly) {
+      static SortedRepo of(CandidateRepo repo) {
+        long lastAnalyzedNanos = LocalRepoContentsCache.lastAnalyzedNanos(repo);
+        return new SortedRepo(repo, lastAnalyzedNanos, isQueryOnly(repo, lastAnalyzedNanos));
+      }
+    }
     // Sort the entries by the descending mtime of their recorded inputs files, so that
     // deduplication keeps around the most recent one. Those that only queries used come last, since
     // garbage collection would delete them earlier than an identical one that a build used.
@@ -1606,22 +1611,22 @@ public final class LocalRepoContentsCache {
         entryDir.getDirectoryEntries().stream()
             .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
             .map(CandidateRepo::fromRecordedInputsFile)
-            .map(repo -> new SortedRepo(repo, isQueryOnly(repo), lastAnalyzedNanos(repo)))
+            .map(SortedRepo::of)
             .sorted(
                 comparing(SortedRepo::queryOnly)
                     .thenComparing(comparingLong(SortedRepo::lastAnalyzedNanos).reversed()))
-            .map(SortedRepo::repo)
             .collect(toImmutableList());
     var seen = new HashSet<HashCode>();
-    for (CandidateRepo candidate : candidates) {
+    for (SortedRepo sorted : candidates) {
       if (Thread.interrupted()) {
         throw new InterruptedException();
       }
+      CandidateRepo candidate = sorted.repo();
       try {
         boolean isLeased = leased.contains(candidate.id());
         if (!isLeased
-            && (isBefore(lastAnalyzedNanos(candidate), cutoff)
-                || (isQueryOnly(candidate) && !usedSince(candidate, queryOnlyCutoff))
+            && (isBefore(sorted.lastAnalyzedNanos(), cutoff)
+                || (sorted.queryOnly() && !usedSince(candidate, queryOnlyCutoff))
                 // Left by a garbage collection that died while it made the entry share its
                 // contents.
                 || !candidate.contentsDir().isDirectory())) {
@@ -2906,7 +2911,7 @@ public final class LocalRepoContentsCache {
   private static long lastUseNanos(CandidateRepo candidate) {
     return Math.max(
         lastAnalyzedNanos(candidate),
-        getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), LOADED_SUFFIX)));
+        getSideFileTimeOrZero(candidate.contentsDir(), LOADED_SUFFIX));
   }
 
   /**
@@ -2920,17 +2925,18 @@ public final class LocalRepoContentsCache {
 
   /**
    * Returns whether a command that doesn't analyze added an entry and no command that analyzes has
-   * used it since. This compares two mtimes instead of having the first command that analyzes
-   * delete the file, which could fail and leave an entry that builds use looking like this one.
+   * used it since, given its {@link #lastAnalyzedNanos}. This compares two mtimes instead of having
+   * the first command that analyzes delete the file, which could fail and leave an entry that
+   * builds use looking like this one.
    *
    * <p>If a query of one user added the entry and builds of another use it, those can't update the
    * mtimes and it is still a query-only one. Garbage collection then deletes it once {@link
    * #QUERY_ONLY_MAX_AGE} has passed and no command leases it, and the next build fetches the repo
    * again.
    */
-  private static boolean isQueryOnly(CandidateRepo candidate) {
-    return lastAnalyzedNanos(candidate)
-        <= getLastModifiedTimeOrZero(sideFile(candidate.contentsDir(), QUERY_ONLY_SUFFIX));
+  private static boolean isQueryOnly(CandidateRepo candidate, long lastAnalyzedNanos) {
+    return lastAnalyzedNanos
+        <= getSideFileTimeOrZero(candidate.contentsDir(), QUERY_ONLY_SUFFIX);
   }
 
   /** An entry and when it was last used. */
@@ -3291,6 +3297,20 @@ public final class LocalRepoContentsCache {
       }
     }
     return size;
+  }
+
+  /**
+   * Like {@link #getLastModifiedTimeOrZero}, but for a file that most entries don't have. Garbage
+   * collection looks for it next to every entry of the cache, and a stat that throws costs several
+   * times as much as one that doesn't.
+   */
+  private static long getSideFileTimeOrZero(Path contentsDir, String suffix) {
+    try {
+      FileStatus status = sideFile(contentsDir, suffix).statIfFound();
+      return status == null ? 0L : status.getLastModifiedTimeNanos();
+    } catch (IOException e) {
+      return 0L;
+    }
   }
 
   private static long getLastModifiedTimeOrZero(Path path) {

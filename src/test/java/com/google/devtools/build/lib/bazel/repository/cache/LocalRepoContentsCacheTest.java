@@ -3574,6 +3574,32 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_readsTheLastUseOfEachEntryOnce() throws Exception {
+    var reads = new ArrayList<String>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public long getLastModifiedTimeNanos(PathFragment path, boolean followSymlinks)
+                  throws IOException {
+                if (path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+                  reads.add(path.getBaseName());
+                }
+                return super.getLastModifiedTimeNanos(path, followSymlinks);
+              }
+            });
+    var first = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    var second = fetchRepo(cachePath, /* commandAnalyzes= */ true);
+    reads.clear();
+
+    runGcWithDefaultMaxAge(cachePath);
+
+    assertThat(reads)
+        .containsExactly(
+            first.recordedInputsFile().getBaseName(), second.recordedInputsFile().getBaseName());
+  }
+
+  @Test
   public void gc_deletesQueryOnlyFilesWithoutAnEntry() throws Exception {
     var cachePath = newCachePath();
     var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
