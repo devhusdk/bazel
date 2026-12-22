@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: build.sh OUT_DIR
-# Builds $BASE as bazel-old and $CHANGE as bazel-new into OUT_DIR. In bazel-new, the limit can be set
+# Builds $CHANGE as bazel-younger into OUT_DIR. In it, the limit can be set
 # with --host_jvm_args=-Dbench.passes=N.
 set -euo pipefail
 out=$1
@@ -19,12 +19,8 @@ build() {
   bazel build //src:bazel
   cp bazel-bin/src/bazel "$out/bazel-$1"
 }
-git checkout -q --detach "$BASE"
-build old
 git checkout -q -f --detach "$CHANGE"
 manager=src/main/java/com/google/devtools/build/lib/actions/ResourceManager.java
 sed -i 's/static final int MAX_PASSES = 100;/static final int MAX_PASSES = Integer.getInteger("bench.passes", 100);/' "$manager"
 [[ $(git diff --numstat -- "$manager") == "1"$'\t'"1"$'\t'"$manager" ]]
-build new
-# The change has to be in the second binary.
-if cmp -s "$out/bazel-old" "$out/bazel-new"; then exit 1; fi
+build younger

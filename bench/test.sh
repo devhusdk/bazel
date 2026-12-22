@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Usage: test.sh with|without
-# Runs the unit tests of $CHANGE. "without" never holds anything back: then exactly the two tests for
-# that have to fail.
+# Usage: test.sh with|without|all
+# Runs the unit tests of $CHANGE. "without" never holds anything back: then exactly the three tests for
+# that have to fail. "all" counts older requests too: then exactly the test for that has to fail.
 set -euo pipefail
 git init -q "$RUNNER_TEMP/bazel"
 cd "$RUNNER_TEMP/bazel"
@@ -15,7 +15,13 @@ if [[ $1 == without ]]; then
   [[ $(git diff --numstat -- "$manager") == "1"$'\t'"1"$'\t'"$manager" ]]
   must_fail=(
     --must-fail "$target"
-    ResourceManagerTest#{wideRequestInStreamOfNarrowRequests_getsItsTurn,interruptedWideRequest_noLongerHoldsBackNarrowRequests}
+    ResourceManagerTest#{wideRequestInStreamOfNarrowRequests_getsItsTurn,wideRequestBehindOlderNarrowRequests_countsOnlyYoungerOnes,interruptedWideRequest_noLongerHoldsBackNarrowRequests}
+  )
+elif [[ $1 == all ]]; then
+  sed -i 's/return granted.getId() > waiting.getId() && /return /' "$manager"
+  [[ $(git diff --numstat -- "$manager") == "1"$'\t'"1"$'\t'"$manager" ]]
+  must_fail=(
+    --must-fail "$target" ResourceManagerTest#wideRequestBehindOlderNarrowRequests_countsOnlyYoungerOnes
   )
 fi
 git diff HEAD

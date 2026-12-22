@@ -1,11 +1,12 @@
-# Tests and measurement of dx11-local-queue-starvation. Not for a release.
-name: local queue
+# Tests of dx11-local-queue-starvation, and what counting only younger requests changes. Not for a release.
+name: local queue younger
 
 on:
   push:
-    branches: [test-dx11-local-queue]
+    branches: [test-dx11-local-queue-younger]
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -14,7 +15,7 @@ concurrency:
 
 env:
   BASE: b011f937ab02c46acfbef0932334c6cfad6f21ef
-  CHANGE: cbb0872c9565f2dfbd93398e38bb172f45a1fd68
+  CHANGE: 003395a575e5cfe4d9c77bba8a584b3a91e0800f
   ANDROID_HOME: ""
   ANDROID_SDK_ROOT: ""
   ANDROID_NDK_HOME: ""
@@ -36,6 +37,9 @@ jobs:
       - name: Without the fix
         if: ${{ !cancelled() }}
         run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh without
+      - name: Counting older requests too
+        if: ${{ !cancelled() }}
+        run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh all
 
   # Kept as an artifact, so that a failed measurement can be rerun without a new build.
   build:
@@ -49,7 +53,7 @@ jobs:
       - run: bash bench/build.sh "$RUNNER_TEMP/bin"
       - uses: actions/upload-artifact@v4
         with:
-          name: bin
+          name: bin-younger
           path: ${{ runner.temp }}/bin
           if-no-files-found: error
 
@@ -63,8 +67,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          name: bin-younger
+          path: ${{ runner.temp }}/bin
+      # bazel-old from the same base, and bazel-new, which counts older requests too (cbb0872c95).
+      - uses: actions/download-artifact@v4
+        with:
           name: bin
           path: ${{ runner.temp }}/bin
+          run-id: 51109414646
+          github-token: ${{ github.token }}
       - name: Measure
         run: |
           nproc; free -m

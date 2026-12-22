@@ -14,8 +14,9 @@ import subprocess
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-# Name, binary and how many requests may pass a blocked one.
-ARMS = {"old": ("old", 0), "after 10": ("new", 10), "after 100": ("new", 100), "after 1000": ("new", 1000)}
+# Name (which requests count), binary and how many requests may pass a blocked one.
+ARMS = {"old": ("old", 0), "all, 100": ("new", 100), "younger, 100": ("younger", 100),
+        "younger, 10": ("younger", 10)}
 CASES = {
     "chain": "one action for 2 CPUs, 20 more behind it",
     "alone": "one action for 2 CPUs, nothing behind it",
