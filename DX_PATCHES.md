@@ -46,6 +46,11 @@ Cherry-picked as they are; drop each once a release carries it.
 - Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
 - Intern the sets of transitive packages (#32896). Adapted: the base's sets have no owner, so the
   method is called `internSet` and doesn't check for one.
+- Don't path map the workspace status files (#33156). Without it, a path mapped action that takes
+  only one of `ctx.version_file` and `ctx.info_file`, such as a stamped `Rustc`, gets
+  `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
+  (File exists)". #33753 is the open pick for 10.0.0.
+- Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -204,6 +209,9 @@ Not filed yet:
   drive or without a free hard link (NTFS allows 1024) is copied. A new worker first deletes the
   sandbox that a killed server left under its ID, and a staged file stays if the next request has
   one with the same contents, since the JVM has it open.
+- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
+  next command took a server for gone once its main thread was a zombie, although other threads
+  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

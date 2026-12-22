@@ -54,6 +54,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
               //src/test/java/com/google/devtools/build/lib/vfs:VfsTests
               //src/test/java/com/google/devtools/build/lib/analysis/config:ExecutionTransitionFactoryTest
+              //src/test/java/com/google/devtools/build/lib/analysis/actions:PathMappersTest
               //src/test/java/com/google/devtools/build/lib/analysis:AnalysisFailureInfoTest
               //src/test/java/com/google/devtools/build/lib/analysis:ConfigurableAttributesTest
               //src/test/java/com/google/devtools/build/lib/analysis:MacroVisibilityTest
@@ -93,6 +94,7 @@ jobs:
               //src/test/py/bazel:bazel_lockfile_test
               //src/test/py/bazel:bazel_yanked_versions_test
               //src/test/shell/bazel:bazel_repository_cache_test
+              //src/test/cpp:proc_stat_parse_test
     name: test-linux (${{ matrix.group.name }})
     steps:
       - uses: actions/checkout@v4
