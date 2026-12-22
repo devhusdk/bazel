@@ -241,6 +241,10 @@ Not filed yet:
   could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
