@@ -142,9 +142,13 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
-- Compensate for analysis threads that wait on repository workers (#33285), with a test. Each fetch
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
   held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
   adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns, and keeps `execute` in repo rules and module extensions at
+  `--loading_phase_threads` programs at once, as before.
 
 ## Fork patches
 
