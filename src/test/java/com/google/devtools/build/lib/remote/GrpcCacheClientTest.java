@@ -67,7 +67,6 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.io.CountingOutputStream;
 import com.google.common.util.concurrent.ListenableFuture;
-import com.google.common.util.concurrent.ListenableScheduledFuture;
 import com.google.common.util.concurrent.ListeningScheduledExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.actions.ActionInputHelper;
@@ -1803,18 +1802,18 @@ public class GrpcCacheClientTest {
     private final List<ServerCallStreamObserver<ReadResponse>> calls = new ArrayList<>();
     private int cancelledCalls;
     private final List<Runnable> tasks = new ArrayList<>();
-    private final List<ListenableScheduledFuture<?>> taskFutures = new ArrayList<>();
+    private final List<ScheduledFuture<?>> taskFutures = new ArrayList<>();
     private final Retrier.CircuitBreaker circuitBreaker = mock(Retrier.CircuitBreaker.class);
     private final GrpcCacheClient client;
 
     ManualReads(boolean compressed, boolean verify) throws IOException {
       serviceRegistry.addService(this);
-      ListeningScheduledExecutorService scheduler = mock(ListeningScheduledExecutorService.class);
+      ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
       when(scheduler.schedule(any(Runnable.class), anyLong(), any()))
           .thenAnswer(
               invocation -> {
                 tasks.add(invocation.getArgument(0));
-                ListenableScheduledFuture<?> future = mock(ListenableScheduledFuture.class);
+                ScheduledFuture<?> future = mock(ScheduledFuture.class);
                 taskFutures.add(future);
                 return future;
               });
@@ -1829,7 +1828,7 @@ public class GrpcCacheClientTest {
               new RemoteRetrier(
                   () -> new ExponentialBackoff(options),
                   RemoteRetrier.EXPERIMENTAL_GRPC_RESULT_CLASSIFIER,
-                  scheduler,
+                  MoreExecutors.listeningDecorator(scheduler),
                   circuitBreaker),
               ImmutableList.of());
     }
@@ -1913,6 +1912,23 @@ public class GrpcCacheClientTest {
     getFromFuture(download);
     assertThat(reads.cancelledCalls).isEqualTo(0);
     verify(Iterables.getOnlyElement(reads.taskFutures)).cancel(false);
+  }
+
+  @Test
+  public void downloadBlob_emptyMessageAfterBlob_isIgnored(@TestParameter boolean compressed)
+      throws Exception {
+    byte[] blob = "abcdefg".getBytes(UTF_8);
+    ManualReads reads = new ManualReads(compressed, /* verify= */ true);
+
+    ListenableFuture<Void> download = reads.download("abcdefg", OutputStream.nullOutputStream());
+    reads.send(compressed ? Zstd.compress(blob) : blob);
+    reads.send(new byte[0]);
+    assertThat(reads.cancelledCalls).isEqualTo(0);
+    assertThat(download.isDone()).isFalse();
+    reads.calls.get(0).onCompleted();
+
+    assertThat(download.isDone()).isTrue();
+    getFromFuture(download);
   }
 
   @Test
@@ -2014,7 +2030,7 @@ public class GrpcCacheClientTest {
     assertThrows(InterruptedException.class, () -> getFromFuture(download));
     assertThat(download.isCancelled()).isTrue();
     assertThat(reads.cancelledCalls).isEqualTo(1);
-    for (ListenableScheduledFuture<?> future : reads.taskFutures) {
+    for (ScheduledFuture<?> future : reads.taskFutures) {
       verify(future).cancel(false);
     }
   }
