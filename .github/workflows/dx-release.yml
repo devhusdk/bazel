@@ -151,12 +151,14 @@ jobs:
           //src/tools/launcher:launcher_test
           //src/test/cpp:blaze_util_test
           //src/test/cpp/util:file_test
+          //src/test/native/windows:file_test
           //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
           //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
           //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
           //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
           //src/test/java/com/google/devtools/build/lib/remote/disk:disk
+          //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
           //src/test/py/bazel:bazel_windows_symlinks_test
       - name: Upload test logs
         if: failure()
