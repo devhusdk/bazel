@@ -814,6 +814,58 @@ public final class ResourceManagerTest {
   }
 
   @Test
+  public void completingRequests_areNotCountedAsPasses() throws Exception {
+    setTwoCpus();
+    AsyncRequest running = new AsyncRequest(0, 1);
+    AsyncRequest ending = new AsyncRequest(0, 1);
+    assertThat(running.isGranted(1)).isTrue();
+    assertThat(ending.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+
+    for (int i = 0; i < ResourceManager.MAX_PASSES; i++) {
+      ending.release();
+      AsyncRequest completing =
+          new AsyncRequest(ResourceSet.create(cpus(1)), ResourcePriority.LOCAL_COMPLETING);
+      assertThat(completing.isGranted(/* waitCountIfBlocked= */ 2)).isTrue();
+      ending = running;
+      running = completing;
+    }
+
+    // As many other requests may pass as without the completing ones.
+    ImmutableList<AsyncRequest> runningAndWaiting =
+        passUntilHeldBack(running, ending, /* waitCount= */ 1);
+
+    runningAndWaiting.get(0).release();
+    wide.release();
+    runningAndWaiting.get(1).release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void completingRequest_isNotHeldBack() throws Exception {
+    setTwoCpus();
+    AsyncRequest first = new AsyncRequest(0, 1);
+    AsyncRequest second = new AsyncRequest(0, 1);
+    assertThat(first.isGranted(1)).isTrue();
+    assertThat(second.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+    ImmutableList<AsyncRequest> runningAndWaiting =
+        passUntilHeldBack(first, second, /* waitCount= */ 1);
+
+    AsyncRequest completing =
+        new AsyncRequest(ResourceSet.create(cpus(1)), ResourcePriority.LOCAL_COMPLETING);
+    assertThat(completing.isGranted(/* waitCountIfBlocked= */ 3)).isTrue();
+
+    completing.release();
+    runningAndWaiting.get(0).release();
+    wide.release();
+    runningAndWaiting.get(1).release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
   public void interruptedWideRequest_noLongerHoldsBackNarrowRequests() throws Exception {
     setTwoCpus();
     AsyncRequest first = new AsyncRequest(0, 1);

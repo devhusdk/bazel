@@ -699,9 +699,13 @@ public class ResourceManager implements ResourceEstimator {
    * <p>Requests older than {@code waiting} never do: it is their turn. If they counted, resources
    * could be held back while many of them are still in the queue. Each of these would then have to
    * wait until {@code waiting} fits as well, which leaves resources idle all that time.
+   *
+   * <p>Neither do requests that complete a started action. They go before all others anyway, and
+   * their action already had its turn.
    */
   private synchronized boolean passes(ResourceRequest request, ResourceRequest waiting) {
-    return request.getId() > waiting.getId()
+    return request.getPriority() != ResourcePriority.LOCAL_COMPLETING
+        && request.getId() > waiting.getId()
         && takesNextMissingResource(request.getResourceSet(), waiting.getResourceSet());
   }
 
