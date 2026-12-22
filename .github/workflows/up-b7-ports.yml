@@ -1,0 +1,100 @@
+# Tests two ports to master, cache-download-errors and capabilities-interrupt, with and without their
+# changes. Not for a release: this branch is master plus this file.
+name: up b7 ports
+
+on:
+  push:
+    branches: [test-up-b7-ports]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cache-download-errors
+            ref: 2ba16df5bb32a69391d3aa25fdac7b51ad58968f
+            tests: >-
+              //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+              //src/test/java/com/google/devtools/build/lib/remote:RemoteCircuitBreakerRecoveryIntegrationTest
+              //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+              //src/test/java/com/google/devtools/build/lib/remote/common:common
+              //src/test/java/com/google/devtools/build/lib/remote/http:http
+            shell_tests: true
+            must_fail: >-
+              channelRead_corruptCompressedResponse_failsWithIoException
+              compressedDownloadFailsWhenDataIsNotCompressed
+              compressedDownloadFailsWhenServerIgnoresReadOffset
+              downloadWithWrongContentEncoding_isCorrupt
+              prefetchFiles_corruptedBlobs_warnsOnce
+              prefetchFiles_expiredDeadlines_warnsOnce
+              prefetchFiles_localDiskFull_keepsError
+              prefetchFiles_permissionDenied_keepsError
+              prefetchFiles_unavailableCache_reportsLostInputsAndCauseOnce
+              prefetchInputsAndWait_localError_doesNotRetryBuild
+              shouldLimitTheNumberOfMessages
+              testDownloadFailsWhenServerIgnoresReadOffset
+              tooLongFrameExceptionHasCleanMessage
+              unavailableCache_recreatesInputAndReportsCause
+          - name: capabilities-interrupt
+            ref: ef74aaf98a7170f1a5a4b8ceb115b297f5c65c95
+            tests: //src/test/java/com/google/devtools/build/lib/remote:RemoteTests
+            must_fail: >-
+              getServerCapabilities_interrupted_throwsInterruptedException
+              getServerCapabilities_interruptedWhileAnotherThreadAsks_throwsInterruptedException
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 2
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+      # progressiveUploadShouldWork is flaky on master (it failed in run 51060594202). The branch
+      # byte-stream-uploader-test-race fixes that and changes only this test.
+      - name: Deflake ByteStreamUploaderTest
+        run: |
+          git fetch -q --depth=2 origin 86bdf76101761e4d80e90003a9b6adf29d99d273
+          git diff 86bdf76101761e4d80e90003a9b6adf29d99d273^ 86bdf76101761e4d80e90003a9b6adf29d99d273 | git apply
+          git diff --stat
+      - uses: bazelbuild/setup-bazelisk@v3
+      # The Bazel under test mounts a tmpfs at /tmp in its sandboxes, so the output root isn't there.
+      - name: With the changes
+        run: >-
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors
+          ${{ matrix.tests }}
+          //src/test/java/com/google/devtools/build/lib/remote:BuildWithoutTheBytesIntegrationTest
+          //src/test/java/com/google/devtools/build/lib/remote/grpc:grpc
+          //src/test/java/com/google/devtools/build/lib/remote/zstd:zstd
+      - name: The remote worker builds with the changes
+        if: success() || failure()
+        run: bazel --output_user_root="$HOME/b" build //src/tools/remote:worker
+      - name: Evicted files and a stopped cache
+        if: (success() || failure()) && matrix.shell_tests
+        run: >-
+          bazel --output_user_root="$HOME/b" test --test_output=errors
+          //src/test/shell/bazel/remote:build_without_the_bytes_test --test_sharding_strategy=disabled
+          --test_filter=test_remote_cache_eviction_retries:test_retry_build_if_remote_executor_is_unavailable:test_remote_cache_eviction_retries_toplevel_artifacts:test_remote_cache_eviction_retries_jdeps
+      - name: Without the changes, exactly the listed tests must fail
+        if: success() || failure()
+        run: |
+          # Keeps the new CorruptDownloadException.java, which the tests need to compile.
+          git checkout -q HEAD^ -- src/main
+          git diff --cached --stat
+          if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all \
+              ${{ matrix.tests }} > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -A6 -E '^[0-9]+\) \w+' "$HOME/log" || tail -50 "$HOME/log"
+          grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //' | sort -u > "$HOME/failed"
+          printf '%s\n' ${{ matrix.must_fail }} | sort | diff - "$HOME/failed"
