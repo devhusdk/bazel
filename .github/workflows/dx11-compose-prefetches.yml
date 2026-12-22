@@ -1,0 +1,108 @@
+# Measures on Windows what devhusdk/bazel#175 gains on rules_dx: how long actions wait while Bazel
+# writes the source directories of in-memory repos. Not for a release: this branch is
+# dx-10.0.0-dx11 at a1586abbca plus this file and bench/.
+#
+# Start: push to the branch test-dx11-compose-prefetches. A further push cancels the run.
+name: dx11 compose prefetches
+
+on:
+  push:
+    branches: [test-dx11-compose-prefetches]
+
+permissions:
+  contents: read
+  # To download the binary of the dry run.
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # The run of dx-release.yml at LANDING that built the dx11 binary.
+  DRY_RUN: 51187813064
+  LANDING: a1586abbcad814511b6a7e79cd6b18d3fb6240aa
+  # The merge of 175.
+  MERGE: fae980ba77
+  RULES_DX: 96173262d9ec2a43eabb4a49c7490b55df384f20
+  MSYS2_ARG_CONV_EXCL: "*"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # What dx11 gains as a whole. Needs no build.
+  against-dx10:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+      - run: |
+          mkdir -p "$RUNNER_TEMP/dx10"
+          cd "$RUNNER_TEMP/dx10"
+          name=bazel-10.0.0-dx10-windows-x86_64.exe
+          for file in "$name" "$name.sha256"; do
+            curl -fsSL --retry 5 -O "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/10.0.0-dx10/$file"
+          done
+          sha256sum --check --strict <(tr -d '\r' < "$name.sha256")
+      - uses: ./bench/measure
+        with:
+          base-name: dx10
+          base-binary: ${{ runner.temp }}/dx10/bazel-10.0.0-dx10-windows-x86_64.exe
+
+  build-without-175:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 40
+      - run: |
+          git diff --exit-code --stat "$LANDING" HEAD -- . ':!bench' ':!.github'
+          git diff "$MERGE^1" "$MERGE" -- src/main | git apply -R
+          git diff --stat
+          test "$(git diff --name-only)" = src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
+      - shell: pwsh
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      # As dx-release.yml builds it. Again if it fails, because that can be a download.
+      - run: |
+          for i in 1 2 3; do
+            if bazel --output_user_root=C:/b build -c opt --stamp --embed_label=10.0.0-dx11 \
+              --copt=-w --host_copt=-w //src:bazel.exe; then built=1; break; fi
+            sleep 60
+          done
+          [[ -n ${built-} ]]
+          mkdir out
+          cp bazel-bin/src/bazel.exe out/bazel-without-175.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-without-175
+          path: out
+          retention-days: 14
+
+  # What 175 gains.
+  against-without-175:
+    needs: build-without-175
+    runs-on: windows-latest
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: bench
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-without-175
+          path: ${{ runner.temp }}/without-175
+      - uses: ./bench/measure
+        with:
+          base-name: without-175
+          base-binary: ${{ runner.temp }}/without-175/bazel-without-175.exe

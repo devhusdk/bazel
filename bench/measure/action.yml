@@ -1,0 +1,46 @@
+name: measure
+description: Compares a Bazel binary with the dx11 one of the dry run on rules_dx.
+inputs:
+  base-name:
+    description: Name of the binary to compare with, in the results.
+    required: true
+  base-binary:
+    description: Its path.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: bazel-windows-x86_64
+        run-id: ${{ env.DRY_RUN }}
+        github-token: ${{ github.token }}
+        path: ${{ runner.temp }}/dx11
+    - uses: actions/checkout@v4
+      with:
+        repository: devhusdk/rules_dx
+        ref: ${{ env.RULES_DX }}
+        path: rules_dx
+        persist-credentials: false
+    - shell: bash
+      env:
+        BASE_NAME: ${{ inputs.base-name }}
+        BASE_BINARY: ${{ inputs.base-binary }}
+      run: |
+        # As in rules_dx's CI.
+        export BAZEL_SH="C:/Program Files/Git/usr/bin/bash.exe"
+        work=C:/cp
+        if [[ -d D:/ ]]; then work=D:/cp; fi
+        df -h
+        new=$RUNNER_TEMP/dx11/bazel-10.0.0-dx11-windows-x86_64.exe
+        for binary in "$BASE_BINARY" "$new"; do
+          "$binary" --ignore_all_rc_files --output_user_root="$work-version" version | grep '^Build label'
+          "$binary" --ignore_all_rc_files --output_user_root="$work-version" shutdown
+        done
+        python3 bench/prefetches_ab.py rules_dx "$work" "$RUNNER_TEMP/results" \
+          "$BASE_NAME" "$BASE_BINARY" dx11 "$new"
+    - uses: actions/upload-artifact@v4
+      if: ${{ !cancelled() }}
+      with:
+        name: results-against-${{ inputs.base-name }}
+        path: ${{ runner.temp }}/results
