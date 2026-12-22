@@ -23,6 +23,9 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -96,6 +99,51 @@ public final class SandboxModuleTest {
     assertThat(sandboxBase.getChild("stale_file.txt").exists()).isFalse();
 
     SandboxModule.checkSandboxBaseTopOnlyContainsPersistentDirs(sandboxBase);
+  }
+
+  @Test
+  public void cleanSandboxBaseOnFirstBuild_manyStaleTrees_neverDeletesOnCaller() throws Exception {
+    Thread caller = Thread.currentThread();
+    List<PathFragment> deletedOnCaller = new CopyOnWriteArrayList<>();
+    CountDownLatch release = new CountDownLatch(1);
+    FileSystem fs =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public void deleteTree(PathFragment path) throws IOException {
+            if (Thread.currentThread() == caller) {
+              deletedOnCaller.add(path);
+            } else {
+              try {
+                release.await();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+              }
+            }
+            super.deleteTree(path);
+          }
+        };
+    Scratch blockingScratch = new Scratch(fs);
+    Path base = blockingScratch.dir("/sandbox_base");
+    Path trashBase = base.getChild(AsynchronousTreeDeleter.MOVED_TRASH_DIR);
+    // More than the four threads and the queue can take.
+    for (int i = 0; i < 10; i++) {
+      blockingScratch.file("/sandbox_base/_moved_trash_dir/" + i + "/file", "stale");
+    }
+    SandboxModule sandboxModule = new SandboxModule();
+    sandboxModule.treeDeleter =
+        new AsynchronousTreeDeleter(trashBase, /* maxPendingDeletions= */ 1);
+
+    try {
+      sandboxModule.cleanSandboxBaseOnFirstBuild(base, trashBase, /* idleThreads= */ 4);
+    } finally {
+      release.countDown();
+    }
+
+    assertThat(deletedOnCaller).isEmpty();
+    sandboxModule.treeDeleter.shutdown();
+    assertThat(base.getDirectoryEntries()).containsExactly(trashBase);
+    assertThat(trashBase.getDirectoryEntries()).isEmpty();
   }
 
   @Test

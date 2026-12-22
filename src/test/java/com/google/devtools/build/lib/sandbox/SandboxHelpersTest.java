@@ -1435,6 +1435,43 @@ public class SandboxHelpersTest {
     }
   }
 
+  @Test
+  public void sandboxStash_trimRetriesFailedDeletions(@TestParameter boolean inMemoryStashes)
+      throws Exception {
+    Path sandboxBase = scratch.dir("/sandbox_stash_trim_retry");
+    SandboxOutputs outputs = SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of());
+    SandboxStash.stash.set(0);
+    TreeDeleter failing =
+        new SynchronousTreeDeleter() {
+          @Override
+          public void deleteTreeLater(Path path) throws IOException {
+            throw new IOException("error injected by test");
+          }
+        };
+
+    SandboxStash.initialize(
+        "ws", sandboxBase, stashOptions(inMemoryStashes), new SynchronousTreeDeleter());
+    try {
+      for (int i = 0; i < 3; i++) {
+        stashSandboxWithFile(sandboxBase, "Mnemonic", ImmutableMap.of(), outputs, "file.txt");
+      }
+      Path stashes = sandboxBase.getChild(SandboxStash.SANDBOX_STASH_BASE).getChild("Mnemonic");
+
+      SandboxStash.trim(1, failing);
+      assertThat(stashes.getDirectoryEntries())
+          .containsExactly(stashes.getChild("1"), stashes.getChild("2"), stashes.getChild("3"));
+
+      SandboxStash.trim(1, deleteLaterOnly());
+      assertThat(stashes.getDirectoryEntries()).containsExactly(stashes.getChild("3"));
+    } finally {
+      SandboxStash.initialize(
+          "ws",
+          sandboxBase,
+          Options.parse(SandboxOptions.class, "--noreuse_sandbox_directories").getOptions(),
+          null);
+    }
+  }
+
   /** Fails if it is asked for a deletion that may happen on the calling thread. */
   private static TreeDeleter deleteLaterOnly() {
     return new TreeDeleter() {

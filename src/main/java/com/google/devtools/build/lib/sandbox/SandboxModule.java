@@ -415,7 +415,8 @@ public final class SandboxModule extends BlazeModule {
         for (Dirent dirent : staleTrash.readdir(Symlinks.NOFOLLOW)) {
           Path childPath = staleTrash.getChild(dirent.getName());
           if (dirent.getType() == Dirent.Type.DIRECTORY) {
-            treeDeleter.deleteTree(childPath);
+            // A killed server can leave any number of trees, and the build waits for this loop.
+            treeDeleter.deleteTreeLater(childPath);
           } else {
             childPath.delete();
           }

@@ -40,8 +40,9 @@ public interface TreeDeleter {
    * Like {@link #deleteTree}, but an asynchronous deleter never deletes the tree on the calling
    * thread, no matter how many deletions are pending.
    *
-   * <p>Meant for trees that were kept on purpose until now. There can be many of them at once, but
-   * they don't take up more disk space while they wait.
+   * <p>Meant for trees that are already on disk when a command starts or ends, so that nobody has
+   * to wait for them. There is no limit on how many can be pending. Until they are deleted, they
+   * take up disk space in addition to what later commands create.
    *
    * @throws IOException if an error occurs while deleting the tree, or if an asynchronous deleter
    *     can't move the tree away, in which case it stays where it is
