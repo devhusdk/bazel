@@ -27,15 +27,16 @@ jobs:
             os: ubuntu-24.04
           - job: windows
             os: windows-2022
-          # The merged tree without one change at a time: the change's tests have to fail.
-          - job: linux-cases
+          # All Java and C++ tests build on the merged tree. Then 155's tests have to fail without
+          # its effects.
+          - job: linux-build
             os: ubuntu-24.04
-          # Off while HEADS leaves out 130 and 138, which have all of its tests.
-          # - job: windows-cases
-          #   os: windows-2022
-          # Commits for upstream's master.
-          - job: linux-master
-            os: ubuntu-24.04
+          # Off, because 50975992989 ran them: the merged tree without one change at a time, whose
+          # tests have to fail, and the commits for upstream's master. See CASES_DONE in prs.py.
+          # - job: linux-cases
+          #   os: ubuntu-24.04
+          # - job: linux-master
+          #   os: ubuntu-24.04
     runs-on: ${{ matrix.os }}
     timeout-minutes: 355
     env:
@@ -50,6 +51,9 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           # rules_android fails if these point to an SDK that isn't there.
           printf '%s=\n' ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK_HOME >> "$GITHUB_ENV"
+          # Bazel's server needs a Latin-1 locale for file names that aren't UTF-8, and
+          # starlark_repository_test has one. The image has only UTF-8 locales.
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
           # Without user namespaces, remote_execution_sandboxing_test skips its tests.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Prepare Windows

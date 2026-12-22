@@ -22,28 +22,47 @@ HEADS = {
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    # Waits for a review of its new head, which run 50974344907 tests.
-    130: "",
-    # Waits for a fix after its review.
-    132: "",
-    # Run 50971607846 tests these two first: with a broken launcher, all Windows tests would fail.
-    # Then 868af4d480cb2839557fbc61989a308eaac24de2 and ac99bd58c4a624532e9ff68d555ec5c45f6ac320.
-    137: "",
-    138: "",
-    # Their own runs have the must-fail checks of 140, 141, 144 and 123.
+    154: "3cccdc7c8ac37b3745e9d870b4be48c3ffc0dd1f",
+    # Contains 154.
+    130: "c3a7b68b0977577c8d366e17ef817a4aedae75d3",
+    132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
+    137: "868af4d480cb2839557fbc61989a308eaac24de2",
+    # Stacked on 137. Gets one more commit, for java.exe at a path of 260 or more characters.
+    138: "9bb3e3c55c2024994b5fa9d3e9b41bf6ee8690f8",
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
     141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
-    123: "cd70f2cfa9df32d10c1c97c8efc0243fb88659cb",
+    135: "eed7e299e18fb599500dc6ca9cd9dba545c85ab9",
+    145: "0e3caaf02d10add6839ee84a5ebb3c6f56a90ae4",
+    148: "f315076aee2756f21a460b2249ed139065ef13b0",
+    # Stacked on 148.
+    150: "ed4818f245453c7352f547823cb691151942e4c3",
+    155: "08eb7089b77ac2630093fba6583932986817a7c1",
+    157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
+    # Only bazel_downloader.cfg: the downloads of all jobs test it.
+    158: "7ba1c07e99da99d90c3d5f1784a55286382ab96d",
+    123: "575d1e30c216f5acb8dda34958c473817e52a21e",
 }
 
 # PRs to test, for example (140, 141) after only their heads changed. Empty: all of them. Every
 # head is merged either way.
 ONLY: Tuple[int, ...] = ()
 
+# PRs whose cases below already ran at the heads above: 132's in run 50953948000, the others' in
+# 50975992989. Take a PR out if its cases were red there or its head has changed, and turn
+# linux-cases on in the workflow.
+CASES_DONE: Tuple[int, ...] = (134, 128, 133, 139, 124, 129, 125, 131, 132)
+
+# Everything here has to build on the merged tree, by job. One PR can change what another one's
+# tests use, and most of these targets aren't in TESTS.
+BUILDS: Dict[str, Sequence[str]] = {
+    "linux-build": ("//src/test/java/...", "//src/test/cpp/..."),
+}
+
 _LIB = "//src/test/java/com/google/devtools/build/lib"
 _PY = "//src/test/py/bazel"
 _REMOTE = "//src/test/shell/bazel/remote"
+_TOOLCHAINS = f"{_LIB}/skyframe/toolchains"
 
 _FETCH_REASON_TESTS = (
     f"{_PY}:repo_contents_cache_test",
@@ -55,6 +74,11 @@ _FETCH_REASON_OTHER_TESTS = (
     f"{_LIB}/bazel/repository:RepositoryTests",
     f"{_LIB}/remote:RemoteTests",
     f"{_LIB}/rules:rules_tests",
+)
+_LAUNCHER_TESTS = (
+    f"{_PY}:launcher_test",
+    "//src/tools/launcher:launcher_test",
+    "//src/tools/launcher/util:util_test",
 )
 _GLOB_TESTS = (
     f"{_LIB}/skyframe:GlobFunctionTest",
@@ -113,13 +137,14 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
         ),
         125: _FETCH_REASON_TESTS + _FETCH_REASON_OTHER_TESTS + (f"{_LIB}/profiler:ProfilerTests",),
         131: _GLOB_LOADING_TESTS,
+        154: (f"{_LIB}/worker:WorkerTests",),
         130: (
             f"{_LIB}/worker:WorkerTests",
             f"{_LIB}/sandbox:SmallTests",
             "//src/test/shell/integration:bazel_sandboxed_worker_test",
             "//src/test/shell/integration:bazel_worker_multiplexer_test",
         ),
-        132: _GLOB_LOADING_TESTS,
+        132: _GLOB_LOADING_TESTS + (f"{_LIB}/skyframe:ExternalRepositoryGlobIntegrationTest",),
         140: (
             f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
             f"{_LIB}/bazel/repository:RepositoryTests",
@@ -152,6 +177,40 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/bazel/repository:RepositoryTests",
             f"{_PY}:repo_contents_cache_test",
         ),
+        135: (
+            "//src/test/shell/integration:target_compatible_with_test",
+            "//src/test/shell/integration:build_event_stream_test",
+        ),
+        145: (
+            f"{_TOOLCHAINS}:ConstraintValueLookupUtilTest",
+            f"{_TOOLCHAINS}:PlatformLookupUtilTest",
+            f"{_TOOLCHAINS}:RegisteredExecutionPlatformsFunctionTest",
+            f"{_TOOLCHAINS}:RegisteredToolchainsFunctionTest",
+            f"{_TOOLCHAINS}:SingleToolchainResolutionFunctionTest",
+            f"{_TOOLCHAINS}:ToolchainResolutionFunctionTest",
+            f"{_TOOLCHAINS}:ToolchainTypeLookupUtilTest",
+            f"{_TOOLCHAINS}:ToolchainsForTargetsTest",
+            f"{_LIB}/skyframe/serialization/analysis:BazelSkycacheIntegrationTest",
+        ),
+        148: (
+            f"{_PY}:remote_repo_contents_cache_test",
+            f"{_REMOTE}:build_without_the_bytes_test",
+            f"{_LIB}/remote:RemoteTests",
+        ),
+        150: (
+            f"{_PY}:remote_repo_contents_cache_test",
+            f"{_PY}:runfiles_test",
+            f"{_LIB}/exec:ExecTests",
+            f"{_LIB}/exec/local:ExecLocalTests",
+            f"{_LIB}/worker:WorkerTests",
+        ),
+        155: (
+            f"{_LIB}/actions:ActionsTests",
+            f"{_LIB}/exec:ExecTests",
+            f"{_LIB}/sandbox:SmallTests",
+            f"{_LIB}/worker:WorkerTests",
+        ),
+        157: (f"{_LIB}/skyframe:LocalRepositoryLookupFunctionTest",),
     },
     "windows": {
         134: (
@@ -176,14 +235,17 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_PY}:repo_contents_cache_test",
         ),
         125: _FETCH_REASON_TESTS,
-        137: (
-            f"{_PY}:launcher_test",
-            "//src/tools/launcher:launcher_test",
+        154: (
+            f"{_LIB}/worker:WorkerTests",
+            f"{_PY}:bazel_windows_symlinks_test",
         ),
-        138: (
-            f"{_PY}:launcher_test",
-            "//src/tools/launcher:launcher_test",
+        130: (
+            f"{_LIB}/worker:WorkerTests",
+            f"{_LIB}/sandbox:SmallTests",
+            f"{_PY}:bazel_windows_symlinks_test",
         ),
+        137: _LAUNCHER_TESTS,
+        138: _LAUNCHER_TESTS,
         # repository_abort_test has the tag no_windows.
         140: (
             f"{_LIB}/bazel/repository/decompressor:DecompressorTests",
@@ -210,13 +272,10 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_LIB}/bazel/repository/cache:RepositoryCacheTests",
             f"{_PY}:repo_contents_cache_test",
         ),
-    },
-    # The merged tree in the job that then tests the Windows cases.
-    "windows-cases": {
-        130: (
-            f"{_LIB}/worker:WorkerTests",
-            f"{_LIB}/sandbox:SmallTests",
-            f"{_PY}:bazel_windows_symlinks_test",
+        148: (f"{_PY}:remote_repo_contents_cache_test",),
+        150: (
+            f"{_PY}:remote_repo_contents_cache_test",
+            f"{_PY}:runfiles_test",
         ),
     },
 }
@@ -253,6 +312,8 @@ class Case:
     paths: Sequence[str] = ("src/main",)
     # Files that go back to BASE, for changes that can't be taken back one by one.
     restore: Sequence[str] = ()
+    # (file, text, new text), for changes that the tests don't compile without.
+    replace: Sequence[Tuple[str, str, str]] = ()
     # These may pass or fail with this message, for tests that depend on timing.
     may_fail: Dict[str, str] = dataclasses.field(default_factory=dict)
     runs_per_test: int = 1
@@ -288,6 +349,9 @@ _FETCH_REASON_FAILURES_BEFORE_ALL = {
 # 125 and 133 for upstream's master.
 _MASTER_125 = "1aa75e32ed90c1669dd755975ee01717e768f9a6"
 
+_RESOURCE_MANAGER = "src/main/java/com/google/devtools/build/lib/actions/ResourceManager.java"
+
+# The cases of 130, 135, 137, 138, 140, 141, 144, 145, 148, 150 and 123 are in their own runs.
 # Every case builds on what the one before it left, so cases with similar sources are neighbours.
 CASES = [
     Case(
@@ -434,27 +498,32 @@ CASES = [
         targets=_FETCH_REASON_TESTS,
         fails=_FETCH_REASON_FAILURES_BEFORE_ALL,
     ),
+    # Marks no spawn as completing an action, and lets those that a test marks wait like others.
     Case(
-        job="windows-cases",
-        pr=130,
-        name="without the change",
-        revert=[130],
-        targets=[f"{_PY}:bazel_windows_symlinks_test"],
+        job="linux-build",
+        pr=155,
+        name="without the two effects of the change",
+        replace=[
+            (
+                _RESOURCE_MANAGER,
+                "return spawn.completesStartedAction() ? LOCAL_COMPLETING : LOCAL;",
+                "return LOCAL;",
+            ),
+            (
+                _RESOURCE_MANAGER,
+                "case LOCAL_COMPLETING -> localCompletingRequests.addLast(waitingRequest);",
+                "case LOCAL_COMPLETING -> localRequests.addLast(waitingRequest);",
+            ),
+        ],
+        targets=[f"{_LIB}/actions:ActionsTests", f"{_LIB}/exec:ExecTests"],
         fails={
-            "BazelWindowsSymlinksTest#testJavacWorkerStartsInWorkerSandbox": r"Unable to load|is not false : .*\Wbin\Wjava\.exe",
-        },
-    ),
-    Case(
-        job="windows-cases",
-        pr=138,
-        name="without the change",
-        # 137 changes the same lines.
-        restore=["src/tools/launcher/java_launcher.cc", "src/tools/launcher/launcher.cc"],
-        targets=["//src/tools/launcher:launcher_test", f"{_PY}:launcher_test"],
-        fails={
-            # The launcher ends the test process, so there is no result for the test case itself.
-            "#launcher_test": r"(?=.*LauncherManifestTest\.ResolvesNonAsciiAndEscapedKeys).*path doesn't exist in MANIFEST",
-            "LauncherTest#testWindowsJavaLauncherNonAsciiClasspathInFlagfile": r"Lists differ: \['false'\] != \['true'\]",
+            "ResourceManagerTest#testRelease_localCompletingBeforeEarlierLocal": r"expected *: 1",
+            "StandaloneTestStrategyTest#xmlGeneratingSpawnDoesNotInheritTestResourceDeclarations": (
+                r"expected *: LOCAL_COMPLETING"
+            ),
+            "StandaloneTestStrategyTest#xmlGeneratingSpawnWithLegacyMnemonicDoesNotInheritTestResourceDeclarations": (
+                r"expected *: LOCAL_COMPLETING"
+            ),
         },
     ),
 ]

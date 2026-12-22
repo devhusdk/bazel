@@ -31,6 +31,8 @@ UNION_MERGED = (
     ".github/workflows/dx-release.yml",
     # Imports.
     "src/test/java/com/google/devtools/build/lib/skyframe/GlobsFunctionTest.java",
+    # 132 has the tests that 131 adds, and more.
+    "src/test/java/com/google/devtools/build/lib/skyframe/PackageFunctionTest.java",
 )
 
 # In these files two PRs add a test after the last one. Git's conflict leaves out the lines that both
@@ -45,6 +47,7 @@ CONFLICT = re.compile(r"^<<<<<<< .*?\n(.*?)^=======\n(.*?)^>>>>>>> .*?\n", re.DO
 
 # Maven Central often answers "429 Too Many Requests". The lines have to be in this order: Bazel
 # tries the mirror first, then the original.
+MAVEN_MIRROR_HOST = "maven-central.storage-download.googleapis.com"
 MAVEN_MIRROR = r"""
 rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1
 rewrite (repo1.maven.org)/(.*) https://$1/$2
@@ -146,6 +149,12 @@ class Sources:
             self.take_back(change, case.paths)
         if case.restore:
             self.git("checkout", "-q", prs.BASE, "--", *case.restore)
+        for name, old, new in case.replace:
+            path = self.path / name
+            text = path.read_bytes().decode()
+            if text.count(old) != 1:
+                raise RuntimeError(f"{name} has {text.count(old)} times: {old}")
+            path.write_bytes(text.replace(old, new).encode())
         return self.git("diff", "--stat", start).decode().strip()
 
 
@@ -228,6 +237,24 @@ def read_events(event_file, targets):
     return results
 
 
+def not_built(event_file):
+    failed = set()
+    with open(event_file, encoding="utf-8") as lines:
+        for line in lines:
+            event = json.loads(line)
+            for kind in ("targetCompleted", "configuredLabel", "unconfiguredLabel"):
+                if kind not in event.get("id", {}):
+                    continue
+                label = event["id"][kind]["label"]
+                if "aborted" in event:
+                    # Targets that aren't for this platform.
+                    if event["aborted"].get("reason") != "SKIPPED":
+                        failed.add(f"{label}: {event['aborted'].get('reason')}")
+                elif kind == "targetCompleted" and not event.get("completed", {}).get("success"):
+                    failed.add(f"{label}: FAILED TO BUILD")
+    return sorted(failed)
+
+
 class Bazel:
     def __init__(self, sources, logs):
         self.sources = sources
@@ -241,7 +268,8 @@ class Bazel:
     def fetch(self, targets, flags):
         # The next checkout takes this back.
         config = self.sources.path / "bazel_downloader.cfg"
-        if MAVEN_MIRROR not in config.read_text(encoding="utf-8"):
+        # 158 adds the same.
+        if MAVEN_MIRROR_HOST not in config.read_text(encoding="utf-8"):
             with open(config, "a", encoding="utf-8", newline="\n") as lines:
                 lines.write(MAVEN_MIRROR)
         # A download that fails would count as a failed test.
@@ -253,10 +281,30 @@ class Bazel:
                 return
         raise RuntimeError("the external repositories of the tests can't be fetched")
 
+    def next_event_file(self):
+        self.count += 1
+        return self.logs / f"events{self.count}.json"
+
+    def build_tests(self, patterns):
+        """Builds all tests of the patterns and returns what is wrong."""
+        # Again if it fails, because that can be a download. What has been built stays.
+        for _ in range(3):
+            event_file = self.next_event_file()
+            exit_code = self.run(
+                "build",
+                "--keep_going",
+                "--build_tests_only",
+                "--verbose_failures",
+                f"--build_event_json_file={event_file}",
+                *patterns,
+            )
+            if exit_code == 0:
+                return []
+        return [f"bazel build failed with exit code {exit_code}", *not_built(event_file)]
+
     def test(self, targets, runs_per_test=1):
         self.fetch(targets, TEST_FLAGS)
-        self.count += 1
-        event_file = self.logs / f"events{self.count}.json"
+        event_file = self.next_event_file()
         exit_code = self.run(
             "test",
             *TEST_FLAGS,
@@ -362,7 +410,11 @@ def check_fails(case, results):
 
 
 def cases_of(job):
-    return [case for case in prs.CASES if case.job == job and is_tested(case.pr)]
+    return [
+        case
+        for case in prs.CASES
+        if case.job == job and is_tested(case.pr) and case.pr not in prs.CASES_DONE
+    ]
 
 
 def main():
@@ -389,6 +441,9 @@ def main():
     bazel = Bazel(sources, logs)
 
     sources.check_out(sources.merged)
+    patterns = prs.BUILDS.get(options.job)
+    if patterns:
+        report.result(f"merged, build of {' '.join(patterns)}", bazel.build_tests(patterns))
     results = {}
     # The last ones first: the tests of 134 take the longest.
     for pr, targets in reversed(list(tests.items())):
