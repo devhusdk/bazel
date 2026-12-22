@@ -99,19 +99,24 @@ public final class SpawnStrategyResolver implements ActionContext {
 
   private static String getNoUsableStrategyAdvice(Spawn spawn) {
     String strategyFlags =
-        "Your --spawn_strategy, --genrule_strategy, --strategy and/or"
-            + " --allowed_strategies_by_exec_platform flags are probably too strict.";
+        "--spawn_strategy, --genrule_strategy, --strategy and/or"
+            + " --allowed_strategies_by_exec_platform";
     if (!Spawns.usesPathMapping(spawn)) {
-      return strategyFlags;
+      return "Your " + strategyFlags + " flags are probably too strict.";
     }
-    // With no-sandbox, this also happens with the default strategies: the sandboxed ones reject the
-    // spawn because of the tag and the local one rejects it because of its mapped paths.
-    String reason =
+    // This can also happen without any strategy flags, if none of the default strategies both
+    // supports the spawn and can run it outside the main execroot. Turning off path mapping may not
+    // be enough either: apart from the local strategy, which runs all spawns without mapped paths,
+    // the available strategies may reject the spawn for another reason, such as its tags.
+    String usableStrategies =
         Spawns.mayBeSandboxed(spawn)
-            ? strategyFlags
-            : "The spawn is marked as no-sandbox, which rules out the sandboxed strategies.";
-    return reason
-        + " Path mapping is enabled by --experimental_output_paths=strip. To run the spawn without"
-        + " it, pass --experimental_output_paths=off.";
+            ? "a sandboxed, worker or remote strategy"
+            : "a worker or remote strategy, since the spawn is marked as no-sandbox";
+    return "Path mapping is enabled by --experimental_output_paths=strip and needs "
+        + usableStrategies
+        + ". If one of them supports the spawn, allow it with "
+        + strategyFlags
+        + ". To run the spawn without path mapping, pass --experimental_output_paths=off and allow"
+        + " the local strategy.";
   }
 }

@@ -98,8 +98,8 @@ function test_path_stripping_local_fails() {
     --strategy=Javac=local \
     //src/main/java/com/example:Main &> $TEST_log && fail "build succeeded unexpectedly"
   expect_log 'Javac spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
-  expect_log '--strategy and/or --allowed_strategies_by_exec_platform flags are probably too strict'
-  expect_log 'pass --experimental_output_paths=off'
+  expect_log 'enabled by --experimental_output_paths=strip and needs a sandboxed, worker or remote strategy'
+  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
 
   bazel build -c fastbuild \
     --disk_cache=$cache_dir \
@@ -482,12 +482,13 @@ load(":defs.bzl", "my_rule")
 my_rule(name = "no_sandbox_target")
 EOF
 
-  # No strategy flags: the default strategies can't run this action either.
+  # No strategy flags: without a worker or remote execution, the default strategies can't run this
+  # action.
   bazel build --experimental_output_paths=strip \
     //pkg:no_sandbox_target &> $TEST_log && fail "build succeeded unexpectedly"
   expect_log 'MyAction spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
-  expect_log 'marked as no-sandbox'
-  expect_log 'pass --experimental_output_paths=off'
+  expect_log 'needs a worker or remote strategy, since the spawn is marked as no-sandbox'
+  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
   expect_not_log 'flags are probably too strict'
 
   bazel build --experimental_output_paths=off \

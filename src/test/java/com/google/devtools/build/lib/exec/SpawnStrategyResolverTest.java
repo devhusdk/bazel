@@ -20,6 +20,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ObjectArrays;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
 import com.google.devtools.build.lib.actions.PathMapper;
 import com.google.devtools.build.lib.actions.Spawn;
@@ -47,10 +48,16 @@ public final class SpawnStrategyResolverTest {
         }
       };
 
+  private static final String RUN_UNMAPPED_ADVICE =
+      "To run the spawn without path mapping, pass --experimental_output_paths=off and allow the"
+          + " local strategy.";
+
   // These accept the same spawns as the strategies of the same name.
   private final SpawnStrategy local =
       createStrategy("local", spawn -> !Spawns.usesPathMapping(spawn));
   private final SpawnStrategy sandboxed = createStrategy("sandboxed", Spawns::mayBeSandboxed);
+  private final SpawnStrategy worker = createStrategy("worker", Spawns::supportsWorkers);
+  private final SpawnStrategy remote = createStrategy("remote", Spawns::mayBeExecutedRemotely);
 
   @Test
   public void pathMappedSpawn_skipsLocal() throws Exception {
@@ -72,22 +79,53 @@ public final class SpawnStrategyResolverTest {
         .contains(
             "CppCompile spawn, which requires sandboxing due to path mapping, cannot be executed"
                 + " with any of the available strategies: [local].");
-    assertThat(e).hasMessageThat().contains("--spawn_strategy");
-    assertThat(e).hasMessageThat().contains("--experimental_output_paths=strip");
-    assertThat(e).hasMessageThat().contains("pass --experimental_output_paths=off");
+    assertThat(e)
+        .hasMessageThat()
+        .contains(
+            "Path mapping is enabled by --experimental_output_paths=strip and needs a sandboxed,"
+                + " worker or remote strategy.");
+    assertThat(e).hasMessageThat().contains("allow it with --spawn_strategy");
+    assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
+    // These can be the default strategies, so the flags needn't be at fault.
+    assertThat(e).hasMessageThat().doesNotContain("too strict");
   }
 
   @Test
-  public void pathMappedNoSandboxSpawn_errorNamesTagInsteadOfStrategyFlags() throws Exception {
+  public void pathMappedNoSandboxSpawn_errorDoesNotSuggestSandboxedStrategy() throws Exception {
     Spawn spawn =
         createSpawnBuilder().withExecutionInfo("no-sandbox", "").setPathMapper(PATH_MAPPER).build();
 
     UserExecException e = assertNoUsableStrategy(spawn, sandboxed, local);
 
     assertThat(e).hasMessageThat().contains("strategies: [sandboxed, local].");
-    assertThat(e).hasMessageThat().contains("no-sandbox");
-    assertThat(e).hasMessageThat().contains("pass --experimental_output_paths=off");
+    assertThat(e)
+        .hasMessageThat()
+        .contains("needs a worker or remote strategy, since the spawn is marked as no-sandbox.");
+    assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
     assertThat(e).hasMessageThat().doesNotContain("too strict");
+  }
+
+  @Test
+  public void pathMappedNoSandboxSpawn_onlySandboxed_errorNamesLocalStrategy() throws Exception {
+    assertNeedsLocalStrategyWithoutPathMapping(
+        createSpawnBuilder().withExecutionInfo("no-sandbox", ""), sandboxed);
+  }
+
+  @Test
+  public void pathMappedSpawnWithoutWorkerSupport_onlyWorker_errorNamesLocalStrategy()
+      throws Exception {
+    assertNeedsLocalStrategyWithoutPathMapping(createSpawnBuilder(), worker);
+  }
+
+  @Test
+  public void pathMappedNoRemoteSpawn_onlyRemote_errorNamesLocalStrategy() throws Exception {
+    assertNeedsLocalStrategyWithoutPathMapping(
+        createSpawnBuilder().withExecutionInfo("no-remote", ""), remote);
+  }
+
+  @Test
+  public void pathMappedSpawn_noAvailableStrategies_errorNamesLocalStrategy() throws Exception {
+    assertNeedsLocalStrategyWithoutPathMapping(createSpawnBuilder());
   }
 
   @Test
@@ -115,21 +153,38 @@ public final class SpawnStrategyResolverTest {
     return e;
   }
 
+  /**
+   * Checks that the given strategies can't run the spawn without path mapping either, that the
+   * local strategy can, and that the error for the path mapped spawn says to allow it.
+   */
+  private void assertNeedsLocalStrategyWithoutPathMapping(
+      SpawnBuilder spawnBuilder, SpawnStrategy... strategies) throws Exception {
+    Spawn unmappedSpawn = spawnBuilder.build();
+    assertNoUsableStrategy(unmappedSpawn, strategies);
+    assertThat(
+            new SpawnStrategyResolver()
+                .resolve(unmappedSpawn, createContext(ObjectArrays.concat(strategies, local))))
+        .containsExactly(local);
+
+    UserExecException e =
+        assertNoUsableStrategy(spawnBuilder.setPathMapper(PATH_MAPPER).build(), strategies);
+    assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
+  }
+
   private static SpawnBuilder createSpawnBuilder() {
     // The registry rejects spawns without an execution platform.
     return new SpawnBuilder().withPlatform(PlatformInfo.EMPTY_PLATFORM_INFO);
   }
 
-  /** Returns a context in which all spawns use the given strategies, in this order. */
+  /** Returns a context in which only the given strategies are available, in this order. */
   private static ActionExecutionContext createContext(SpawnStrategy... strategies)
       throws Exception {
     SpawnStrategyRegistry.Builder builder = SpawnStrategyRegistry.builder();
-    ImmutableList.Builder<String> names = ImmutableList.builder();
-    for (SpawnStrategy strategy : strategies) {
+    // Strategies registered later come first.
+    for (SpawnStrategy strategy : ImmutableList.copyOf(strategies).reverse()) {
       builder.registerStrategy(strategy, strategy.toString());
-      names.add(strategy.toString());
     }
-    SpawnStrategyRegistry registry = builder.setDefaultStrategies(names.build()).build();
+    SpawnStrategyRegistry registry = builder.build();
     ActionExecutionContext context = mock(ActionExecutionContext.class);
     when(context.getContext(SpawnStrategyRegistry.class)).thenReturn(registry);
     return context;
