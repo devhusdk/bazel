@@ -404,15 +404,17 @@ public class BuildRequest implements OptionsProvider {
     return warnings;
   }
 
-  /** Creates a new TopLevelArtifactContext from this build request. */
+  /**
+   * Creates a new TopLevelArtifactContext from this build request.
+   *
+   * <p>The targets whose tests this request runs need {@code
+   * TopLevelArtifactHelper.contextForTestedTarget} of it.
+   */
   public TopLevelArtifactContext getTopLevelArtifactContext() {
     BuildRequestOptions buildOptions = getBuildOptions();
     return new TopLevelArtifactContext(
         getOptions(ExecutionOptions.class).getTestStrategy().equals("exclusive"),
-        OutputGroupInfo.determineOutputGroups(
-            buildOptions.getOutputGroups(),
-            validationMode(),
-            /* shouldRunTests= */ shouldRunTests()),
+        OutputGroupInfo.determineOutputGroups(buildOptions.getOutputGroups(), validationMode()),
         buildOptions.getIncompatibleFailOnUnknownOutputGroups(),
         /* forRunCommand= */ commandName.equals("run"));
   }

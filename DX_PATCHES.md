@@ -383,6 +383,9 @@ Not filed yet:
   files were only requested after the download, and each of the two Skyframe restarts that followed
   downloaded the file again. In rules_dx, which patches 36 modules, that was 72 of 543 downloads of a
   cold module resolution.
+- Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
+  tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
+  both run the tests and build only group `x` of the other targets.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

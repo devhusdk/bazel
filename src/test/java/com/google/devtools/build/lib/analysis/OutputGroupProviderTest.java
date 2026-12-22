@@ -15,212 +15,123 @@
 package com.google.devtools.build.lib.analysis;
 
 import static com.google.common.truth.Truth.assertThat;
-import static com.google.devtools.build.lib.analysis.OutputGroupInfo.DEFAULT;
 import static com.google.devtools.build.lib.analysis.OutputGroupInfo.determineOutputGroups;
 import static java.util.Arrays.asList;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.analysis.OutputGroupInfo.ValidationMode;
-import com.google.testing.junit.testparameterinjector.TestParameter;
-import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.util.Set;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
 
 /** Tests for {@link OutputGroupInfo}. */
-@RunWith(TestParameterInjector.class)
+@RunWith(JUnit4.class)
 public final class OutputGroupProviderTest {
 
   @Test
-  public void testDetermineOutputGroupsOverridesDefaults(@TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsOverridesDefaults() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("a", "b", "c"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(shouldRunTests, "a", "b", "c"));
+            ImmutableSet.of("x", "y", "z"), asList("a", "b", "c"), ValidationMode.OFF);
+    assertThat(outputGroups).containsExactly("a", "b", "c");
   }
 
   @Test
-  public void testDetermineOutputGroupsAddsToDefaults(@TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsAddsToDefaults() {
     Set<String> outputGroups =
-        determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("+a"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(shouldRunTests, "x", "y", "z", "a"));
+        determineOutputGroups(ImmutableSet.of("x", "y", "z"), asList("+a"), ValidationMode.OFF);
+    assertThat(outputGroups).containsExactly("x", "y", "z", "a");
   }
 
   @Test
-  public void testDetermineOutputGroupsRemovesFromDefaults(@TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsRemovesFromDefaults() {
     Set<String> outputGroups =
-        determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("-y"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(outputGroupsWithDefaultIfRunningTests(shouldRunTests, "x", "z"));
+        determineOutputGroups(ImmutableSet.of("x", "y", "z"), asList("-y"), ValidationMode.OFF);
+    assertThat(outputGroups).containsExactly("x", "z");
   }
 
   @Test
-  public void testDetermineOutputGroupsMixedOverrideAdditionOverrides(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsMixedOverrideAdditionOverrides() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("a", "+b"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
+            ImmutableSet.of("x", "y", "z"), asList("a", "+b"), ValidationMode.OFF);
     // The plain "a" causes the default output groups to be overridden.
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(outputGroupsWithDefaultIfRunningTests(shouldRunTests, "a", "b"));
+    assertThat(outputGroups).containsExactly("a", "b");
   }
 
   @Test
-  public void testDetermineOutputGroupsIgnoresUnknownGroup(@TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsIgnoresUnknownGroup() {
     Set<String> outputGroups =
-        determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("-foo"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
+        determineOutputGroups(ImmutableSet.of("x", "y", "z"), asList("-foo"), ValidationMode.OFF);
     // "foo" doesn't exist, but that shouldn't be a problem.
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(shouldRunTests, "x", "y", "z"));
+    assertThat(outputGroups).containsExactly("x", "y", "z");
   }
 
   @Test
-  public void testDetermineOutputGroupsRemovesPreviouslyAddedGroup(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsRemovesPreviouslyAddedGroup() {
     Set<String> outputGroups;
     outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("+a", "-a"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(shouldRunTests, "x", "y", "z"));
+            ImmutableSet.of("x", "y", "z"), asList("+a", "-a"), ValidationMode.OFF);
+    assertThat(outputGroups).containsExactly("x", "y", "z");
 
     // Order matters here.
     outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("-a", "+a"),
-            ValidationMode.OFF,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(shouldRunTests, "x", "y", "z", "a"));
+            ImmutableSet.of("x", "y", "z"), asList("-a", "+a"), ValidationMode.OFF);
+    assertThat(outputGroups).containsExactly("x", "y", "z", "a");
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsValidationGroup(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsValidationGroup() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList(),
-            ValidationMode.OUTPUT_GROUP,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "x", "y", "z", OutputGroupInfo.VALIDATION));
+            ImmutableSet.of("x", "y", "z"), asList(), ValidationMode.OUTPUT_GROUP);
+    assertThat(outputGroups).containsExactly("x", "y", "z", OutputGroupInfo.VALIDATION);
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsValidationGroupAfterOverride(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsValidationGroupAfterOverride() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("foo"),
-            ValidationMode.OUTPUT_GROUP,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "foo", OutputGroupInfo.VALIDATION));
+            ImmutableSet.of("x", "y", "z"), asList("foo"), ValidationMode.OUTPUT_GROUP);
+    assertThat(outputGroups).containsExactly("foo", OutputGroupInfo.VALIDATION);
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsValidationGroupAfterAdd(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsValidationGroupAfterAdd() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("+a"),
-            ValidationMode.OUTPUT_GROUP,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "x", "y", "z", "a", OutputGroupInfo.VALIDATION));
+            ImmutableSet.of("x", "y", "z"), asList("+a"), ValidationMode.OUTPUT_GROUP);
+    assertThat(outputGroups).containsExactly("x", "y", "z", "a", OutputGroupInfo.VALIDATION);
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsValidationGroupAfterRemove(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsValidationGroupAfterRemove() {
     Set<String> outputGroups =
         determineOutputGroups(
-            ImmutableSet.of("x", "y", "z"),
-            asList("-x"),
-            ValidationMode.OUTPUT_GROUP,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "y", "z", OutputGroupInfo.VALIDATION));
+            ImmutableSet.of("x", "y", "z"), asList("-x"), ValidationMode.OUTPUT_GROUP);
+    assertThat(outputGroups).containsExactly("y", "z", OutputGroupInfo.VALIDATION);
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsValidationGroupDespiteRemove(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsValidationGroupDespiteRemove() {
     Set<String> outputGroups =
         determineOutputGroups(
             ImmutableSet.of("x", "y", "z"),
             asList("-" + OutputGroupInfo.VALIDATION),
-            ValidationMode.OUTPUT_GROUP,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "x", "y", "z", OutputGroupInfo.VALIDATION));
+            ValidationMode.OUTPUT_GROUP);
+    assertThat(outputGroups).containsExactly("x", "y", "z", OutputGroupInfo.VALIDATION);
   }
 
   @Test
-  public void testDetermineOutputGroupsContainsTopLevelValidationGroup(
-      @TestParameter boolean shouldRunTests) {
+  public void testDetermineOutputGroupsContainsTopLevelValidationGroup() {
     Set<String> outputGroups =
         determineOutputGroups(
             ImmutableSet.of("x", "y", "z"),
             asList("-" + OutputGroupInfo.VALIDATION_TOP_LEVEL),
-            ValidationMode.ASPECT,
-            /*shouldRunTests=*/ shouldRunTests);
-    assertThat(outputGroups)
-        .containsExactlyElementsIn(
-            outputGroupsWithDefaultIfRunningTests(
-                shouldRunTests, "x", "y", "z", OutputGroupInfo.VALIDATION_TOP_LEVEL));
-  }
-
-  private static Iterable<String> outputGroupsWithDefaultIfRunningTests(
-      boolean shouldRunTests, String... groups) {
-    ImmutableList.Builder<String> result = ImmutableList.builder();
-    result.add(groups);
-    if (shouldRunTests) {
-      result.add(DEFAULT);
-    }
-    return result.build();
+            ValidationMode.ASPECT);
+    assertThat(outputGroups).containsExactly("x", "y", "z", OutputGroupInfo.VALIDATION_TOP_LEVEL);
   }
 }
