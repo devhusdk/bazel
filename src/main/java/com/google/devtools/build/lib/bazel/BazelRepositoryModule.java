@@ -905,8 +905,9 @@ public class BazelRepositoryModule extends BlazeModule {
 
   @Override
   public void afterCommand() throws AbruptExitException {
-    if (analyzingSkyframeExecutor != null && repositoryCache.getRepoContentsCache().isEnabled()) {
-      // Before the lease ends, which keeps the entries from garbage collection.
+    if (analyzingSkyframeExecutor != null) {
+      // Before the lease ends, which keeps the entries from garbage collection. Also if the cache
+      // is disabled, since repos may still link into it from earlier commands.
       repositoryCache
           .getRepoContentsCache()
           .refreshEntriesUsedBy(

@@ -18,6 +18,10 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.util.io.CommandExtensionReporter.NO_OP_COMMAND_EXTENSION_REPORTER;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -31,10 +35,12 @@ import com.google.devtools.build.lib.authandtls.credentialhelper.CredentialModul
 import com.google.devtools.build.lib.bazel.repository.RepositoryOptions;
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache;
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache.CandidateRepo;
+import com.google.devtools.build.lib.cmdline.RepositoryName;
 import com.google.devtools.build.lib.compress.CompressionServiceImpl;
 import com.google.devtools.build.lib.exec.BinTools;
 import com.google.devtools.build.lib.exec.ExecutionOptions;
 import com.google.devtools.build.lib.pkgcache.PackageOptions;
+import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.runtime.BlazeCommand;
 import com.google.devtools.build.lib.runtime.BlazeModule;
 import com.google.devtools.build.lib.runtime.BlazeRuntime;
@@ -46,8 +52,11 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.CommonCommandOptions;
 import com.google.devtools.build.lib.runtime.ConfigFlagDefinitions;
 import com.google.devtools.build.lib.runtime.commands.BuildCommand;
+import com.google.devtools.build.lib.runtime.commands.QueryCommand;
 import com.google.devtools.build.lib.runtime.proto.InvocationPolicyOuterClass.InvocationPolicy;
 import com.google.devtools.build.lib.server.IdleTask;
+import com.google.devtools.build.lib.skyframe.SkyFunctions;
+import com.google.devtools.build.lib.skyframe.SkyframeExecutor;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.AbruptExitException;
@@ -56,6 +65,10 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.InMemoryGraph;
+import com.google.devtools.build.skyframe.InMemoryNodeEntry;
+import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.common.options.OptionsParser;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -238,5 +251,39 @@ public final class BazelRepositoryModuleTest {
         .containsExactly(ENTRY_HASH + "/" + entry.contentsDir().getBaseName());
     module.afterCommand();
     assertThat(leasedEntries()).isEmpty();
+  }
+
+  @Test
+  public void disabledRepoContentsCache_marksTheEntriesUsedByAnalysis() throws Exception {
+    var entry = addEntry();
+    // A query leaves this to the next command whose analysis uses the repo.
+    runCommandThatLinks(entry, QueryCommand.class);
+    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isEqualTo(1);
+
+    var env = spy(initCommand(BuildCommand.class, "--repo_contents_cache="));
+    doReturn(skyframeExecutorWithTargetIn("repo")).when(env).getSkyframeExecutor();
+    module.beforeCommand(env);
+    module.afterCommand();
+
+    assertThat(entry.recordedInputsFile().getLastModifiedTimeNanos()).isGreaterThan(1);
+  }
+
+  /** Returns a Skyframe executor with a configured target that depends on the given repo. */
+  private static SkyframeExecutor skyframeExecutorWithTargetIn(String repoName) {
+    SkyKey target = mock(SkyKey.class);
+    when(target.functionName()).thenReturn(SkyFunctions.CONFIGURED_TARGET);
+    var repo = mock(InMemoryNodeEntry.class);
+    when(repo.isDone()).thenReturn(true);
+    when(repo.keepsEdges()).thenReturn(true);
+    when(repo.getReverseDepsForDoneEntry()).thenReturn(ImmutableList.of(target));
+    var graph = mock(InMemoryGraph.class);
+    when(graph.getIfPresent(
+            RepositoryDirectoryValue.key(RepositoryName.createUnvalidated(repoName))))
+        .thenReturn(repo);
+    var evaluator = mock(MemoizingEvaluator.class);
+    when(evaluator.getInMemoryGraph()).thenReturn(graph);
+    var skyframeExecutor = mock(SkyframeExecutor.class);
+    when(skyframeExecutor.getEvaluator()).thenReturn(evaluator);
+    return skyframeExecutor;
   }
 }
