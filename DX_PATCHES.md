@@ -283,6 +283,9 @@ Not filed yet:
   With the patch for #33652 above, which keeps executions for reuse until the end of the build if
   later spawns can't read their results from a cache, a rewound action could also copy its own
   deleted outputs and succeed with an empty directory output.
+- Finish the previous command's build event upload before a command opens its `--profile`. With
+  `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the same
+  profile path emptied the file while it was being uploaded, so the upload failed or had 10 bytes.
 - `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
   records that they were requested together, so the marker file and the remote repo contents cache
   also check them in parallel. Before, both the fetch and those checks went through them one after
