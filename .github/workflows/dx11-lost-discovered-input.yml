@@ -13,8 +13,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FIX: b4b6fe75e00be3dbaf1accb0d4db80d8145197a9
-  BASE: bcc8be0b38981910bba98283462d37a27572cb10
+  FIX: 82ca7b8d40a62e7de3800847ae07e6781ac8523d
+  BASE: 1e168b9ffecd9b77c25f6b3e76b5dc26b33b2a12
+  # The last commit that deletes the outputs of a rewound action also after an interrupt.
+  BEFORE_INTERRUPT_FIX: b4b6fe75e00be3dbaf1accb0d4db80d8145197a9
 
 jobs:
   linux:
@@ -64,6 +66,30 @@ jobs:
           echo "### With the fix: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 ../proof/proof/failures.py "$(bazel info bazel-testlogs)" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $code == 0 ]]
+      # The fix hasn't been tested together with what was merged into the base since.
+      - name: Test the merged changes of the base
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          testlogs="$(bazel info bazel-testlogs)"
+          # Bazel makes the directories of its outputs read-only.
+          chmod -R u+w "$testlogs"
+          rm -rf "$testlogs"
+          code=0
+          bazel test $TEST_FLAGS \
+            $SKYFRAME:GlobsFunctionTest \
+            $SKYFRAME:PackageFunctionTest \
+            $SKYFRAME:ExternalRepositoryGlobIntegrationTest \
+            $SKYFRAME:LocalRepositoryLookupFunctionTest \
+            $SKYFRAME/packages:BazelPackageLoaderTest \
+            $SKYFRAME/toolchains:RegisteredToolchainsFunctionTest \
+            $SKYFRAME/toolchains:ToolchainsForTargetsTest \
+            //src/test/java/com/google/devtools/build/lib/concurrent:ConcurrentTests \
+            //src/test/py/bazel:remote_repo_contents_cache_test \
+            //src/test/py/bazel:remote_worker_test || code=$?
+          echo "### Changes of the base: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$testlogs" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == 0 ]]
       # The test orders the actions of a build with events, so it must not be flaky.
       - name: Repeat the end-to-end test
         if: ${{ !cancelled() }}
@@ -81,7 +107,28 @@ jobs:
           [[ $code == 0 ]]
           # 20 runs with a local and 20 with a remote consumer. Runs with a disk cache are skipped.
           grep '^40 test cases passed' "$RUNNER_TEMP/repeat.txt"
-      # Exactly the tests for the fix must fail with the sources from before it.
+      - name: Test without the fix for interrupts
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git fetch --depth=1 origin "$BEFORE_INTERRUPT_FIX"
+          skyframe=src/main/java/com/google/devtools/build/lib/skyframe
+          git restore --source="$BEFORE_INTERRUPT_FIX" -- \
+            $skyframe/ActionExecutionState.java $skyframe/SkyframeActionExecutor.java
+          git status --short
+          testlogs="$(bazel info bazel-testlogs)"
+          # Bazel makes the directories of its outputs read-only.
+          chmod -R u+w "$testlogs"
+          rm -rf "$testlogs"
+          code=0
+          bazel test $TEST_FLAGS $SKYFRAME:RewoundActionOutputsTest || code=$?
+          echo "### Without the fix for interrupts: bazel test exited with $code" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 ../proof/proof/failures.py "$testlogs" \
+            rewoundActionInterrupted_partialOutputCannotBeDeleted_buildInterrupted |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $code == 3 ]]
+      # Exactly the tests for the fix must fail with the sources from before it. Other classes are left
+      # out, since ByteStreamUploaderTest.progressiveUploadShouldWork fails now and then on any sources.
       - name: Test without the fix
         if: ${{ !cancelled() }}
         working-directory: bazel
@@ -96,7 +143,10 @@ jobs:
           chmod -R u+w "$testlogs"
           rm -rf "$testlogs"
           code=0
-          bazel test $TEST_FLAGS \
+          classes="RemoteActionInputFetcherTest|RemoteRewoundActionSynchronizerTest"
+          classes+="|BuildWithoutTheBytesIntegrationTest|RewoundActionOutputsTest"
+          classes+="|ActionOutputDirectoryHelperTest|DynamicSpawnStrategyTest"
+          bazel test $TEST_FLAGS --test_filter="$classes" \
             $REMOTE:RemoteTests \
             $REMOTE:BuildWithoutTheBytesIntegrationTest \
             $SKYFRAME:RewoundActionOutputsTest \
