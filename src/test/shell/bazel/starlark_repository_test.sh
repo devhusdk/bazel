@@ -1376,6 +1376,36 @@ EOF
       || fail "expected success after successful sync"
 }
 
+function test_query_with_one_loading_thread_runs_programs_in_parallel() {
+  if is_windows; then
+    # no FIFOs on windows
+    return
+  fi
+
+  # Opening a FIFO waits until the other side opens it too, so neither program can finish alone.
+  # Query uses many threads for target patterns, whatever the value of --loading_phase_threads.
+  mkfifo "$TEST_TMPDIR/meeting_point"
+  cat >> $(setup_module_dot_bazel) <<EOF
+run = use_repo_rule("//:run.bzl", "run")
+
+run(name = "reader", command = ": < '$TEST_TMPDIR/meeting_point'")
+run(name = "writer", command = ": > '$TEST_TMPDIR/meeting_point'")
+EOF
+  touch BUILD
+  cat > run.bzl <<'EOF'
+def _impl(ctx):
+  st = ctx.execute(["bash", "-c", ctx.attr.command], timeout = 60)
+  if st.return_code:
+    fail("The other program did not run at the same time")
+  ctx.file("BUILD", "filegroup(name = 'files')")
+
+run = repository_rule(attrs = {"command": attr.string()}, implementation = _impl)
+EOF
+
+  bazel query --loading_phase_threads=1 '@reader//:all + @writer//:all' >& $TEST_log \
+      || fail "expected both programs to run at the same time"
+}
+
 # Common setup logic for test_auth_*.
 # Receives as arguments the username and password for basic authentication.
 # If no arguments are provided, no authentication is used.

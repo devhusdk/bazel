@@ -25,16 +25,19 @@ import com.google.common.collect.ImmutableMap;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.bazel.repository.decompressor.DecompressorValue;
 import com.google.devtools.build.lib.bazel.repository.downloader.DownloadManager;
+import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.packages.StructImpl;
 import com.google.devtools.build.lib.runtime.ProcessWrapper;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
+import com.google.devtools.build.lib.shell.WindowsSubprocessFactory;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
+import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
@@ -43,6 +46,9 @@ import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Map.Entry;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
 import net.starlark.java.annot.StarlarkMethod;
 import net.starlark.java.eval.Dict;
@@ -51,6 +57,7 @@ import net.starlark.java.eval.Mutability;
 import net.starlark.java.eval.Printer;
 import net.starlark.java.eval.Starlark;
 import net.starlark.java.eval.StarlarkInt;
+import net.starlark.java.eval.StarlarkList;
 import net.starlark.java.eval.StarlarkSemantics;
 import net.starlark.java.eval.StarlarkThread;
 import net.starlark.java.eval.StarlarkValue;
@@ -67,6 +74,9 @@ import org.mockito.junit.MockitoRule;
 
 @RunWith(JUnit4.class)
 public class StarlarkBaseExternalContextTest {
+  static {
+    WindowsSubprocessFactory.maybeInstallWindowsSubprocessFactory();
+  }
 
   /** The sha256 of an empty file (<code>sha256sum /dev/null</code>). */
   public static final String SHA256_EMPTY_FILE =
@@ -175,11 +185,15 @@ public class StarlarkBaseExternalContextTest {
 
   /** Creates a StarlarkContext with the given path. */
   private TestStarlarkBaseExternalContext setupStarlarkContext(Path testPath) {
+    return setupStarlarkContext(testPath, environment);
+  }
+
+  private TestStarlarkBaseExternalContext setupStarlarkContext(Path testPath, Environment env) {
     return new TestStarlarkBaseExternalContext(
         /* workingDirectory= */ testPath,
         /* directories= */ blazeDirectories,
-        /* env= */ environment,
-        /* repoEnv= */ null,
+        /* env= */ env,
+        /* repoEnv= */ ImmutableMap.of(),
         /* nonstrictRepoEnv= */ null,
         /* downloadManager= */ downloadManager,
         /* timeoutScaling= */ 1.0,
@@ -584,5 +598,50 @@ public class StarlarkBaseExternalContextTest {
                 /* workspace= */ null,
                 outputBase))
         .isEqualTo("/workspace/defs.bzl:1:2");
+  }
+
+  /**
+   * Tests that <code>repository_ctx.execute()</code> runs a program only when the evaluation has a
+   * free permit.
+   */
+  @Test
+  public void execute_noFreePermit_waitsForOne() throws Exception {
+    FileSystem fs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    Path testPath = fs.getPath("/test");
+    when(environment.getListener()).thenReturn(extendedEventHandler);
+    try (ForkJoinPool pool = NamedForkJoinPool.newBlockingPool("test", /* parallelism= */ 1)) {
+      Semaphore permits = pool.submit(NamedForkJoinPool::getCurrentPoolPermits).get();
+      permits.acquire();
+      // The program doesn't have to exist, since failing to start one also needs a permit.
+      ForkJoinTask<Integer> hostTask =
+          pool.submit(
+              () -> {
+                try (var state = new WorkerSkyKeyComputeState<Integer>()) {
+                  return state.startOrContinueWork(
+                      environment,
+                      "worker",
+                      workerEnv -> {
+                        try (var sbec = setupStarlarkContext(testPath, workerEnv)) {
+                          return sbec.execute(
+                                  /* arguments= */ StarlarkList.immutableOf("no_such_program"),
+                                  /* timeoutI= */ StarlarkInt.of(600),
+                                  /* uncheckedEnvironment= */ Dict.empty(),
+                                  /* quiet= */ true,
+                                  /* overrideWorkingDirectory= */ "",
+                                  /* thread= */ starlarkThread)
+                              .getReturnCode();
+                        }
+                      });
+                }
+              });
+      while (!hostTask.isDone() && !permits.hasQueuedThreads()) {
+        Thread.onSpinWait();
+      }
+      assertThat(hostTask.isDone()).isFalse();
+
+      permits.release();
+      assertThat(hostTask.get()).isNotEqualTo(0);
+      assertThat(permits.availablePermits()).isEqualTo(1);
+    }
   }
 }

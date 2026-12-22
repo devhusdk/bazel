@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
@@ -146,15 +147,60 @@ public final class WorkerSkyKeyComputeStateTest {
             ImmutableMap.of(GraphTester.NODE_TYPE, function), new SequencedRecordingDifferencer());
 
     EvaluationResult<StringValue> result =
-        evaluator.evaluate(
-            ImmutableList.of(GraphTester.skyKey("a"), GraphTester.skyKey("b")),
-            EvaluationContext.newBuilder()
-                .setKeepGoing(false)
-                .setParallelism(1)
-                .setEventHandler(NullEventHandler.INSTANCE)
-                .build());
+        evaluate(
+            evaluator, /* parallelism= */ 1, GraphTester.skyKey("a"), GraphTester.skyKey("b"));
 
     assertThat(result.hasError()).isFalse();
     assertThat(result.values()).hasSize(2);
+  }
+
+  /** One command can evaluate with very different parallelisms, for example {@code bazel query}. */
+  @Test
+  public void acquireEvaluationPermit_hasOnePermitPerThreadOfTheRunningEvaluation()
+      throws Exception {
+    SkyFunction function =
+        (key, functionEnv) -> {
+          Semaphore permits = NamedForkJoinPool.getCurrentPoolPermits();
+          try {
+            return functionEnv
+                .getState(WorkerSkyKeyComputeState<SkyValue>::new)
+                .startOrContinueWork(
+                    functionEnv,
+                    "worker",
+                    workerEnv -> {
+                      int before = permits.availablePermits();
+                      int during;
+                      try (var permit =
+                          WorkerSkyKeyComputeState.acquireEvaluationPermit(workerEnv)) {
+                        during = permits.availablePermits();
+                      }
+                      int after = permits.availablePermits();
+                      return new StringValue(before + " " + during + " " + after);
+                    });
+          } catch (ExecutionException e) {
+            throw new IllegalStateException(e);
+          }
+        };
+    var evaluator =
+        new InMemoryMemoizingEvaluator(
+            ImmutableMap.of(GraphTester.NODE_TYPE, function), new SequencedRecordingDifferencer());
+
+    SkyKey a = GraphTester.skyKey("a");
+    assertThat(evaluate(evaluator, /* parallelism= */ 1, a).get(a))
+        .isEqualTo(new StringValue("1 0 1"));
+    SkyKey b = GraphTester.skyKey("b");
+    assertThat(evaluate(evaluator, /* parallelism= */ 3, b).get(b))
+        .isEqualTo(new StringValue("3 2 3"));
+  }
+
+  private static EvaluationResult<StringValue> evaluate(
+      MemoizingEvaluator evaluator, int parallelism, SkyKey... keys) throws InterruptedException {
+    return evaluator.evaluate(
+        ImmutableList.copyOf(keys),
+        EvaluationContext.newBuilder()
+            .setKeepGoing(false)
+            .setParallelism(parallelism)
+            .setEventHandler(NullEventHandler.INSTANCE)
+            .build());
   }
 }
