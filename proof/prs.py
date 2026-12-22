@@ -23,20 +23,21 @@ HEADS = {
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
     154: "d13f5c3d7d820521259843933cb4e8de6802f457",
-    # Contains the first commit of 154.
-    130: "c3a7b68b0977577c8d366e17ef817a4aedae75d3",
+    # Contains 154.
+    130: "fa80ff84614e0a42ea082a48211e6fbe26ab4e7b",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
     # Stacked on 137.
-    138: "b91edd4e7d0b1598156ae5ee19d52931c08eeefb",
+    138: "e603a699146f688a12471616a49c213f85886688",
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
     141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
     135: "eed7e299e18fb599500dc6ca9cd9dba545c85ab9",
     145: "0e3caaf02d10add6839ee84a5ebb3c6f56a90ae4",
     148: "f315076aee2756f21a460b2249ed139065ef13b0",
-    # Stacked on 148.
-    150: "ed4818f245453c7352f547823cb691151942e4c3",
+    # Stacked on 148. Left out, because ed4818f245 doesn't compile: symlink_tree_action needs a dep on
+    # lib/vfs. Put its new head here.
+    150: "",
     155: "a2c3f0518b4f2510382c0e052b64c26687150eb6",
     157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
     # Only bazel_downloader.cfg: the downloads of all jobs test it.
