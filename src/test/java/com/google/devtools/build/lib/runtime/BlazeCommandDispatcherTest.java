@@ -43,6 +43,7 @@ import com.google.devtools.build.lib.server.FailureDetails.BuildProgress.Code;
 import com.google.devtools.build.lib.server.FailureDetails.Crash;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn;
+import com.google.devtools.build.lib.server.IdleTask;
 import com.google.devtools.build.lib.testutil.MoreAsserts;
 import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestConstants;
@@ -869,6 +870,42 @@ public final class BlazeCommandDispatcherTest {
     assertThat(result.getDetailedExitCode()).isEqualTo(optionsParseFailure);
     assertThat(outErr.errAsLatin1())
         .contains("Config value 'UNDEFINED_CONFIG_VALUE' is not defined in any .rc file");
+  }
+
+  @Test
+  public void abortedCommandKeepsItsIdleTasks() throws Exception {
+    DetailedExitCode failure =
+        DetailedExitCode.of(
+            FailureDetail.newBuilder()
+                .setMessage("beforeCommandError")
+                .setCommand(
+                    FailureDetails.Command.newBuilder()
+                        // Arbitrarily chosen error code.
+                        .setCode(FailureDetails.Command.Code.INVOCATION_POLICY_INVALID))
+                .build());
+    IdleTask idleTask =
+        new IdleTask() {
+          @Override
+          public String displayName() {
+            return "idle task";
+          }
+
+          @Override
+          public void run() {}
+        };
+    initializeRuntimeInternal(
+        new BlazeModule() {
+          @Override
+          public void beforeCommand(CommandEnvironment env) throws AbruptExitException {
+            env.addIdleTask(idleTask);
+            throw new AbruptExitException(failure);
+          }
+        });
+    runtime.overrideCommands(ImmutableList.of(foo));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result = dispatch.exec(ImmutableList.of("foo"), "test", outErr);
+    assertThat(result.getDetailedExitCode()).isEqualTo(failure);
+    assertThat(result.getIdleTasks()).containsExactly(idleTask);
   }
 
   @Command(

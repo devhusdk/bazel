@@ -550,7 +550,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
             env,
             new NoBuildEvent(
                 commandName, firstContactTime, false, true, env.getCommandId().toString()));
-        result = BlazeCommandResult.detailedExitCode(earlyExitCode);
+        // The finally block below calls afterCommand, but discards its result with the idle tasks.
+        // One of them may fix the reason for the early exit, such as garbage collection on a full
+        // disk.
+        result =
+            BlazeCommandResult.withIdleTasks(
+                BlazeCommandResult.detailedExitCode(earlyExitCode), env.getIdleTasks());
         return result;
       }
 
