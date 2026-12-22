@@ -347,6 +347,9 @@ Not filed yet:
 - Name the reason why a directory can't be created on Windows. `File.mkdir()` doesn't tell it, so a
   full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862). Only the
   second attempt, which follows a failed one, asks for the reason.
+- Shut down the channel to a remote cache or executor when a command ends before the server has sent
+  its capabilities, and when they can't be fetched. Until then, each such command left a channel
+  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
