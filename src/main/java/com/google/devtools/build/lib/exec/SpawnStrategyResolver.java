@@ -78,16 +78,15 @@ public final class SpawnStrategyResolver implements ActionContext {
       String message =
           String.format(
               """
-              %s spawn%s cannot be executed with any of the available strategies: %s. Your \
-              --spawn_strategy, --genrule_strategy, --strategy and/or \
-              --allowed_strategies_by_exec_platform flags are probably too strict. \
+              %s spawn%s cannot be executed with any of the available strategies: %s. %s \
               Visit https://github.com/bazelbuild/bazel/issues/7480 for advice.
               """,
               spawn.getMnemonic(),
               Spawns.usesPathMapping(spawn)
                   ? ", which requires sandboxing due to path mapping,"
                   : "",
-              strategies);
+              strategies,
+              getNoUsableStrategyAdvice(spawn));
       throw new UserExecException(
           FailureDetail.newBuilder()
               .setMessage(message)
@@ -96,5 +95,23 @@ public final class SpawnStrategyResolver implements ActionContext {
     }
 
     return execableStrategies;
+  }
+
+  private static String getNoUsableStrategyAdvice(Spawn spawn) {
+    String strategyFlags =
+        "Your --spawn_strategy, --genrule_strategy, --strategy and/or"
+            + " --allowed_strategies_by_exec_platform flags are probably too strict.";
+    if (!Spawns.usesPathMapping(spawn)) {
+      return strategyFlags;
+    }
+    // With no-sandbox, this also happens with the default strategies: the sandboxed ones reject the
+    // spawn because of the tag and the local one rejects it because of its mapped paths.
+    String reason =
+        Spawns.mayBeSandboxed(spawn)
+            ? strategyFlags
+            : "The spawn is marked as no-sandbox, which rules out the sandboxed strategies.";
+    return reason
+        + " Path mapping is enabled by --experimental_output_paths=strip. To run the spawn without"
+        + " it, pass --experimental_output_paths=off.";
   }
 }
