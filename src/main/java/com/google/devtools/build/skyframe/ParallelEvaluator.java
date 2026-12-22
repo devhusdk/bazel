@@ -34,6 +34,7 @@ import com.google.devtools.build.skyframe.EvaluationContext.UnnecessaryTemporary
 import com.google.devtools.build.skyframe.EvaluationProgressReceiver.EvaluationState;
 import com.google.devtools.build.skyframe.NodeEntry.DependencyState;
 import com.google.devtools.build.skyframe.QueryableGraph.Reason;
+import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import com.google.devtools.build.skyframe.SkyFunctionException.ReifiedSkyFunctionException;
 import java.io.IOException;
 import java.time.Duration;
@@ -636,6 +637,23 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
     }
   }
 
+  private void dropTemporaryState() {
+    stateCache
+        .asMap()
+        .values()
+        .removeIf(state -> !(state instanceof WorkerSkyKeyComputeState<?>));
+    // Closing a worker state blocks until the interrupted worker has cleaned up, for example by
+    // deleting the directory of the repo it was fetching. If the state were removed first, the
+    // SkyFunction could be restarted in the meantime and start a second worker, which the cleanup
+    // of the first one would then interfere with. A state that is still in the cache makes the
+    // SkyFunction wait for the cleanup, and is as good as new after that.
+    for (SkyKeyComputeState state : stateCache.asMap().values()) {
+      if (state instanceof WorkerSkyKeyComputeState<?>) {
+        state.close();
+      }
+    }
+  }
+
   /**
    * Evaluates a set of values. Returns an {@link EvaluationResult}. All elements of skyKeys must be
    * keys for Values of subtype T.
@@ -690,8 +708,7 @@ public class ParallelEvaluator extends AbstractParallelEvaluator {
         return constructResult(cachedErrorKeys, null, /*catastrophe=*/ false);
       }
 
-    unnecessaryTemporaryStateDropperReceiver.onEvaluationStarted(
-        () -> evaluatorContext.stateCache().invalidateAll());
+    unnecessaryTemporaryStateDropperReceiver.onEvaluationStarted(this::dropTemporaryState);
     try (SilentCloseable c =
         Profiler.instance().profile(ProfilerTask.SKYFRAME_EVAL, "Parallel Evaluator evaluation")) {
       return doMutatingEvaluation(skyKeySet, doneBeforeEvaluation);
