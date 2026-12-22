@@ -2398,6 +2398,34 @@ public class ModuleFileFunctionTest extends FoundationTestCase {
   }
 
   @Test
+  public void testSingleVersionOverridePatches_absentPatch() throws Exception {
+    // The registry doesn't have the module either. The patch is reported, as the patches are read
+    // before the module file is requested.
+    FakeRegistry registry = registryFactory.newFakeRegistry("/foo");
+    ModuleFileFunction.REGISTRIES.set(differencer, ImmutableList.of(registry.getUrl()));
+    ModuleKey bbb = createModuleKey("bbb", "1.0");
+
+    scratch.file("BUILD");
+    scratch.overwriteFile(
+        rootDirectory.getRelative("MODULE.bazel").getPathString(),
+        """
+        single_version_override(
+          module_name="bbb",
+          patches = ["//:patch.diff"],
+          patch_strip = 1,
+        )
+        """);
+
+    EvaluationResult<ModuleFileValue> result =
+        evaluator.evaluate(ImmutableList.of(ModuleFileValue.key(bbb)), evaluationContext);
+    assertThat(result.hasError()).isTrue();
+    assertThat(result.getError().getException())
+        .hasMessageThat()
+        .contains("error reading single_version_override patch");
+    assertThat(registry.getModuleFileRequestCount(bbb)).isEqualTo(0);
+  }
+
+  @Test
   public void testSingleVersionOverridePatches_defaultPatchStripForGitPatch() throws Exception {
     FakeRegistry registry = registryFactory.newFakeRegistry("/foo");
     ModuleFileFunction.REGISTRIES.set(differencer, ImmutableList.of(registry.getUrl()));
