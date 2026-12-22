@@ -76,6 +76,8 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/analysis:TransitiveDependencyStateTest
               //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkAttrTransitionProviderTest
               //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkRuleTransitionProviderTest
+              //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkTransitionCompositionTest
+              //src/test/java/com/google/devtools/build/lib/analysis/starlark:StarlarkTransitionTest
               //src/test/java/net/starlark/java/eval:EvalTests
               //src/test/java/com/google/devtools/build/lib/skyframe/rewinding:RewindingTest
               //src/test/java/com/google/devtools/build/skyframe:SkyframeTests
@@ -83,6 +85,7 @@ jobs:
               //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleContextTest
               //src/test/shell/integration:build_event_stream_test
               //src/test/shell/integration:sandboxing_test
+              //src/test/shell/integration:starlark_configurations_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
           - name: repo-contents-cache
