@@ -366,6 +366,10 @@ Not filed yet:
   defined in (devhusdk/bazel#149). Two transitions with equal dicts in another order, or with the
   same function and setting strings in two modules, could get each other's cached result: flags in
   the wrong order, or the setting of the other module.
+- Download the `MODULE.bazel` file of a module with patches once instead of three times. The patch
+  files were only requested after the download, and each of the two Skyframe restarts that followed
+  downloaded the file again. In rules_dx, which patches 36 modules, that was 72 of 543 downloads of a
+  cold module resolution.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
