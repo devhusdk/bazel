@@ -321,6 +321,9 @@ Not filed yet:
   the first path.
 - Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
   when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Name the reason why a directory can't be created on Windows. `File.mkdir()` doesn't tell it, so a
+  full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862). Only the
+  second attempt, which follows a failed one, asks for the reason.
 - Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
   `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
   reasons. Changed environment variables are named without their values, also in the warnings about
