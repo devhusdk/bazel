@@ -2031,7 +2031,8 @@ public final class LocalRepoContentsCacheTest {
       public void setLastModifiedTimeNanos(PathFragment path, long newTime) throws IOException {
         if (failing.get()
             && newTime == Path.NOW_SENTINEL_TIME
-            && path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)) {
+            && (path.getBaseName().endsWith(LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                || path.getBaseName().endsWith(".loaded"))) {
           throw new IOException(path + " (No space left on device)");
         }
         super.setLastModifiedTimeNanos(path, newTime);
@@ -2692,6 +2693,32 @@ public final class LocalRepoContentsCacheTest {
 
     letTimePass(entry, Duration.ofHours(25));
     runGcWithDefaultMaxAge(cachePath);
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  @Test
+  public void gc_keepsEntriesOfAQueryWhoseUseCouldNotBeRecorded() throws Exception {
+    var failing = new AtomicBoolean(false);
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemFailingToRecordUse(failing));
+    var entry = fetchRepo(cachePath, /* commandAnalyzes= */ false);
+    letTimePass(entry, Duration.ofDays(2));
+    long lastRecordedUse = loadedFile(entry.contentsDir()).getLastModifiedTimeNanos();
+    var cache = newCache(cachePath);
+    failing.set(true);
+    hitEntry(cache, entry, /* commandAnalyzes= */ false);
+    assertThat(loadedFile(entry.contentsDir()).getLastModifiedTimeNanos())
+        .isEqualTo(lastRecordedUse);
+
+    // The entry looks old, but this server knows better.
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    // Once a use is recorded, the entry's age counts again.
+    failing.set(false);
+    cache.startCommand();
+    cache.endCommand();
+    letTimePass(entry, Duration.ofDays(2));
+    cache.createGcIdleTask(Duration.ofDays(14), 0, Duration.ZERO).run();
     assertThat(entry.contentsDir().exists()).isFalse();
   }
 

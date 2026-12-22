@@ -928,8 +928,12 @@ public class BazelRepositoryModule extends BlazeModule {
 
   /**
    * Returns a predicate for whether a configured target or aspect transitively depends on a given
-   * repo, which a query that only loads its packages doesn't create. Without the reverse edges of
-   * {@code --notrack_incremental_state}, this can't be told and the answer is no.
+   * repo, which a query that only loads its packages doesn't create.
+   *
+   * <p>With {@code --notrack_incremental_state}, the graph has no reverse edges to tell this by.
+   * But it isn't kept for the next command either, so this command needed every repo in it, and the
+   * answer is yes. Only a command that fails before it loads anything still has the graph of an
+   * earlier one. The answer may be wrong then, which at worst keeps an entry for longer.
    */
   private static Predicate<String> isUsedByAnalysis(InMemoryGraph graph) {
     // Every node a failed search visited has no configured target or aspect above it. Sharing them
@@ -951,8 +955,11 @@ public class BazelRepositoryModule extends BlazeModule {
           continue;
         }
         InMemoryNodeEntry entry = graph.getIfPresent(key);
-        if (entry == null || !entry.keepsEdges() || !entry.isDone()) {
+        if (entry == null || !entry.isDone()) {
           continue;
+        }
+        if (!entry.keepsEdges()) {
+          return true;
         }
         for (SkyKey rdep : entry.getReverseDepsForDoneEntry()) {
           if (seen.add(rdep)) {

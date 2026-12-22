@@ -281,8 +281,9 @@ public final class LocalRepoContentsCache {
 
   /**
    * The contents directories of the entries whose last use this server couldn't record, for example
-   * because the disk is full. They may look old although a repo of this server links them, so its
-   * check for free disk space keeps them. Every command tries again when it starts and ends.
+   * because the disk is full. They may look old although a repo of this server links them, so it
+   * deletes them neither for free disk space nor because of {@link #QUERY_ONLY_MAX_AGE}. Every
+   * command tries again when it starts and ends.
    */
   private final Set<Path> unrecordedUses = ConcurrentHashMap.newKeySet();
 
@@ -1179,7 +1180,9 @@ public final class LocalRepoContentsCache {
       boolean isLeased = leased.contains(candidate.id());
       if (!isLeased
           && (isBefore(lastAnalyzedNanos(candidate), cutoff)
-              || (isQueryOnly(candidate) && isBefore(lastUseNanos(candidate), queryOnlyCutoff)))) {
+              || (isQueryOnly(candidate)
+                  && !unrecordedUses.contains(candidate.contentsDir())
+                  && isBefore(lastUseNanos(candidate), queryOnlyCutoff)))) {
         // Without recording its inputs as seen, so that no identical entry that is still in use is
         // deleted in favor of this one.
         deleteEntry(candidate, trashDir);
