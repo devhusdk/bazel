@@ -163,6 +163,12 @@ Filed upstream:
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
   GC fell from 6.5 GiB to 0.65 GiB.
 
+To be filed upstream:
+
+- Delete what an interrupted garbage collection of the repo contents cache left in the trash
+  before looking at the entries. Without it, a server that is never idle for long enough to finish
+  a run moves entries to the trash without freeing disk space. Goes on top of #33173.
+
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
 - Fetch a repo again when the remote cache has lost its files: commands end with the exit code for

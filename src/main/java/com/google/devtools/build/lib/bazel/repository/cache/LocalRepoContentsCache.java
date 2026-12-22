@@ -116,9 +116,9 @@ public final class LocalRepoContentsCache {
    * <p>Since deleting entire directories could take a bit of time, we create a trash directory
    * where we move the garbage directories to (which should be very fast). Then we can delete this
    * trash directory altogether at the end. This makes the GC process safe against being interrupted
-   * in the middle (any undeleted trash will get deleted by the next GC). Also be sure to name this
-   * trashDir something that couldn't ever be a predeclared inputs hash (starting with an underscore
-   * should suffice).
+   * in the middle (any undeleted trash is the first thing the next GC deletes). Also be sure to
+   * name this trashDir something that couldn't ever be a predeclared inputs hash (starting with an
+   * underscore should suffice).
    */
   public static final String TRASH_PATH = "_trash";
 
@@ -737,7 +737,12 @@ public final class LocalRepoContentsCache {
     root.setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
     Instant now = Instant.ofEpochSecond(0, root.getLastModifiedTimeNanos());
     Instant cutoff = maxAge.isZero() ? Instant.MIN : now.minus(maxAge);
+    Instant stagedMarkerCutoff = now.minus(STAGED_MARKER_MAX_AGE);
     Path trashDir = ensureTrashDir();
+    // Going through all entries can take minutes on a busy machine, and a new command interrupts it.
+    // Delete what an interrupted run moved to the trash first, so that a server that is never idle
+    // for long enough to finish still frees disk space.
+    deleteTrash(trashDir, stagedMarkerCutoff);
     var leases = new LeaseReader(root.getChild(LEASES_PATH));
     Instant orphanCutoff = now.minus(ORPHAN_MIN_AGE);
 
@@ -790,7 +795,7 @@ public final class LocalRepoContentsCache {
     if (maxSize > 0 && !leasesUnreadable) {
       collectLeastRecentlyUsed(maxSize, leases, trashDir);
     }
-    deleteTrash(trashDir, now.minus(STAGED_MARKER_MAX_AGE));
+    deleteTrash(trashDir, stagedMarkerCutoff);
     collectOldLayout(cutoff, orphanCutoff);
   }
 
