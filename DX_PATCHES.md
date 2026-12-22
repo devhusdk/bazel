@@ -253,6 +253,11 @@ Not filed yet:
   every other fetch, downloads included.
 - Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
   threads through it, and with none left the fetch would hang and keep its place.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
+  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
+  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
+  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
+  stops with an error that names the path.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
