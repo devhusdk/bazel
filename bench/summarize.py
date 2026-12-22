@@ -1,4 +1,4 @@
-"""Prints the medians of the results that bench/run.sh wrote, with the range of the runs."""
+"""Prints the medians of the results of bench/run.sh and bench/fetch.py, with the range of the runs."""
 
 import collections
 import pathlib
@@ -15,8 +15,8 @@ print("| workload | metric | variant | values | median | min to max | change |")
 print("|---|---|---|---|---|---|---|")
 for workload, metric in sorted({key[:2] for key in data}):
     base = data[workload, metric, "base"]
-    for variant in ("base", "digest", "lookups", "both"):
-        # A variant that did not build has no values.
+    for variant in ("base", "digest", "lookups", "both", "extract", "compensate", "extract-compensate"):
+        # Every workload is measured with some of the variants.
         if v := data[workload, metric, variant]:
             m = statistics.median(v)
             b = statistics.median(base) if base else 0

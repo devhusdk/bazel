@@ -1,0 +1,144 @@
+# Medians for dx10 changes that are only worth having if they gain something: the glob changes
+# (devhusdk/bazel 131, 132) and the cold fetch changes (140, 141). bench/config.env says what a push
+# measures. Not for a release. The correctness tests are in the workflow "dx10 integration".
+name: bench dx10
+
+on:
+  push:
+    branches: [bench-dx10]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: bench-dx10
+  cancel-in-progress: true
+
+# With pipefail, unlike the default shell.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      glob: ${{ steps.config.outputs.glob }}
+      glob_binaries_run: ${{ steps.config.outputs.glob_binaries_run }}
+      fetch: ${{ steps.config.outputs.fetch }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: config
+        run: |
+          source bench/config.env
+          {
+            echo "glob=$GLOB"
+            echo "glob_binaries_run=$GLOB_BINARIES_RUN"
+            echo "fetch=$([[ -n $EXTRACT && -n $COMPENSATE ]] && echo yes || echo no)"
+          } >>"$GITHUB_OUTPUT"
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - run: bench/build.sh "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+
+  glob:
+    needs: build
+    if: needs.build.outputs.glob == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The rounds of a job. In four rounds, each variant takes every place in the order.
+        rounds: ["0 1 2 3", "4 5 6 7"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+          run-id: ${{ needs.build.outputs.glob_binaries_run }}
+          github-token: ${{ github.token }}
+      - run: chmod +x "$RUNNER_TEMP"/bin/bazel-*
+      - name: Load every workload in a fresh server with every variant
+        run: |
+          bench/main_tree.sh
+          variants=(base digest lookups both)
+          workloads=(deep wide main packages)
+          for variant in "${variants[@]}"; do
+            for workload in "${workloads[@]}"; do
+              bench/run.sh "$RUNNER_TEMP/bin/bazel-$variant" "$variant" "$workload" -
+            done
+          done
+          for round in ${{ matrix.rounds }}; do
+            out="$RUNNER_TEMP/results/glob-$round"
+            mkdir -p "$out"
+            first=$((round % 4))
+            for workload in "${workloads[@]}"; do
+              for variant in "${variants[@]:first}" "${variants[@]:0:first}"; do
+                bench/run.sh "$RUNNER_TEMP/bin/bazel-$variant" "$variant" "$workload" "$out"
+              done
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-glob-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results
+      - name: Add a BUILD file to a fetched repository
+        if: ${{ !cancelled() && strategy.job-index == 0 }}
+        run: |
+          for variant in digest lookups both; do
+            proof/refetch.sh "$RUNNER_TEMP/bin/bazel-$variant" refetched | tee "$RUNNER_TEMP/refetch"
+            echo "$variant: $(tail -n 1 "$RUNNER_TEMP/refetch")" >>"$GITHUB_STEP_SUMMARY"
+            # The install base is read-only.
+            chmod -R u+w "$RUNNER_TEMP/root-refetch"
+            rm -rf "$RUNNER_TEMP/root-refetch"
+          done
+
+  fetch:
+    needs: build
+    if: needs.build.outputs.fetch == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: binaries
+          path: ${{ runner.temp }}/bin
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+      - name: Fetch with empty caches with every variant
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/bazel-*
+          python3 bench/fetch.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/results/fetch" 5
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: results-fetch
+          path: ${{ runner.temp }}/results
+
+  summarize:
+    needs: [glob, fetch]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: python3 bench/summarize.py results | tee -a "$GITHUB_STEP_SUMMARY"
