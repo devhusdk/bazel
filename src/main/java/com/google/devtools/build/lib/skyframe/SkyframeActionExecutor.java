@@ -1287,15 +1287,7 @@ public final class SkyframeActionExecutor {
                 // This call generally deletes any files at locations that are declared outputs of
                 // the action, although some actions perform additional work, while others
                 // intentionally keep previous outputs in place.
-                try {
-                  prepareAction();
-                } catch (IOException e) {
-                  // An idle persistent worker may run or have loaded a previous output, which
-                  // Windows then can't delete. Posted to the reporter since the listener drops
-                  // events of rewound actions.
-                  reporter.post(new ActionOutputsInUseEvent(action));
-                  prepareAction();
-                }
+                prepareAction();
               } catch (IOException e) {
                 logger.atWarning().withCause(e).log(
                     "failed to delete output files before executing action: '%s'", action);
@@ -1323,7 +1315,20 @@ public final class SkyframeActionExecutor {
                     wasRewound,
                     discoveredInputs,
                     actionExecutionContext.getInputMetadataProvider())) {
-              return executeAction(env.getListener(), action);
+              ActionStepOrResult result;
+              try {
+                result = executeAction(env.getListener(), action);
+              } catch (LostInputsActionExecutionException e) {
+                if (wasRewound) {
+                  deleteIncompleteOutputs();
+                }
+                throw e;
+              }
+              // A successful action still has to be postprocessed and thus isn't done.
+              if (wasRewound && result.isDone()) {
+                deleteIncompleteOutputs();
+              }
+              return result;
             }
           }
         } catch (LostInputsActionExecutionException e) {
@@ -1338,11 +1343,54 @@ public final class SkyframeActionExecutor {
     }
 
     private void prepareAction() throws IOException, InterruptedException {
+      try {
+        prepareActionOnce();
+      } catch (IOException e) {
+        // An idle persistent worker may run or have loaded a previous output, which Windows then
+        // can't delete. Posted to the reporter since the listener drops events of rewound actions.
+        reporter.post(new ActionOutputsInUseEvent(action));
+        prepareActionOnce();
+      }
+    }
+
+    private void prepareActionOnce() throws IOException, InterruptedException {
       action.prepare(
           actionExecutionContext.getExecRoot(),
           actionExecutionContext.getPathResolver(),
           outputService.bulkDeleter(),
           useArchivedTreeArtifacts(action));
+    }
+
+    /**
+     * Deletes the outputs of a rewound action that didn't complete its new execution.
+     *
+     * <p>Other actions may have obtained the metadata of the outputs before the action was rewound
+     * and may still run after it has failed, e.g. with {@code --keep_going}. They download a
+     * missing output again or report it as lost, but would mistake a partial output for the one
+     * described by the metadata. This must thus be called before the lock acquired by {@link
+     * OutputService.RewoundActionSynchronizer#enterActionPreparation} is released.
+     */
+    private void deleteIncompleteOutputs() throws ActionExecutionException, InterruptedException {
+      if (!actionFileSystemType().shouldDoEagerActionPrep()) {
+        return;
+      }
+      try (SilentCloseable c =
+          Profiler.instance().profile(ProfilerTask.INFO, "action.deleteIncompleteOutputs")) {
+        prepareAction();
+      } catch (IOException e) {
+        String message = "failed to delete incomplete output files of rewound action";
+        logger.atWarning().withCause(e).log("%s: '%s'", message, action);
+        printError(message + ": " + e.getMessage(), action);
+        // Stop the build even with --keep_going since other actions could consume the outputs.
+        throw new ActionExecutionException(
+            message,
+            e,
+            action,
+            /* catastrophe= */ true,
+            createDetailedExitCode(message, Code.ACTION_OUTPUTS_DELETION_FAILURE));
+      }
+      // The directories of tree artifacts have to be created again if an output is downloaded.
+      outputDirectoryHelper.invalidateTreeArtifactDirectoryCreation(action.getOutputs());
     }
 
     private String getOwnerLabelAsString(Action action) {
