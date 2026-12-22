@@ -1,9 +1,10 @@
 """Tests the Bazel checkout in the current directory. Fails unless exactly the given test methods fail.
 
-Usage: check.py [--expect CLASS#METHOD ...] [--only CLASS.METHOD ...] [--runs N] TITLE TARGET ...
+Usage: check.py [--expect CLASS#METHOD ... --because TEXT] [--only CLASS.METHOD ...] [--runs N] TITLE TARGET ...
 
 A TARGET is a key of TARGETS. Prints GREEN or RED with the reasons, also to the step summary. A target that
 is flaky, times out or isn't built is RED, and so is a test in MUST_RUN that was skipped or doesn't exist.
+With --because, each failure in each run has to have that text in its message.
 """
 
 import argparse
@@ -101,6 +102,7 @@ class TestResult:
     def __init__(self):
         self.status = "NOT BUILT"
         self.failures = {}
+        self.failures_by_run = []
         self.ran = set()
         self.seconds = None
         self.unreadable = []
@@ -157,6 +159,7 @@ def read_events(event_file, targets):
         if not failures and event.get("status") != "PASSED":
             result.unreadable.append(f"shard {shard}, run {run} is {event.get('status')} and names no failed test")
         result.failures.update(failures)
+        result.failures_by_run += [(run, test, message) for test, message in failures.items()]
         result.ran |= ran
         if "testAttemptDurationMillis" in event:
             # A shard has its own time limit.
@@ -169,7 +172,7 @@ def _label(event_id):
     return label[label.index("//") :]
 
 
-def check(results, must_run, expected, runs):
+def check(results, must_run, expected, because, runs):
     """Returns the problems. `results` and `must_run` have the same keys."""
     problems = []
     failures = {}
@@ -186,6 +189,11 @@ def check(results, must_run, expected, runs):
         if result.status == "PASSED" and (result.seconds is None or result.seconds >= limit):
             problems.append(f"{target} took {result.seconds} s, the limit is {limit} s")
         failures.update(result.failures)
+        problems += [
+            f"run {run}: {test} failed for another reason: {message[:400]}"
+            for run, test, message in result.failures_by_run
+            if test in expected and because not in message
+        ]
     problems += [f"{test} did not fail" for test in sorted(expected - failures.keys())]
     problems += [f"{test} failed: {failures[test][:400]}" for test in sorted(failures.keys() - expected)]
     return problems
@@ -194,6 +202,7 @@ def check(results, must_run, expected, runs):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--expect", action="append", default=[])
+    parser.add_argument("--because", default="")
     parser.add_argument("--only", action="append", default=[])
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("title")
@@ -209,9 +218,13 @@ def main():
     test_filter = (":" if options.targets == ["process"] else "|").join(options.only)
     event_file = pathlib.Path(os.environ["RUNNER_TEMP"]) / "events.json"
     event_file.unlink(missing_ok=True)
+    # Not on the command line: on Windows, "bazel" can be a batch file, and cmd.exe takes a "|" for a pipe.
+    filter_file = event_file.with_name("test_filter.bazelrc")
+    filter_file.write_text(f"test --test_filter={test_filter}\n" if test_filter else "", encoding="utf-8")
     exit_code = subprocess.run(
         [
             shutil.which("bazel"),
+            f"--bazelrc={filter_file.as_posix()}",
             *(["--output_user_root=C:/b"] if os.name == "nt" else []),
             "test",
             "--keep_going",
@@ -220,7 +233,6 @@ def main():
             "--test_output=errors",
             f"--build_event_json_file={event_file}",
             f"--runs_per_test={options.runs}",
-            *([f"--test_filter={test_filter}"] if test_filter else []),
             *must_run,
         ]
     ).returncode
@@ -235,7 +247,7 @@ def main():
                 f"{result.seconds} s, {len(result.ran)} test methods ran"
             )
             lines += [f"failed: {test}: {text[:400]}" for test, text in sorted(result.failures.items())]
-        problems = check(results, must_run, set(options.expect), options.runs)
+        problems = check(results, must_run, set(options.expect), options.because, options.runs)
         if exit_code != (3 if options.expect else 0):
             problems.append(f"bazel test exited with {exit_code}")
     else:

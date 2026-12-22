@@ -1,0 +1,46 @@
+--- a/src/test/native/windows/process_test.cc
++++ b/src/test/native/windows/process_test.cc
+@@ -20,7 +20,10 @@
+ #include <wchar.h>
+ #include <windows.h>
+ 
++#include <stdio.h>
++
+ #include <atomic>
++#include <chrono>
+ #include <memory>
+ #include <string>
+ #include <thread>
+@@ -369,7 +372,14 @@
+   ASSERT_LT(length, static_cast<UINT>(MAX_PATH));
+   const std::wstring cmd = std::wstring(system_dir) + L"\\cmd.exe";
+ 
++  const auto now_ms = [] {
++    return static_cast<long long>(
++        std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::steady_clock::now().time_since_epoch())
++            .count());
++  };
+   for (int i = 0; i < 200; ++i) {
++    const long long start = now_ms();
+     bazel::windows::WaitableProcess proc;
+     std::wstring error;
+     ASSERT_TRUE(proc.Create(cmd, L"/c exit 0", nullptr, L"", &error))
+@@ -382,11 +392,17 @@
+       wait_result = proc.WaitFor(-1, nullptr, &wait_error);
+       done = true;
+     });
++    const long long created = now_ms();
++    long long calls = 0;
+     bool terminated = true;
+     while (terminated && !done) {
+       terminated = proc.Terminate(&error);
++      ++calls;
+     }
+     waiter.join();
++    printf("process %d: created in %lld ms, terminated in %lld ms, %lld calls\n",
++           i, created - start, now_ms() - created, calls);
++    fflush(stdout);
+ 
+     ASSERT_TRUE(terminated) << blaze_util::WstringToCstring(error);
+     ASSERT_EQ(wait_result, bazel::windows::WaitableProcess::kWaitSuccess)

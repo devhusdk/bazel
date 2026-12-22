@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turn the result of one `bazel test` into a verdict: GREEN (exit 0) or RED (exit 1).
 
-    bazel-verdict.py EVENTS EXIT_CODE TARGET... [--must-fail TARGET CASE...]...
+    bazel-verdict.py EVENTS EXIT_CODE TARGET... [--must-fail TARGET CASE...]... [--because REGEX]
 
 For proof workflows, in place of accepting Bazel's exit code 3 and reading the test.xml files: a
 target that timed out, crashed or wasn't built has no failed case there, so nobody notices it.
@@ -19,6 +19,7 @@ GREEN needs all of this:
     nothing for a pattern or a test_suite, so those are RED.
   - Every --must-fail target is FAILED, and in each run exactly the named cases failed. A shard
     that timed out or has no readable test.xml is RED.
+  - With --because, the message of each named case matches REGEX.
   - No other test that Bazel reports is anything but PASSED.
   - Bazel's exit code is 0, or 3 with --must-fail, and the events are complete and have the same
     code, so they aren't from an earlier command.
@@ -111,7 +112,7 @@ def failures_by_run(results):
     return runs, unclear
 
 
-def judge(events, exit_code, targets, must_fail):
+def judge(events, exit_code, targets, must_fail, because):
     """Returns what is as expected and what is not, as lines of text."""
     good, bad = [], []
     if not events.complete:
@@ -135,7 +136,13 @@ def judge(events, exit_code, targets, must_fail):
             bad += [f"{where}{case} did not fail" for case in sorted(named - cases.keys())]
             for case, message in sorted(cases.items()):
                 if case in named:
-                    good.append(f"{where}{case} failed, which it must: {message[:300]}")
+                    # A message can have the whole output of Bazel, so show the part that matters.
+                    reason = re.search(because, message)
+                    if reason:
+                        start = max(0, reason.start() - 200)
+                        good.append(f"{where}{case} failed, which it must: {message[start:reason.end() + 100]}")
+                    else:
+                        bad.append(f"{where}{case} failed for another reason: {message[-600:]}")
                 elif named or lines is bad:
                     bad.append(f"{where}{case} failed: {message[:300]}")
     return good, bad
@@ -149,6 +156,7 @@ def main(args):
     parser.add_argument("exit_code", type=int)
     parser.add_argument("targets", nargs="+", metavar="target", type=label)
     parser.add_argument("--must-fail", nargs="+", action="append", default=[], metavar=("TARGET", "CASE"))
+    parser.add_argument("--because", default="", metavar="REGEX")
     options = parser.parse_args(args)
     must_fail = {}
     for target, *cases in options.must_fail:
@@ -161,7 +169,7 @@ def main(args):
     except (OSError, ValueError, KeyError) as error:
         good, bad = [], [f"can't read the events: {error!r}"]
     else:
-        good, bad = judge(events, options.exit_code, options.targets, must_fail)
+        good, bad = judge(events, options.exit_code, options.targets, must_fail, options.because)
     lines = [f"ok: {line}" for line in good] + [f"PROBLEM: {line}" for line in bad]
     lines.append(f"{'RED' if bad else 'GREEN'}: {len(options.targets)} targets, {len(bad)} problems")
     report = "\n".join(lines) + "\n"

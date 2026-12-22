@@ -88,11 +88,12 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     return self.RunBazel(['--windows_enable_symlinks'] + args)
 
   def buildInWorkerSandbox(self, target):
-    # Path mapped actions always run in a worker sandbox. With one worker, the
-    # second action reuses the sandbox while the JVM has files in it open.
+    # With one worker, the second action reuses the sandbox while the JVM has
+    # files in it open. --worker_sandboxing doesn't apply to multiplex workers.
     _, _, stderr = self.runBazelWithSymlinks([
         'build',
-        '--experimental_output_paths=strip',
+        '--worker_sandboxing',
+        '--noworker_multiplex',
         '--strategy=Javac=worker',
         '--worker_max_instances=Javac=1',
         target,
