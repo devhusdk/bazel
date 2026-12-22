@@ -13,9 +13,10 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The head of the change; its commit before the fixes from a review; its commit before the
-  # sharing; the head of dx10-gc-min-free-space, which it is based on.
-  HEAD: 2de23afcc514bb1a10d4bff2eae296b4a8b6d2a7
+  # The head of the change; its commits before the fixes from the second and the first review; its
+  # commit before the sharing; the head of dx10-gc-min-free-space, which it is based on.
+  HEAD: 2a71f1c844abab159abf31591da18058d79004c4
+  REVIEWED_AGAIN: 2de23afcc514bb1a10d4bff2eae296b4a8b6d2a7
   REVIEWED: a3ebca96f7e84dd8c48e09a90846f0d8da0eba11
   READ_ONLY: a9961a4ffde41bf102ca944443c4417f803f8af2
   BASE: 575d1e30c216f5acb8dda34958c473817e52a21e
@@ -74,6 +75,10 @@ env:
     gc_readOnly_neverSharesChangedContentsWithMoreEntries
     gc_readOnly_deletesSharedContentsThatACrashLeftWritable
     gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsAppearWritable
+    gc_readOnly_collectsTheOldLayoutEvenIfItNeverFinishesHashing
+    gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed
+    gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed
+    gc_readOnly_hashesAnEntryAgainAfterAnOlderDirectoryReplacedOneOfIts
   # Pass without it too, since nothing is shared then. The job `mutations` is for these.
   NOT_SHARED_JAVA: >-
     gc_readOnly_keepsEntriesThatDifferInPermissionsApart
@@ -85,8 +90,18 @@ env:
     gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsCannotBeCreated
     gc_readOnly_movesTheContentsBackWhenLinkingThemFails
     gc_readOnly_movesTheContentsBackWhenTheyCannotBeMadeReadOnlyAgain
-  # Fail with the sharing as it was reviewed. The last two are older tests of what the fixes change.
+  # Fail with the sharing as it was in the second review.
+  FIXES_AGAIN_JAVA: >-
+    gc_readOnly_collectsTheOldLayoutEvenIfItNeverFinishesHashing
+    gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed
+    gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed
+    gc_readOnly_hashesAnEntryAgainAfterAnOlderDirectoryReplacedOneOfIts
+  # Fail with the sharing as it was in the first review. The last two are older tests of what the
+  # fixes change. The key of the digest contained the ctime of the replaced directory's parent then.
   FIXES_JAVA: >-
+    gc_readOnly_collectsTheOldLayoutEvenIfItNeverFinishesHashing
+    gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed
+    gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed
     gc_readOnly_limitsTheSizeEvenIfItNeverFinishesHashing
     gc_readOnly_goesOnHashingAnEntryWhereItWasInterrupted
     readOnlyEntries_areInDirectoriesThatOlderReleasesSkip
@@ -211,7 +226,18 @@ jobs:
         run: |
           echo 'rewrite repo1.maven.org/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$1' >> bazel_downloader.cfg
           echo 'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
-      - name: Test the sharing without the fixes
+      - name: Test the sharing without the fixes from the second review
+        working-directory: bazel
+        run: |
+          git fetch --depth=1 origin "$REVIEWED_AGAIN"
+          git restore --source="$REVIEWED_AGAIN" -- src/main
+          git status --short
+          code=0
+          bazel test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/again.json" "$JAVA_TESTS" || code=$?
+          python3 ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/again.json" "$code" "$JAVA_TESTS" \
+            --must-fail "$JAVA_TESTS" $(printf 'LocalRepoContentsCacheTest#%s ' $FIXES_AGAIN_JAVA)
+      - name: Test the sharing without the fixes from either review
+        if: ${{ !cancelled() }}
         working-directory: bazel
         run: |
           git fetch --depth=1 origin "$REVIEWED"

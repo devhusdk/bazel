@@ -27,7 +27,7 @@ TARGET = "//src/test/java/com/google/devtools/build/lib/bazel/repository/cache:R
 FILE_CHECK = '''if ((mode & 0222) != 0 || (int) attributes.get("nlink") > 1) {'''
 DIR_CHECK = "if ((dirMode & 0222) != 0) {"
 UNCHANGED_CHECK = "? isUnchanged(name, trashDir)"
-LOCKED_CHECK = "if (!create && !(shared.isDirectory(Symlinks.NOFOLLOW) && isReadOnly(shared))) {"
+LOCKED_CHECK = "if (!create && !isStillDigestOf(shared, name)) {"
 
 # (what is undone, [(old, new), ...], [test that must fail, ...])
 MUTATIONS = [
@@ -237,13 +237,16 @@ MUTATIONS = [
         "digests are remembered after a change",
         [
             (
-                '''String key = digest + " " + tree.newestChangeNanos;''',
-                '''String key = digest + "";''',
+                '''String key = metadata + " " + tree.changeTimes.hash();''',
+                '''String key = metadata + "";''',
             )
         ],
         [
             "gc_readOnly_hashesAnEntryAgainAfterItChanged",
+            "gc_readOnly_hashesAnEntryAgainAfterAnOlderDirectoryReplacedOneOfIts",
             "gc_readOnly_neverSharesChangedContentsWithMoreEntries",
+            "gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed",
+            "gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed",
         ],
     ),
     (
@@ -260,6 +263,17 @@ MUTATIONS = [
         ],
     ),
     (
+        "the old layout waits for the sharing",
+        [
+            (
+                "collectOldLayout(cutoff, orphanCutoff);\n    if (readOnly",
+                "shareIdenticalContents(leases, trashDir);\n"
+                "    collectOldLayout(cutoff, orphanCutoff);\n    if (readOnly",
+            )
+        ],
+        ["gc_readOnly_collectsTheOldLayoutEvenIfItNeverFinishesHashing"],
+    ),
+    (
         "the limit on the size waits for the sharing",
         [
             (
@@ -272,22 +286,28 @@ MUTATIONS = [
     ),
     # Checks that keep entries from getting shared contents that something wrote to.
     (
-        "changed shared contents are linked",
-        [(UNCHANGED_CHECK, UNCHANGED_CHECK + " || name != null")],
-        ["gc_readOnly_neverSharesChangedContentsWithMoreEntries"],
+        "entries are only checked before the lock is taken",
+        [("if (!isStillDigestOf(contentsDir, name)) {", "if (name == null) {")],
+        ["gc_readOnly_keepsAnEntryThatChangedAfterItWasHashed"],
     ),
     (
         "shared contents are only checked before the lock is taken",
         [(LOCKED_CHECK, "if (!create && !shared.isDirectory(Symlinks.NOFOLLOW)) {")],
-        ["gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsAppearWritable"],
+        [
+            "gc_readOnly_keepsTheContentsOfEntriesWhenSharedContentsAppearWritable",
+            "gc_readOnly_neverLinksSharedContentsThatChangedAfterTheyWereHashed",
+        ],
     ),
     (
-        "writable shared contents are linked",
+        "changed or writable shared contents are linked",
         [
             (UNCHANGED_CHECK, UNCHANGED_CHECK + " || name != null"),
             (LOCKED_CHECK, "if (!create && !shared.isDirectory(Symlinks.NOFOLLOW)) {"),
         ],
-        ["gc_readOnly_neverSharesWritableContentsWithMoreEntries"],
+        [
+            "gc_readOnly_neverSharesWritableContentsWithMoreEntries",
+            "gc_readOnly_neverSharesChangedContentsWithMoreEntries",
+        ],
     ),
     (
         "shared contents that no entry links stay",
