@@ -18,6 +18,7 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -644,6 +645,61 @@ public final class RemoteExternalOverlayFileSystemTest {
       secondAction.get();
 
       assertThat(downloads).isEmpty();
+    } finally {
+      download.set(null);
+      overlay.afterCommand();
+    }
+  }
+
+  @Test
+  public void ensureSubtreeMaterialized_sameContentsAtOtherPaths_materializedSeparately()
+      throws Exception {
+    var digestUtil = new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
+    var nativeFs = new InMemoryFileSystem(DigestHashFunction.SHA256);
+    var overlay = new RemoteExternalOverlayFileSystem(EXTERNAL_DIR, nativeFs);
+    var download = SettableFuture.<Void>create();
+    var downloads = new LinkedBlockingQueue<PathFragment>();
+    startCommand(overlay, digestUtil, nativeFs, downloads, () -> download);
+    try {
+      // The metadata of a source directory may equal that of its only subdirectory or of a copy.
+      var contents = treeWithDirectory(digestUtil, "contents", new ConcurrentHashMap<>());
+      var parent = contents.getRoot();
+      var parentDigest = digestUtil.compute(parent);
+      var root =
+          Directory.newBuilder()
+              .addDirectories(DirectoryNode.newBuilder().setName("copy").setDigest(parentDigest))
+              .addDirectories(DirectoryNode.newBuilder().setName("parent").setDigest(parentDigest))
+              .build();
+      var tree = contents.toBuilder().setRoot(root).addChildren(parent).build();
+      assertThat(
+              overlay.injectRemoteRepo(
+                  SOURCE_REPO, digestUtil.compute(tree), tree, "marker", env))
+          .isTrue();
+
+      var parentDir = SOURCE_REPO_DIR.getChild("parent");
+      var file = parentDir.getRelative("dir/file");
+      var actions = new ArrayList<FutureTask<Void>>();
+      // While the subdirectory is being materialized, its parent doesn't take its result.
+      for (var sourceDir : ImmutableList.of(parentDir.getChild("dir"), parentDir)) {
+        var action =
+            new FutureTask<Void>(
+                () -> {
+                  overlay.ensureSubtreeMaterialized(sourceDir);
+                  return null;
+                });
+        new Thread(action).start();
+        actions.add(action);
+        assertThat(downloads.poll(1, MINUTES)).isEqualTo(file);
+      }
+      download.set(null);
+      for (var action : actions) {
+        action.get();
+      }
+      assertThat(nativeFs.getPath(file).exists()).isTrue();
+
+      var copyDir = SOURCE_REPO_DIR.getChild("copy");
+      overlay.ensureSubtreeMaterialized(copyDir);
+      assertThat(nativeFs.getPath(copyDir.getRelative("dir/file")).exists()).isTrue();
     } finally {
       download.set(null);
       overlay.afterCommand();
