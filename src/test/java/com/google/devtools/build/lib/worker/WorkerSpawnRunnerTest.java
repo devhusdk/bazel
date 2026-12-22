@@ -296,14 +296,16 @@ public class WorkerSpawnRunnerTest {
     when(spawn.getResourceOwner()).thenReturn(new FakeOwner("Mnemonic", "message", "//foo:bar"));
     when(context.getInputMetadataProvider()).thenReturn(inputMetadata);
     IOException stop = new IOException("stop after updating the runfiles trees");
-    doThrow(stop).when(runfilesTreeUpdater).updateRunfiles(any());
+    doThrow(stop).when(runfilesTreeUpdater).updateRunfiles(any(), any());
 
     IOException e = assertThrows(IOException.class, () -> runner.exec(spawn, context));
 
     assertThat(e).isSameInstanceAs(stop);
     InOrder inOrder = inOrder(context, runfilesTreeUpdater);
     inOrder.verify(context).prefetchInputsAndWait();
-    inOrder.verify(runfilesTreeUpdater).updateRunfiles(ImmutableList.of(runfilesTree));
+    inOrder
+        .verify(runfilesTreeUpdater)
+        .updateRunfiles(ImmutableList.of(runfilesTree), inputMetadata);
   }
 
   @Test
