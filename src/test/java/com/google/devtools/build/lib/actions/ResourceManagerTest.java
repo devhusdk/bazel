@@ -55,6 +55,8 @@ import java.util.Collection;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
@@ -524,6 +526,114 @@ public final class ResourceManagerTest {
     thread3.join();
     thread4.join();
 
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  /** A request made on its own thread, so that the test can go on when it has to wait. */
+  private final class AsyncRequest {
+    private final FutureTask<ResourceHandle> acquisition;
+    private final Thread thread;
+
+    AsyncRequest(double ram, double cpu) {
+      acquisition = new FutureTask<>(() -> acquire(ram, cpu, 0));
+      thread = new Thread(acquisition);
+      thread.start();
+    }
+
+    /** Returns whether the request has its resources, once it has them or waits for them. */
+    @SuppressWarnings("ThreadPriorityCheck")
+    boolean isGranted(int waitCountIfBlocked) {
+      while (!acquisition.isDone() && manager.getWaitCount() != waitCountIfBlocked) {
+        Thread.yield();
+      }
+      return acquisition.isDone();
+    }
+
+    void release() throws Exception {
+      ResourceHandle handle =
+          acquisition.get(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS);
+      manager.acquireResourceOwnership();
+      ResourceManagerTest.this.release(handle);
+    }
+
+    void interrupt() {
+      thread.interrupt();
+      ExecutionException e =
+          assertThrows(
+              ExecutionException.class,
+              () -> acquisition.get(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS));
+      assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
+    }
+  }
+
+  /**
+   * Keeps two of two CPUs in use with requests for one CPU while {@code wide}, which needs both,
+   * waits. Each request starts as soon as another one ends, until one has to wait.
+   *
+   * @return the request that still runs and the one that waits
+   */
+  private ImmutableList<AsyncRequest> passUntilHeldBack(AsyncRequest running, AsyncRequest ending)
+      throws Exception {
+    for (int passes = 0; passes <= 10 * ResourceManager.MAX_PASSES; passes++) {
+      ending.release();
+      AsyncRequest next = new AsyncRequest(0, 1);
+      if (!next.isGranted(/* waitCountIfBlocked= */ 2)) {
+        assertThat(passes).isEqualTo(ResourceManager.MAX_PASSES);
+        return ImmutableList.of(running, next);
+      }
+      ending = running;
+      running = next;
+    }
+    throw new AssertionError("The older request for two CPUs never gets its turn");
+  }
+
+  private void setTwoCpus() {
+    manager.setAvailableResources(
+        ResourceSet.create(/* memoryMb= */ 1000, /* cpu= */ 2, /* localTestCount= */ 2));
+  }
+
+  @Test
+  public void wideRequestInStreamOfNarrowRequests_getsItsTurn() throws Exception {
+    setTwoCpus();
+    AsyncRequest first = new AsyncRequest(0, 1);
+    AsyncRequest second = new AsyncRequest(0, 1);
+    assertThat(first.isGranted(1)).isTrue();
+    assertThat(second.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+
+    ImmutableList<AsyncRequest> runningAndWaiting = passUntilHeldBack(first, second);
+
+    // Only the CPUs are held back.
+    AsyncRequest memoryOnly = new AsyncRequest(100, 0);
+    assertThat(memoryOnly.isGranted(/* waitCountIfBlocked= */ 3)).isTrue();
+    memoryOnly.release();
+
+    runningAndWaiting.get(0).release();
+    assertThat(wide.isGranted(/* waitCountIfBlocked= */ 2)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+
+    wide.release();
+    runningAndWaiting.get(1).release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void interruptedWideRequest_noLongerHoldsBackNarrowRequests() throws Exception {
+    setTwoCpus();
+    AsyncRequest first = new AsyncRequest(0, 1);
+    AsyncRequest second = new AsyncRequest(0, 1);
+    assertThat(first.isGranted(1)).isTrue();
+    assertThat(second.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+    ImmutableList<AsyncRequest> runningAndWaiting = passUntilHeldBack(first, second);
+
+    wide.interrupt();
+
+    // Gets its CPU although the other request still runs.
+    runningAndWaiting.get(1).release();
+    runningAndWaiting.get(0).release();
     assertThat(manager.inUse()).isFalse();
   }
 
