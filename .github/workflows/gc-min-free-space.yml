@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - name: all commits
-            ref: a431104974b10a542924199bdcc2f4e59fccb484
+            ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
             java: true
             worker: true
             py: true
@@ -43,7 +43,7 @@ jobs:
             before: true
             expected: testGc_minFreeSpace
           - name: review fixes, sources before
-            ref: 8556c4835d32b128bcf07e22b365971e98d55e94
+            ref: 7e52c79fa6e4d2e5339f16310eaa591d414ac4f0
             java: true
             py: true
             before: true
@@ -56,26 +56,25 @@ jobs:
               freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne
               freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree
               freeSpace_keepsAnEntryForTwoHoursAfterTheLastCommandThatUsedIt
+              gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash
               testGc_minFreeSpace
           # The new Java tests don't compile there.
           - name: worker restart, sources before
-            ref: b175a9f0f5a9d35f86e5f7e24fae62af52ae0f38
+            ref: c1140106ccf7f0750cd93d7ece0845a544479b38
             py: true
             before: true
             expected: >-
               testWorkerRestartedAfterItsRepoWasDeleted
               testWorkerRestartedAfterItsRepoWasFetchedAgain
-          - name: stuck entry, sources before
-            ref: fa0a512cb27dff31ccf1111ec356b3c1db5dd3fb
-            java: true
-            before: true
-            expected: gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash
           - name: queries, sources before
-            ref: a431104974b10a542924199bdcc2f4e59fccb484
+            ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
             java: true
             before: true
             expected: >-
+              freeSpace_ordersEntriesByTheirLastUseInAnyCommand
+              freeSpace_keepsAnEntryAQueryUsedSinceItWasListed
               freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt
+              startCommand_recordsAQueryAgainAfterThatFailed
               gc_agesSizesAndOrphansTogether
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -124,7 +123,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: a431104974b10a542924199bdcc2f4e59fccb484
+          ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
