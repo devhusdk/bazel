@@ -31,6 +31,7 @@ UNION_MERGED = (
     ".github/workflows/dx-release.yml",
     # Imports.
     "src/test/java/com/google/devtools/build/lib/skyframe/GlobsFunctionTest.java",
+    "src/test/java/com/google/devtools/build/lib/worker/WorkerModuleTest.java",
     # 132 has the tests that 131 adds, and more.
     "src/test/java/com/google/devtools/build/lib/skyframe/PackageFunctionTest.java",
 )
@@ -126,6 +127,19 @@ class Sources:
             self.git("add", name)
         self.git("commit", "-q", "--no-edit")
 
+    def missing_tests(self, tests):
+        """Returns the tests whose class or method isn't in the checked out sources."""
+        lines = self.git(
+            "grep", "-hE", r"class [A-Za-z]|(void|def|function) +[A-Za-z]|^TEST", "--", "src/test", "src/tools"
+        ).decode(errors="replace")
+        classes = {"", *re.findall(r"\bclass (\w+)", lines)}
+        methods = set(re.findall(r"\b(?:void|def|function) +(\w+) *\(", lines))
+        for test_class, method in re.findall(r"^TEST(?:_F)?\((\w+), (\w+)\)", lines, re.MULTILINE):
+            classes.add(test_class)
+            methods.add(method)
+        names = {test: test.split("#") for test in tests}
+        return sorted(test for test, (cls, method) in names.items() if cls not in classes or method not in methods)
+
     def check_out(self, commit):
         self.git("reset", "-q", "--hard", commit)
 
@@ -174,17 +188,20 @@ def path_of(uri):
     return pathlib.Path(urllib.request.url2pathname(urllib.parse.urlparse(uri).path))
 
 
-def failures_in(xml_file):
-    """Returns the failed test cases of a test.xml as "Class#method" -> message."""
-    failures = {}
+def test_cases_in(xml_file):
+    """Returns the failed test cases of a test.xml as "Class#method" -> message, and all that ran."""
+    failures, ran = {}, set()
     for suite in xml.etree.ElementTree.parse(xml_file).getroot().iter("testsuite"):
         for case in suite.findall("testcase"):
             problems = case.findall("failure") + case.findall("error")
-            if not problems:
-                continue
             class_name = case.get("classname", "").rsplit(".", 1)[-1]
             # Without parameters.
             name = re.split(r"[\[( ]", case.get("name", ""), maxsplit=1)[0]
+            # JUnit and absl have different marks for a skipped test.
+            if case.find("skipped") is None and case.get("status") != "notrun":
+                ran.add(f"{class_name}#{name}")
+            if not problems:
+                continue
             texts = [part for problem in problems for part in (problem.get("message"), problem.text)]
             if not class_name:
                 # Bazel wrote this file, because the test ended without one. The name is the target.
@@ -194,16 +211,20 @@ def failures_in(xml_file):
             message = " ".join(" ".join(text for text in texts if text).split())
             key = f"{class_name}#{name}"
             failures[key] = f"{failures[key]} {message}" if key in failures else message
-    return failures
+    return failures, ran
 
 
 class TestResult:
-    """The status of one target, and the failed test cases of each run."""
+    """The status of one target, the failed test cases of each run, and all test cases that ran."""
 
     def __init__(self):
         self.status = "NOT BUILT"
         self.failures = collections.defaultdict(dict)
+        self.ran = set()
+        # Shards that didn't pass and don't say why.
         self.unreadable = []
+        # Shards that passed without a test.xml that can be read. Their tests don't count as run.
+        self.unknown = []
 
 
 def read_events(event_file, targets):
@@ -223,14 +244,15 @@ def read_events(event_file, targets):
                 if attempt >= last_attempts.get(shard, (0, None))[0]:
                     last_attempts[shard] = (attempt, event["testResult"])
     for (label, run, shard), (_, result) in sorted(last_attempts.items()):
-        if result.get("status") == "PASSED":
-            continue
+        passed = result.get("status") == "PASSED"
         files = {output["name"]: output["uri"] for output in result.get("testActionOutput", [])}
         try:
-            failures = failures_in(path_of(files["test.xml"]))
+            failures, ran = test_cases_in(path_of(files["test.xml"]))
         except (KeyError, OSError, xml.etree.ElementTree.ParseError) as error:
-            failures = {}
-            results[label].unreadable.append(f"run {run}, shard {shard}: {error!r}")
+            failures, ran = {}, set()
+            unreadable = results[label].unknown if passed else results[label].unreadable
+            unreadable.append(f"run {run}, shard {shard}: {error!r}")
+        results[label].ran |= ran
         if not failures and result.get("status") == "FAILED":
             results[label].unreadable.append(f"run {run}, shard {shard} names no failed test")
         results[label].failures[run].update(failures)
@@ -355,14 +377,24 @@ class Report:
             self.write(f"  - `{line.replace('`', chr(39))}`")
 
 
-def check_passes(pr, targets, results):
+def must_run(job, pr, target):
+    tests = prs.MUST_RUN.get(pr, {}).get(target, ())
+    return [test for test in tests if test not in prs.SKIPPED.get(job, ())]
+
+
+def check_passes(job, pr, targets, results):
     problems, notes = [], []
     for target in targets:
         result = results[target]
+        named = must_run(job, pr, target)
+        not_run = [test for test in named if test not in result.ran]
+        if not_run:
+            problems.append(f"{target}: did not run: {', '.join(not_run)}")
+        notes += [f"{target}: passed, but its test.xml can't be read: {line}" for line in result.unknown]
         if result.status == "PASSED":
-            continue
-        if result.status == "FLAKY":
-            notes.append(f"{target} passed only after another attempt")
+            if not result.ran:
+                problems.append(f"{target}: passed, but no test case ran")
+            notes.append(f"{target}: passed, {len(result.ran)} test cases ran, {len(named) - len(not_run)} of them named")
             continue
         others, own = [], []
         for run, failures in sorted(result.failures.items()):
@@ -427,12 +459,20 @@ def main():
     repository = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
     tests = {pr: targets for pr, targets in prs.TESTS.get(options.job, {}).items() if is_tested(pr)}
     cases = cases_of(options.job)
+    patterns = prs.BUILDS.get(options.job)
+    if not tests and not cases and not patterns:
+        sys.exit(f"prs.py has nothing to do for {options.job}")
     exact_commits = [case.at for case in cases if case.at]
 
     report = Report(options.job)
     sources = Sources(work_dir / "bazel", repository, [*active_heads().values(), *exact_commits])
     report.write(f"{options.job}: merged tree {sources.merge()} of {active_heads()}")
-    # A change that can't be taken back should show now, not after hours of tests.
+    # A wrong name or a change that can't be taken back should show now, not after hours of tests.
+    missing = sources.missing_tests(
+        test for pr, targets in tests.items() for target in targets for test in must_run(options.job, pr, target)
+    )
+    if missing:
+        sys.exit(f"MUST_RUN has tests that aren't in the merged tree: {', '.join(missing)}")
     for case in cases:
         say(f"PR {case.pr} {case.name}:\n{sources.prepare(case)}")
 
@@ -441,7 +481,6 @@ def main():
     bazel = Bazel(sources, logs)
 
     sources.check_out(sources.merged)
-    patterns = prs.BUILDS.get(options.job)
     if patterns:
         report.result(f"merged, build of {' '.join(patterns)}", bazel.build_tests(patterns))
     results = {}
@@ -451,7 +490,7 @@ def main():
             missing = [target for target in targets if target not in results]
             if missing:
                 results.update(bazel.test(missing))
-            problems, notes = check_passes(pr, targets, results)
+            problems, notes = check_passes(options.job, pr, targets, results)
         except RuntimeError as error:
             problems, notes = [str(error)], []
         report.result(f"PR {pr} merged", problems, notes)

@@ -22,9 +22,9 @@ HEADS = {
     # Stacked on 129.
     125: "6af70964d6baa6c26a421f4d996d58655cbbe001",
     131: "2e3a538674256c33fcd468791ea22235d6b963c7",
-    154: "d13f5c3d7d820521259843933cb4e8de6802f457",
-    # Contains 154.
-    130: "fa80ff84614e0a42ea082a48211e6fbe26ab4e7b",
+    154: "3ba9882d011c7c8dd0397d0a46ff3081245b9f01",
+    # Contains 154, and dx-10.0.0-dx10 with everything merged there up to 145.
+    130: "4e81312c813b74e8aa1d1de962092f8bef448486",
     132: "a3dd8d91ed8076f51aa252c5e73f6660932552b2",
     137: "868af4d480cb2839557fbc61989a308eaac24de2",
     # Stacked on 137.
@@ -32,12 +32,12 @@ HEADS = {
     140: "526bdcf5b63124ff1b9d8b558fd1cd90a0597d95",
     141: "82b6dc5873b8df80059357c9439cfc7b719604eb",
     144: "61bb0644932c129f5fa8265e4e27c75bdb245197",
-    135: "eed7e299e18fb599500dc6ca9cd9dba545c85ab9",
+    # Contains the same dx-10.0.0-dx10 as 130.
+    135: "98bcc75a0b583162834515b91ce042813f91895d",
     145: "0e3caaf02d10add6839ee84a5ebb3c6f56a90ae4",
     148: "f315076aee2756f21a460b2249ed139065ef13b0",
-    # Stacked on 148. Left out, because ed4818f245 doesn't compile: symlink_tree_action needs a dep on
-    # lib/vfs. Put its new head here.
-    150: "",
+    # Stacked on 148.
+    150: "864a051bd215ac793b6d3960e302175c6f3bb18e",
     155: "a2c3f0518b4f2510382c0e052b64c26687150eb6",
     157: "ab31d3c4bc8b924bbd6a5fa8b9a68a36b0ff1c14",
     # Only bazel_downloader.cfg: the downloads of all jobs test it.
@@ -96,7 +96,7 @@ _GLOB_LOADING_TESTS = _GLOB_TESTS + (
     f"{_LIB}/query2:RBuildFilesVisitorTest",
 )
 
-# Tests that have to pass on the merged tree.
+# Tests that have to pass on the merged tree. No test suites: Bazel reports only the tests in them.
 TESTS: Dict[str, Dict[int, Sequence[str]]] = {
     "linux": {
         134: (
@@ -202,13 +202,13 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_PY}:remote_repo_contents_cache_test",
             f"{_PY}:runfiles_test",
             f"{_LIB}/exec:ExecTests",
-            f"{_LIB}/exec/local:ExecLocalTests",
+            f"{_LIB}/exec/local:LocalSpawnRunnerTest",
             f"{_LIB}/worker:WorkerTests",
         ),
         155: (
             f"{_LIB}/actions:ActionsTests",
             f"{_LIB}/exec:ExecTests",
-            f"{_LIB}/exec/local:ExecLocalTests",
+            f"{_LIB}/exec/local:LocalSpawnRunnerTest",
             f"{_LIB}/sandbox:SmallTests",
             f"{_LIB}/sandbox:SpawnRunnerTests",
             f"{_LIB}/worker:WorkerTests",
@@ -281,6 +281,310 @@ TESTS: Dict[str, Dict[int, Sequence[str]]] = {
             f"{_PY}:runfiles_test",
         ),
     },
+}
+
+_REPO_CONTENTS_CACHE = "RepoContentsCacheTest"
+_REMOTE_REPO_CONTENTS_CACHE = "RemoteRepoContentsCacheTest"
+
+
+def _tests(test_class, *names):
+    return tuple(f"{test_class}#{name}" for name in names)
+
+
+# The tests that each PR adds or is about, by target: these have to be in the test.xml files and not
+# skipped. A target also passes if it skips a test or doesn't have it. They count in every job that
+# has the target in the PR's TESTS.
+MUST_RUN: Dict[int, Dict[str, Sequence[str]]] = {
+    134: {
+        f"{_PY}:remote_worker_test": _tests(
+            "RemoteWorkerTest", "testPortCannotBeTakenByAnotherProcess", "testWorkerThatDoesNotStartFailsTheTest"
+        ),
+    },
+    128: {
+        f"{_LIB}/analysis/actions:PathMappersTest": _tests("PathMappersTest", "starlarkRule_workspaceStatusFiles"),
+    },
+    133: {
+        f"{_LIB}/bazel/bzlmod:BzlmodTests": _tests(
+            "BazelLockFileModuleTest", "updateLockfileKeepsRecordedInputOfUnknownType"
+        ),
+        f"{_PY}:bazel_lockfile_test": _tests("BazelLockfileTest", "testUnknownRecordedInputOfUnevaluatedExtension"),
+    },
+    139: {
+        f"{_LIB}/rules:rules_tests": _tests(
+            "RepoRecordedInputTest",
+            "testParse_rejectsInvalidRepoCacheFriendlyPaths",
+            "testCreateInsideWorkspace_rejectsUplevelReferences",
+            "testParse_acceptsValidWorkspaceAndOutsidePaths",
+        ),
+    },
+    124: {
+        "//src/test/cpp:proc_stat_parse_test": (
+            "ProcStatParse#ZombieMainThreadDiagnosis",
+            "VerifyServerProcess#MainThreadExitsFirst",
+        ),
+    },
+    129: {
+        f"{_LIB}/remote:RemoteTests": (
+            "RemoteExternalOverlayFileSystemTest#injectUploadedRepo_fromOtherDirectory_servedFromDisk",
+            "RemoteRepoContentsCacheImplTest#addToCache_repoMovedIntoLocalCache_uploadsFiles",
+        ),
+        f"{_PY}:remote_repo_contents_cache_test": _tests(
+            _REMOTE_REPO_CONTENTS_CACHE,
+            "testFreshFetchIsMovedIntoLocalRepoContentsCache",
+            "testLocalRepoContentsCacheInteraction",
+        ),
+    },
+    125: {
+        f"{_LIB}/profiler:ProfilerTests": _tests("ProfilerTest", "testLogEventBeforeFirstStart"),
+        f"{_PY}:bazel_vendor_test": _tests(
+            "BazelVendorTest",
+            "testBuildingOutOfDateVendoredRepo",
+            "testBuildingVendoredRepoWithNoFetch",
+            "testBuildingVendoredRepoWithCrlfMarkerFile",
+            "testProfileExplainsFetchOfOutOfDateVendoredRepo",
+        ),
+        f"{_PY}:remote_repo_contents_cache_test": _tests(
+            _REMOTE_REPO_CONTENTS_CACHE,
+            "testProfileExplainsMiss",
+            "testProfileDoesNotExplainDisabledUpload",
+            "testRecordedInputs_unknownType",
+        ),
+        f"{_PY}:repo_contents_cache_test": _tests(
+            _REPO_CONTENTS_CACHE,
+            "testProfileExplainsFetch",
+            "testProfileExplainsFetchAfterRepoMappingChange",
+            "testProfileExplainsForcedFetch",
+            "testProfileExplainsWhyRepoIsNotCached",
+        ),
+    },
+    131: {
+        f"{_LIB}/skyframe:GlobsFunctionTest": _tests("GlobsFunctionTest", "testGlobs_changePruning"),
+        f"{_LIB}/skyframe:GlobsValueTest": _tests(
+            "GlobsValueTest", "testEquality_dependsOnMatchesButNotOnTheirOrder", "testDoesNotRetainMatches"
+        ),
+        f"{_LIB}/skyframe:PackageFunctionTest": _tests("PackageFunctionTest", "testGlobAfterIncrementalChange"),
+    },
+    154: {
+        f"{_LIB}/worker:WorkerTests": (
+            "SandboxedWorkerTest#destroy_deletesDirectoriesOfWorker",
+            "WorkerModuleTest#buildStarting_deletesWorkerDirsOfEarlierServerOnFirstBuild",
+            "WorkerModuleTest#buildStarting_leftoverThatCannotBeDeletedDoesNotKeepOthers",
+        ),
+    },
+    130: {
+        f"{_LIB}/worker:WorkerTests": (
+            *_tests(
+                "WorkerExecRootTest",
+                "hardLinksOnlyTheJvmModulesOfTheWorker",
+                "symlinksJvmModulesThatAreNotAFile",
+                "hardLinksTheFileThatAWorkerFileSymlinkPointsTo",
+                "keepsHardLinksForTheNextRequest",
+                "replacesAWorkerFileThatARequestHasChanged",
+                "keepsHardLinksForTheSameToolOfAnotherExecConfig",
+                "keepsCopiedWorkerFilesForTheNextRequest",
+                "doesNotKeepTheFilesOfAnEarlierWorker",
+                "copiesAWorkerFileWithoutFreeHardLinks",
+                "copiesAWorkerFileFromAnotherDrive",
+            ),
+            "WorkerFactoryTest#create_doesNotUseSandboxDirectoryOfEarlierServer",
+            "WorkerFactoryTest#create_doesNotUseMultiplexSandboxDirectoryOfEarlierServer",
+            "WorkerModuleTest#buildStarting_workerDoesNotGetLeftoverThatCannotBeDeleted",
+        ),
+        f"{_PY}:bazel_windows_symlinks_test": _tests(
+            "BazelWindowsSymlinksTest",
+            "testJavacWorkerStartsInWorkerSandbox",
+            "testWorkerStartsIfSandboxOfEarlierServerCannotBeDeleted",
+        ),
+    },
+    132: {
+        f"{_LIB}/skyframe:ExternalRepositoryGlobIntegrationTest": _tests(
+            "ExternalRepositoryGlobIntegrationTest",
+            "deletedPackagesChanged",
+            "ignoredDirectoriesChanged",
+            "buildFileReplacedByDirectory",
+            "heuristicallyDropNodes",
+        ),
+        f"{_LIB}/skyframe:GlobsFunctionTest": _tests(
+            "GlobsFunctionTest",
+            "testGlobs_externalRepoSkipsPackageLookupOfDirectoryWithoutBuildFile",
+            "testGlobs_externalRepoBuildFileAddedLater",
+            "testGlobs_externalRepoIncrementalChanges",
+            "testGlobs_externalRepoUnreadableSubpackage",
+        ),
+        f"{_LIB}/skyframe:PackageFunctionTest": _tests(
+            "PackageFunctionTest",
+            "testGlobAfterChangingDeletedPackages",
+            "testGlobAfterChangingIgnoredDirectories",
+            "testLabelsCrossesSubpackageBoundaries_skipsLookupsForGlobResultDirectories",
+            "testLabelsCrossesSubpackageBoundaries_buildFileAddedToGlobResultDirectory",
+            "testLabelsCrossesSubpackageBoundaries_deletedPackagesChanged",
+            "testSymlinkCycleEncounteredInGlobResultDirectory",
+            "testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError",
+        ),
+        f"{_LIB}/skyframe/packages:BazelPackageLoaderTest": _tests(
+            "BazelPackageLoaderTest", "buildFileSymlinkCycleInGlobbedDirectory"
+        ),
+    },
+    138: {
+        f"{_PY}:launcher_test": _tests("LauncherTest", "testWindowsJavaLauncherNonAsciiClasspathInFlagfile"),
+        "//src/tools/launcher:launcher_test": (
+            "LauncherManifestTest#ResolvesNonAsciiAndEscapedKeys",
+            "LauncherCodePageTest#ReadsCodePageFromManifest",
+        ),
+        "//src/tools/launcher/util:util_test": _tests(
+            "LaunchUtilTest",
+            "EncodeForJavaFlagfileTest",
+            "EncodeForJavaFlagfileDoublesTrailingBackslashByte",
+            "EncodeForJavaFlagfileRejectsMissingCharacters",
+        ),
+    },
+    140: {
+        f"{_LIB}/bazel/repository/decompressor:DecompressorTests": _tests(
+            "DecompressorValueTest",
+            "decompress_calledOnVirtualThread_extractsOnPlatformThread",
+            "decompress_failure_isReportedToCaller",
+            "decompress_interrupted_endsExtractionFirst",
+            "decompress_runsOneExtractionPerCpu",
+        ),
+        f"{_LIB}/concurrent:ConcurrentTests": _tests(
+            "TaskGroupTest", "fork_threadFailsToStart_closeDoesNotWaitForIt"
+        ),
+    },
+    141: {
+        "//src/test/java/com/google/devtools/build/skyframe:SkyframeTests": _tests(
+            "WorkerSkyKeyComputeStateTest",
+            "startOrContinueWork_whileHostThreadWaits_poolRunsOtherTasks",
+            "startOrContinueWork_hostThreadInterruptedWhileWaiting_throws",
+            "evaluate_whileHostThreadWaits_evaluatesOtherKeys",
+            "acquireEvaluationPermit_hasOnePermitPerThreadOfTheRunningEvaluation",
+        ),
+        f"{_LIB}/bazel/repository/starlark:StarlarkTests": _tests(
+            "StarlarkBaseExternalContextTest", "execute_noFreePermit_waitsForOne"
+        ),
+        # Bazel's shell tests have no class name.
+        "//src/test/shell/bazel:starlark_repository_test": _tests(
+            "", "test_query_with_one_loading_thread_runs_programs_in_parallel"
+        ),
+    },
+    144: {
+        f"{_LIB}/bazel/repository/starlark:StarlarkTests": _tests(
+            "StarlarkRepositoryContextTest", "watchRequestsReposOfAllLabelsTogether"
+        ),
+        f"{_LIB}/rules:rules_tests": _tests("RepoRecordedInputTest", "testSplitIntoBatches_inputsRequestedTogether"),
+        f"{_PY}:remote_repo_contents_cache_test": _tests(
+            _REMOTE_REPO_CONTENTS_CACHE,
+            "testReposWatchedTogetherAreFetchedInParallel",
+            "testReverseDependencyDirection_watchedTogether",
+        ),
+    },
+    135: {
+        "//src/test/shell/integration:target_compatible_with_test": _tests(
+            "", "test_build_event_protocol", "test_build_event_protocol_explains_incompatibility"
+        ),
+    },
+    145: {
+        f"{_TOOLCHAINS}:RegisteredToolchainsFunctionTest": _tests(
+            "RegisteredToolchainsFunctionTest",
+            "onlyRequestedTypeIsConfigured_typeAlias",
+            "typeAliasCycleReportsError",
+            "typeAliasToMissingTargetReportsToolchain",
+            "typeAliasToMissingPackageReportsToolchain",
+            "typeAliasToMissingPackageReportsToolchainWithKeepGoing",
+            "editedTypeAliasIsFollowedAgain",
+            "typeAliasChainEndingInSelectIsPreserved",
+        ),
+        f"{_TOOLCHAINS}:ToolchainsForTargetsTest": _tests(
+            "ToolchainsForTargetsTest", "execGroups_aliasedToolchainTypes"
+        ),
+    },
+    148: {
+        f"{_PY}:remote_repo_contents_cache_test": _tests(
+            _REMOTE_REPO_CONTENTS_CACHE, "testRunWithSourceDirectoryInRunfiles"
+        ),
+    },
+    150: {
+        f"{_PY}:remote_repo_contents_cache_test": _tests(
+            _REMOTE_REPO_CONTENTS_CACHE, "testRunWithSourceDirectoryInRunfiles", "testSourceDirectoryInRunfiles"
+        ),
+        f"{_LIB}/exec:ExecTests": _tests("SymlinkTreeHelperTest", "createRunfilesSymlinks_passesTargetType"),
+    },
+    155: {
+        f"{_LIB}/actions:ActionsTests": _tests("ResourceManagerTest", "testRelease_localCompletingBeforeEarlierLocal"),
+        f"{_LIB}/exec/local:LocalSpawnRunnerTest": _tests(
+            "LocalSpawnRunnerTest", "exec_spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns"
+        ),
+        f"{_LIB}/sandbox:SpawnRunnerTests": _tests(
+            "ProcessWrapperSandboxedSpawnRunnerTest", "spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns"
+        ),
+        f"{_LIB}/worker:WorkerTests": _tests(
+            "WorkerSpawnRunnerTest",
+            "testExecInWorker_spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns",
+        ),
+    },
+    123: {
+        f"{_LIB}/bazel:BazelRepositoryModuleTest": _tests(
+            "BazelRepositoryModuleTest",
+            "fullDisk_repoContentsCacheStillFreesSpace",
+            "disabledRepoContentsCache_leasesTheEntriesLinkedInEarlierCommands",
+            "disabledRepoContentsCache_marksTheEntriesUsedByAnalysis",
+        ),
+        f"{_LIB}/runtime:RuntimeTests": _tests(
+            "BlazeCommandDispatcherTest",
+            "idleTasks_keptIfAModuleAbortsTheCommand",
+            "idleTasks_keptIfTheCommandFailsOnceTheModulesAreSetUp",
+            "idleTasks_keptIfPackageLoadingIsInterrupted",
+            "idleTasks_keptIfTheMainRepoMappingIsInterrupted",
+            "idleTasks_droppedIfTheOptionsAreInvalid",
+        ),
+        f"{_LIB}/bazel/repository/cache:RepositoryCacheTests": _tests(
+            "LocalRepoContentsCacheTest",
+            "gc_deletesTheTrashOfAnInterruptedGcFirst",
+            "gc_maxSizeKeepsAnEntryItCannotMoveAndDeletesTheNextOne",
+            "gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash",
+            "startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath",
+            "startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible",
+            "startCommand_marksLinkedEntriesAsUsedAfterTheMachineWasSuspended",
+            "startCommand_recordsAQueryAgainAfterThatFailed",
+            "startCommand_refreshesAnEntryAgainAfterThatFailed",
+            "endCommand_marksLinkedEntriesAsUsedAfterALongCommand",
+            "useLinkedEntry_leasesAnEntryInAnotherCache",
+            "useLinkedEntry_usesAnEntryInAnotherCacheThatCannotBeLocked",
+            "freeSpace_deletesLeastRecentlyUsedUntilEnoughIsFree",
+            "freeSpace_deletesTheTrashBeforeAnyEntry",
+            "freeSpace_freesTheSpaceOfEachEntryBeforeTheNext",
+            "freeSpace_keepsAnEntryAQueryUsedSinceItWasListed",
+            "freeSpace_keepsAnEntryForTwoHoursAfterTheLastCommandThatUsedIt",
+            "freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt",
+            "freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne",
+            "freeSpace_keepsEntriesWhileEnoughIsFree",
+            "freeSpace_keepsLeasedEntriesAndDeletesTheNextOnes",
+            "freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree",
+            "freeSpace_keepsTheSpaceFreeWhileOtherProcessesUseIt",
+            "freeSpace_leavesItToAServerThatIsFreeingSpace",
+            "freeSpace_ordersEntriesByTheirLastUseInAnyCommand",
+            "freeSpace_skipsAHashDirectoryItCannotRead",
+            "missingSpace_doesNotErodeWithConcurrentWrites",
+            "missingSpace_isZeroOnceEnoughIsFree",
+            "usableSpaceOf_tellsAFullDiskFromUnknownSpace",
+        ),
+        f"{_LIB}/worker:WorkerTests": _tests("WorkerModuleTest", "repoContentsMoved_destroysIdleWorkers"),
+        f"{_LIB}/bazel/repository:RepositoryTests": _tests(
+            "RepositoryDelegatorTest", "repoLinkedToAnotherDirectory_postsRepoContentsMovedEvent"
+        ),
+        f"{_PY}:repo_contents_cache_test": _tests(
+            _REPO_CONTENTS_CACHE,
+            "testGc_minFreeSpace",
+            "testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched",
+            "testWorkerRestartedAfterItsRepoWasDeleted",
+            "testWorkerRestartedAfterItsRepoWasFetchedAgain",
+        ),
+    },
+}
+
+# These skip themselves on the system of the job.
+SKIPPED: Dict[str, Sequence[str]] = {
+    "linux": ("WorkerExecRootTest#copiesAWorkerFileFromAnotherDrive",),
+    "windows": ("RemoteRepoContentsCacheTest#testFreshFetchIsMovedIntoLocalRepoContentsCache",),
 }
 
 # Failures that one PR causes on the merged tree, as test -> (PR, regex). They count against that
@@ -521,7 +825,7 @@ CASES = [
         targets=[
             f"{_LIB}/actions:ActionsTests",
             f"{_LIB}/exec:ExecTests",
-            f"{_LIB}/exec/local:ExecLocalTests",
+            f"{_LIB}/exec/local:LocalSpawnRunnerTest",
             f"{_LIB}/sandbox:SpawnRunnerTests",
             f"{_LIB}/worker:WorkerTests",
         ],
