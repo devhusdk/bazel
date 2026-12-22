@@ -217,6 +217,12 @@ Not filed yet:
 
 - Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
   node is only compared with its old value; the package matches its globs itself.
+- `repository_ctx.watch` with several labels fetches their repos in parallel, without materializing
+  them. The fetched repo records that they were requested together, so the marker file and the remote
+  repo contents cache also check them in parallel. Before, both the fetch and those checks went
+  through them one after the other, even if the remote cache had all of them. In a marker file, a `+`
+  precedes each input requested together with the one before it; a Bazel without this patch fetches
+  such a repo again. Keys of the remote repo contents cache leave out the `+`, so they don't change.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
@@ -309,6 +315,7 @@ Carried on 9.4.0-dxN, not here:
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
   links, hardlink-sandbox execroot reuse, parallel watched repo checks,
+  links, hardlink-sandbox execroot reuse, glob match digests,
   download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
   links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
   download cache GC at command end,

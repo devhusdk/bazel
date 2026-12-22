@@ -20,6 +20,8 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -58,6 +60,7 @@ import com.google.devtools.build.lib.packages.semantics.BuildLanguageOptions;
 import com.google.devtools.build.lib.pkgcache.PathPackageLocator;
 import com.google.devtools.build.lib.rules.repository.RepoRecordedInput;
 import com.google.devtools.build.lib.rules.repository.RepoRecordedInput.RepoCacheFriendlyPath;
+import com.google.devtools.build.lib.rules.repository.RepositoryDirectoryValue;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor.ExecutionResult;
 import com.google.devtools.build.lib.skyframe.BazelSkyframeExecutorConstants;
@@ -78,6 +81,7 @@ import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.lib.vfs.util.FileSystems;
 import com.google.devtools.build.skyframe.SkyFunction;
+import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import com.google.protobuf.ByteString;
 import java.io.File;
@@ -86,6 +90,7 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -299,6 +304,49 @@ public final class StarlarkRepositoryContextTest {
     verify(environment, never()).getValue(argThat(key -> key instanceof FileKey));
     verify(results).get(first);
     verify(results).get(second);
+  }
+
+  @Test
+  public void watchRequestsReposOfAllLabelsTogether() throws Exception {
+    setUpRepo("repo");
+    var labels =
+        ImmutableList.of(
+            Label.parseCanonicalUnchecked("@@dep_b//:file"),
+            Label.parseCanonicalUnchecked("@@dep_a//:file"));
+    var packageKeys = new ArrayList<SkyKey>();
+    var results = Mockito.mock(SkyframeLookupResult.class);
+    when(environment.getValuesAndExceptions(any())).thenReturn(results);
+    for (var label : labels) {
+      var repo = label.getRepository();
+      var repoRoot = Root.fromPath(outputBase.getRelative("external").getChild(repo.getName()));
+      var packageKey = PackageLookupValue.key(label.getPackageIdentifier());
+      packageKeys.add(packageKey);
+      when(environment.getValue(packageKey))
+          .thenReturn(PackageLookupValue.success(repoRoot, BuildFileName.BUILD));
+      when(environment.getValue(RepositoryDirectoryValue.key(repo)))
+          .thenReturn(
+              new RepositoryDirectoryValue.Success(repoRoot, /* excludeFromVendoring= */ false));
+      when(results.get(
+              FileValue.key(RootedPath.toRootedPath(repoRoot, PathFragment.create("file")))))
+          .thenReturn(Mockito.mock(FileValue.class));
+    }
+
+    context.watchForStarlark(Tuple.copyOf(labels), thread);
+
+    // A lookup of a single package before the common one would fetch its repo on its own.
+    var inOrder = inOrder(environment);
+    inOrder
+        .verify(environment)
+        .getValuesAndExceptions(argThat(keys -> ImmutableList.copyOf(keys).equals(packageKeys)));
+    for (var packageKey : packageKeys) {
+      inOrder.verify(environment, atLeastOnce()).getValue(packageKey);
+    }
+    // The order is that of the call. Only the second repo was requested without knowing whether the
+    // input before it is up to date.
+    assertThat(context.getRecordedInputs().stream().map(RepoRecordedInput.WithValue::toString))
+        .containsExactly(
+            "REPO:dep_b ", "+REPO:dep_a ", "FILE:@@dep_b//file ENOENT", "FILE:@@dep_a//file ENOENT")
+        .inOrder();
   }
 
   @Test
