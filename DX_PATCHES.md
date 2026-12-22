@@ -193,6 +193,14 @@ Not filed yet:
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
   reset the new name.
+- On Windows, stage the files that a worker runs from as hard links in its sandbox. Path mapped
+  Javac actions always run in a worker sandbox, and with `--windows_enable_symlinks` their JVM
+  couldn't start from a JDK staged through symlinks (rules_dx run 50936305232): `Error occurred
+  during initialization of VM / Unable to load ...\lib\modules`. The JVM finds that file but can't
+  open it through the symlink; why isn't known. 9.4.0-dx24 to dx51 hard linked all inputs for this,
+  and dx6 to dx9 had nothing. Only the worker's own files are hard links now, because every new
+  link changes the ChangeTime of the source file, so the next build checks its contents again. A
+  file without a free hard link (NTFS allows 1024) stays a symlink, one on another drive is copied.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -223,10 +231,11 @@ Dropped in dx6, with what replaces them:
 - Key the caches on whether Windows symlinks are emulated with copies: dropped. Caches key inputs
   by contents, not by how they are staged (sandboxed and local spawns on Linux share keys too),
   cache hits recreate symlinks in the reader's own mode, and no failure was seen.
-- Windows worker sandbox hard links (TrapsterDK run 50638889985): peak disk 2140 MB to 277 MB,
-  but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a no-op build rose
-  from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose ChangeTime the links
-  change.
+- Hard links for all inputs of a Windows worker sandbox (TrapsterDK run 50638889985): peak disk
+  2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
+  no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
+  ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
+  which this list missed; hard links for the worker's own files (above) replace it.
 
 ## Dropped on 10.0
 
@@ -254,11 +263,11 @@ Carried on 9.4.0-dxN, not here:
   low-local-priority queue and local resource reservation, the remote cache recheck after a long
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
-  concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
-  `remote_repo_contents_cache_test`.
+  and their storage in the local repo contents cache and disk cache, shared copies for Windows
+  worker sandbox hard links, hardlink-sandbox execroot reuse, glob match digests, parallel watched
+  repo checks, download cache GC at command end, subpackage lookups answered by globs
+  (devhusdk/bazel#115), concurrent `xcode_configure` queries (moved to apple_support#722), and the
+  8-way sharding of `remote_repo_contents_cache_test`.
 
 Not carried yet:
 

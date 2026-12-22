@@ -24,6 +24,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.UserExecException;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -92,7 +93,9 @@ public class SandboxedWorkerProxyTest {
 
     assertThat(workDir.isDirectory()).isTrue();
     assertThat(workDir.getChild("worker.sh").exists()).isTrue();
-    assertThat(workDir.getChild("worker.sh").isSymbolicLink()).isTrue();
+    // On Windows, the files that the worker process runs from are hard links.
+    assertThat(workDir.getChild("worker.sh").isSymbolicLink())
+        .isEqualTo(OS.getCurrent() != OS.WINDOWS);
     assertThat(sandboxDir.isDirectory()).isTrue();
     assertThat(sandboxDir.getChild("anInputFile").exists()).isTrue();
     assertThat(sandboxDir.getChild("anInputFile").isSymbolicLink()).isTrue();

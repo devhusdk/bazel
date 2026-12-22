@@ -96,6 +96,38 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     self.AssertPathIsSymlink(link)
     self.assertTrue(os.readlink(link).endswith('\\foo\\sample'))
 
+  def testJavacWorkerStartsInWorkerSandbox(self):
+    self.ScratchFile('MODULE.bazel')
+    self.AddBazelDep('rules_java')
+    self.ScratchFile(
+        'foo/BUILD',
+        [
+            'load("@rules_java//java:java_library.bzl", "java_library")',
+            'java_library(',
+            '    name = "a",',
+            '    srcs = ["A.java"],',
+            ')',
+            'java_library(',
+            '    name = "b",',
+            '    srcs = ["B.java"],',
+            '    deps = [":a"],',
+            ')',
+        ],
+    )
+    self.ScratchFile('foo/A.java', ['package foo; class A {}'])
+    self.ScratchFile('foo/B.java', ['package foo; class B extends A {}'])
+    # Path mapped actions always run in a worker sandbox. With one worker, the
+    # second action reuses the sandbox while the JVM has files in it open.
+    _, _, stderr = self.RunBazel([
+        '--windows_enable_symlinks',
+        'build',
+        '--experimental_output_paths=strip',
+        '--strategy=Javac=worker',
+        '--worker_max_instances=Javac=1',
+        '//foo:b',
+    ])
+    self.assertIn('2 worker', '\n'.join(stderr))
+
 
 if __name__ == '__main__':
   absltest.main()

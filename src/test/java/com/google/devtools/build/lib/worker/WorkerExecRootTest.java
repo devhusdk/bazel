@@ -14,26 +14,31 @@
 package com.google.devtools.build.lib.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assume.assumeTrue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
 import com.google.devtools.build.lib.testutil.TestUtils;
+import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
-import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.testing.junit.testparameterinjector.TestParameter;
+import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
 import java.nio.charset.Charset;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
-import org.junit.runners.JUnit4;
 
 /** Tests for {@link WorkerExecRoot}. */
-@RunWith(JUnit4.class)
+@RunWith(TestParameterInjector.class)
 public class WorkerExecRootTest {
+
+  private final HardLinkCountingFileSystem fileSystem = new HardLinkCountingFileSystem();
 
   /** The global execroot directory, where real files live. */
   private Path execRoot;
@@ -42,7 +47,6 @@ public class WorkerExecRootTest {
 
   @Before
   public final void setupTestDirs() throws IOException {
-    FileSystem fileSystem = new InMemoryFileSystem(DigestHashFunction.SHA256);
     Path testRoot = fileSystem.getPath(TestUtils.tmpDir());
     testRoot.createDirectoryAndParents();
 
@@ -207,5 +211,159 @@ public class WorkerExecRootTest {
     assertThat(
             FileSystemUtils.readContent(workDir.getRelative("some_file"), Charset.defaultCharset()))
         .isEmpty();
+  }
+
+  @Test
+  public void hardLinksOnlyExistingWorkerFiles() throws Exception {
+    execRoot.getRelative("jdk/dir").createDirectoryAndParents();
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("jdk/java.exe", "jdk/java.exe", "java")
+            .addWorkerFile("jdk/java.exe")
+            .addInputFile("jdk/dir", "jdk/dir")
+            .addWorkerFile("jdk/dir")
+            .addInputFile("jdk/missing", "jdk/missing")
+            .addWorkerFile("jdk/missing")
+            .addAndCreateInputFile("Lib.java", "Lib.java", "class Lib {}");
+
+    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    assertIsHardLink("jdk/java.exe", execRoot.getRelative("jdk/java.exe"));
+    for (String symlink : ImmutableList.of("jdk/dir", "jdk/missing", "Lib.java")) {
+      assertThat(workDir.getRelative(symlink).readSymbolicLink())
+          .isEqualTo(execRoot.getRelative(symlink).asFragment());
+    }
+  }
+
+  @Test
+  public void hardLinksTheFileThatAWorkerFileSymlinkPointsTo() throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .createWorkspaceDirFile("cache/modules", "modules")
+            .addInputFile("modules", "modules")
+            .addWorkerFile("modules");
+    execRoot.getRelative("modules").createSymbolicLink(execRoot.getRelative("cache/modules"));
+
+    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    assertIsHardLink("modules", execRoot.getRelative("cache/modules"));
+  }
+
+  @Test
+  public void keepsHardLinksForTheNextRequest(@TestParameter boolean useInMemoryTracking)
+      throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
+            .addWorkerFile("jdk/modules");
+    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+    createFileSystem(workerExecRoot, sandboxHelper);
+    // In-memory tracking only looks at the files of a directory that has changed.
+    sandboxHelper.createExecRootFile("jdk/hsperfdata", "leftover");
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    assertThat(workDir.getRelative("jdk/hsperfdata").exists()).isFalse();
+    assertIsHardLink("jdk/modules", execRoot.getRelative("jdk/modules"));
+    assertThat(fileSystem.hardLinksCreated).isEqualTo(1);
+  }
+
+  @Test
+  public void replacesAWorkerFileThatARequestHasChanged(@TestParameter boolean useInMemoryTracking)
+      throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
+            .addWorkerFile("jdk/modules");
+    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(useInMemoryTracking);
+    createFileSystem(workerExecRoot, sandboxHelper);
+    workDir.getRelative("jdk/modules").delete();
+    sandboxHelper.createExecRootFile("jdk/modules", "something else");
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    assertIsHardLink("jdk/modules", execRoot.getRelative("jdk/modules"));
+  }
+
+  @Test
+  public void symlinksAWorkerFileWithoutFreeHardLinks() throws Exception {
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("jdk/modules", "jdk/modules", "modules")
+            .addWorkerFile("jdk/modules");
+    fileSystem.hardLinksFail = true;
+
+    createFileSystem(newHardLinkingExecRoot(/* useInMemoryTracking= */ false), sandboxHelper);
+
+    assertThat(workDir.getRelative("jdk/modules").readSymbolicLink())
+        .isEqualTo(execRoot.getRelative("jdk/modules").asFragment());
+  }
+
+  @Test
+  public void copiesAWorkerFileFromAnotherDrive() throws Exception {
+    assumeTrue(OS.getCurrent() == OS.WINDOWS);
+    Path modules = fileSystem.getPath("Z:/cache/modules");
+    modules.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(modules, "modules");
+    execRoot.getRelative("modules").createSymbolicLink(modules);
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addInputFile("modules", "modules")
+            .addWorkerFile("modules");
+    WorkerExecRoot workerExecRoot = newHardLinkingExecRoot(/* useInMemoryTracking= */ false);
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    Path staged = workDir.getRelative("modules");
+    assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
+    assertThat(FileSystemUtils.readContent(staged, Charset.defaultCharset())).isEqualTo("modules");
+    long nodeId = staged.stat().getNodeId();
+    assertThat(nodeId).isNotEqualTo(modules.stat().getNodeId());
+
+    createFileSystem(workerExecRoot, sandboxHelper);
+
+    assertThat(staged.stat().getNodeId()).isEqualTo(nodeId);
+  }
+
+  private WorkerExecRoot newHardLinkingExecRoot(boolean useInMemoryTracking) {
+    return new WorkerExecRoot(
+        workDir,
+        execRoot,
+        ImmutableList.of(),
+        useInMemoryTracking,
+        /* hardLinkWorkerFiles= */ true);
+  }
+
+  private static void createFileSystem(WorkerExecRoot workerExecRoot, SandboxHelper sandboxHelper)
+      throws Exception {
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper.getSandboxInputs(),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+  }
+
+  private void assertIsHardLink(String stagedFile, Path source) throws IOException {
+    assertThat(workDir.getRelative(stagedFile).stat(Symlinks.NOFOLLOW).getNodeId())
+        .isEqualTo(source.stat(Symlinks.NOFOLLOW).getNodeId());
+  }
+
+  private static final class HardLinkCountingFileSystem extends InMemoryFileSystem {
+    private int hardLinksCreated = 0;
+    private boolean hardLinksFail = false;
+
+    HardLinkCountingFileSystem() {
+      super(DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public void createFSDependentHardLink(PathFragment linkPath, PathFragment originalPath)
+        throws IOException {
+      if (hardLinksFail) {
+        throw new IOException(linkPath + " (Too many links)");
+      }
+      super.createFSDependentHardLink(linkPath, originalPath);
+      hardLinksCreated++;
+    }
   }
 }
