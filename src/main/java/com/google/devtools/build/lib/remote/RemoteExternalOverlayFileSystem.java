@@ -85,6 +85,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -119,14 +120,26 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   // repo rule or a user may have put other files there.
   private final ConcurrentHashMap<String, Digest> downloadedTrees = new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
-  // A materialization writes to the native directory of its repo until its task ends, which may be
-  // after the future of the task has been cancelled. It holds the read locks of both
-  // allReposMaterializationLock and the lock of its repo in repoMaterializationLocks for as long as
-  // it runs. Tree deletions hold the corresponding write lock so that they neither race with nor
-  // are undone by a materialization.
+  // A materialization of a repo or of a subtree of it writes to the native directory of the repo
+  // until its task ends, which may be after the future of the task has been cancelled. It holds the
+  // read locks of both allReposMaterializationLock and the lock of its repo in
+  // repoMaterializationLocks for as long as it runs. Tree deletions hold the corresponding write
+  // lock so that they neither race with nor are undone by a materialization.
   private final ReadWriteLock allReposMaterializationLock = new ReentrantReadWriteLock();
   private final Striped<ReadWriteLock> repoMaterializationLocks =
       Striped.lazyWeakReadWriteLock(Integer.MAX_VALUE);
+  // Keyed by the root of the subtree, with the generation of its repo as attributes.
+  private final TaskDeduplicator<PathFragment, Long, Void> subtreeMaterializations =
+      new TaskDeduplicator<>();
+  // The subtrees of in-memory repos that have been materialized to nativeFs during the current
+  // command, mapped to the generation of their repo at the time. As long as that generation is
+  // current, they don't have to be materialized again for each action that consumes them.
+  private final ConcurrentHashMap<PathFragment, Long> materializedSubtrees =
+      new ConcurrentHashMap<>();
+  // Incremented whenever a path in a repo or above all repos is deleted or replaced, which may
+  // leave subtrees of the repo materialized before incomplete or stale.
+  private final ConcurrentHashMap<String, AtomicLong> repoGenerations = new ConcurrentHashMap<>();
+  private final AtomicLong externalDirectoryGeneration = new AtomicLong();
 
   // Per-build information that is set in beforeCommand and cleared in afterCommand.
   @Nullable private CombinedCache cache;
@@ -201,6 +214,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     // refetching is not atomic.
     materializedRepos.forEach(this::evictInMemoryRepo);
     reposWithLostFiles.forEach(this::evictInMemoryRepo);
+    // The materialized files may be modified or deleted between commands.
+    materializedSubtrees.clear();
+    repoGenerations.clear();
     // The evaluator may have been replaced during the command.
     invalidateRepoDirectories(evaluator.get(), reposWithLostFiles);
     reposWithLostFiles.clear();
@@ -277,6 +293,30 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
     materializedRepos.remove(repoName);
     markerFileContents.remove(repoName);
+    invalidateMaterializedSubtrees(externalDirectory.getChild(repoName));
+  }
+
+  /**
+   * Invalidates the materialized subtrees of the repo that contains the given path, or of all repos
+   * if the path contains the external directory, as they may no longer be complete or up to date
+   * after the path has been deleted or replaced.
+   */
+  private void invalidateMaterializedSubtrees(PathFragment path) {
+    if (externalDirectory.startsWith(path)) {
+      externalDirectoryGeneration.incrementAndGet();
+    } else if (path.startsWith(externalDirectory)) {
+      repoGenerations
+          .computeIfAbsent(
+              path.getSegment(externalDirectorySegmentCount), unused -> new AtomicLong())
+          .incrementAndGet();
+    }
+  }
+
+  /** Returns the current generation of the given repo with respect to materialized subtrees. */
+  private long getSubtreeGeneration(String repoName) {
+    // Both counters only ever increase, so their sum changes whenever either of them does.
+    var repoGeneration = repoGenerations.get(repoName);
+    return externalDirectoryGeneration.get() + (repoGeneration == null ? 0 : repoGeneration.get());
   }
 
   /** Invalidates the {@link SkyFunctions#REPOSITORY_DIRECTORY} nodes of the given repos. */
@@ -573,7 +613,8 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
                     return immediateVoidFuture();
                   }
                   return materializationExecutor.submit(() -> {
-                    doMaterialize(repo, requester);
+                    materializeExcludingDeletions(
+                        repo.getName(), () -> doMaterialize(repo, requester));
                     return null;
                   });
                 }));
@@ -631,15 +672,20 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     return null;
   }
 
-  private void doMaterialize(RepositoryName repo, @Nullable String requester)
+  private interface Materialization {
+    void run() throws IOException, InterruptedException;
+  }
+
+  /** Runs a materialization that writes to the given repo while no deletion touches it. */
+  private void materializeExcludingDeletions(String repoName, Materialization materialization)
       throws IOException, InterruptedException {
     Lock allReposLock = allReposMaterializationLock.readLock();
     allReposLock.lockInterruptibly();
     try {
-      Lock repoLock = repoMaterializationLocks.get(repo.getName()).readLock();
+      Lock repoLock = repoMaterializationLocks.get(repoName).readLock();
       repoLock.lockInterruptibly();
       try {
-        doMaterializeLocked(repo, requester);
+        materialization.run();
       } finally {
         repoLock.unlock();
       }
@@ -648,7 +694,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     }
   }
 
-  private void doMaterializeLocked(RepositoryName repo, @Nullable String requester)
+  private void doMaterialize(RepositoryName repo, @Nullable String requester)
       throws IOException, InterruptedException {
     // Show the materialization in the progress bar only while it is ongoing. This uses the reporter
     // of the command rather than a Skyframe listener of the requester, as the requesting
@@ -743,6 +789,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
    *
    * <p>This is used to make the files below a source directory action input available to local
    * actions, which access them through the native file system.
+   *
+   * <p>This happens once per command. A file that something other than Bazel deletes or modifies
+   * afterwards, such as an action that isn't sandboxed, is only restored by the next command.
    */
   @Override
   public void ensureSubtreeMaterialized(PathFragment path)
@@ -750,7 +799,56 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     if (fsForPath(path) != externalFs) {
       return;
     }
+    String repoName = path.getSegment(externalDirectorySegmentCount);
+    long generation = getSubtreeGeneration(repoName);
+    if (isSubtreeMaterialized(path, generation)) {
+      return;
+    }
+    // A source directory is typically consumed by many actions, which would otherwise all walk
+    // and check the entire subtree.
+    var unused =
+        getFromFuture(
+            subtreeMaterializations.execute(
+                path,
+                generation,
+                // A materialization that started before the subtree was last invalidated may not
+                // reflect its current contents.
+                /* canJoin= */ ongoingGeneration -> ongoingGeneration == generation,
+                () -> {
+                  // Another caller may have finished since the check above.
+                  if (isSubtreeMaterialized(path, generation)) {
+                    return immediateVoidFuture();
+                  }
+                  return materializationExecutor.submit(
+                      () -> {
+                        materializeExcludingDeletions(
+                            repoName, () -> doMaterializeSubtree(path, repoName));
+                        return null;
+                      });
+                }));
+  }
+
+  private boolean isSubtreeMaterialized(PathFragment path, long generation) {
+    Long materializedGeneration = materializedSubtrees.get(path);
+    return materializedGeneration != null && materializedGeneration == generation;
+  }
+
+  /**
+   * Materializes the subtree rooted at the given path and records it as materialized.
+   *
+   * <p>A failure or an interrupt leaves no record, so that the next caller starts over.
+   */
+  private void doMaterializeSubtree(PathFragment path, String repoName)
+      throws IOException, InterruptedException {
+    // The repo may have been deleted or materialized as a whole since the caller checked.
+    if (fsForPath(path) != externalFs) {
+      return;
+    }
+    // Read the generation before the walk, so that the record is void if the repo is evicted
+    // meanwhile.
+    long generation = getSubtreeGeneration(repoName);
     materializeSubtree(path);
+    materializedSubtrees.put(path, generation);
   }
 
   private void materializeSubtree(PathFragment path) throws IOException, InterruptedException {
@@ -953,6 +1051,9 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     try {
       deletion.run();
     } finally {
+      // Even a failed deletion may have removed files. Invalidating before the lock is released
+      // ensures that no materialization that starts afterwards is affected.
+      invalidateMaterializedSubtrees(path);
       lock.unlock();
     }
   }
@@ -1072,7 +1173,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
 
   @Override
   public boolean delete(PathFragment path) throws IOException {
-    return fsForPath(path).delete(path);
+    try {
+      return fsForPath(path).delete(path);
+    } finally {
+      invalidateMaterializedSubtrees(path);
+    }
   }
 
   @Override

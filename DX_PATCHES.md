@@ -213,6 +213,12 @@ One commit per PR, its head adapted to the base where needed.
   couldn't be resolved, all are tried again after 11 s and after another 22 s. A host that doesn't
   exist thus takes 33 s longer to fail. Adapted: there is no wait if the last URL of a registry file
   reports it as missing, and `--experimental_repository_downloader_retries` doesn't repeat the wait.
+- Write the source directories of repos kept in memory to disk once per command instead of once per
+  local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
+  in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization
+  locks, so that a repo isn't deleted or injected again while its files are being written. A file
+  that something other than Bazel deletes or modifies during a command, such as an unsandboxed
+  action, is restored by the next command, not by the next action.
 
 ## Fork patches
 
