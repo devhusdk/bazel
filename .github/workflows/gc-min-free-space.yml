@@ -23,7 +23,7 @@ jobs:
       matrix:
         include:
           - name: all commits
-            ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
+            ref: 93efadd3024a311778fb355f50a7a0c2b9b98bed
             java: true
             worker: true
             py: true
@@ -76,6 +76,21 @@ jobs:
               freeSpace_keepsAnEntryForTwoHoursAfterTheLastQueryThatUsedIt
               startCommand_recordsAQueryAgainAfterThatFailed
               gc_agesSizesAndOrphansTogether
+          - name: unrecorded uses, sources before
+            ref: 4e7d68503bcf9f71f4c13c0a9536147d23b9a621
+            java: true
+            before: true
+            expected: >-
+              startCommand_recordsAQueryAgainAfterThatFailed
+              startCommand_refreshesAnEntryAgainAfterThatFailed
+              freeSpace_skipsAHashDirectoryItCannotRead
+          - name: earlier cache path, sources before
+            ref: 750529cdbf559f35fe1ef64f89a2392e8cf5727d
+            java: true
+            before: true
+            expected: >-
+              startCommand_leasesLinkedEntriesInTheCacheOfAnEarlierPath
+              useLinkedEntry_leasesAnEntryInAnotherCache
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -123,7 +138,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: d3da6d594cd1a91b782ace259cbd2fbc552265da
+          ref: 93efadd3024a311778fb355f50a7a0c2b9b98bed
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
