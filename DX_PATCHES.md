@@ -73,6 +73,7 @@ Cherry-picked as they are; drop each once a release carries it.
 - Close an action's stdout and stderr files before the Skyframe restart that looks up an input
   found after execution (b8742c07c7). They stayed open until garbage collection, and on Windows the
   next build could fail with "Couldn't delete action output directory".
+  Not filed yet: the same for an invalid escape such as `%zz` in the excludes of a watched tree.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
