@@ -10,6 +10,7 @@ permissions:
 
 env:
   JAVA_TESTS: //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+  WORKER_TESTS: //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
   PY_TESTS: //src/test/py/bazel:repo_contents_cache_test
 
 jobs:
@@ -19,9 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: both commits
-            ref: 8752ca654bc98b49e4fad5cb62a07f306e9f8ceb
+          - name: all commits
+            ref: 9c93da1a12cf9c2164c60a7a5c2b6e4cad732e67
             java: true
+            worker: true
             py: true
           - name: trash first
             ref: beadb3263709878c4aac1f5ee3f16606ffa95366
@@ -38,6 +40,28 @@ jobs:
             py: true
             before: true
             expected: testGc_minFreeSpace
+          - name: review fixes, sources before
+            ref: 39d9e21d8d87c7d8bc7e969323a786f98594097d
+            java: true
+            py: true
+            before: true
+            expected: >-
+              startCommand_marksLinkedEntriesAsUsedAfterTheMachineWasSuspended
+              endCommand_marksLinkedEntriesAsUsedAfterALongCommand
+              gc_maxSizeKeepsAnEntryItCannotMoveAndDeletesTheNextOne
+              freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne
+              freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree
+              freeSpace_deletesNothingMoreWhileTheSpaceOfDeletedEntriesIsPending
+              freeSpace_remembersTheEntryWhoseDeletionWasInterrupted
+              freeSpace_expectsNoMoreSpaceFromAnEntryThatFreedMostOfItsSize
+              freeSpace_deletesMoreIfTheSpaceIsStillPendingAfterADay
+              testGc_minFreeSpace
+          # The new Java tests don't compile there.
+          - name: worker restart, sources before
+            ref: 9c93da1a12cf9c2164c60a7a5c2b6e4cad732e67
+            py: true
+            before: true
+            expected: testGcRestartsWorkersThatUseTheDeletedRepo
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -49,7 +73,8 @@ jobs:
           ref: ${{ matrix.ref }}
           fetch-depth: 2
           path: bazel
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      # Not /usr/local/lib/android: ANDROID_HOME points there, and rules_android then needs the SDK.
+      - run: sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Put the earlier sources back
         if: matrix.before
@@ -60,7 +85,7 @@ jobs:
       - name: Test
         working-directory: bazel
         run: |
-          targets=(${{ matrix.java && '"$JAVA_TESTS"' || '' }} ${{ matrix.py && '"$PY_TESTS"' || '' }})
+          targets=(${{ matrix.java && '"$JAVA_TESTS"' || '' }} ${{ matrix.worker && '"$WORKER_TESTS"' || '' }} ${{ matrix.py && '"$PY_TESTS"' || '' }})
           code=0
           bazel test --keep_going --test_output=errors "${targets[@]}" || code=$?
           # 3 is failed tests, which failures.py compares with the expected ones.
@@ -78,7 +103,7 @@ jobs:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          ref: 8752ca654bc98b49e4fad5cb62a07f306e9f8ceb
+          ref: 9c93da1a12cf9c2164c60a7a5c2b6e4cad732e67
       - name: Install MSYS2 tools
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
