@@ -145,24 +145,62 @@ std::wstring BinaryLauncherBase::EscapeArg(const std::wstring& arg) const {
   return windows::WindowsEscapeArg(arg);
 }
 
+// Undoes the escaping that Bazel applies to both paths of a manifest entry if
+// the key contains a space or either path contains a newline.
+static string UnescapeManifestPath(const string& path) {
+  string result;
+  result.reserve(path.size());
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (path[i] != '\\' || i + 1 == path.size()) {
+      result += path[i];
+      continue;
+    }
+    switch (path[++i]) {
+      case 's':
+        result += ' ';
+        break;
+      case 'n':
+        result += '\n';
+        break;
+      case 'b':
+        result += '\\';
+        break;
+      default:
+        result += '\\';
+        result += path[i];
+    }
+  }
+  return result;
+}
+
 void BinaryLauncherBase::ParseManifestFile(ManifestFileMap* manifest_file_map,
                                            const wstring& manifest_path) {
   ifstream manifest_file(AsAbsoluteWindowsPath(manifest_path.c_str()).c_str());
 
   if (!manifest_file) {
-    die(L"Couldn't open MANIFEST file: %s", manifest_path.c_str());
+    die(L"Couldn't open MANIFEST file: %ls", manifest_path.c_str());
   }
 
   string line;
   while (getline(manifest_file, line)) {
-    size_t space_pos = line.find_first_of(' ');
+    // A line that starts with a space is an entry with escaped paths.
+    const bool escaped = !line.empty() && line[0] == ' ';
+    const size_t key_pos = escaped ? 1 : 0;
+    const size_t space_pos = line.find(' ', key_pos);
     if (space_pos == string::npos) {
-      die(L"Wrong MANIFEST format at line: %s", line.c_str());
+      die(L"Wrong MANIFEST format at line: %hs", line.c_str());
     }
-    wstring wline = blaze_util::CstringToWstring(line);
-    wstring key = wline.substr(0, space_pos);
-    wstring value = wline.substr(space_pos + 1);
-    manifest_file_map->insert(make_pair(key, value));
+    // Split before converting: a non-ASCII character has more bytes in UTF-8
+    // than it has wide characters.
+    string key = line.substr(key_pos, space_pos - key_pos);
+    string value = line.substr(space_pos + 1);
+    if (escaped) {
+      key = UnescapeManifestPath(key);
+      value = UnescapeManifestPath(value);
+    }
+    manifest_file_map->insert(
+        std::make_pair(blaze_util::CstringToWstring(key),
+                       blaze_util::CstringToWstring(value)));
   }
 }
 
@@ -191,7 +229,7 @@ wstring BinaryLauncherBase::Rlocation(wstring path,
 
   auto entry = manifest_file_map.find(path);
   if (entry == manifest_file_map.end()) {
-    die(L"Rlocation failed on %s, path doesn't exist in MANIFEST file %s",
+    die(L"Rlocation failed on %ls, path doesn't exist in MANIFEST file %ls",
         path.c_str(), manifest_file.c_str());
   }
   return entry->second;
@@ -228,7 +266,7 @@ void BinaryLauncherBase::CreateCommandLine(
 
   wstring cmdline_str = cmdline.str();
   if (cmdline_str.size() >= MAX_CMDLINE_LENGTH) {
-    die(L"Command line too long: %s", cmdline_str.c_str());
+    die(L"Command line too long: %ls", cmdline_str.c_str());
   }
 
   // Copy command line into a mutable buffer.
@@ -244,9 +282,9 @@ bool BinaryLauncherBase::PrintLauncherCommandLine(
     has_print_cmd_flag |= (arg == L"--print_launcher_command");
   }
   if (has_print_cmd_flag) {
-    wprintf(L"%s\n", executable.c_str());
+    wprintf(L"%ls\n", executable.c_str());
     for (const auto& arg : arguments) {
-      wprintf(L"%s\n", arg.c_str());
+      wprintf(L"%ls\n", arg.c_str());
     }
   }
   return has_print_cmd_flag;
@@ -323,7 +361,7 @@ ExitCode BinaryLauncherBase::LaunchProcess(const wstring& executable,
       /* lpStartupInfo */ &startupInfo,
       /* lpProcessInformation */ &processInfo);
   if (!ok) {
-    PrintError(L"Cannot launch process: %s\nReason: %hs", cmdline.cmdline,
+    PrintError(L"Cannot launch process: %ls\nReason: %hs", cmdline.cmdline,
                GetLastErrorString().c_str());
     return GetLastError();
   }

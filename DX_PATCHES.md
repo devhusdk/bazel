@@ -20,6 +20,9 @@ Cherry-picked as they are; drop each once a release carries it.
 - Add ObjectToIntMap (2269710673).
 - Compute compact execution log entries outside the global lock (#32637).
 - Set JACOCO_MAIN_CLASS in the Windows Java launcher (#32480).
+- Print wide strings in the Windows launcher with `%ls` (8274078843). Without it, a launcher built
+  with `_CRT_STDIO_ISO_WIDE_SPECIFIERS`, which libc++ needs, prints one character of each path. The
+  commit also keeps singlejar off `_fwrite_nolock` in MinGW builds without the UCRT.
 - Deduplicate resolved execution platforms after alias expansion (62b93b56d1).
 - Retry deleting the working directory of a repo rule or module extension (#33092).
 - Tolerate a concurrent directory create in the Windows MakeDirectories (#33086).
@@ -31,6 +34,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Take the hidden lockfile out of Skyframe (#33334).
 - Replace the tree artifact directory when reusing a deduplicated spawn's outputs (#33412).
 - Keep the real paths of files in cached repos stable (#32446), which reverts the base's #32391.
+- Download source directories in the runfiles of top-level targets from the remote repo contents
+  cache (#31473), so that `bazel run` finds them. 9.4.0 has it.
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
 - Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
 - Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
@@ -51,6 +56,8 @@ Cherry-picked as they are; drop each once a release carries it.
   `bazel-out/cfg` as its path and fails: "Could not copy inputs into sandbox: ... bazel-out/cfg
   (File exists)". #33753 is the open pick for 10.0.0.
 - Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
+- Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
+  file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -80,7 +87,9 @@ One commit per PR, its head adapted to the base where needed.
   entries (#33000).
 - Filter toolchain declarations by requested type (#31046), adapted to the base's
   `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
-  has both the requested type and the module that owns it.
+  has both the requested type and the module that owns it. A fork addition follows aliases without
+  a `select()` to the declared type. Without it, #33336, which makes the C++, Java and Python types
+  in `@bazel_tools` aliases, brings every declaration of those types back into each configuration.
 - Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
   running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
   the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
@@ -113,6 +122,9 @@ One commit per PR, its head adapted to the base where needed.
 - Download outputs of replayed completion events with the running command's prefetcher (#33621).
 - Exclude ignored directories from GlobCache directory and subpackage results (#31832, fixes
   #31831).
+- Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
+  checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
+  file was added to a fetched repo, and it fails on a subpackage that can't be listed.
 - Key persistent workers on the paths of their tool files (#33642, fixes #33641).
 - Reject Starlark flags from packages with errors in platform `flags` and platform mappings
   (#33661).
@@ -147,6 +159,25 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
+  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
+  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns. Query resolves its patterns with 200 threads whatever the flag says, so it
+  can now run up to 400 fetches at once. `execute` in repo rules and module extensions gets no
+  spares: as before, no more programs run at once than the evaluation has threads without them.
+  `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
+  now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
+- Let the remote worker of the integration tests pick its own ports and report them (#33708). The
+  tests looked for a free port first, which a Bazel server of a parallel test could take or already
+  hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
+  fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
+  them with its output, after 120 s each, before the test's limit of 300 s.
+- Move a fresh fetch into the local repo contents cache before uploading it to the remote one
+  (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
+  move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
+  as used (#33448) after the move and before the upload.
 
 ## Fork patches
 
@@ -194,6 +225,19 @@ Filed upstream:
 
 Not filed yet:
 
+- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
+  event protocol names the dependency chain and the constraint that the target platform lacks, as
+  the error for an explicitly requested target does.
+- Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
+  node is only compared with its old value; the package matches its globs itself.
+- `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
+  records that they were requested together, so the marker file and the remote repo contents cache
+  also check them in parallel. Before, both the fetch and those checks went through them one after
+  the other, even if the remote cache had all of them. Unlike with a label passed as the only path,
+  the repos aren't materialized, since a rule that watches a file in each of many repos rarely needs
+  their other files. In a marker file, a `+` precedes each input requested together with the one
+  before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
+  cache leave out the `+`, so they don't change.
 - Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
   share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
   which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
@@ -208,6 +252,26 @@ Not filed yet:
   parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
   deleted, for example because Windows has a file in them open, one warning has their number and
   the first path.
+- Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
+  when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
+- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
+  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
+  every other fetch, downloads included.
+  Together with the spare threads for waiting fetches (#33285 above), the median time from the first
+  to the last fetch fell from 7.1 s to 6.5 s on a runner with 4 CPUs (devhusdk/bazel run
+  50983437881, 5 rounds, 8 archives of 300 MB and 200 small ones), with peak memory within 1%. The
+  longest pause of the small fetches varied too much between rounds to show a change.
+- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
+  threads through it, and with none left the fetch would hang and keep its place.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
+  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
+  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
+  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
+  stops with an error that names the path.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
@@ -270,8 +334,7 @@ Carried on 9.4.0-dxN, not here:
   wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
   request and upload limits, in-memory reuse of remote repo contents cache hits across commands
   and their storage in the local repo contents cache and disk cache, Windows worker sandbox hard
-  links, hardlink-sandbox execroot reuse, glob match digests, parallel watched repo checks,
-  download cache GC at command end, subpackage lookups answered by globs (devhusdk/bazel#115),
+  links, hardlink-sandbox execroot reuse, download cache GC at command end,
   concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
   `remote_repo_contents_cache_test`.
 

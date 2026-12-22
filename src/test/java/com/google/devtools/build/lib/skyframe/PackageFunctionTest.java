@@ -65,6 +65,7 @@ import com.google.devtools.build.lib.server.FailureDetails.PackageLoading;
 import com.google.devtools.build.lib.skyframe.GlobsValue.GlobRequest;
 import com.google.devtools.build.lib.skyframe.util.SkyframeExecutorTestUtils;
 import com.google.devtools.build.lib.testutil.ManualClock;
+import com.google.devtools.build.lib.testutil.Scratch;
 import com.google.devtools.build.lib.testutil.TestRuleClassProvider;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -853,6 +854,181 @@ public class PackageFunctionTest extends BuildViewTestCase {
     assertThat(validPackageoidWithoutErrors("foo")).isSameInstanceAs(pkg);
   }
 
+  /** A change below foo/src and the files that the recursive glob of //foo matches after it. */
+  private enum GlobbedTreeChange {
+    FILE_ADDED(
+        scratch -> scratch.file("foo/src/dir/new.txt"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/dir/new.txt",
+        "src/kept.txt"),
+    FILE_ADDED_IN_NEW_DIRECTORY(
+        scratch -> scratch.file("foo/src/new/c.txt"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/kept.txt",
+        "src/new/c.txt"),
+    FILE_DELETED(
+        scratch -> scratch.deleteFile("foo/src/dir/a.txt"), "src/dir/b.txt", "src/kept.txt"),
+    FILE_REPLACED_BY_DIRECTORY(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.file("foo/src/dir/a.txt/inner.txt");
+        },
+        "src/dir/a.txt/inner.txt",
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    FILE_REPLACED_BY_SYMLINK_TO_DIRECTORY(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.symlink("foo/src/dir/a.txt", scratch.resolve("other").getPathString());
+        },
+        "src/dir/a.txt/linked.txt",
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    FILE_REPLACED_BY_DANGLING_SYMLINK(
+        scratch -> {
+          scratch.deleteFile("foo/src/dir/a.txt");
+          scratch.symlink("foo/src/dir/a.txt", scratch.resolve("missing").getPathString());
+        },
+        "src/dir/b.txt",
+        "src/kept.txt"),
+    DIRECTORY_REPLACED_BY_SYMLINK(
+        scratch -> {
+          scratch.resolve("foo/src/dir").deleteTree();
+          scratch.symlink("foo/src/dir", scratch.resolve("other").getPathString());
+        },
+        "src/dir/linked.txt",
+        "src/kept.txt"),
+    SUBPACKAGE_ADDED(scratch -> scratch.file("foo/src/dir/BUILD"), "src/kept.txt"),
+    SUBPACKAGE_REMOVED(
+        scratch -> scratch.deleteFile("foo/src/sub/BUILD"),
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/kept.txt",
+        "src/sub/c.txt"),
+    BUILD_FILE_REPLACED_BY_DIRECTORY(
+        scratch -> {
+          scratch.deleteFile("foo/src/sub/BUILD");
+          scratch.file("foo/src/sub/BUILD/d.txt");
+        },
+        "src/dir/a.txt",
+        "src/dir/b.txt",
+        "src/kept.txt",
+        "src/sub/BUILD/d.txt",
+        "src/sub/c.txt");
+
+    private interface Change {
+      void apply(Scratch scratch) throws IOException;
+    }
+
+    private final Change change;
+    private final ImmutableList<String> expectedMatches;
+
+    GlobbedTreeChange(Change change, String... expectedMatches) {
+      this.change = change;
+      this.expectedMatches = ImmutableList.copyOf(expectedMatches);
+    }
+  }
+
+  @Test
+  public void testGlobAfterIncrementalChange(
+      @TestParameter ComputationMode computationMode, @TestParameter GlobbedTreeChange treeChange)
+      throws Exception {
+    scratch.file("foo/BUILD", "filegroup(name = 'foo', srcs = glob(['src/**/*.txt']))");
+    scratch.file("foo/src/kept.txt");
+    scratch.file("foo/src/dir/a.txt");
+    scratch.file("foo/src/dir/b.txt");
+    scratch.file("foo/src/sub/BUILD");
+    scratch.file("foo/src/sub/c.txt");
+    scratch.file("other/linked.txt");
+    preparePackageLoading(computationMode, rootDirectory);
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"),
+        "foo",
+        "//foo:src/dir/a.txt",
+        "//foo:src/dir/b.txt",
+        "//foo:src/kept.txt");
+
+    treeChange.change.apply(scratch);
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter, ModifiedFileSet.EVERYTHING_MODIFIED, Root.fromPath(rootDirectory));
+
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"),
+        "foo",
+        treeChange.expectedMatches.stream().map(m -> "//foo:" + m).toArray(String[]::new));
+  }
+
+  @Test
+  public void testGlobAfterChangingDeletedPackages(@TestParameter ComputationMode computationMode)
+      throws Exception {
+    disablePackageLoadingChecks();
+    scratch.file("foo/BUILD", "filegroup(name = 'foo', srcs = glob(['src/**/*.txt']))");
+    scratch.file("foo/src/kept.txt");
+    scratch.file("foo/src/sub/BUILD");
+    scratch.file("foo/src/sub/c.txt");
+    preparePackageLoading(computationMode, rootDirectory);
+    assertSrcs(validPackageoidWithoutErrors("foo"), "foo", "//foo:src/kept.txt");
+
+    getSkyframeExecutor()
+        .setDeletedPackages(ImmutableSet.of(PackageIdentifier.createInMainRepo("foo/src/sub")));
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"), "foo", "//foo:src/kept.txt", "//foo:src/sub/c.txt");
+
+    getSkyframeExecutor().setDeletedPackages(ImmutableSet.of());
+    assertSrcs(validPackageoidWithoutErrors("foo"), "foo", "//foo:src/kept.txt");
+  }
+
+  private enum IgnoreFile {
+    BAZELIGNORE(".bazelignore", "foo/src/dir"),
+    REPO_FILE("REPO.bazel", "ignore_directories(['foo/src/dir'])");
+
+    private final String name;
+    private final String ignoringDir;
+
+    IgnoreFile(String name, String ignoringDir) {
+      this.name = name;
+      this.ignoringDir = ignoringDir;
+    }
+  }
+
+  @Test
+  public void testGlobAfterChangingIgnoredDirectories(
+      @TestParameter ComputationMode computationMode, @TestParameter IgnoreFile ignoreFile)
+      throws Exception {
+    disablePackageLoadingChecks();
+    scratch.overwriteFile(ignoreFile.name);
+    scratch.file("foo/BUILD", "filegroup(name = 'foo', srcs = glob(['src/**/*.txt']))");
+    scratch.file("foo/src/kept.txt");
+    scratch.file("foo/src/dir/a.txt");
+    preparePackageLoading(computationMode, rootDirectory);
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"), "foo", "//foo:src/dir/a.txt", "//foo:src/kept.txt");
+
+    scratch.overwriteFile(ignoreFile.name, ignoreFile.ignoringDir);
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter, ModifiedFileSet.EVERYTHING_MODIFIED, Root.fromPath(rootDirectory));
+    assertSrcs(validPackageoidWithoutErrors("foo"), "foo", "//foo:src/kept.txt");
+
+    scratch.overwriteFile(ignoreFile.name);
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter, ModifiedFileSet.EVERYTHING_MODIFIED, Root.fromPath(rootDirectory));
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"), "foo", "//foo:src/dir/a.txt", "//foo:src/kept.txt");
+  }
+
+  /** PackageLoader supports neither --deleted_packages nor ignored directories. */
+  private void disablePackageLoadingChecks() throws Exception {
+    initializeSkyframeExecutor(
+        /* doPackageLoadingChecks= */ false,
+        /* diffAwarenessFactories= */ ImmutableList.of(),
+        /* globUnderSingleDep= */ globUnderSingleDep);
+  }
+
   @Test
   public void testNoNewElementInMultipleGlob(@TestParameter ComputationMode computationMode)
       throws Exception {
@@ -1423,6 +1599,61 @@ public class PackageFunctionTest extends BuildViewTestCase {
   }
 
   @Test
+  // The test checks direct deps of the PackageValue, so testing in PACKAGE_FROM_PACKAGE_PIECES mode
+  // doesn't make sense.
+  public void testLabelsCrossesSubpackageBoundaries_skipsLookupsForGlobResultDirectories(
+      @TestParameter({"MONOLITHIC_PACKAGE", "PACKAGE_PIECE_FOR_BUILD_FILE"})
+          ComputationMode computationMode)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/foo/BUILD",
+        """
+        exports_files(glob(["src/**"]))
+
+        exports_files(["src/deep/explicit", "src/sub/blah", "other/blah"])
+        """);
+    scratch.file("pkg/foo/src/deep/globbed");
+    scratch.file("pkg/foo/src/deep/explicit");
+    scratch.file("pkg/foo/src/sub/BUILD");
+    scratch.file("pkg/foo/src/sub/blah");
+    scratch.file("pkg/foo/other/blah");
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg/foo");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ false, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+    // The glob does not descend into src/sub, so a label there still gets checked.
+    assertContainsEvent(
+        "Label '//pkg/foo:src/sub/blah' is invalid because 'pkg/foo/src/sub' is a subpackage;"
+            + " perhaps you meant to put the colon here: '//pkg/foo/src/sub:blah'?");
+    assertThat(eventCollector.filtered(EventKind.ERROR)).hasSize(1);
+
+    // The glob found files in src and src/deep, so neither is looked up for the labels below
+    // them, including the one the glob did not match. Directories outside the glob still are.
+    ImmutableSet<SkyKey> packageDeps =
+        ImmutableSet.copyOf(
+            getSkyframeExecutor()
+                .memoizingEvaluator
+                .getInMemoryGraph()
+                .getIfPresent(skyKey)
+                .getDirectDeps());
+    assertThat(packageDeps)
+        .containsNoneOf(
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src")),
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src/deep")));
+    assertThat(packageDeps)
+        .containsAtLeast(
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/src/sub")),
+            PackageLookupValue.key(PackageIdentifier.createInMainRepo("pkg/foo/other")));
+  }
+
+  @Test
   public void testSymlinkCycleEncounteredWhileHandlingLabelCrossingSubpackageBoundaries(
       @TestParameter ComputationMode computationMode) throws Exception {
     scratch.file("pkg/BUILD", "exports_files(['sub/blah'])");
@@ -1438,6 +1669,142 @@ public class PackageFunctionTest extends BuildViewTestCase {
         .contains(
             "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file");
     assertContainsEvent("circular symlinks detected");
+  }
+
+  @Test
+  public void testSymlinkCycleEncounteredInGlobResultDirectory(
+      @TestParameter ComputationMode computationMode, @TestParameter boolean keepGoing)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    // The glob matches a file next to the bad BUILD file, but not the BUILD file itself. Only
+    // Skyframe notices the cycle.
+    scratch.file("pkg/BUILD", "filegroup(name = 'fg', srcs = glob(['sub/*.txt']))");
+    scratch.file("pkg/sub/a.txt");
+    Path subBuildFilePath = scratch.resolve("pkg/sub/BUILD");
+    FileSystemUtils.ensureSymbolicLink(subBuildFilePath, subBuildFilePath);
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(getSkyframeExecutor(), skyKey, keepGoing, reporter);
+    String expectedMessage =
+        "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file";
+    if (keepGoing) {
+      assertThatEvaluationResult(result).hasNoError();
+      assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+      assertContainsEvent(expectedMessage);
+    } else {
+      assertThatEvaluationResult(result)
+          .hasErrorEntryForKeyThat(skyKey)
+          .hasExceptionThat()
+          .hasMessageThat()
+          .contains(expectedMessage);
+    }
+    assertDoesNotContainEvent("but didn't encounter it when doing the same thing earlier");
+  }
+
+  // The package already has another error before the globs report the cycle.
+  @Test
+  public void testSymlinkCycleEncounteredInGlobResultDirectory_packageAlreadyInError(
+      @TestParameter({"MONOLITHIC_PACKAGE", "PACKAGE_PIECE_FOR_BUILD_FILE"})
+          ComputationMode computationMode)
+      throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/BUILD",
+        """
+        filegroup(name = "fg", srcs = glob(["sub/*.txt"]))
+
+        exports_files(["other/blah"])
+        """);
+    scratch.file("pkg/other/BUILD");
+    scratch.file("pkg/other/blah");
+    scratch.file("pkg/sub/a.txt");
+    Path subBuildFilePath = scratch.resolve("pkg/sub/BUILD");
+    FileSystemUtils.ensureSymbolicLink(subBuildFilePath, subBuildFilePath);
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ true, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertContainsEvent("Label '//pkg:other/blah' is invalid because 'pkg/other' is a subpackage");
+    assertContainsEvent(
+        "no such package 'pkg/sub': Symlink cycle detected while trying to find BUILD file");
+    assertThrows(
+        NoSuchTargetException.class,
+        () -> result.get(skyKey).getPackageoid().getTarget("sub/a.txt"));
+  }
+
+  @Test
+  public void testLabelsCrossesSubpackageBoundaries_buildFileAddedToGlobResultDirectory(
+      @TestParameter ComputationMode computationMode) throws Exception {
+    reporter.removeHandler(failFastHandler);
+
+    scratch.file(
+        "pkg/BUILD",
+        """
+        filegroup(name = "fg", srcs = glob(["src/**/*.txt"]))
+
+        exports_files(["src/deep/explicit"])
+        """);
+    // Keeps the glob from becoming empty, which would be another error.
+    scratch.file("pkg/src/kept.txt");
+    scratch.file("pkg/src/deep/globbed.txt");
+    scratch.file("pkg/src/deep/explicit");
+    preparePackageLoading(computationMode);
+    invalidatePackages();
+    validPackageoidWithoutErrors("pkg");
+
+    scratch.file("pkg/src/deep/BUILD");
+    getSkyframeExecutor()
+        .invalidateFilesUnderPathForTesting(
+            reporter,
+            ModifiedFileSet.builder().modify(PathFragment.create("pkg/src/deep/BUILD")).build(),
+            Root.fromPath(rootDirectory));
+
+    // The package only depends on src/deep not being a subpackage through its glob.
+    SkyKey skyKey = getSkyKey("pkg");
+    EvaluationResult<PackageoidValue> result =
+        SkyframeExecutorTestUtils.evaluate(
+            getSkyframeExecutor(), skyKey, /* keepGoing= */ false, reporter);
+    assertThatEvaluationResult(result).hasNoError();
+    assertThat(result.get(skyKey).getPackageoid().containsErrors()).isTrue();
+    assertContainsEvent(
+        "Label '//pkg:src/deep/explicit' is invalid because 'pkg/src/deep' is a subpackage");
+  }
+
+  @Test
+  public void testLabelsCrossesSubpackageBoundaries_deletedPackagesChanged(
+      @TestParameter ComputationMode computationMode) throws Exception {
+    disablePackageLoadingChecks();
+    scratch.file(
+        "foo/BUILD",
+        """
+        filegroup(name = "foo", srcs = glob(["src/**/*.txt"]))
+
+        exports_files(["src/sub/explicit"])
+        """);
+    scratch.file("foo/src/kept.txt");
+    scratch.file("foo/src/sub/BUILD");
+    scratch.file("foo/src/sub/c.txt");
+    preparePackageLoading(computationMode, rootDirectory);
+    getSkyframeExecutor()
+        .setDeletedPackages(ImmutableSet.of(PackageIdentifier.createInMainRepo("foo/src/sub")));
+    assertSrcs(
+        validPackageoidWithoutErrors("foo"), "foo", "//foo:src/kept.txt", "//foo:src/sub/c.txt");
+
+    // The glob matched a file in src/sub, so only the glob depends on the lookup of that package.
+    getSkyframeExecutor().setDeletedPackages(ImmutableSet.of());
+    reporter.removeHandler(failFastHandler);
+    assertThat(validPackageoid("foo").containsErrors()).isTrue();
+    assertContainsEvent(
+        "Label '//foo:src/sub/explicit' is invalid because 'foo/src/sub' is a subpackage");
   }
 
   // Regression test for b/206459361.
@@ -1951,13 +2318,13 @@ public class PackageFunctionTest extends BuildViewTestCase {
       assertThat(packageNode.getDirectDeps()).contains(globsKey);
 
       InMemoryNodeEntry globsNode = graph.getIfPresent(globsKey);
-      SkyValue globsValue = globsNode.getValue();
-      assertThat(globsValue).isInstanceOf(GlobsValue.class);
-      assertThat(((GlobsValue) globsValue).getMatches())
-          .containsExactly(
-              PathFragment.create("subpkg"),
-              PathFragment.create("dir/bar.sh"),
-              PathFragment.create("dir/baz.sh"));
+      assertThat(globsNode.getValue())
+          .isEqualTo(
+              new GlobsValue(
+                  ImmutableSet.of(
+                      PathFragment.create("subpkg"),
+                      PathFragment.create("dir/bar.sh"),
+                      PathFragment.create("dir/baz.sh"))));
       ImmutableSet<SkyKey> globsDirectDeps = ImmutableSet.copyOf(globsNode.getDirectDeps());
       assertThat(globsDirectDeps)
           .containsAtLeast(
