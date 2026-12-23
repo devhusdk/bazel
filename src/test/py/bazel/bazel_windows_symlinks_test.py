@@ -163,6 +163,38 @@ class BazelWindowsSymlinksTest(test_base.TestBase):
     # stay symlinks.
     self.AssertPathIsSymlink(os.path.join(jdk, 'bin', 'java.exe'))
 
+  def testInputsOfWorkerSandboxAreHardLinksWithoutSymlinks(self):
+    self.createJavaProject()
+    startup = '--nowindows_enable_symlinks'
+
+    # With one worker, the second action reuses the sandbox of the first one.
+    _, _, stderr = self.RunBazel([
+        startup,
+        'build',
+        '--experimental_output_paths=strip',
+        '--strategy=Javac=worker',
+        '--worker_max_instances=Javac=1',
+        '//foo:b',
+    ])
+
+    self.assertIn('2 worker', '\n'.join(stderr))
+    _, stdout, _ = self.RunBazel([startup, 'info', 'output_base'])
+    sandboxes = glob.glob(
+        os.path.join(stdout[0], 'bazel-workers/*Javac*/_main')
+    )
+    self.assertLen(sandboxes, 1)
+    # A tool of the worker, and a source file of the second request.
+    for pattern in ['external/*/bin/java.exe', 'foo/B.java']:
+      staged = glob.glob(os.path.join(sandboxes[0], pattern))
+      self.assertLen(staged, 1)
+      self.assertGreater(os.stat(staged[0]).st_nlink, 1)
+      self.assertFalse(os.access(staged[0], os.W_OK))
+      # The links are to a copy, so a worker that edits its input doesn't change
+      # the original.
+      path = os.path.relpath(staged[0], sandboxes[0])
+      original = os.path.join(stdout[0], 'execroot/_main', path)
+      self.assertFalse(os.path.samefile(staged[0], original))
+
   def testWorkerStartsIfSandboxOfEarlierServerCannotBeDeleted(self):
     self.createJavaProject()
     self.assertIn('1 worker', self.buildInWorkerSandbox('//foo:a'))
