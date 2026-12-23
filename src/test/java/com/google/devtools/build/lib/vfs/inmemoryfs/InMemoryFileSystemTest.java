@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.SymlinkAwareFileSystemTest;
+import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -390,6 +391,15 @@ public final class InMemoryFileSystemTest extends SymlinkAwareFileSystemTest {
         assertThat(file.isExecutable()).isEqualTo(i % 2 == 0);
       }
     }
+  }
+
+  @Test
+  public void testStatOfRootWithoutFollowingSymlinks() throws Exception {
+    // On Windows, this is the root of a drive, which only exists once something is in it.
+    Path root = testFS.getPath(workingDir.asFragment().getDriveStr());
+
+    assertThat(root.stat(Symlinks.NOFOLLOW).isDirectory()).isTrue();
+    assertThat(root.statIfFound(Symlinks.NOFOLLOW).isDirectory()).isTrue();
   }
 
   @Test
