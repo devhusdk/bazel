@@ -274,11 +274,6 @@ public final class TestActionBuilder {
             : ruleContext.getPrerequisiteArtifact("$test_setup_script");
 
     inputsBuilder.add(testActionExecutable);
-    Artifact testXmlGeneratorExecutable =
-        isExecutedOnWindows
-            ? ruleContext.getPrerequisiteArtifact("$xml_writer")
-            : ruleContext.getPrerequisiteArtifact("$xml_generator_script");
-    inputsBuilder.add(testXmlGeneratorExecutable);
 
     FilesToRunProvider collectCoverageScript = null;
     TreeMap<String, String> coverageTestEnv = new TreeMap<>();
@@ -454,7 +449,6 @@ public final class TestActionBuilder {
                 inputs,
                 runfilesSupport.getRunfilesTreeArtifact(),
                 testActionExecutable,
-                testXmlGeneratorExecutable,
                 collectCoverageScript,
                 testLog,
                 testXml,
