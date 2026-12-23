@@ -33,6 +33,7 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.common.io.ByteStreams;
 import com.google.devtools.build.lib.actions.ActionInput;
 import com.google.devtools.build.lib.actions.Artifact;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.actions.VirtualActionInput;
@@ -45,6 +46,7 @@ import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Sandbox;
 import com.google.devtools.build.lib.server.FailureDetails.Sandbox.Code;
+import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.Dirent;
 import com.google.devtools.build.lib.vfs.FileAccessException;
 import com.google.devtools.build.lib.vfs.FileStatus;
@@ -52,12 +54,14 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.common.options.OptionsParsingResult;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -268,6 +272,36 @@ public final class SandboxHelpers {
   }
 
   /**
+   * Returns whether {@code path} is a regular file with the size and digest that {@code inputs}
+   * knows for {@code input}.
+   *
+   * <p>Without {@code --windows_enable_symlinks}, inputs are staged as copies, and Windows can't
+   * delete a copy that the worker still has open from an earlier request. So a copy that is still
+   * right has to stay. Only the copy is read, and only once as long as it doesn't change, since
+   * {@link DigestUtils} remembers its digest.
+   *
+   * <p>A symlink is never such a copy. It can lead to another file that only happens to have the
+   * same contents now.
+   */
+  public static boolean isUnchangedCopy(Path path, PathFragment input, SandboxInputs inputs)
+      throws IOException {
+    FileArtifactValue metadata = inputs.getInputMetadata(input);
+    byte[] digest = metadata == null ? null : metadata.getDigest();
+    if (digest == null || digest.length == 0) {
+      return false;
+    }
+    FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
+    if (stat == null || !stat.isFile() || stat.getSize() != metadata.getSize()) {
+      return false;
+    }
+    // On Windows, the change time is looked up when it is first needed. DigestUtils only needs it
+    // after reading the file, but then a write in between would be cached under the old digest.
+    var unused = stat.getLastChangeTimeNanos();
+    return Arrays.equals(
+        DigestUtils.getDigestWithManualFallback(path, SyscallCache.NO_CACHE, stat), digest);
+  }
+
+  /**
    * Cleans the existing sandbox at {@code root} to match the {@code inputs}, updating {@code
    * inputsToCreate} and {@code dirsToCreate} to not contain existing inputs and dir. Existing
    * directories or files that are either not needed {@code inputs} or doesn't have the right
@@ -316,7 +350,7 @@ public final class SandboxHelpers {
         treeDeleter,
         execRoot,
         sandboxContents,
-        StagedFileChecker.SYMLINKS_ONLY);
+        path -> isUnchangedCopy(path, path.relativeTo(workDir), inputs));
   }
 
   /**
@@ -411,14 +445,23 @@ public final class SandboxHelpers {
       PathFragment pathRelativeToWorkDir = absPath.relativeTo(workDir);
       Path expectedTarget = inputs.getFiles().get(pathRelativeToWorkDir);
       PathFragment stashedTarget = dirent.getValue();
-      boolean shouldKeep =
-          stashedTarget == null
-              ? expectedTarget == null && inputs.getFiles().containsKey(pathRelativeToWorkDir)
-              : expectedTarget != null
-                  && ((stashedTarget.isAbsolute()
-                          ? stashedTarget.equals(expectedTarget.asFragment())
-                          : isRelativeTo(expectedTarget, execRoot, stashedTarget))
-                      || stagedFileChecker.isUpToDate(absPath));
+      boolean shouldKeep;
+      if (stashedTarget == null || expectedTarget == null) {
+        shouldKeep =
+            stashedTarget == null
+                && expectedTarget == null
+                && inputs.getFiles().containsKey(pathRelativeToWorkDir);
+      } else {
+        boolean hasSameTarget =
+            stashedTarget.isAbsolute()
+                ? stashedTarget.equals(expectedTarget.asFragment())
+                : isRelativeTo(expectedTarget, execRoot, stashedTarget);
+        // The source of a copy can have changed since, unlike the target of a symlink.
+        boolean isCopy =
+            !absPath.getFileSystem().supportsSymbolicLinksNatively(absPath.asFragment())
+                && absPath.isFile(Symlinks.NOFOLLOW);
+        shouldKeep = (hasSameTarget && !isCopy) || stagedFileChecker.isUpToDate(absPath);
+      }
       if (shouldKeep) {
         Preconditions.checkState(inputsToCreate.remove(pathRelativeToWorkDir));
       } else {
@@ -687,6 +730,15 @@ public final class SandboxHelpers {
     private final Map<PathFragment, Path> files;
     private final Map<VirtualActionInput, byte[]> virtualInputs;
     private final Map<PathFragment, PathFragment> symlinks;
+    private final InputMetadata inputMetadata;
+
+    /** Looks up the current metadata of an input, keyed like {@link #getFiles}. */
+    @FunctionalInterface
+    public interface InputMetadata {
+      /** Returns the input's metadata, or null if it isn't known. */
+      @Nullable
+      FileArtifactValue get(PathFragment input) throws IOException;
+    }
 
     private static final SandboxInputs EMPTY_INPUTS =
         new SandboxInputs(ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of());
@@ -695,9 +747,32 @@ public final class SandboxHelpers {
         Map<PathFragment, Path> files,
         Map<VirtualActionInput, byte[]> virtualInputs,
         Map<PathFragment, PathFragment> symlinks) {
+      this(files, virtualInputs, symlinks, input -> null);
+    }
+
+    private SandboxInputs(
+        Map<PathFragment, Path> files,
+        Map<VirtualActionInput, byte[]> virtualInputs,
+        Map<PathFragment, PathFragment> symlinks,
+        InputMetadata inputMetadata) {
       this.files = files;
       this.virtualInputs = virtualInputs;
       this.symlinks = symlinks;
+      this.inputMetadata = inputMetadata;
+    }
+
+    /**
+     * Returns a copy of these inputs whose {@link #getInputMetadata} uses {@code inputMetadata}.
+     * This lets an existing sandbox keep unchanged copies of inputs.
+     */
+    public SandboxInputs withInputMetadata(InputMetadata inputMetadata) {
+      return new SandboxInputs(files, virtualInputs, symlinks, inputMetadata);
+    }
+
+    /** Returns the current metadata of the input at {@code input}, or null if it isn't known. */
+    @Nullable
+    public FileArtifactValue getInputMetadata(PathFragment input) throws IOException {
+      return inputMetadata.get(input);
     }
 
     public static SandboxInputs getEmptyInputs() {
@@ -724,7 +799,8 @@ public final class SandboxHelpers {
       return new SandboxInputs(
           Maps.filterKeys(files, allowed::contains),
           ImmutableMap.of(),
-          Maps.filterKeys(symlinks, allowed::contains));
+          Maps.filterKeys(symlinks, allowed::contains),
+          inputMetadata);
     }
 
     @Override

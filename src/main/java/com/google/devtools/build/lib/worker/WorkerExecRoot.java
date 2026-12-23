@@ -116,16 +116,17 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // Only keep files that this worker staged. A file of another worker can be an old version with
-    // the same size and modification time. WorkerFactory gives each worker a new directory, so
-    // there should be none.
+    // Only trust the size and modification time of worker files that this worker staged. A file of
+    // another worker can be an old version where both are the same. WorkerFactory gives each worker
+    // a new directory, so there should be none.
     boolean keepWorkerFiles = stageForWindows && stagedByThisWorker;
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
-          return keepWorkerFiles
-              && workerFiles.contains(file)
-              && hasSameContents(path, inputs.getFiles().get(file));
+          return (keepWorkerFiles
+                  && workerFiles.contains(file)
+                  && hasSameContents(path, inputs.getFiles().get(file)))
+              || SandboxHelpers.isUnchangedCopy(path, file, inputs);
         };
 
     // If we have information about the previous contents of the sandbox, update it to reflect
