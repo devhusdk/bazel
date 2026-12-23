@@ -473,6 +473,10 @@ Not filed yet:
 - Use the repo contents cache entry that another server added while this one fetched the same repo
   (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
   collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
+- Don't crash the server after a disk cache garbage collection when the deletion rate in its log
+  message overflows: at 2 to 4 GiB/s, or within less than a millisecond. The time left out full
+  minutes, so slow ones crashed too: 1 GiB in 60.4 s counted as 2.5 GiB/s, and exactly 60 s divided
+  by zero.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
