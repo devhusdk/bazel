@@ -1,0 +1,186 @@
+# Measures the tag no-coverage and the limit of malloc arenas on master, and tests the latter.
+# Not for a release. A push to the branch below starts it.
+name: measure coverage tag and arenas
+
+on:
+  push:
+    branches: [measure-coverage-tag-and-arenas]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE: 209597f76496efde5f33c7291b345a6153310f7b
+  ARENAS: d9f9a5558de1de38c7c7dd2aed423b2e111031a8
+  TAG: 7a4201b3e61c093f233461e356bd92466c9f67ad
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  # Runs the benchmarks with two releases of the fork, of which only the second has both changes, to
+  # find mistakes in them early. Its times don't count.
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download
+        run: |
+          mkdir ~/bin && cd ~/bin
+          curl -fsSL -o before https://github.com/devhusdk/bazel/releases/download/10.0.0-dx10/bazel-10.0.0-dx10-linux-x86_64
+          curl -fsSL -o after https://github.com/devhusdk/bazel/releases/download/10.0.0-dx11/bazel-10.0.0-dx11-linux-x86_64
+          curl -fsSL -o bazel-remote https://github.com/buchgr/bazel-remote/releases/download/v2.6.4/bazel-remote-2.6.4-linux-amd64
+          sha256sum -c <<'SUMS'
+          750f42fd8727c743b51bc7c61ae68d8f081d579886d5afc734235f0e72540fc6  before
+          a8c3a34aed58e13704183c6b08bf3ceafe59e4e84a0a6cd579e7a8dbe776162d  after
+          6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876  bazel-remote
+          SUMS
+          chmod +x *
+      - name: Coverage tag
+        run: |
+          for variant in shared separate; do
+            for cache in cold warm; do
+              ROUNDS=1 PACKAGES=8 python3 -u bench/coverage_tag.py ~/bin/before ~/bin/after $variant $cache ~/work/$variant-$cache results
+            done
+          done
+      - name: Arenas
+        if: ${{ !cancelled() }}
+        env:
+          ROUNDS: 1
+          PACKAGES: 5
+          IDLE_S: 2
+        run: BAZEL_REMOTE=~/bin/bazel-remote python3 -u bench/arenas.py ~/bin/before ~/bin/after generated ~/work/arenas results
+
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, os: ubuntu-24.04}
+          - {arch: arm64, os: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build the three versions
+        run: |
+          git init -q ~/source && cd ~/source
+          git fetch -q --depth=1 https://github.com/devhusdk/bazel "$BASE"
+          git fetch -q --depth=1 https://github.com/devhusdk/bazel "$ARENAS"
+          git fetch -q --depth=1 https://github.com/TrapsterDK/bazel "$TAG"
+          mkdir ~/versions
+          for version in "base:$BASE" "arenas:$ARENAS" "tag:$TAG"; do
+            git checkout -q --detach "${version#*:}"
+            bazel --output_user_root="$HOME/b" build -c opt //src:bazel
+            cp -L bazel-bin/src/bazel ~/versions/"${version%%:*}"
+          done
+          ls -l ~/versions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.arch }}
+          path: ~/versions
+          retention-days: 7
+
+  test:
+    name: test arenas ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, os: ubuntu-22.04}
+          - {arch: arm64, os: ubuntu-22.04-arm}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    env:
+      TEST: //src/test/shell/integration:client_test
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the change
+        run: |
+          git init -q ~/source && cd ~/source
+          git fetch -q --depth=2 https://github.com/devhusdk/bazel "$ARENAS"
+          git checkout -q --detach "$ARENAS"
+          code=0
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors \
+            --build_event_json_file="$RUNNER_TEMP/with.json" "$TEST" || code=$?
+          python3 "$GITHUB_WORKSPACE/proof/bazel-verdict.py" "$RUNNER_TEMP/with.json" "$code" "$TEST"
+      - name: Without the change
+        if: ${{ !cancelled() }}
+        run: |
+          cd ~/source
+          git checkout -q "$ARENAS^" -- src/main
+          code=0
+          bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors \
+            --build_event_json_file="$RUNNER_TEMP/without.json" "$TEST" || code=$?
+          python3 "$GITHUB_WORKSPACE/proof/bazel-verdict.py" "$RUNNER_TEMP/without.json" "$code" "$TEST" \
+            --must-fail "$TEST" test_limits_malloc_arenas_of_server
+
+  measure:
+    name: ${{ matrix.what }} ${{ matrix.scenario }} ${{ matrix.arch }}
+    needs: build
+    # One failed build must not stop the measurements on the other architecture.
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [arenas]
+        scenario: [generated, bazel]
+        arch: [x86_64, arm64]
+        include:
+          - {what: tag, scenario: shared cold, arch: x86_64, packages: 100}
+          - {what: tag, scenario: shared warm, arch: x86_64, packages: 1000}
+          - {what: tag, scenario: separate cold, arch: x86_64, packages: 100}
+          - {what: tag, scenario: separate warm, arch: x86_64, packages: 1000}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bazel-${{ matrix.arch }}
+          path: versions
+      - name: Set up
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          chmod +x versions/*
+          nproc; free -m; df -h ~; lscpu | grep 'Model name'; ldd --version | head -1; gcov --version | head -1
+      - name: Measure arenas
+        if: matrix.what == 'arenas'
+        run: |
+          if [[ ${{ matrix.arch }} == arm64 ]]; then
+            name=arm64 sum=295e54fd58841211b00fb204cafc13affc6a13d8946a4520c0ecdce22626ef93
+          else
+            name=amd64 sum=6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876
+          fi
+          curl -fsSL -o ~/bazel-remote "https://github.com/buchgr/bazel-remote/releases/download/v2.6.4/bazel-remote-2.6.4-linux-$name"
+          echo "$sum  $HOME/bazel-remote" | sha256sum -c
+          chmod +x ~/bazel-remote
+          export BAZEL_REMOTE=$HOME/bazel-remote BAZEL_SOURCE=$HOME/source
+          git init -q ~/source
+          git -C ~/source fetch -q --depth=1 https://github.com/devhusdk/bazel "$BASE"
+          git -C ~/source checkout -q --detach "$BASE"
+          python3 -u bench/arenas.py versions/base versions/arenas ${{ matrix.scenario }} ~/work results
+      - name: Measure the coverage tag
+        if: matrix.what == 'tag'
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: python3 -u bench/coverage_tag.py versions/base versions/tag ${{ matrix.scenario }} ~/work results
+      - run: cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.what }} ${{ matrix.scenario }} ${{ matrix.arch }}
+          path: results
