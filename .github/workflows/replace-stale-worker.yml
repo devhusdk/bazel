@@ -1,0 +1,106 @@
+# Tests "Replace a stale sandboxed worker by a new one" for dx11 (devhusdk/bazel#195) and for master, with
+# and without the fix. Pushing to the branch below starts it. Not for a release.
+name: replace stale worker
+
+on:
+  push:
+    branches: [test-replace-stale-worker]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+  TEST_FLAGS: --test_output=errors --keep_going --build_tests_only --verbose_failures
+  LIB: //src/test/java/com/google/devtools/build/lib
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.version.name }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        version:
+          - name: dx11
+            repository: devhusdk/bazel
+            sha: 788296c5216f8587cefe07fed478eda68f7e2210
+            bazelrc: windows-dx11.bazelrc
+          - name: master
+            repository: TrapsterDK/bazel
+            sha: ea00b763fe1836879496f7fdb54d5ee4d7ce25ad
+            bazelrc: windows.bazelrc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    env:
+      WINDOWS: ${{ startsWith(matrix.os, 'windows') && '1' || '' }}
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+      ANDROID_SDK_ROOT: ""
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof-branch
+      # The next checkout empties the directory.
+      - run: cp -r proof-branch/proof "$RUNNER_TEMP/proof"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.version.repository }}
+          ref: ${{ matrix.version.sha }}
+          # Its parent is the version without the fix.
+          fetch-depth: 2
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual C++ on this image" }
+          "BAZEL_VC=$vs\VC" >> $env:GITHUB_ENV
+      - if: runner.os == 'Windows'
+        run: cp "$RUNNER_TEMP/proof/${{ matrix.version.bazelrc }}" user.bazelrc
+      - if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      # Maven Central often answers "429 Too Many Requests".
+      - name: Use the mirror of Maven Central
+        run: |
+          printf '%s\n' \
+            'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
+            'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the fix, everything passes
+        run: |
+          targets=("$LIB/worker:WorkerTests" "$LIB/actions:ActionsTests" ${WINDOWS:+//src/test/py/bazel:bazel_windows_symlinks_test})
+          code=0
+          bazel ${WINDOWS:+--output_user_root=C:/b} test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/with.json" "${targets[@]}" || code=$?
+          python3 "$RUNNER_TEMP/proof/bazel-verdict.py" "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
+      # The tests stay, and so does the new method of the pool that they need to compile. Nothing calls it then.
+      - name: Without the fix, exactly the named tests fail
+        if: ${{ !cancelled() }}
+        run: |
+          git restore --source=HEAD^ -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
+          targets=("$LIB/worker:WorkerTests" ${WINDOWS:+//src/test/py/bazel:bazel_windows_symlinks_test})
+          must_fail=(--must-fail "$LIB/worker:WorkerTests"
+            WorkerSpawnRunnerTest#testExecInWorker_allIdleWorkersHoldStaleInputOpen_runsInNewWorker
+            WorkerSpawnRunnerTest#testExecInWorker_replacementWorkerFailsToPrepare_fails)
+          if [[ -n "$WINDOWS" ]]; then
+            must_fail+=(--must-fail //src/test/py/bazel:bazel_windows_symlinks_test
+              BazelWindowsSymlinksTest#testInputOfEarlierRequestHeldOpenByAllIdleWorkers)
+          fi
+          code=0
+          bazel ${WINDOWS:+--output_user_root=C:/b} test $TEST_FLAGS --build_event_json_file="$RUNNER_TEMP/without.json" "${targets[@]}" || code=$?
+          python3 "$RUNNER_TEMP/proof/bazel-verdict.py" "$RUNNER_TEMP/without.json" "$code" "${targets[@]}" \
+            "${must_fail[@]}" --because 'Permission denied'
