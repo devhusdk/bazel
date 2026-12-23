@@ -56,6 +56,12 @@ function check() {
 
 check used
 check used --host_jvm_args=-XX:+UseParallelGC
+# As on a CPU with fewer features than the one of the training: the JVM must drop
+# the machine code in the cache and still start.
+case "$(uname -m)" in
+  x86_64) check used --host_jvm_args=-XX:UseAVX=0 ;;
+  aarch64) check used --host_jvm_args=-XX:UseSVE=0 ;;
+esac
 check unused --host_jvm_args=-XX:+UseZGC
 check unused --host_jvm_args=-Xshare:off
 check unused --host_jvm_args=-XX:AOTCacheOutput="${tmp}/new.aot"
