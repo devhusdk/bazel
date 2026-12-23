@@ -54,7 +54,7 @@ public final class GlobFunctionTest extends GlobTestBase {
     Iterable<String> matches =
         Iterables.transform(
             runSingleGlob(pattern, globberOperation).getMatches(), Functions.toStringFunction());
-    if (recursionInSingleFunction) {
+    if (recursionInSingleFunction || globberOperation == Globber.Operation.SUBPACKAGES) {
       assertThat(matches).containsExactlyElementsIn(ImmutableList.copyOf(expecteds));
     } else {
       // The order requirement is not strictly necessary -- a change to GlobFunction semantics that
@@ -100,14 +100,5 @@ public final class GlobFunctionTest extends GlobTestBase {
       String pattern, Globber.Operation globberOperation) throws InvalidGlobPatternException {
     return GlobValue.key(
         PKG_ID, Root.fromPath(root), pattern, globberOperation, PathFragment.EMPTY_FRAGMENT);
-  }
-
-  @Override
-  protected void assertSubpackageMatches(String pattern, String... expecteds) throws Exception {
-    assertThat(
-            Iterables.transform(
-                runSingleGlob(pattern, Globber.Operation.SUBPACKAGES).getMatches(),
-                Functions.toStringFunction()))
-        .containsExactlyElementsIn(ImmutableList.copyOf(expecteds));
   }
 }
