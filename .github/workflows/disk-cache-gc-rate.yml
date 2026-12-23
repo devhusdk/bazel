@@ -1,0 +1,44 @@
+# Tests of dx11-disk-cache-gc-rate. Not for a release.
+name: disk cache gc rate
+
+on:
+  push:
+    branches: [test-dx11-disk-cache-gc-rate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  test:
+    name: test ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: dx11
+            repo: devhusdk/bazel
+            commit: c71daded9dbeabe3f2f648522da0952f8c29d2b2
+          - name: upstream
+            repo: TrapsterDK/bazel
+            commit: a5b0a4e3ae232842caa73dbf7aee4d7eb1d0ae40
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - run: bash proof/test.sh "$REPO" "$COMMIT"
+        env:
+          REPO: ${{ matrix.repo }}
+          COMMIT: ${{ matrix.commit }}
+      - if: ${{ !cancelled() }}
+        run: bash proof/server.sh
