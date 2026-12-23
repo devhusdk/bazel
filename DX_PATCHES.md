@@ -328,6 +328,11 @@ Not filed yet:
   reset the new name.
 - Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
   that the client's reaction to it is checked against.
+- List the inputs of a path mapped action in its work request by their mapped paths, as its arguments
+  and its sandbox have them. The request had `bazel-out/<config>/bin/...`, where a sandboxed worker
+  has no file, so a worker that looks up the digest of a file that its arguments name found none.
+  Without digests, rules_dx didn't copy hosted jars before opening them, and the next request failed
+  with `(Permission denied)` on Windows (rules_dx run 51258178678).
 - On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
   (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
   `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks

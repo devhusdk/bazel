@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.actions.Artifact;
 import com.google.devtools.build.lib.actions.ExecException;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
+import com.google.devtools.build.lib.actions.PathMapper;
 import com.google.devtools.build.lib.actions.ResourceManager;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourceHandle;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
@@ -43,6 +44,7 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler;
 import com.google.devtools.build.lib.exec.BinTools;
 import com.google.devtools.build.lib.exec.RunfilesTreeUpdater;
 import com.google.devtools.build.lib.exec.SpawnExecutingEvent;
+import com.google.devtools.build.lib.exec.SpawnInputExpander;
 import com.google.devtools.build.lib.exec.SpawnRunner;
 import com.google.devtools.build.lib.exec.SpawnSchedulingEvent;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
@@ -69,8 +71,10 @@ import java.io.InterruptedIOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -281,7 +285,15 @@ final class WorkerSpawnRunner implements SpawnRunner {
             /* keepEmptyTreeArtifacts= */ false,
             /* keepRunfilesTrees= */ false);
 
+    PathMapper pathMapper = spawn.getPathMapper();
+    Set<PathFragment> mappedPaths = new HashSet<>();
     for (ActionInput input : inputs) {
+      PathFragment path = SpawnInputExpander.getMappedExecPath(input, pathMapper);
+      // Inputs from different configurations can be mapped to the same path if their contents are
+      // the same.
+      if (!pathMapper.isNoop() && !mappedPaths.add(path)) {
+        continue;
+      }
       byte[] digestBytes;
       if (input instanceof VirtualActionInput) {
         digestBytes =
@@ -300,7 +312,7 @@ final class WorkerSpawnRunner implements SpawnRunner {
 
       requestBuilder
           .addInputsBuilder()
-          .setPath(StringEncoding.internalToUnicode(input.getExecPathString()))
+          .setPath(StringEncoding.internalToUnicode(path.getPathString()))
           .setDigest(digest);
     }
     if (workerOptions.getWorkerVerbose()) {
