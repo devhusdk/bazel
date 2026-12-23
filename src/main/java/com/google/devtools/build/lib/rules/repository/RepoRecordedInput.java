@@ -177,37 +177,53 @@ public abstract sealed class RepoRecordedInput {
      * be up to date. Inputs that the fetch requested together share a batch that starts with the
      * first of them: if the inputs in the previous batches are up to date, the fetch would request
      * all of them again.
+     *
+     * <p>Directory listings may only be requested for existing directories, so they are moved out
+     * of the batch with the other inputs into a batch of their own right after it. The number of
+     * batches thus doesn't depend on the number of listed directories.
      */
     public static ImmutableList<ImmutableList<WithValue>> splitIntoBatches(
         List<WithValue> recordedInputValues) {
       var batches = ImmutableList.<ImmutableList<WithValue>>builder();
       var currentBatch = new ArrayList<WithValue>();
+      // The Dirents and DirTree inputs to request once the current batch has been verified.
+      var currentListings = new ArrayList<WithValue>();
       // The external repos that inputs in the current or previous batches depend on.
       var requestedRepos = new HashSet<RepositoryName>();
       for (int i = 0; i < recordedInputValues.size(); i++) {
         var recordedInputValue = recordedInputValues.get(i);
         var input = recordedInputValue.input();
+        if (input instanceof Dirents || input instanceof DirTree) {
+          // Always preceded by a File input for the same path, so requestedRepos doesn't change.
+          currentListings.add(recordedInputValue);
+          continue;
+        }
         boolean nextRequestedTogether =
             i + 1 < recordedInputValues.size()
                 && recordedInputValues.get(i + 1).requestedWithPrevious();
         if (!recordedInputValue.requestedWithPrevious()
-            && (nextRequestedTogether || !input.canBeRequestedUnconditionally(requestedRepos))
-            && !currentBatch.isEmpty()) {
-          batches.add(ImmutableList.copyOf(currentBatch));
-          currentBatch.clear();
+            && (nextRequestedTogether || !input.canBeRequestedUnconditionally(requestedRepos))) {
+          addBatchIfNotEmpty(batches, currentBatch);
+          addBatchIfNotEmpty(batches, currentListings);
         }
         currentBatch.add(recordedInputValue);
-        // Dirents and DirTree inputs are always preceded by a File input for the same path.
         switch (input) {
           case Repository repository -> requestedRepos.add(repository.repoName);
           case File file -> file.path.externalRepo().ifPresent(requestedRepos::add);
           default -> {}
         }
       }
-      if (!currentBatch.isEmpty()) {
-        batches.add(ImmutableList.copyOf(currentBatch));
-      }
+      addBatchIfNotEmpty(batches, currentBatch);
+      addBatchIfNotEmpty(batches, currentListings);
       return batches.build();
+    }
+
+    private static void addBatchIfNotEmpty(
+        ImmutableList.Builder<ImmutableList<WithValue>> batches, List<WithValue> batch) {
+      if (!batch.isEmpty()) {
+        batches.add(ImmutableList.copyOf(batch));
+        batch.clear();
+      }
     }
 
     /** Converts this {@link WithValue} to a string in a format compatible with {@link #parse}. */
