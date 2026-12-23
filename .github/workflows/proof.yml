@@ -19,7 +19,9 @@ env:
   ANDROID_HOME: ""
   ANDROID_NDK_HOME: ""
   ANDROID_SDK_ROOT: ""
-  CHANGE: 4d62f852e8b18535484774449593deaa7f1349e4
+  CHANGE: f0470be4253329c708f900b35d6be649b8da6f31
+  # The commit on top of it that removes the old generators.
+  FOLLOW_UP: 9700b396f1f4233218a13efba20c34d72b6c4071
   LIB: //src/test/java/com/google/devtools/build/lib
   SHELL_TESTS: //src/test/shell
   MAIN: src/main/java/com/google/devtools/build/lib
@@ -46,7 +48,6 @@ jobs:
               $LIB/starlark:StarlarkRuleClassFunctionsTest
               $SHELL_TESTS/bazel:bazel_execlog_test
               $SHELL_TESTS/bazel:bazel_test_test
-              $SHELL_TESTS/bazel:embedded_tools_deps_test
               $SHELL_TESTS/bazel:path_mapping_test
               $SHELL_TESTS/integration:execution_graph_test
           - name: Linux remote tests
@@ -60,7 +61,7 @@ jobs:
             targets: $LIB/exec:ExecTests $SHELL_TESTS/bazel:bazel_test_test
           - name: Windows
             os: windows-2022
-            targets: $LIB/exec:ExecTests //src/test/py/bazel:test_wrapper_test //tools/test:tw_test
+            targets: $LIB/exec:ExecTests //src/test/py/bazel:test_wrapper_test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     steps:
@@ -92,8 +93,53 @@ jobs:
       - name: The tests pass
         run: '"$RUNNER_TEMP/proof/arm.sh" "$CHANGE" ${{ matrix.targets }}'
 
+  follow-up:
+    name: with the follow-up, ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-22.04
+            targets: >-
+              $LIB/exec:ExecTests
+              $SHELL_TESTS/bazel:bazel_test_test
+              $SHELL_TESTS/bazel:embedded_tools_deps_test
+          - name: Windows
+            os: windows-2022
+            targets: //tools/test:tw_test //src/test/py/bazel:test_wrapper_test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof-branch
+      # The next checkout empties the directory.
+      - run: cp -r proof-branch/proof "$RUNNER_TEMP/proof"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FOLLOW_UP }}
+          fetch-depth: 2
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: The tests pass
+        run: '"$RUNNER_TEMP/proof/arm.sh" "$FOLLOW_UP" ${{ matrix.targets }}'
+
   # TestLogXmlWriter and its test stay, unused, because the test doesn't compile without the class.
-  # The old code needs the generators, so they come back too.
   without:
     name: without the change
     runs-on: ubuntu-22.04
@@ -133,8 +179,6 @@ jobs:
           --without "$MAIN/analysis/test/TestRunnerAction.java"
           --without "$MAIN/exec/StandaloneTestStrategy.java"
           --without "$MAIN/sandbox/SandboxStash.java"
-          --without src/test/java/com/google/devtools/build/lib/analysis/mock/BazelAnalysisMock.java
-          --without tools/test
           "$LIB/exec:ExecTests" "$SHELL_TESTS/integration:execution_graph_test"
           -- --must-fail "$LIB/exec:ExecTests"
           StandaloneTestStrategyTest#generatedXmlHasStatusOfItsAttempt
