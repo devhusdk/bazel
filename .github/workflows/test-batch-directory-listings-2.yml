@@ -142,7 +142,7 @@ jobs:
           for version in without:$PATCH^ with:$PATCH; do
             git checkout -q "${version#*:}"
             bazel --output_user_root=$root build -c opt ${{ matrix.flags }} \
-              //src:bazel //src/tools/remote:worker //src/tools/remote:worker_deploy.jar
+              //src:bazel${{ matrix.exe }} //src/tools/remote:worker //src/tools/remote:worker_deploy.jar
             cp -L bazel-bin/src/bazel${{ matrix.exe }} "../versions/${version%%:*}${{ matrix.exe }}"
           done
           bazel --output_user_root=$root shutdown
