@@ -33,11 +33,11 @@ jobs:
         version:
           - name: dx11
             repository: devhusdk/bazel
-            sha: a97cfad8300f07cd7026e1473f11ea137f604ee5
+            sha: a2d3a703ef09e3bc68082a40089fb508d4e35933
             bazelrc: windows-dx11.bazelrc
           - name: master
             repository: TrapsterDK/bazel
-            sha: 960ce6aaacf35692c25012dcb2cb65d748c1d2c3
+            sha: ccaa17b5ac68c99f5dde91ab5bd262356deff793
             bazelrc: windows.bazelrc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
