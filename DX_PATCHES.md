@@ -273,6 +273,17 @@ Filed upstream:
   written anew for the older sandbox code here). A copy that still has the size and digest of its
   input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
   cached, so it is only read again after a change.
+- Copy each input of singleplex worker sandboxes only once (Windows without symlinks), into
+  `bazel-workers/_inputs`, and hard link it into the sandboxes. In rules_dx run 51327556892, two
+  builds copied an estimated 55 GB into worker sandboxes, of 62 GB written to the disk, which was 0%
+  idle at up to 287 MB/s while tools waited for it. They have 3.1 GB of different inputs, and 88% of
+  the staged bytes are from external repos. The sandboxes have no links to the original files: a
+  tool could change these, and nothing repairs the repo contents cache. A copy is only used if it
+  has the digest of the input. If a request changes one, all actions that use it at that time fail,
+  as in the hermetic Linux sandbox, and the next one gets a new copy. The copies are read-only,
+  like outputs. Copies without a link are deleted after each command, and during one if they exceed
+  4 GiB. An output that may be a hard link to an input is copied out of the
+  sandbox. The links don't change the ChangeTime of the original files, unlike in dx6 (see below).
 - Deduplicate path mapped spawns also when results don't reach the cache or there is no cache
   (#33652).
 - Don't chmod another directory through a tree artifact's root symlink (#33655, fixes #33343).
@@ -556,7 +567,9 @@ Dropped in dx6, with what replaces them:
   2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
   no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
   ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
-  which this list missed; a hard link for `lib/modules` (above) replaces it.
+  which this list missed; a hard link for `lib/modules` (above) replaces it. Back in dx12 for
+  Windows without symlinks only, with links to a copy of each input (above): a larger build copies
+  tens of GB.
 
 ## Dropped on 10.0
 
