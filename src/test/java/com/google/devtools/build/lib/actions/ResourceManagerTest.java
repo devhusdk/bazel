@@ -880,9 +880,41 @@ public final class ResourceManagerTest {
     wide.interrupt();
 
     // Gets its CPU although the other request still runs.
+    assertThat(runningAndWaiting.get(1).isGranted(/* waitCountIfBlocked= */ 2)).isTrue();
     runningAndWaiting.get(1).release();
     runningAndWaiting.get(0).release();
     assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void interruptedWideRequest_isInterruptedEvenIfOtherWorkerFailsToStart()
+      throws Exception {
+    setTwoCpus();
+    WorkerKey key = createWorkerKey("dummy");
+    WorkerPool workerPool = mock(WorkerPool.class);
+    when(workerPool.hasAvailableQuota(key)).thenReturn(true);
+    when(workerPool.borrowWorker(key)).thenThrow(new IOException("failed to start"));
+    manager.setWorkerPool(workerPool);
+    AsyncRequest first = new AsyncRequest(0, 1);
+    AsyncRequest second = new AsyncRequest(0, 1);
+    assertThat(first.isGranted(1)).isTrue();
+    assertThat(second.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+    ImmutableList<AsyncRequest> runningAndWaiting =
+        passUntilHeldBack(first, second, /* waitCount= */ 1);
+    // Leaves the free CPU to the request for a worker. Still counts as waiting for now.
+    runningAndWaiting.get(1).interrupt();
+    AsyncRequest workerRequest =
+        new AsyncRequest(ResourceSet.create(cpus(1), /* localTestCount= */ 0, key));
+    assertThat(workerRequest.isGranted(/* waitCountIfBlocked= */ 3)).isFalse();
+
+    // Tries to start the worker, as the CPU is no longer held back.
+    wide.interrupt();
+
+    verify(workerPool).borrowWorker(key);
+    workerRequest.interrupt();
+    runningAndWaiting.get(0).release();
   }
 
   @Test

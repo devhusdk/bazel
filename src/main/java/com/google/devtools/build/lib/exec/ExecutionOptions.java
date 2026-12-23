@@ -574,9 +574,11 @@ public abstract class ExecutionOptions extends OptionsBase {
       effectTags = {OptionEffectTag.EXECUTION},
       metadataTags = {OptionMetadataTag.EXPERIMENTAL},
       help =
-          "If set, a local action that waits for resources gets its turn after 100 younger actions"
-              + " took resources it was waiting for. Bazel then keeps these resources free until"
-              + " the action fits, so some of them can be idle until running actions finish."
+          "If set, the oldest blocked local action gets its turn after 100 younger actions took"
+              + " resources it was waiting for. Bazel then keeps these resources free until the"
+              + " action fits, so some of them can be idle until running actions finish. This is"
+              + " done for one action at a time: until it starts, younger actions can still pass"
+              + " other blocked ones."
               + " Resources that are allocated by the load of the machine, see"
               + " --experimental_cpu_load_scheduling and --experimental_memory_load_scheduling,"
               + " are never kept free.")
