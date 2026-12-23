@@ -33,12 +33,18 @@ jobs:
         version:
           - name: dx11
             repository: devhusdk/bazel
-            sha: a2d3a703ef09e3bc68082a40089fb508d4e35933
+            sha: 5c40febba05a082410235225d83d7cc7d0898e6a
             bazelrc: windows-dx11.bazelrc
           - name: master
             repository: TrapsterDK/bazel
-            sha: ccaa17b5ac68c99f5dde91ab5bd262356deff793
+            sha: 7cc899ddf2398c027cb19d717955844473eb8f57
             bazelrc: windows.bazelrc
+          # The parent of master, on its own. It has no replacement of workers to test.
+          - name: keep copies
+            repository: TrapsterDK/bazel
+            sha: fdba3d2fc2d98db1a23945019c3cd736fc4e2e29
+            bazelrc: windows.bazelrc
+            no_replacement: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
@@ -89,7 +95,7 @@ jobs:
           python3 "$RUNNER_TEMP/proof/bazel-verdict.py" "$RUNNER_TEMP/with.json" "$code" "${targets[@]}"
       # The tests stay, and so does the new method of the pool that they need to compile. Nothing calls it then.
       - name: Without the fix, exactly the named tests fail
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.version.no_replacement }}
         run: |
           git restore --source=HEAD^ -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
           targets=("$LIB/worker:WorkerTests" ${WINDOWS:+//src/test/py/bazel:bazel_windows_symlinks_test})
