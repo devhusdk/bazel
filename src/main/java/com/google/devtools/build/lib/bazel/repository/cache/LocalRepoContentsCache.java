@@ -131,8 +131,13 @@ public final class LocalRepoContentsCache {
    * A Bazel version without leases would delete entries leased by running commands, so it must not
    * see these entries. It only looks at the directories next to this one, which none of its entries
    * are.
+   *
+   * <p>Builds that mark the entries in use differently must never share this directory, since each
+   * one's garbage collection deletes the entries the other uses. So it is named anew whenever that
+   * protocol changes. {@code v2} is taken by builds of an earlier revision of this layout, which
+   * hold a shared lock on {@code <UUID>.lock} next to each entry they use instead of leasing it.
    */
-  public static final String LAYOUT_DIR = "v2";
+  public static final String LAYOUT_DIR = "v3";
 
   private static final String LEASE_LOCK_SUFFIX = ".lock";
   private static final String LEASE_ENTRIES_SUFFIX = ".entries";
@@ -288,8 +293,8 @@ public final class LocalRepoContentsCache {
       // Prefer more recently used cache entries over older ones. They're more likely to be
       // up-to-date; plus, if a repo is force-fetched, we want to use the new repo instead of always
       // being stuck with the old one. Since the inputs file is touched on use, we can just sort by
-      // mtime. This is slightly more complex than in runGc below as the files may be touched
-      // concurrently and we need to ensure that the equality relation is consistent.
+      // mtime. The files may be touched concurrently, so read each mtime once to ensure that the
+      // equality relation is consistent.
       var mtimes = new HashMap<Path, Long>();
       return entryDir.getDirectoryEntries().stream()
           .filter(path -> path.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
@@ -735,11 +740,18 @@ public final class LocalRepoContentsCache {
       throws InterruptedException, IOException {
     HashFunction sha256 = DigestHashFunction.SHA256.getHashFunction();
     // Sort all recorded input files by descending mtime, so that deduplication keeps around the
-    // most recent entry.
+    // most recent entry. Read each mtime once: the commands of other servers touch entries they use
+    // without holding the lock, and sorting by keys that change can throw.
+    var mtimes = new HashMap<Path, Long>();
     var recordedInputsFiles =
         entryDir.getDirectoryEntries().stream()
             .filter(file -> file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX))
-            .sorted(comparingLong(LocalRepoContentsCache::getLastModifiedTimeOrZero).reversed())
+            .sorted(
+                comparingLong(
+                        (Path file) ->
+                            mtimes.computeIfAbsent(
+                                file, LocalRepoContentsCache::getLastModifiedTimeOrZero))
+                    .reversed())
             .collect(toImmutableList());
     var seen = new HashSet<HashCode>();
     for (Path recordedInputsFile : recordedInputsFiles) {
