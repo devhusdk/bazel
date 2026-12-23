@@ -30,19 +30,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fix: [leftover trash, entry added during fetch, free space, query only, sort, share]
+        fix: [leftover trash, entry added during fetch, free space, query only, sort, size limit, share]
         os: [ubuntu-22.04, windows-2022]
         exclude:
-          # The test sets the mtimes by itself, and entries are shared only on Unix.
+          # The test sets the mtimes by itself, and entries are shared only on Unix. The free space fix
+          # contains the size limit and tests it on Windows.
           - {fix: sort, os: windows-2022}
+          - {fix: size limit, os: windows-2022}
           - {fix: share, os: windows-2022}
         include:
           - {fix: leftover trash, sha: 7cc668a17e360fb8918c90539917917e70d07def}
           - {fix: entry added during fetch, sha: e207f2beed67d41a608a6355348882ae8948d0f0}
-          - {fix: free space, sha: 39388b0ec487efa692fad52f7359195a4491ef74}
+          - {fix: free space, sha: b0702c8503dd9278c59570e2ce31c5bdc8380034}
           - {fix: query only, sha: 221274d5bbb7dee7087f0046f342aac9e61d1e46}
           - {fix: sort, sha: a1a96eb55ab6554d673f19d4724747d2e6bf5dc4}
-          - {fix: share, sha: 11b4d9c3e38abbe8da79809ccb1cfc59cf8c7b3d}
+          - {fix: size limit, sha: 2292b4ee361d90e7483f99dad698cae0bffb5e92}
+          - {fix: share, sha: 86e6112e7b96a1c73083abbde71008240e59912f}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:

@@ -14,13 +14,18 @@ module_test=$tests/bazel:BazelRepositoryModuleTest
 runtime_tests=$tests/runtime:RuntimeTests
 py_test=//src/test/py/bazel:repo_contents_cache_test
 
+# Reads the mtime of an entry again for each comparison, as before the sort fix.
+unsort='/mtimes.computeIfAbsent($/{N;s/mtimes.computeIfAbsent(\n *file, LocalRepoContentsCache::getLastModifiedTimeOrZero)/mtimes.merge(file, getLastModifiedTimeOrZero(file), (a, b) -> b)/}'
+sort_test=LocalRepoContentsCacheTest#gc_sortsEntriesThatOtherServersTouchMeanwhile
+touch_test=LocalRepoContentsCacheTest#endCommand_marksLinkedEntriesAsUsedAfterALongCommand
+
 red=0
 arm() {
   "$proof/arm.sh" "$SHA" "$@" || red=1
 }
 
 case "$1: $FIX" in
-  "with: leftover trash" | "with: query only" | "with: share")
+  "with: leftover trash" | "with: query only" | "with: size limit" | "with: share")
     arm "$cache_tests" "$py_test"
     ;;
   "with: entry added during fetch")
@@ -66,14 +71,22 @@ case "$1: $FIX" in
     ;;
   "without: sort")
     arm --without "$cache" "$cache_tests" \
-      -- --must-fail "$cache_tests" LocalRepoContentsCacheTest#gc_sortsEntriesThatOtherServersTouchMeanwhile
+      -- --must-fail "$cache_tests" "$sort_test"
+    ;;
+  "without: size limit")
+    arm --edit "$cache" "$unsort" "$cache_tests" -- --must-fail "$cache_tests" "$sort_test"
     ;;
   "without: share")
     arm --base "$SHA^^" --without "$cache" "$cache_tests" \
       -- --must-fail "$cache_tests" \
       LocalRepoContentsCacheTest#gc_readOnly_sharesTheLargestEntriesBeforeItIsInterrupted \
       LocalRepoContentsCacheTest#gc_readOnly_keepsTheContentsOfAnEntryForTwoHoursAfterItsLastUse \
-      LocalRepoContentsCacheTest#gc_readOnly_keepsTheContentsOfAnEntryUsedSinceItWasHashed
+      LocalRepoContentsCacheTest#gc_readOnly_keepsTheContentsOfAnEntryUsedSinceItWasHashed \
+      "$touch_test"
+    # The end of a command doesn't mark entries as used, and entries are sorted as before.
+    arm --edit "$cache" '/public synchronized void endCommand/,/Lease ending/{/touchLinkedEntries();/d}' \
+      --edit "$cache" "$unsort" "$cache_tests" \
+      -- --must-fail "$cache_tests" "$touch_test" "$sort_test"
     ;;
   *)
     echo "unknown: $1: $FIX" >&2
