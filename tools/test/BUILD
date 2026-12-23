@@ -19,11 +19,6 @@ filegroup(
 )
 
 filegroup(
-    name = "test_xml_generator",
-    srcs = ["generate-xml.sh"],
-)
-
-filegroup(
     name = "collect_coverage",
     srcs = ["collect_coverage.sh"],
 )
@@ -61,22 +56,6 @@ windows_resources(
     name = "tw_resources",
     rc_files = ["windows/tw_resources.rc"],
     resources = ["windows/tw_manifest.xml"],
-)
-
-cc_binary(
-    name = "xml",
-    srcs = ["windows/xml_main.cc"],
-    linkopts = select({
-        # MinGW requires -municode when using wmain.
-        "//src/conditions:windows_gcc_like": ["-municode"],
-        "//conditions:default": [],
-    }),
-    target_compatible_with = ["@platforms//os:windows"],
-    visibility = ["//visibility:private"],
-    deps = [
-        ":tw_lib",
-        ":tw_resources",
-    ],
 )
 
 # Test wrapper binary to run tests on Windows.
@@ -143,12 +122,10 @@ filegroup(
         "collect_coverage.sh",
         "default_test_toolchain.bzl",
         "extensions.bzl",
-        "generate-xml.sh",
         "test-setup.sh",
     ] + select({
         "@bazel_tools//src/conditions:windows": [
             "tw",
-            "xml",
         ],
         "//conditions:default": [
             "dummy.sh",
