@@ -1,0 +1,2 @@
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "hub")

@@ -1,3 +1,0 @@
-module(name="bench")
-e = use_extension("//:ext.bzl", "e")
-use_repo(e, "hub")
