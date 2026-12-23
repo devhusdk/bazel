@@ -619,8 +619,8 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
   }
 
   @Test
-  public void testXmlIsGeneratedFromTestLogWithoutSpawn(@TestParameter boolean sharded)
-      throws Exception {
+  public void testXmlIsGeneratedFromTestLogWithoutSpawn(
+      @TestParameter boolean sharded, @TestParameter boolean timedOut) throws Exception {
     ExecutionOptions executionOptions = Options.getDefaults(ExecutionOptions.class);
     TestSummaryOptions testSummaryOptions = Options.getDefaults(TestSummaryOptions.class);
     Path tmpDirRoot = TestStrategy.getTmpRoot(rootDirectory, outputBase, executionOptions);
@@ -642,11 +642,16 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
     TestRunnerAction testRunnerAction = getTestActions("//standalone:failing_test").getLast();
     SpawnResult failure =
         new SpawnResult.Builder()
-            .setStatus(Status.NON_ZERO_EXIT)
-            .setExitCode(7)
+            .setStatus(timedOut ? Status.TIMEOUT : Status.NON_ZERO_EXIT)
+            .setExitCode(timedOut ? SpawnResult.POSIX_TIMEOUT_EXIT_CODE : 7)
             .setWallTimeInMs(3999)
             .setRunnerName("test")
-            .setFailureDetail(NON_ZERO_EXIT_DETAILS)
+            .setFailureDetail(
+                timedOut
+                    ? FailureDetail.newBuilder()
+                        .setSpawn(FailureDetails.Spawn.newBuilder().setCode(Code.TIMEOUT))
+                        .build()
+                    : NON_ZERO_EXIT_DETAILS)
             .build();
     List<Spawn> spawns = new ArrayList<>();
     when(spawnStrategy.exec(any(), any()))
@@ -676,6 +681,10 @@ public final class StandaloneTestStrategyTest extends BuildViewTestCase {
     String xml = FileSystemUtils.readContent(testXml, UTF_8);
     assertThat(xml).contains("duration=\"3\" time=\"3\"");
     assertThat(xml).contains("<![CDATA[some output]]>");
+    assertThat(xml)
+        .contains(
+            "<property name=\"bazel.test.status\" value=\"%s\"/>"
+                .formatted(timedOut ? "TIMEOUT" : "FAILED"));
     TestCase suite;
     try (InputStream in = testXml.getInputStream()) {
       suite =
