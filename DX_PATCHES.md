@@ -414,10 +414,6 @@ Not filed yet:
   "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
   identical one, its links are created at their final path, as Windows resolves a relative target
   when the link is created. Stacked on #33613.
-- Run the local spawn that writes a test's `test.xml` before all other waiting local spawns. It asks
-  for resources of its own after the test has run, and used to queue behind every local action that
-  was already waiting, so finished tests stayed unreported. Under dynamic execution it still queues
-  last, like every local branch. Split coverage post-processing keeps its place in the queue.
 - Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
   flags and didn't name `--experimental_output_paths=strip`. It now says which strategies can run
   the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
