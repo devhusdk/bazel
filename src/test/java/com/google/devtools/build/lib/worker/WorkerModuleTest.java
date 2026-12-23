@@ -52,6 +52,7 @@ import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
+import com.google.devtools.build.lib.shell.WindowsSubprocessFactory;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -65,6 +66,7 @@ import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
+import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -83,6 +85,11 @@ public class WorkerModuleTest {
 
   private final LockableFileSystem fs = new LockableFileSystem();
   private StoredEventHandler storedEventHandler;
+
+  @Before
+  public void installWindowsSubprocessFactory() {
+    WindowsSubprocessFactory.maybeInstallWindowsSubprocessFactory();
+  }
 
   @Test
   public void buildStarting_createsPools()
