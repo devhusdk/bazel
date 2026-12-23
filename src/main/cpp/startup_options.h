@@ -104,6 +104,15 @@ class StartupOptions {
       const blaze_util::Path &server_javabase, std::vector<std::string> *result,
       const std::vector<std::string> &user_options, std::string *error) const;
 
+  // Adds the flag that makes the JVM use the AOT cache of the server (see
+  // //src:server_aot_cache) if the archive contains one and the JVM can start
+  // with it. The JVM itself checks that the cache was created by the same JDK
+  // from the same server jar, and starts without the cache if not.
+  void AddServerAotCacheArgument(
+      const blaze_util::Path &real_install_dir,
+      const std::vector<std::string> &archive_contents,
+      std::vector<std::string> *result) const;
+
   // Adds JVM logging-related flags for Bazel, and writes javalog.properties.
   //
   // This is called by StartupOptions::AddJVMArguments and is a separate method

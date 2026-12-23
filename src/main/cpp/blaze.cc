@@ -481,6 +481,8 @@ static vector<string> GetServerExeArgs(const blaze_util::Path &jvm_path,
     result.push_back(
         "-agentlib:jdwp=transport=dt_socket,server=y,address=5005");
   }
+  startup_options.AddServerAotCacheArgument(real_install_dir, archive_contents,
+                                            &result);
   result.insert(result.end(), user_options.begin(), user_options.end());
 
   startup_options.AddJVMArgumentSuffix(real_install_dir, server_jar_path,
