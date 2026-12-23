@@ -61,6 +61,7 @@ java_library(
     ],
     deps = [
         ":error_message",
+        ":stale_sandbox_exception",
         ":worker",
         ":worker_files_hash",
         ":worker_key",
@@ -346,6 +347,7 @@ java_library(
     ],
     deps = [
         ":recording_input_stream",
+        ":stale_sandbox_exception",
         ":worker",
         ":worker_exec_root",
         ":worker_key",
@@ -371,9 +373,15 @@ java_library(
 )
 
 java_library(
+    name = "stale_sandbox_exception",
+    srcs = ["StaleSandboxException.java"],
+)
+
+java_library(
     name = "worker_exec_root",
     srcs = ["WorkerExecRoot.java"],
     deps = [
+        ":stale_sandbox_exception",
         "//src/main/java/com/google/devtools/build/lib/exec:tree_deleter",
         "//src/main/java/com/google/devtools/build/lib/sandbox:sandbox_helpers",
         "//src/main/java/com/google/devtools/build/lib/util:os",
