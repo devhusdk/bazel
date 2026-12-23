@@ -1,0 +1,36 @@
+name: arm64 TLS benchmark
+on:
+  push:
+    branches: [bench-arm64-native-tls]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04-arm, bazel: linux-arm64, remote: linux-arm64, netty: linux-aarch_64, lib: libnetty_tcnative_linux_aarch_64.so, jar_sha: 610f92fa30ee2a4f5022ddb005728b6914b53101de195a99266f526ce1aeda1e, remote_sha: 295e54fd58841211b00fb204cafc13affc6a13d8946a4520c0ecdce22626ef93}
+          - {os: ubuntu-24.04, bazel: linux-x86_64, remote: linux-amd64, netty: linux-x86_64, lib: libnetty_tcnative_linux_x86_64.so, jar_sha: 19d7cd7c3081c80ebe417af870e2fe62be1ca5969683d9cd402bb3ebc754d257, remote_sha: 6a6b64666c2238ec6b49b7b29f5e41e4149de09417a0028897c9bffe40376876}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    name: bench (${{ matrix.bazel }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure
+        env:
+          BAZEL: ${{ matrix.bazel }}
+          REMOTE: ${{ matrix.remote }}
+          NETTY: ${{ matrix.netty }}
+          LIB: ${{ matrix.lib }}
+          JAR_SHA: ${{ matrix.jar_sha }}
+          REMOTE_SHA: ${{ matrix.remote_sha }}
+        run: bash proof/tls_bench.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tls-bench-${{ matrix.bazel }}
+          path: ~/tls/results.tsv
