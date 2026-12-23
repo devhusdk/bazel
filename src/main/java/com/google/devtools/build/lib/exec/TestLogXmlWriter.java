@@ -100,19 +100,33 @@ final class TestLogXmlWriter {
         untilInterruptCheck = CHARS_BETWEEN_INTERRUPT_CHECKS;
       }
       if (c == '\n') {
-        newlines++;
+        writeRepeated(']', brackets, out);
         brackets = 0;
+        newlines++;
         continue;
       }
-      for (; newlines > 0; newlines--) {
-        out.write('\n');
+      writeRepeated('\n', newlines, out);
+      newlines = 0;
+      if (c == ']') {
+        brackets++;
+        continue;
       }
       if (c == '>' && brackets >= 2) {
-        // "]]>" would end the section, so continue in a new one before the ">".
-        out.write("]]><![CDATA[");
+        // "]]>" ends the section, so write these brackets outside of it and continue in a new one.
+        writeRepeated(']', brackets - 2, out);
+        out.write("]]>]]<![CDATA[");
+      } else {
+        writeRepeated(']', brackets, out);
       }
-      brackets = c == ']' ? brackets + 1 : 0;
+      brackets = 0;
       out.write(isAllowedInXml((char) c) ? c : '?');
+    }
+    writeRepeated(']', brackets, out);
+  }
+
+  private static void writeRepeated(char c, int count, Writer out) throws IOException {
+    for (int i = 0; i < count; i++) {
+      out.write(c);
     }
   }
 

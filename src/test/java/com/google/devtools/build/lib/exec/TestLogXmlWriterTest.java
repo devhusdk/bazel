@@ -86,6 +86,13 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
   public void logWithCdataEnd() throws Exception {
     assertThat(parsedLog("a]]>b]]]>c]]\n>d]>]]>".getBytes(UTF_8)))
         .isEqualTo("a]]>b]]]>c]]\n>d]>]]>");
+    assertThat(parsedLog("a]\n\n]]\n".getBytes(UTF_8))).isEqualTo("a]\n\n]]");
+  }
+
+  @Test
+  public void cdataEndIsWrittenLikeTheTestWrapperDoes() throws Exception {
+    assertThat(write("a]]>b]]]>".getBytes(UTF_8), "pkg/test", 0, 0))
+        .contains("<![CDATA[a]]>]]<![CDATA[>b]]]>]]<![CDATA[>]]>");
   }
 
   @Test
