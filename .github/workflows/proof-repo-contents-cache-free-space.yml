@@ -1,10 +1,10 @@
-# Tests each fix for the repo contents cache at the commit meant for upstream, with and without the fix.
+# Tests the free space fix for the repo contents cache at the commit meant for upstream, with and without the fix.
 # Pushing to the branch below starts it. Not for a release.
-name: proof repo contents cache fixes
+name: proof repo contents cache free space
 
 on:
   push:
-    branches: [proof-repo-contents-cache-fixes]
+    branches: [proof-repo-contents-cache-free-space]
 
 permissions:
   contents: read
@@ -30,13 +30,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run 51385394643 tested free space b0702c8503, sort a1a96eb55a and size limit 2292b4ee36. Run
-        # 51409283222 tested entry added during fetch c8faa26d46 and share ccc9b69055.
-        fix: [leftover trash, query only]
+        fix: [free space]
         os: [ubuntu-22.04, windows-2022]
         include:
-          - {fix: leftover trash, sha: 36098372fabfbd07e287c96197b20b6bc75d806b}
-          - {fix: query only, sha: 7744c5f3ba1ad2a80522cb2c0036bb7791a0f5c5}
+          - {fix: free space, sha: b0702c8503dd9278c59570e2ce31c5bdc8380034}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
@@ -52,8 +49,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.sha }}
-          # One of the fixes has two commits, and the parent is the code without the fix.
-          fetch-depth: 3
+          # The parent is the code without the fix.
+          fetch-depth: 2
       - name: Prepare Windows
         if: runner.os == 'Windows'
         shell: pwsh
