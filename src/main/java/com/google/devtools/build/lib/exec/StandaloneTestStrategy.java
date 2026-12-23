@@ -865,7 +865,8 @@ public class StandaloneTestStrategy extends TestStrategy {
             xmlOutputPath,
             getTestXmlName(testAction, spawn.getEnvironment()),
             testSpawnResult.getWallTimeInMs() / 1000,
-            testSpawnResult.exitCode());
+            testSpawnResult.exitCode(),
+            testResultDataBuilder.getStatus());
       } catch (IOException e) {
         throw new EnvironmentalExecException(e, Code.TEST_OUT_ERR_IO_EXCEPTION);
       }

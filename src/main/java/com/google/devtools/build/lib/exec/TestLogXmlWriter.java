@@ -17,6 +17,7 @@ import static com.google.devtools.build.lib.util.StringEncoding.internalToUnicod
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.view.test.TestStatus.BlazeTestStatus;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -39,12 +40,20 @@ final class TestLogXmlWriter {
    *     since it can be large.
    * @param testXml the file to write
    * @param testName the name of the test, as an internal string
+   * @param status the result of this attempt. It can be a failure even if the exit code is 0, for
+   *     example if the test exited prematurely.
    * @throws InterruptedException if the thread is interrupted, which can leave an incomplete file
    */
   static void write(
-      Path testLog, Path testXml, String testName, int durationInSeconds, int exitCode)
+      Path testLog,
+      Path testXml,
+      String testName,
+      int durationInSeconds,
+      int exitCode,
+      BlazeTestStatus status)
       throws IOException, InterruptedException {
     String name = escapeAttribute(internalToUnicode(testName));
+    String error = errorElement(exitCode, status);
     try (Reader log =
             new BufferedReader(
                 new InputStreamReader(
@@ -61,19 +70,22 @@ final class TestLogXmlWriter {
           <?xml version="1.0" encoding="UTF-8"?>
           <testsuites>
             <testsuite name="%s" tests="1" failures="0" errors="%d">
+              <properties>
+                <property name="bazel.xml.generator" value="fallback"/>
+                <property name="bazel.test.status" value="%s"/>
+              </properties>
               <testcase name="%s" classname="" status="run" duration="%d" time="%d">%s</testcase>
                 <system-out>
           Generated test.log (if the file is not UTF-8, then this may be unreadable):
           <![CDATA["""
               .formatted(
                   name,
-                  exitCode == 0 ? 0 : 1,
+                  error.isEmpty() ? 0 : 1,
+                  status.name(),
                   name,
                   durationInSeconds,
                   durationInSeconds,
-                  exitCode == 0
-                      ? ""
-                      : "<error message=\"exited with error code " + exitCode + "\"></error>"));
+                  error));
       copyToCdata(log, xml);
       xml.write(
           """
@@ -83,6 +95,23 @@ final class TestLogXmlWriter {
           </testsuites>
           """);
     }
+  }
+
+  /** Returns the element that describes why the test didn't pass, or "" if it passed. */
+  private static String errorElement(int exitCode, BlazeTestStatus status) {
+    boolean timedOut = status == BlazeTestStatus.TIMEOUT;
+    String message;
+    if (exitCode != 0) {
+      message = "exited with error code " + exitCode;
+    } else if (timedOut) {
+      message = "timed out";
+    } else if (status != BlazeTestStatus.PASSED) {
+      message = "test failed (" + status.name() + ")";
+    } else {
+      return "";
+    }
+    return "<error message=\"%s\"%s></error>"
+        .formatted(message, timedOut ? " type=\"timeout\"" : "");
   }
 
   /** Copies text into a CDATA section, without the newlines at its end. */

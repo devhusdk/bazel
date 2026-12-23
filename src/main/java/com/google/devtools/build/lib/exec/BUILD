@@ -550,6 +550,7 @@ java_library(
     deps = [
         "//src/main/java/com/google/devtools/build/lib/util:string_encoding",
         "//src/main/java/com/google/devtools/build/lib/vfs",
+        "//src/main/protobuf:test_status_java_proto",
     ],
 )
 

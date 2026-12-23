@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.view.test.TestStatus.BlazeTestStatus;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -43,12 +44,17 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
 
   @Test
   public void passedTest() throws Exception {
-    assertThat(write("first\n\nlast\n\n".getBytes(UTF_8), "pkg/test", 3, 0))
+    assertThat(
+            write("first\n\nlast\n\n".getBytes(UTF_8), "pkg/test", 3, 0, BlazeTestStatus.PASSED))
         .isEqualTo(
             """
             <?xml version="1.0" encoding="UTF-8"?>
             <testsuites>
               <testsuite name="pkg/test" tests="1" failures="0" errors="0">
+                <properties>
+                  <property name="bazel.xml.generator" value="fallback"/>
+                  <property name="bazel.test.status" value="PASSED"/>
+                </properties>
                 <testcase name="pkg/test" classname="" status="run" duration="3" time="3"></testcase>
                   <system-out>
             Generated test.log (if the file is not UTF-8, then this may be unreadable):
@@ -63,23 +69,32 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
 
   @Test
   public void failedTest() throws Exception {
-    Element suites = parse(write(new byte[0], "pkg/test", 0, 7)).getDocumentElement();
+    assertError(7, BlazeTestStatus.FAILED, "exited with error code 7", /* type= */ "");
+  }
 
-    assertThat(((Element) suites.getElementsByTagName("testsuite").item(0)).getAttribute("errors"))
-        .isEqualTo("1");
-    assertThat(((Element) suites.getElementsByTagName("error").item(0)).getAttribute("message"))
-        .isEqualTo("exited with error code 7");
+  @Test
+  public void failedTestWithExitCodeZero() throws Exception {
+    assertError(0, BlazeTestStatus.FAILED, "test failed (FAILED)", /* type= */ "");
+  }
+
+  @Test
+  public void timedOutTest() throws Exception {
+    assertError(142, BlazeTestStatus.TIMEOUT, "exited with error code 142", "timeout");
+  }
+
+  @Test
+  public void timedOutTestWithExitCodeZero() throws Exception {
+    assertError(0, BlazeTestStatus.TIMEOUT, "timed out", "timeout");
   }
 
   @Test
   public void testNameWithSpecialCharacters() throws Exception {
     String name = "pkg/<\"é\" & 'b'>";
 
-    Document document = parse(write(new byte[0], unicodeToInternal(name), 0, 0));
+    Document document =
+        parse(write(new byte[0], unicodeToInternal(name), 0, 0, BlazeTestStatus.PASSED));
 
-    assertThat(
-            ((Element) document.getElementsByTagName("testcase").item(0)).getAttribute("name"))
-        .isEqualTo(name);
+    assertThat(element(document, "testcase", 0).getAttribute("name")).isEqualTo(name);
   }
 
   @Test
@@ -91,7 +106,7 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
 
   @Test
   public void cdataEndIsWrittenLikeTheTestWrapperDoes() throws Exception {
-    assertThat(write("a]]>b]]]>".getBytes(UTF_8), "pkg/test", 0, 0))
+    assertThat(write("a]]>b]]]>".getBytes(UTF_8), "pkg/test", 0, 0, BlazeTestStatus.PASSED))
         .contains("<![CDATA[a]]>]]<![CDATA[>b]]]>]]<![CDATA[>]]>");
   }
 
@@ -155,13 +170,31 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
                 fileSystem.getPath("/test.xml"),
                 "pkg/test",
                 /* durationInSeconds= */ 0,
-                /* exitCode= */ 0));
+                /* exitCode= */ 0,
+                BlazeTestStatus.PASSED));
+  }
+
+  private void assertError(int exitCode, BlazeTestStatus status, String message, String type)
+      throws Exception {
+    Document document = parse(write(new byte[0], "pkg/test", 0, exitCode, status));
+
+    assertThat(element(document, "testsuite", 0).getAttribute("errors")).isEqualTo("1");
+    assertThat(element(document, "property", 0).getAttribute("value")).isEqualTo("fallback");
+    assertThat(element(document, "property", 1).getAttribute("name"))
+        .isEqualTo("bazel.test.status");
+    assertThat(element(document, "property", 1).getAttribute("value")).isEqualTo(status.name());
+    assertThat(element(document, "error", 0).getAttribute("message")).isEqualTo(message);
+    assertThat(element(document, "error", 0).getAttribute("type")).isEqualTo(type);
+  }
+
+  private static Element element(Document document, String tag, int index) {
+    return (Element) document.getElementsByTagName(tag).item(index);
   }
 
   /** Returns the log that an XML parser reads from the test.xml. */
   private String parsedLog(byte[] log) throws Exception {
     String text =
-        parse(write(log, "pkg/test", 0, 0))
+        parse(write(log, "pkg/test", 0, 0, BlazeTestStatus.PASSED))
             .getElementsByTagName("system-out")
             .item(0)
             .getTextContent();
@@ -172,12 +205,13 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
     return text.substring(text.indexOf(start) + start.length(), text.length() - end.length());
   }
 
-  private String write(byte[] log, String testName, int durationInSeconds, int exitCode)
+  private String write(
+      byte[] log, String testName, int durationInSeconds, int exitCode, BlazeTestStatus status)
       throws Exception {
     Path testLog = scratch.resolve("/test.log");
     FileSystemUtils.writeContent(testLog, log);
     Path testXml = scratch.resolve("/test.xml");
-    TestLogXmlWriter.write(testLog, testXml, testName, durationInSeconds, exitCode);
+    TestLogXmlWriter.write(testLog, testXml, testName, durationInSeconds, exitCode, status);
     return FileSystemUtils.readContent(testXml, UTF_8);
   }
 
