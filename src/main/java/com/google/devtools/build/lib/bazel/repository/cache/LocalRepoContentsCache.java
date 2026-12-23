@@ -67,6 +67,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -1471,10 +1472,14 @@ public final class LocalRepoContentsCache {
    * contents share them. Only the entries whose contents have the size of others are hashed, and
    * their files are read only once while they are unchanged. The fetch that creates an entry
    * doesn't hash it, since it is the first of its kind more often than not.
+   *
+   * <p>The next command interrupts this, and hashing a large cache for the first time can take
+   * longer than a server is ever idle. So the entries of one size are linked before those of the
+   * next are hashed, starting with the largest, which free the most space.
    */
   private void shareIdenticalContents(LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
-    var entriesBySize = new HashMap<Long, List<CandidateRepo>>();
+    var entriesBySize = new TreeMap<Long, List<CandidateRepo>>(Comparator.reverseOrder());
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
       if (dirent.getType() != Dirent.Type.DIRECTORY || dirent.getName().startsWith("_")) {
         continue;
@@ -1518,22 +1523,39 @@ public final class LocalRepoContentsCache {
         }
       }
     }
-    var entriesBySharedContents = new HashMap<String, List<CandidateRepo>>();
     for (var sameSize : entriesBySize.entrySet()) {
       if (sameSize.getValue().size() < 2 && !sharedSizes.contains(sameSize.getKey())) {
         continue;
       }
-      for (CandidateRepo candidate : sameSize.getValue()) {
-        try {
-          String name = sharedContentsNameOf(candidate, trashDir);
-          if (name != null) {
-            entriesBySharedContents.computeIfAbsent(name, n -> new ArrayList<>()).add(candidate);
-          }
-        } catch (IOException e) {
-          logger.atInfo().withCause(e).log(
-              "Could not hash the repo contents cache entry %s; it keeps its own contents",
-              candidate.contentsDir());
+      forEachUnderGcLock(
+          sharingsAmong(sameSize.getValue(), trashDir),
+          leases,
+          (sharing, leased) -> {
+            // A running command may read the contents, which would move away.
+            if (!leased.contains(sharing.candidate().id())) {
+              linkSharedContents(sharing.candidate(), sharing.sharedContents(), trashDir);
+            }
+          });
+    }
+  }
+
+  /**
+   * Hashes entries whose contents have the same size, and returns those that are identical to
+   * another one or to shared contents.
+   */
+  private List<Sharing> sharingsAmong(List<CandidateRepo> candidates, Path trashDir)
+      throws InterruptedException {
+    var entriesBySharedContents = new HashMap<String, List<CandidateRepo>>();
+    for (CandidateRepo candidate : candidates) {
+      try {
+        String name = sharedContentsNameOf(candidate, trashDir);
+        if (name != null) {
+          entriesBySharedContents.computeIfAbsent(name, n -> new ArrayList<>()).add(candidate);
         }
+      } catch (IOException e) {
+        logger.atInfo().withCause(e).log(
+            "Could not hash the repo contents cache entry %s; it keeps its own contents",
+            candidate.contentsDir());
       }
     }
     var sharings = new ArrayList<Sharing>();
@@ -1546,15 +1568,7 @@ public final class LocalRepoContentsCache {
         }
       }
     }
-    forEachUnderGcLock(
-        sharings,
-        leases,
-        (sharing, leased) -> {
-          // A running command may read the contents, which would move away.
-          if (!leased.contains(sharing.candidate().id())) {
-            linkSharedContents(sharing.candidate(), sharing.sharedContents(), trashDir);
-          }
-        });
+    return sharings;
   }
 
   /** A step of garbage collection that the cache-wide lock must be held exclusively for. */

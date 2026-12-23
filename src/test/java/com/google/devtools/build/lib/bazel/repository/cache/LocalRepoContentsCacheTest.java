@@ -2608,4 +2608,44 @@ public final class LocalRepoContentsCacheTest {
     assertThat(first.contentsDir().resolveSymbolicLinks())
         .isEqualTo(second.contentsDir().resolveSymbolicLinks());
   }
+
+  @Test
+  public void gc_readOnly_sharesTheLargestEntriesBeforeItIsInterrupted() throws Exception {
+    assumeUnixPermissions();
+    var interruptAt = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            if (path.equals(interruptAt.get())) {
+              // As by the next command.
+              Thread.currentThread().interrupt();
+            }
+            return super.getInputStream(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var small = fetchIntoCache(cache, outputBase, "small");
+    var otherSmall = fetchIntoCache(cache, outputBase, "other-small");
+    RepoEdit enlarge =
+        repoDir ->
+            FileSystemUtils.writeContentAsLatin1(repoDir.getRelative("sub/data"), "more data");
+    var large = fetchIntoCache(cache, outputBase, "large", enlarge);
+    var otherLarge = fetchIntoCache(cache, outputBase, "other-large", enlarge);
+    interruptAt.set(small.contentsDir().getRelative("sub/data").asFragment());
+
+    assertThrows(InterruptedException.class, () -> collectIdle(cache));
+
+    assertThat(ownsContents(large)).isFalse();
+    assertThat(ownsContents(otherLarge)).isFalse();
+    assertThat(ownsContents(small)).isTrue();
+    assertThat(ownsContents(otherSmall)).isTrue();
+
+    interruptAt.set(null);
+    collectIdle(cache);
+
+    assertThat(ownsContents(small)).isFalse();
+    assertThat(ownsContents(otherSmall)).isFalse();
+  }
 }
