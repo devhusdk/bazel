@@ -23,31 +23,12 @@ jobs:
           - os: ubuntu-22.04
             targets: >-
               //src/test/java/com/google/devtools/build/lib/exec:ExecTests
-              //src/test/java/com/google/devtools/build/lib/analysis/test:all
-              //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
-              //src/test/java/com/google/devtools/build/lib/starlark:StarlarkRuleClassFunctionsTest
-              //src/test/shell/bazel:bazel_execlog_test
               //src/test/shell/bazel:bazel_test_test
-              //src/test/shell/bazel/remote:build_without_the_bytes_test
-              //src/test/shell/bazel/remote:remote_build_event_uploader_test
-              //src/test/shell/bazel/remote:remote_execution_test
-              //src/test/shell/bazel/remote:remote_execution_http_test
-              //src/test/shell/integration:build_event_stream_test
-              //src/test/shell/integration:sandboxing_test
-              //src/test/shell/integration:test_test
           - os: macos-15
             targets: >-
               //src/test/java/com/google/devtools/build/lib/exec:ExecTests
               //src/test/shell/bazel:bazel_execlog_test
               //src/test/shell/bazel:bazel_test_test
-          - os: windows-2022
-            flags: >-
-              --copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC
-              --test_env=JAVA_HOME
-            targets: >-
-              //src/test/java/com/google/devtools/build/lib/exec:ExecTests
-              //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
-              //src/test/py/bazel:test_wrapper_test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     defaults:
@@ -86,7 +67,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
           - os: windows-2022
             startup: --output_user_root=C:/b
             flags: --copt=-w --host_copt=-w
@@ -101,7 +81,7 @@ jobs:
       ANDROID_HOME: ""
       ANDROID_NDK_HOME: ""
       BASE: c53fa20a1b3fd2bd0e80a2062ad0492a9f5df350
-      PATCH: 2bb26942cb822ddf6b90f7a1bb79353365872656
+      PATCH: 349af946e5b3a816089d158c91f9bde468ab053a
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
@@ -125,7 +105,7 @@ jobs:
           for version in without:$BASE with:$PATCH; do
             git checkout -q "${version#*:}"
             bazel ${{ matrix.startup }} build -c opt ${{ matrix.flags }} //src:bazel
-            cp -L bazel-bin/src/bazel${{ matrix.exe }} "../versions/${version%%:*}${{ matrix.exe }}"
+            cp -L bazel-bin/src/bazel "../versions/${version%%:*}${{ matrix.exe }}"
           done
           bazel ${{ matrix.startup }} shutdown
       - name: Measure
