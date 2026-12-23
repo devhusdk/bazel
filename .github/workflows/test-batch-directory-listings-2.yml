@@ -1,10 +1,11 @@
 # Tests and measures "Check all listed directories of a repo in one batch", for the fork and for
-# upstream master. Pushing to the branch below starts it. Not for a release.
-name: test batch directory listings
+# upstream master. Repeats the jobs of run 51298876899 that failed because of this file. Pushing to
+# the branch below starts it. Not for a release.
+name: test batch directory listings 2
 
 on:
   push:
-    branches: [test-dx12-batch-directory-listings]
+    branches: [test-dx12-batch-directory-listings-2]
 
 permissions:
   contents: read
@@ -30,21 +31,17 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - name: dx12
-            repository: devhusdk/bazel
-            sha: 7bef8dfb861d6a114180ac0cef6420ce32e08d1b
           - name: master
             repository: TrapsterDK/bazel
             sha: 4dfbe08a6c4d3f878c6f1b556b5fb8bda773e18c
         os:
-          - name: ubuntu-22.04
-            targets: >-
-              //src/test/py/bazel:bazel_lockfile_test
-              //src/test/py/bazel:repo_contents_cache_test
-              //src/test/shell/bazel:starlark_repository_test
           - name: windows-2022
             startup: --output_user_root=C:/b
+            # Builds with the Visual Studio of the runner. The LLVM toolchain that .bazelrc sets
+            # downloads Microsoft's runtime and SDK, and needs their license terms accepted.
             flags: >-
+              --extra_toolchains=//tools/res:all
+              --extra_toolchains=@local_config_cc_toolchains//:all --enable_runfiles
               --copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC
               --test_env=JAVA_HOME --local_test_jobs=2 --test_timeout=-1,-1,1800,-1
             targets: //src/test/py/bazel:repo_contents_cache_test
@@ -145,7 +142,7 @@ jobs:
           for version in without:$PATCH^ with:$PATCH; do
             git checkout -q "${version#*:}"
             bazel --output_user_root=$root build -c opt ${{ matrix.flags }} \
-              //src:bazel //src/tools/remote:worker
+              //src:bazel //src/tools/remote:worker //src/tools/remote:worker_deploy.jar
             cp -L bazel-bin/src/bazel${{ matrix.exe }} "../versions/${version%%:*}${{ matrix.exe }}"
           done
           bazel --output_user_root=$root shutdown
