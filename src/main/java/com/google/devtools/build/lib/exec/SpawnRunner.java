@@ -40,15 +40,19 @@ import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
+import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn.Code;
+import com.google.devtools.build.lib.util.ExitCode;
 import com.google.devtools.build.lib.util.io.FileOutErr;
+import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.SortedMap;
 import java.util.concurrent.ExecutionException;
 import javax.annotation.Nullable;
@@ -193,7 +197,9 @@ public interface SpawnRunner {
                 .throwIfNotEmpty();
             // REMOTE_CACHE_EVICTED makes Bazel retry the whole build, which only helps if blobs are
             // missing. Other errors, such as a full disk, would just fail the retried build again.
-            boolean evicted = bulkTransferException.allCausedByCacheNotFoundException();
+            boolean evicted =
+                Arrays.stream(bulkTransferException.getSuppressed())
+                    .allMatch(SpawnExecutionContext::isCausedByEviction);
             throw new EnvironmentalExecException(
                 bulkTransferException,
                 FailureDetail.newBuilder()
@@ -217,6 +223,16 @@ public interface SpawnRunner {
         future.cancel(/* mayInterruptIfRunning= */ true);
         throw e;
       }
+    }
+
+    private static boolean isCausedByEviction(Throwable e) {
+      return switch (e) {
+        case CacheNotFoundException ignored -> true;
+        // A source directory of an external repo that is only in memory lacks a file.
+        case DetailedIOException detailed ->
+            detailed.getDetailedExitCode().getExitCode().equals(ExitCode.REMOTE_CACHE_EVICTED);
+        default -> false;
+      };
     }
 
     /**
