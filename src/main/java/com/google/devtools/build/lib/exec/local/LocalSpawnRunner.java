@@ -146,7 +146,7 @@ public class LocalSpawnRunner implements SpawnRunner {
               spawn.getLocalResources(),
               context.speculating()
                   ? ResourcePriority.DYNAMIC_STANDALONE
-                  : ResourcePriority.local(spawn))) {
+                  : ResourcePriority.LOCAL)) {
         spawnMetrics.setQueueTime(queueStopwatch.elapsed());
         context.report(SpawnExecutingEvent.create(getName()));
         if (!localExecutionOptions.getLocalLockfreeOutput()) {

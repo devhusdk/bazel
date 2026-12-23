@@ -178,15 +178,9 @@ public class ResourceManager implements ResourceEstimator {
    * chance at grabbing resources.
    */
   public enum ResourcePriority {
-    LOCAL_COMPLETING(), // Like LOCAL, for spawns with Spawn#completesStartedAction
     LOCAL(), // Local execution not under dynamic execution
     DYNAMIC_WORKER(),
     DYNAMIC_STANDALONE();
-
-    /** Returns the priority of a spawn that is executed locally, not under dynamic execution. */
-    public static ResourcePriority local(Spawn spawn) {
-      return spawn.completesStartedAction() ? LOCAL_COMPLETING : LOCAL;
-    }
   }
 
   public ResourceManager() {
@@ -227,9 +221,6 @@ public class ResourceManager implements ResourceEstimator {
   // be initialized to 1 during creation in the acquire() method.
   // We use LinkedList because we will need to remove elements from the middle frequently in the
   // middle of iterating through the list.
-  @SuppressWarnings("JdkObsolete")
-  private final Deque<WaitingRequest> localCompletingRequests = new LinkedList<>();
-
   @SuppressWarnings("JdkObsolete")
   private final Deque<WaitingRequest> localRequests = new LinkedList<>();
 
@@ -334,9 +325,6 @@ public class ResourceManager implements ResourceEstimator {
   public synchronized void resetResourceUsage() {
     usedResources = new HashMap<>();
     usedLocalTestCount = 0;
-    for (WaitingRequest request : localCompletingRequests) {
-      request.getResourceLatch().getLatch().countDown();
-    }
     for (WaitingRequest request : localRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
@@ -346,7 +334,6 @@ public class ResourceManager implements ResourceEstimator {
     for (WaitingRequest request : dynamicStandaloneRequests) {
       request.getResourceLatch().getLatch().countDown();
     }
-    localCompletingRequests.clear();
     localRequests.clear();
     dynamicWorkerRequests.clear();
     dynamicStandaloneRequests.clear();
@@ -489,7 +476,6 @@ public class ResourceManager implements ResourceEstimator {
   public synchronized boolean inUse() {
     return !usedResources.isEmpty()
         || usedLocalTestCount != 0
-        || !localCompletingRequests.isEmpty()
         || !localRequests.isEmpty()
         || !dynamicWorkerRequests.isEmpty()
         || !dynamicStandaloneRequests.isEmpty();
@@ -565,7 +551,6 @@ public class ResourceManager implements ResourceEstimator {
     WaitingRequest waitingRequest =
         new WaitingRequest(request, new ResourceLatch(new CountDownLatch(1), /* worker= */ null));
     switch (request.getPriority()) {
-      case LOCAL_COMPLETING -> localCompletingRequests.addLast(waitingRequest);
       case LOCAL -> localRequests.addLast(waitingRequest);
       case DYNAMIC_WORKER ->
           // Dynamic requests should be LIFO, because we are more likely to win the race on newer
@@ -615,7 +600,6 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   private synchronized void processAllWaitingRequests() throws IOException, InterruptedException {
-    processWaitingRequests(localCompletingRequests);
     processWaitingRequests(localRequests);
     processWaitingRequests(dynamicWorkerRequests);
     processWaitingRequests(dynamicStandaloneRequests);
@@ -804,10 +788,7 @@ public class ResourceManager implements ResourceEstimator {
 
   @VisibleForTesting
   synchronized int getWaitCount() {
-    return localCompletingRequests.size()
-        + localRequests.size()
-        + dynamicStandaloneRequests.size()
-        + dynamicWorkerRequests.size();
+    return localRequests.size() + dynamicStandaloneRequests.size() + dynamicWorkerRequests.size();
   }
 
   // Latch which indicates the availability of resources. Also via this latch worker could be passed
