@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -28,6 +29,7 @@ WINDOWS = os.name == "nt"
 ROUNDS = 4
 # Rounds that would start after this many seconds are left out, so that the job ends in time.
 LAST_START = 4 * 3600
+REFUSED = object()
 # CppCompile of musl, compiler-rt and libcxx. In rules_dx's run 50992966862, 1,734 of the 1,971
 # actions that waited for a source directory were CppCompile, most of them of these. The second
 # and third target also use the directories of the Windows SDK.
@@ -88,7 +90,8 @@ class Cache(http.server.BaseHTTPRequestHandler):
 
 
 class Server(http.server.ThreadingHTTPServer):
-    request_queue_size = 1024
+    # Windows limits other numbers to 200 and refuses the connections beyond them.
+    request_queue_size = socket.SOMAXCONN
     daemon_threads = True
 
 
@@ -163,6 +166,14 @@ def main(rules_dx, work, results, base_name, base_binary, new_name, new_binary):
     builds = 0
 
     def build(name, title, seed=False):
+        for attempt in range(1, 4):
+            result = build_once(name, title if attempt == 1 else f"{title}-again{attempt}", seed)
+            if result is not REFUSED:
+                return result
+            say(f"{title}: attempt {attempt} doesn't count, the cache in this process refused a connection")
+        sys.exit(f"{title}: the cache refused connections in every attempt, so the comparison says nothing")
+
+    def build_once(name, title, seed):
         nonlocal builds
         builds += 1
         output_base = work / f"o{builds}"
@@ -171,7 +182,7 @@ def main(rules_dx, work, results, base_name, base_binary, new_name, new_binary):
         bazel = [str(binaries[name]), "--nohome_rc", "--nosystem_rc", f"--output_base={output_base}",
                  "--experimental_remote_repo_contents_cache"]
         flags = [f"--remote_cache=http://127.0.0.1:{server.server_port}",
-                 "--noremote_cache_compression", "--disk_cache=", "--repo_contents_cache=",
+                 "--noremote_cache_compression", "--remote_max_connections=50", "--disk_cache=", "--repo_contents_cache=",
                  f"--repository_cache={work / 'downloads'}", "--lockfile_mode=update",
                  "--curses=no", "--color=no", "--noshow_progress",
                  f"--remote_upload_local_results={'true' if seed else 'false'}"]
@@ -196,6 +207,9 @@ def main(rules_dx, work, results, base_name, base_binary, new_name, new_binary):
         finally:
             bz("shutdown")
             delete(output_base)
+        # Bazel then recreates files or retries the build, which has nothing to do with the binaries.
+        if "Connection refused" in log.read_text(errors="replace"):
+            return REFUSED
         if code:
             sys.exit(f"{title} failed with exit code {code}:\n{log.read_text(errors='replace')[-8000:]}")
         return None if seed else {"variant": name, "wall_s": seconds, **numbers(profile)}
