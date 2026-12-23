@@ -19,7 +19,7 @@ env:
   ANDROID_HOME: ""
   ANDROID_NDK_HOME: ""
   ANDROID_SDK_ROOT: ""
-  CHANGE: 40d159e3090cf976b052d97de78b5aee9a4543ea
+  CHANGE: 4d62f852e8b18535484774449593deaa7f1349e4
   LIB: //src/test/java/com/google/devtools/build/lib
   SHELL_TESTS: //src/test/shell
   MAIN: src/main/java/com/google/devtools/build/lib
@@ -46,6 +46,7 @@ jobs:
               $LIB/starlark:StarlarkRuleClassFunctionsTest
               $SHELL_TESTS/bazel:bazel_execlog_test
               $SHELL_TESTS/bazel:bazel_test_test
+              $SHELL_TESTS/bazel:embedded_tools_deps_test
               $SHELL_TESTS/bazel:path_mapping_test
               $SHELL_TESTS/integration:execution_graph_test
           - name: Linux remote tests
@@ -59,7 +60,7 @@ jobs:
             targets: $LIB/exec:ExecTests $SHELL_TESTS/bazel:bazel_test_test
           - name: Windows
             os: windows-2022
-            targets: $LIB/exec:ExecTests //src/test/py/bazel:test_wrapper_test
+            targets: $LIB/exec:ExecTests //src/test/py/bazel:test_wrapper_test //tools/test:tw_test
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     steps:
@@ -92,6 +93,7 @@ jobs:
         run: '"$RUNNER_TEMP/proof/arm.sh" "$CHANGE" ${{ matrix.targets }}'
 
   # TestLogXmlWriter and its test stay, unused, because the test doesn't compile without the class.
+  # The old code needs the generators, so they come back too.
   without:
     name: without the change
     runs-on: ubuntu-22.04
@@ -131,6 +133,8 @@ jobs:
           --without "$MAIN/analysis/test/TestRunnerAction.java"
           --without "$MAIN/exec/StandaloneTestStrategy.java"
           --without "$MAIN/sandbox/SandboxStash.java"
+          --without src/test/java/com/google/devtools/build/lib/analysis/mock/BazelAnalysisMock.java
+          --without tools/test
           "$LIB/exec:ExecTests" "$SHELL_TESTS/integration:execution_graph_test"
           -- --must-fail "$LIB/exec:ExecTests"
           StandaloneTestStrategyTest#generatedXmlHasStatusOfItsAttempt
