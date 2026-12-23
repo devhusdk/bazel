@@ -29,15 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fix: [input store, hard link delete, modules hard link]
+        # "hard link delete" 787078d0bc and "modules hard link" be1f0b1873 passed in run 51381382676.
+        fix: [input store]
         os: [windows-2022, windows-2025, ubuntu-22.04]
-        exclude:
-          # Only native code for Windows.
-          - {fix: hard link delete, os: ubuntu-22.04}
         include:
-          - {fix: input store, sha: 21431286ab9dfaa96751ed3dd1d8967d3703a988}
-          - {fix: hard link delete, sha: 787078d0bcf0f6a7c841189697ba96be4e83eb26}
-          - {fix: modules hard link, sha: be1f0b18736931cefe61e5de0ae6d7d3e028c6e2}
+          - {fix: input store, sha: 4f249515653a49f15013688ce366bade9c37477b}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
