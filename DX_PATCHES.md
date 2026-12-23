@@ -224,6 +224,13 @@ One commit per PR, its head adapted to the base where needed.
   couldn't be resolved, all are tried again after 11 s and after another 22 s. A host that doesn't
   exist thus takes 33 s longer to fail. Adapted: there is no wait if the last URL of a registry file
   reports it as missing, and `--experimental_repository_downloader_retries` doesn't repeat the wait.
+- Give a blocked local action its turn, with `--experimental_prevent_local_action_starvation`
+  (#33858). A request that didn't fit was passed by every later one that did, so an action that
+  needs 2 CPUs could wait until no more actions for 1 CPU came. In rules_dx run 51141426605, 6,905
+  requests passed one that waited 3,170 s. With the flag, after 100 later requests took what the
+  oldest blocked action misses first, this is kept free until it fits, so resources can be idle
+  meanwhile. Off by default. Requests that complete a started action, such as the spawn that writes
+  a `test.xml`, are neither counted nor held back.
 - Write the source directories of repos kept in memory to disk once per command instead of once per
   local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
   in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization
