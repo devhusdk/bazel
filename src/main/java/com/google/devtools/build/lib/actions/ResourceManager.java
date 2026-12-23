@@ -233,6 +233,7 @@ public class ResourceManager implements ResourceEstimator {
 
   // The local request that younger requests pass because it doesn't fit, and how many have done so.
   // It is the oldest such request, and stays the same until it gets its resources or is cancelled.
+  // Until then, passes of other blocked requests are not counted.
   @Nullable private WaitingRequest passedRequest;
   private int passes;
 
@@ -432,7 +433,12 @@ public class ResourceManager implements ResourceEstimator {
             if (passedRequest != null && passedRequest.getResourceLatch() == resourceLatch) {
               // Requests may be waiting only because resources were held back for this one.
               clearPassedRequest();
-              processAllWaitingRequests();
+              try {
+                processAllWaitingRequests();
+              } catch (IOException | InterruptedException problem) {
+                // The worker of another request failed to start. This one was still interrupted.
+                e.addSuppressed(problem);
+              }
             }
           }
         }
