@@ -984,6 +984,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     deleteExcludingMaterializations(
         path,
         () -> {
+          if (isRepoDirectory(path)) {
+            // A refetch deletes the marker file before the directory, but a materialization that was
+            // still running may have written it again since. It would then declare the repo up to
+            // date if the refetch is killed halfway.
+            var unused = nativeFs.delete(getMarkerFile(path));
+          }
           nativeFs.deleteTree(path);
           forgetDownloadedTrees(path);
           externalFs.deleteTree(path);
@@ -1011,6 +1017,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     } else if (path.startsWith(externalDirectory)) {
       downloadedTrees.remove(path.getSegment(externalDirectorySegmentCount));
     }
+  }
+
+  private boolean isRepoDirectory(PathFragment path) {
+    return path.startsWith(externalDirectory)
+        && path.segmentCount() == externalDirectorySegmentCount + 1;
+  }
+
+  private PathFragment getMarkerFile(PathFragment repoDir) {
+    return externalDirectory.getChild(
+        RepositoryName.createUnvalidated(repoDir.getBaseName()).getMarkerFileName());
   }
 
   private interface Deletion {
