@@ -19,9 +19,9 @@ env:
   ANDROID_HOME: ""
   ANDROID_NDK_HOME: ""
   ANDROID_SDK_ROOT: ""
-  CHANGE: f0470be4253329c708f900b35d6be649b8da6f31
+  CHANGE: 1714d465b87707e0b455b1bf121a4dbd2ee5683b
   # The commit on top of it that removes the old generators.
-  FOLLOW_UP: 9700b396f1f4233218a13efba20c34d72b6c4071
+  FOLLOW_UP: a93336cff478c983ee16d975d1027449214fcb0d
   LIB: //src/test/java/com/google/devtools/build/lib
   SHELL_TESTS: //src/test/shell
   MAIN: src/main/java/com/google/devtools/build/lib
