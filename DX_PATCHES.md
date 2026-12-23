@@ -438,6 +438,15 @@ Not filed yet:
   unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
   there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
   `bazel run` don't see the variable, and batch mode doesn't set it.
+- Start the server with an AOT cache (JEP 483, 514 and 515) in the Linux binaries: the release job
+  trains one server on Bazel's own source tree and packs the cache into the binary
+  (`//src:server_aot_cache`). The JVM only takes it with the JDK, the server jar and the mtime of
+  that jar it was trained with, so the client gives the jar a fixed mtime, and starts without the
+  cache when it doesn't fit. The client leaves the cache out for another `--server_javabase`, an
+  `--extra_classpath` and JVM options that can't be combined with it. In a warm rules_dx CI job (4
+  CPUs, 4 interleaved runs), a cache trained in the same job cut the median of setup and build
+  from 328 s to 287 s on x86_64 and from 282 s to 244 s on arm64, with 0.8 GB more peak memory
+  (rules_dx runs 51237275759 and 51237332626).
 - Delete what an interrupted garbage collection of the repo contents cache left in the trash
   before looking at the entries. Without it, a server that is never idle for long enough to finish
   a run moves entries to the trash without freeing disk space. Goes on top of

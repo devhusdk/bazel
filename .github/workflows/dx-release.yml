@@ -226,6 +226,31 @@ jobs:
             ${{ matrix.flags }} ${{ matrix.target }}
           mkdir -p out
           cp "bazel-bin/src/${{ matrix.out }}" "out/bazel-$TAG-${{ matrix.platform }}${{ matrix.ext }}"
+      # Only where it was measured. The training must run on the target platform, so a cross-built
+      # binary can't have a cache. This job has no secrets the cache could pick up.
+      - name: Embed an AOT cache of the server
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}"
+          flags=(-c opt --stamp --embed_label="$LABEL")
+          bazel build "${flags[@]}" //src/tools/remote:worker
+          src/train_server_aot.sh "$bin" bazel-bin/src/tools/remote/worker src/server.aot
+          bazel build "${flags[@]}" --//src:server_aot_cache=//src:server.aot ${{ matrix.target }}
+          # The JVM compares only the size and mtime of the jar, so a rebuilt jar must not slip in.
+          python3 -I - "$bin" "bazel-bin/src/${{ matrix.out }}" <<'EOF'
+          import sys, zipfile
+          old, new = (zipfile.ZipFile(p) for p in sys.argv[1:])
+          for name in ["A-server.jar", *(n for n in old.namelist() if n.startswith("embedded_tools/jdk/"))]:
+              if old.read(name) != new.read(name):
+                  sys.exit(f"{name} changed after the training")
+          i = new.getinfo("server.aot")
+          print(f"server.aot: {i.file_size} bytes, {i.compress_size} compressed")
+          EOF
+          ls -l "$bin"
+          cp -f "bazel-bin/src/${{ matrix.out }}" "$bin"
+          ls -l "$bin"
+          src/check_server_aot.sh "$bin"
       - name: Check the binary and its embedded JDK are arm64
         if: matrix.platform == 'darwin-arm64'
         shell: bash
