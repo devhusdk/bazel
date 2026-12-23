@@ -74,6 +74,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Close an action's stdout and stderr files before the Skyframe restart that looks up an input
   found after execution (b8742c07c7). They stayed open until garbage collection, and on Windows the
   next build could fail with "Couldn't delete action output directory".
+- Map the param file path in the arguments of a path mapped C++ compile (682fe1bf167e), with the
+  test of #32628. The sandbox has the file below `bazel-out/cfg`, so clang-cl didn't find it.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -277,6 +279,11 @@ Filed upstream:
   in-flight compressed ByteStream read held a 128 KiB input buffer: 1.69 GB in 12,863 buffers in
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
   GC fell from 6.5 GiB to 0.65 GiB.
+- Check all directories that a repo listed in one batch (#33865), right after the other inputs. Each
+  listing was one more request to the remote repo contents cache, made after the previous one, and
+  restarted the lookup. A cache hit for a repo with 3,961 listings took 2.0 s instead of 10.5 s on a
+  Windows runner with a local cache, and 2.2 s instead of 91.2 s on Linux with a 10 ms round trip
+  (devhusdk/bazel run 51320105033).
 
 Not filed yet:
 

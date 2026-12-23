@@ -107,6 +107,9 @@ jobs:
               //src/test/shell/integration:target_compatible_with_test
               //src/test/shell/integration:starlark_configurations_test
               //src/test/shell/integration:test_test
+              //src/test/java/com/google/devtools/build/lib/rules/cpp:CcCommonTest
+              //src/test/shell/bazel:path_mapping_test
+              //src/test/shell/integration:bazel_worker_test
               //src/test/shell/bazel/remote:build_without_the_bytes_test
           # Apart from integration, whose remote repo contents cache test already runs for
           # about 10 minutes of the 15 it is allowed on a loaded runner.
