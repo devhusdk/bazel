@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Tests one commit in the checkout in the current directory:
+#
+#     arm.sh SHA [--without FILE] TARGET... [-- VERDICT_ARGS...]
+#
+# --without puts FILE back to its content before the commit; the tests of the commit stay.
+set -euo pipefail
+proof=$(cd "$(dirname "$0")" && pwd)
+sha=$1
+shift
+git checkout -q -f --detach "$sha"
+if [[ "$1" == --without ]]; then
+  git restore --source="$sha^" -- "$2"
+  shift 2
+fi
+# Maven Central often answers "429 Too Many Requests".
+printf '%s\n' \
+  'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
+  'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+targets=()
+while (($#)) && [[ "$1" != -- ]]; do
+  targets+=("$1")
+  shift
+done
+if (($#)); then shift; fi
+events=$(mktemp "$RUNNER_TEMP/events.XXXXXX")
+code=0
+bazel test --test_output=errors --keep_going --build_tests_only --verbose_failures \
+  --build_event_json_file="$events" "${targets[@]}" || code=$?
+python3 "$proof/bazel-verdict.py" "$events" "$code" "${targets[@]}" "$@"
