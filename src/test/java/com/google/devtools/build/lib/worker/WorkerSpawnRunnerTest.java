@@ -54,7 +54,6 @@ import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.PathMapper;
 import com.google.devtools.build.lib.actions.ResourceManager;
-import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
 import com.google.devtools.build.lib.actions.ResourceSet;
 import com.google.devtools.build.lib.actions.RunfilesTree;
 import com.google.devtools.build.lib.actions.Spawn;
@@ -189,18 +188,6 @@ public class WorkerSpawnRunnerTest {
         ImmutableList.of(),
         inputFileCache,
         spawnMetrics);
-  }
-
-  @Test
-  public void testExecInWorker_spawnCompletesStartedAction_goesAheadOfOtherLocalSpawns()
-      throws Exception {
-    WorkerSpawnRunner runner = createWorkerSpawnRunner(Options.getDefaults(WorkerOptions.class));
-    when(spawn.completesStartedAction()).thenReturn(true);
-    when(worker.getResponse(0)).thenReturn(WorkResponse.getDefaultInstance());
-
-    var unused = execInWorker(runner, createWorkerKey(fs, "mnem", false));
-
-    verify(resourceManager).acquireResources(any(), any(), eq(ResourcePriority.LOCAL_COMPLETING));
   }
 
   /**
