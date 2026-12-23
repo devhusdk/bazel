@@ -2183,6 +2183,11 @@ class RepoContentsCacheTest(test_base.TestBase):
       except (FileNotFoundError, NotADirectoryError):
         # An entry directory that garbage collection just deleted, or a file.
         continue
+      except PermissionError:
+        # Windows denies access to a directory while it is being deleted.
+        if not self.IsWindows():
+          raise
+        continue
       for l2 in l2_names:
         if l2.endswith('.recorded_inputs'):
           files.append(os.path.join(l1_path, l2))
