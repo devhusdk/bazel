@@ -249,11 +249,16 @@ Filed upstream:
   #33721). Complements #31724, which covers a missing `ps`. On windows-latest runners
   (TrapsterDK run 50640413797, 10 runs, 80 `java_library` targets), median wall time is 39.4 s on
   master and 34.6 s with this for a clean build, and 19.4 s and 14.0 s for an incremental one.
-  With the PR's second commit, a sandboxed worker that served an earlier request and whose sandbox
-  can't be prepared, because it holds a file of that request open (another JDK's `jrt-fs.jar`),
-  is replaced and the request runs in another worker, at most once per action. Without it,
-  keeping workers alive exposes #33112 (every later request to that worker fails with
-  PREPARE_FAILURE).
+  With the PR's second commit and "Replace a stale sandboxed worker by a new one, not by an idle
+  one", a sandboxed worker whose sandbox can't be cleaned for the next request, because it holds a
+  file of an earlier request open (another JDK's `jrt-fs.jar`), is replaced by a newly created
+  worker, at most once per request. An idle worker isn't used, since it often has the same file
+  open. Without this, keeping workers alive exposes #33112 (every later request to that worker
+  fails with PREPARE_FAILURE).
+- Keep unchanged copies of inputs in the sandbox of a worker (Windows without symlinks) (#33113,
+  written anew for the older sandbox code here). A copy that still has the size and digest of its
+  input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
+  cached, so it is only read again after a change.
 - Deduplicate path mapped spawns also when results don't reach the cache or there is no cache
   (#33652).
 - Don't chmod another directory through a tree artifact's root symlink (#33655, fixes #33343).
@@ -532,8 +537,6 @@ Carried on 9.4.0-dxN, not here:
   (#33136).
 - Covered by a carried PR: removal of empty repo contents cache hash directories (#33310, part of
   #33172 here); the old-layout and command-end size limit of the repo contents cache GC.
-- Needs master-only sandbox code: keep unchanged input copies in the Windows worker sandbox
-  (#33113).
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user

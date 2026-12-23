@@ -14,13 +14,20 @@
 package com.google.devtools.build.lib.worker;
 
 import static com.google.common.truth.Truth.assertThat;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.clock.Clock;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SynchronousTreeDeleter;
+import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.TestUtils;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.DigestUtils;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
@@ -31,6 +38,13 @@ import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.IOException;
 import java.nio.charset.Charset;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import javax.annotation.Nullable;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -39,7 +53,8 @@ import org.junit.runner.RunWith;
 @RunWith(TestParameterInjector.class)
 public class WorkerExecRootTest {
 
-  private final WindowsLikeFileSystem fileSystem = new WindowsLikeFileSystem();
+  private final ManualClock clock = new ManualClock();
+  private final WindowsLikeFileSystem fileSystem = new WindowsLikeFileSystem(clock);
 
   /** The global execroot directory, where real files live. */
   private Path execRoot;
@@ -360,6 +375,139 @@ public class WorkerExecRootTest {
   }
 
   @Test
+  public void keepsUnchangedCopiesOfInputsWithKnownDigest(
+      @TestParameter boolean useInMemoryTracking) throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("lib.jar", "lib.jar", "lib")
+            .addAndCreateInputFile("app.jar", "app.jar", "old")
+            .addAndCreateInputFile("damaged.jar", "damaged.jar", "damaged");
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
+    createFileSystem(workerExecRoot, sandboxHelper);
+    // The worker has this file open, so it can't be deleted on Windows.
+    fileSystem.openFiles.add(workDir.getRelative("lib.jar").asFragment());
+    // As if extracted from an archive with fixed timestamps.
+    Path appJar = execRoot.getRelative("app.jar");
+    long modificationTime = appJar.getLastModifiedTimeNanos();
+    FileSystemUtils.writeContentAsLatin1(appJar, "new");
+    appJar.setLastModifiedTimeNanos(modificationTime);
+    FileSystemUtils.writeContentAsLatin1(workDir.getRelative("damaged.jar"), "changed");
+
+    // Like the input metadata of an action, this has the current digests.
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        sandboxHelper
+            .getSandboxInputs()
+            .withInputMetadata(
+                input -> FileArtifactValue.createForTesting(execRoot.getRelative(input))),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+
+    for (String file : ImmutableList.of("lib.jar", "app.jar", "damaged.jar")) {
+      assertThat(
+              FileSystemUtils.readContent(workDir.getRelative(file), Charset.defaultCharset()))
+          .isEqualTo(
+              FileSystemUtils.readContent(execRoot.getRelative(file), Charset.defaultCharset()));
+    }
+  }
+
+  @Test
+  public void readsUnchangedCopiesOfInputsOnce(@TestParameter boolean useInMemoryTracking)
+      throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("lib.jar", "lib.jar", "lib")
+            .addAndCreateInputFile("app.jar", "app.jar", "old");
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
+    Path libCopy = workDir.getRelative("lib.jar");
+    Path appCopy = workDir.getRelative("app.jar");
+    DigestUtils.configureCache(/* maximumSize= */ 100);
+    try {
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      FileSystemUtils.writeContentAsLatin1(execRoot.getRelative("app.jar"), "longer");
+
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+
+      // The size of the other copy already shows that it is old.
+      assertThat(fileSystem.digestedFiles).contains(libCopy.asFragment());
+      assertThat(fileSystem.digestedFiles).doesNotContain(appCopy.asFragment());
+
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+
+      assertThat(fileSystem.digestedFiles).containsNoDuplicates();
+      assertThat(fileSystem.digestedFiles).contains(appCopy.asFragment());
+    } finally {
+      DigestUtils.configureCache(/* maximumSize= */ 0);
+    }
+  }
+
+  @Test
+  public void replacesSymlinkToAnotherFileWithTheSameContents(
+      @TestParameter boolean useInMemoryTracking) throws Exception {
+    // With path mapping, inputs of different configurations have the same path in the sandbox.
+    SandboxHelper first =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("cfg/x", "a/x", "same");
+    SandboxHelper second =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("cfg/x", "b/x", "same");
+    WorkerExecRoot workerExecRoot =
+        new WorkerExecRoot(workDir, execRoot, ImmutableList.of(), useInMemoryTracking);
+
+    createFileSystemWithMetadata(workerExecRoot, first);
+    createFileSystemWithMetadata(workerExecRoot, second);
+    FileSystemUtils.writeContentAsLatin1(execRoot.getRelative("b/x"), "new");
+    createFileSystemWithMetadata(workerExecRoot, second);
+
+    Path staged = workDir.getRelative("cfg/x");
+    assertThat(staged.readSymbolicLink()).isEqualTo(execRoot.getRelative("b/x").asFragment());
+    assertThat(FileSystemUtils.readContent(staged, Charset.defaultCharset())).isEqualTo("new");
+
+    // The target of the symlink is gone, which must not matter.
+    execRoot.getRelative("b/x").delete();
+    createFileSystemWithMetadata(workerExecRoot, first);
+
+    assertThat(staged.readSymbolicLink()).isEqualTo(execRoot.getRelative("a/x").asFragment());
+  }
+
+  @Test
+  public void replacesCopyWrittenWhileItsDigestIsComputed(
+      @TestParameter boolean useInMemoryTracking) throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("lib.jar", "lib.jar", "lib");
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
+    Path copy = workDir.getRelative("lib.jar");
+    DigestUtils.configureCache(/* maximumSize= */ 100);
+    try {
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      clock.advanceMillis(1);
+      fileSystem.writesAfterDigest.put(copy.asFragment(), "bad");
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      assertThat(fileSystem.writesAfterDigest).isEmpty();
+
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+
+      assertThat(FileSystemUtils.readContent(copy, ISO_8859_1)).isEqualTo("lib");
+    } finally {
+      DigestUtils.configureCache(/* maximumSize= */ 0);
+    }
+  }
+
+  /** Like for the inputs of an action, the metadata of the inputs is known. */
+  private static void createFileSystemWithMetadata(
+      WorkerExecRoot workerExecRoot, SandboxHelper sandboxHelper) throws Exception {
+    SandboxInputs inputs = sandboxHelper.getSandboxInputs();
+    workerExecRoot.createFileSystem(
+        sandboxHelper.getWorkerFiles(),
+        inputs.withInputMetadata(
+            input -> FileArtifactValue.createForTesting(inputs.getFiles().get(input))),
+        sandboxHelper.getSandboxOutputs(),
+        new SynchronousTreeDeleter());
+  }
+
+  @Test
   public void doesNotKeepTheFilesOfAnEarlierWorker() throws Exception {
     SandboxHelper sandboxHelper =
         new SandboxHelper(execRoot, workDir)
@@ -447,14 +595,106 @@ public class WorkerExecRootTest {
         .isEqualTo(source.stat(Symlinks.NOFOLLOW).getNodeId());
   }
 
+  /** Like on Windows, the change time is looked up when it is first needed, and then kept. */
+  private static final class WindowsLikeFileStatus implements FileStatus {
+    private final FileStatus status;
+    @Nullable private Long lastChangeTimeNanos;
+
+    WindowsLikeFileStatus(FileStatus status) {
+      this.status = status;
+    }
+
+    @Override
+    public boolean isFile() {
+      return status.isFile();
+    }
+
+    @Override
+    public boolean isDirectory() {
+      return status.isDirectory();
+    }
+
+    @Override
+    public boolean isSymbolicLink() {
+      return status.isSymbolicLink();
+    }
+
+    @Override
+    public boolean isSpecialFile() {
+      return status.isSpecialFile();
+    }
+
+    @Override
+    public long getSize() throws IOException {
+      return status.getSize();
+    }
+
+    @Override
+    public long getLastModifiedTimeNanos() throws IOException {
+      return status.getLastModifiedTimeNanos();
+    }
+
+    @Override
+    public long getLastChangeTimeNanos() throws IOException {
+      if (lastChangeTimeNanos == null) {
+        lastChangeTimeNanos = status.getLastChangeTimeNanos();
+      }
+      return lastChangeTimeNanos;
+    }
+
+    @Override
+    public long getNodeId() throws IOException {
+      return status.getNodeId();
+    }
+
+    @Override
+    public int getPermissions() {
+      return status.getPermissions();
+    }
+  }
+
   private static final class WindowsLikeFileSystem extends InMemoryFileSystem {
     private int hardLinksCreated = 0;
     private boolean hardLinksFail = false;
     // As without --windows_enable_symlinks.
     private boolean copiesInsteadOfSymlinks = false;
+    private final Set<PathFragment> openFiles = new HashSet<>();
+    private final List<PathFragment> digestedFiles = new ArrayList<>();
+    // New contents that a file gets right after it was read for its digest.
+    private final Map<PathFragment, String> writesAfterDigest = new HashMap<>();
 
-    WindowsLikeFileSystem() {
-      super(DigestHashFunction.SHA256);
+    WindowsLikeFileSystem(Clock clock) {
+      super(clock, DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public boolean supportsSymbolicLinksNatively(PathFragment path) {
+      return !copiesInsteadOfSymlinks;
+    }
+
+    @Override
+    public byte[] getDigest(PathFragment path) throws IOException {
+      digestedFiles.add(path);
+      byte[] digest = super.getDigest(path);
+      String newContents = writesAfterDigest.remove(path);
+      if (newContents != null) {
+        FileSystemUtils.writeContentAsLatin1(getPath(path), newContents);
+      }
+      return digest;
+    }
+
+    @Override
+    public FileStatus statIfFound(PathFragment path, boolean followSymlinks) throws IOException {
+      FileStatus status = super.statIfFound(path, followSymlinks);
+      return status == null ? null : new WindowsLikeFileStatus(status);
+    }
+
+    @Override
+    public boolean delete(PathFragment path) throws IOException {
+      if (openFiles.contains(path)) {
+        throw new IOException(path + " (Permission denied)");
+      }
+      return super.delete(path);
     }
 
     @Override
