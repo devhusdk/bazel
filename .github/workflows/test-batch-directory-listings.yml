@@ -1,0 +1,235 @@
+# Tests and measures "Check all listed directories of a repo in one batch", for the fork and for
+# upstream master. Pushing to the branch below starts it. Not for a release.
+name: test batch directory listings
+
+on:
+  push:
+    branches: [test-dx12-batch-directory-listings]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MSYS2_ARG_CONV_EXCL: "*"
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  test:
+    name: test ${{ matrix.version.name }} ${{ matrix.os.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - name: dx12
+            repository: devhusdk/bazel
+            sha: 7bef8dfb861d6a114180ac0cef6420ce32e08d1b
+          - name: master
+            repository: TrapsterDK/bazel
+            sha: 4dfbe08a6c4d3f878c6f1b556b5fb8bda773e18c
+        os:
+          - name: ubuntu-22.04
+            targets: >-
+              //src/test/py/bazel:bazel_lockfile_test
+              //src/test/py/bazel:repo_contents_cache_test
+              //src/test/shell/bazel:starlark_repository_test
+          - name: windows-2022
+            startup: --output_user_root=C:/b
+            flags: >-
+              --copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC
+              --test_env=JAVA_HOME --local_test_jobs=2 --test_timeout=-1,-1,1800,-1
+            targets: //src/test/py/bazel:repo_contents_cache_test
+    runs-on: ${{ matrix.os.name }}
+    timeout-minutes: 350
+    env:
+      # The tests that the change adds to or changes.
+      CHANGED_TESTS: >-
+        //src/test/java/com/google/devtools/build/lib/rules:rules_tests
+        //src/test/py/bazel:remote_repo_contents_cache_test
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.version.repository }}
+          ref: ${{ matrix.version.sha }}
+          fetch-depth: 2
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - uses: bazelbuild/setup-bazelisk@v3
+      # The output root must not be below /tmp, which the sandbox of the tests hides.
+      - name: Test
+        run: >-
+          bazel ${{ matrix.os.startup || '--output_user_root="$HOME/b"' }} test
+          --test_output=errors --keep_going --build_tests_only --verbose_failures
+          ${{ matrix.os.flags }} $CHANGED_TESTS ${{ matrix.os.targets }}
+      - name: Test without the change
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout HEAD^ -- src/main
+          code=0
+          bazel ${{ matrix.os.startup || '--output_user_root="$HOME/b"' }} test \
+            --keep_going --build_tests_only ${{ matrix.os.flags }} $CHANGED_TESTS || code=$?
+          # 3: the build succeeded and tests failed.
+          [[ $code == 3 ]] || { echo "exit code $code"; exit 1; }
+          logs=bazel-testlogs/src/test
+          python="$(grep -rhE '^(FAIL|ERROR): test' $logs/py/bazel/remote_repo_contents_cache_test \
+            --include=test.log | tr -d '\r' | cut -d' ' -f1,2 | sort -u)"
+          java="$(grep -rhoE '^[0-9]+\) test\w+' $logs/java/com/google/devtools/build/lib/rules/rules_tests \
+            --include=test.log | cut -d' ' -f2 | sort -u)"
+          echo "$python"
+          echo "$java"
+          [[ $python == "FAIL: testRecordedInputs_requestsDoNotGrowWithDirectoryListings" ]]
+          [[ $java == $'testSplitIntoBatches_directoryListings\ntestSplitIntoBatches_inputsInAlreadyRequestedRepo' ]]
+
+  # Times a build that finds a repo in the remote cache, with and without the change. The rule of
+  # the repo lists 1, 1,001 or 3,961 directories.
+  measure:
+    name: measure ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+          - os: windows-2022
+            flags: --copt=-w --host_copt=-w
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    env:
+      PATCH: 7bef8dfb861d6a114180ac0cef6420ce32e08d1b
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PATCH }}
+          fetch-depth: 2
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build both versions
+        run: |
+          root=$HOME/b
+          if [[ $RUNNER_OS == Windows ]]; then root=C:/b; fi
+          mkdir ../versions
+          for version in without:$PATCH^ with:$PATCH; do
+            git checkout -q "${version#*:}"
+            bazel --output_user_root=$root build -c opt ${{ matrix.flags }} \
+              //src:bazel //src/tools/remote:worker
+            cp -L bazel-bin/src/bazel${{ matrix.exe }} "../versions/${version%%:*}${{ matrix.exe }}"
+          done
+          bazel --output_user_root=$root shutdown
+      - name: Measure
+        run: |
+          worker=$PWD/bazel-bin/src/tools/remote/worker${{ matrix.exe }}
+          mkdir ../workload && cd ../workload
+          root=$(cd .. && pwd)
+          if [[ $RUNNER_OS == Windows ]]; then root=$(cygpath -m "$root"); fi
+          echo 'repo = use_repo_rule("//:repo.bzl", "repo")' > MODULE.bazel
+          for n in 1 1001 3961; do
+            echo "repo(name = \"listed_$n\", dir = \"tree_$n\")" >> MODULE.bazel
+          done
+          touch BUILD
+          mkdir -p tree_1 tree_1001/{1..20}/{1..49} tree_3961/{1..60}/{1..65}
+          cat > repo.bzl <<'EOS'
+          def _repo_impl(rctx):
+              dirs = [rctx.path(Label("//:BUILD")).dirname.get_child(rctx.attr.dir)]
+              count = 0
+              for _ in range(10000):
+                  if not dirs:
+                      break
+                  count += 1
+                  dirs.extend([child for child in dirs.pop().readdir() if child.is_dir])
+              rctx.file("count.txt", str(count))
+              rctx.file("BUILD", "exports_files(['count.txt'])")
+              print("JUST FETCHED %d" % count)
+              return rctx.repo_metadata(reproducible = True)
+
+          repo = repository_rule(_repo_impl, attrs = {"dir": attr.string()})
+          EOS
+          # Each version has a remote cache of its own.
+          for version in without with; do
+            mkdir -p $root/w-$version/cas
+            "$worker" --singlejar --listen_port=0 --grpc_port_file=$root/w-$version/port \
+              --work_path=$root/w-$version --cas_path=$root/w-$version/cas \
+              > $root/w-$version.log 2>&1 &
+            for _ in {1..120}; do [[ -s $root/w-$version/port ]] && break; sleep 1; done
+            [[ -s $root/w-$version/port ]] || { cat $root/w-$version.log; exit 1; }
+          done
+          bazel() {
+            local version=$1
+            shift
+            ../versions/$version${{ matrix.exe }} --output_user_root=$root/o-$version \
+              --experimental_remote_repo_contents_cache "$@"
+          }
+          build() {
+            local version=$1 n=$2
+            shift 2
+            # A hit in the local repo contents cache would hide the lookup in the remote one.
+            bazel $version build --noshow_progress --repo_contents_cache= "$@" \
+              @listed_$n//:count.txt \
+              --remote_cache=grpc://localhost:$(tr -d '\r\n' < $root/w-$version/port) \
+              > log 2>&1 || { cat log; exit 1; }
+          }
+          for version in without with; do
+            for n in 1 1001 3961; do
+              build $version $n
+              grep "JUST FETCHED $n" log
+            done
+          done
+          echo '| network | listings | version | repeat | build | cache lookups |' >> "$GITHUB_STEP_SUMMARY"
+          echo '|---|---|---|---|---|---|' >> "$GITHUB_STEP_SUMMARY"
+          measure() {
+            for i in 1 2 3; do
+              for n in 1 1001 3961; do
+                for version in without with; do
+                  bazel $version clean --expunge > /dev/null 2>&1
+                  # Start the server first, so that its start isn't measured.
+                  bazel $version info release > /dev/null 2>&1
+                  start=$(date +%s%N)
+                  build $version $n --remote_grpc_log=$root/grpc.log
+                  end=$(date +%s%N)
+                  if grep 'JUST FETCHED' log; then exit 1; fi
+                  bazel $version shutdown > /dev/null 2>&1
+                  lookups=$(grep -ao 'ActionCache/GetActionResult' $root/grpc.log | wc -l)
+                  echo "| $1 | $n | $version | $i | $(((end - start) / 1000000)) ms | $lookups |" \
+                    | tee -a "$GITHUB_STEP_SUMMARY"
+                done
+              done
+            done
+          }
+          measure local
+          if [[ $RUNNER_OS == Linux ]]; then
+            sudo tc qdisc add dev lo root netem delay 5ms
+            measure '10 ms round trip'
+          fi
