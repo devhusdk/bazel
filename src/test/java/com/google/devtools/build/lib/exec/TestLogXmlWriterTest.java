@@ -17,13 +17,20 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.util.StringEncoding.unicodeToInternal;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.Assert.assertThrows;
 
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
+import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -97,6 +104,51 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
   @Test
   public void logWithInvalidUtf8() throws Exception {
     assertThat(parsedLog("a\u00C0\u00C0b\u00FFc\u00E9".getBytes(ISO_8859_1))).isEqualTo("a??b?c?");
+  }
+
+  @Test
+  public void largeLog() throws Exception {
+    // The length of a repetition is odd, so each part of it ends up at the end of a buffer.
+    String log = "é ]]> 😀\n\n".repeat(1 << 20) + "end";
+
+    assertThat(parsedLog(log.getBytes(UTF_8)).equals(log)).isTrue();
+  }
+
+  @Test
+  public void interruptStopsReadingTheLog() throws Exception {
+    int interruptedAt = 1 << 20;
+    AtomicInteger bytesRead = new AtomicInteger();
+    InputStream endlessLog =
+        new InputStream() {
+          @Override
+          public int read() throws IOException {
+            int position = bytesRead.incrementAndGet();
+            if (position == interruptedAt) {
+              Thread.currentThread().interrupt();
+            }
+            if (position > 2 * interruptedAt) {
+              throw new IOException("still reading after the interrupt");
+            }
+            return 'x';
+          }
+        };
+    FileSystem fileSystem =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) {
+            return endlessLog;
+          }
+        };
+
+    assertThrows(
+        InterruptedException.class,
+        () ->
+            TestLogXmlWriter.write(
+                fileSystem.getPath("/test.log"),
+                fileSystem.getPath("/test.xml"),
+                "pkg/test",
+                /* durationInSeconds= */ 0,
+                /* exitCode= */ 0));
   }
 
   /** Returns the log that an XML parser reads from the test.xml. */
