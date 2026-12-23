@@ -15,6 +15,7 @@
 
 #include <assert.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -718,6 +719,36 @@ blaze_exit_code::ExitCode StartupOptions::AddJVMArguments(
   }
 
   return AddJVMMemoryArguments(server_javabase, result, user_options, error);
+}
+
+void StartupOptions::AddServerAotCacheArgument(
+    const blaze_util::Path& real_install_dir,
+    const vector<string>& archive_contents, vector<string>* result) const {
+  static constexpr char kServerAotCache[] = "server.aot";
+  if (std::find(archive_contents.begin(), archive_contents.end(),
+                kServerAotCache) == archive_contents.end()) {
+    return;
+  }
+  // The cache only fits the embedded JDK and a class path of just the server
+  // jar.
+  if (GetServerJavabaseAndType().second != JavabaseType::EMBEDDED ||
+      !extra_classpath.empty()) {
+    return;
+  }
+  // The JVM refuses to start if -XX:AOTCache is combined with some of these
+  // options. A user who sets one of the others wants control over the cache.
+  for (const string& arg : host_jvm_args) {
+    for (const char* prefix :
+         {"-XX:AOT", "-Xshare", "-XX:SharedArchiveFile",
+          "-XX:SharedClassListFile", "-XX:DumpLoadedClassList"}) {
+      if (blaze_util::starts_with(arg, prefix)) {
+        return;
+      }
+    }
+  }
+  result->push_back(
+      "-XX:AOTCache=" +
+      real_install_dir.GetRelative(kServerAotCache).AsJvmArgument());
 }
 
 static std::string GetSimpleLogHandlerProps(

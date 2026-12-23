@@ -18,7 +18,23 @@ package(default_applicable_licenses = ["@io_bazel//:license"])
 exports_files([
     "jdeps_modules.golden",
     "MODULE.tools",
+    # Not checked in, see :server_aot_cache.
+    "server.aot",
 ])
+
+# The AOT cache of the server: classes, profiles and method data of a training
+# run, which let the JVM start and warm up faster. It must be named server.aot,
+# and it only works with the JDK and the server jar that created it, so build
+# //src:bazel, create the cache with //src:train_server_aot.sh, and build
+# //src:bazel again with
+#   --//src:server_aot_cache=//src:server.aot
+# The JVM ignores a cache that doesn't match.
+label_flag(
+    name = "server_aot_cache",
+    build_setting_default = ":no_server_aot_cache",
+)
+
+filegroup(name = "no_server_aot_cache")
 
 sh_binary(
     name = "md5",
@@ -55,7 +71,10 @@ sh_binary(
     ],
 ) for suffix, embedded_tools_target in {
     "_jdk_allmodules": [":embedded_tools_jdk_allmodules"],
-    "_jdk_minimal": [":embedded_tools_jdk_minimal"],
+    "_jdk_minimal": [
+        ":embedded_tools_jdk_minimal",
+        ":server_aot_cache",
+    ],
     "_nojdk": [":embedded_tools_nojdk"],
     "_notools": [],
 }.items()]
@@ -303,7 +322,9 @@ genrule(
 
 [package_zip(
     name = "package-zip" + suffix,
-    srcs = ([":embedded_tools" + suffix + ".zip"] if embed else []) + [
+    srcs = ([":embedded_tools" + suffix + ".zip"] if embed else []) + (
+        [":server_aot_cache"] if suffix == "_jdk_minimal" else []
+    ) + [
         "//:platforms-srcs",
         # Non-ordered items follow:
         "//src/main/java/net/starlark/java/eval:cpu_profiler_jni",
