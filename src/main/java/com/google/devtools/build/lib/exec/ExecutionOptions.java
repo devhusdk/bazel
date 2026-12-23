@@ -35,6 +35,7 @@ import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
+import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParsingException;
@@ -565,6 +566,23 @@ public abstract class ExecutionOptions extends OptionsBase {
           "If set, allow at least one action to run even if the resource is not enough or"
               + " unavailable.")
   public abstract boolean getAllowOneActionOnResourceUnavailable();
+
+  @Option(
+      name = "experimental_prevent_local_action_starvation",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
+      effectTags = {OptionEffectTag.EXECUTION},
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      help =
+          "If set, the oldest blocked local action gets its turn after 100 younger actions took"
+              + " resources it was waiting for. Bazel then keeps these resources free until the"
+              + " action fits, so some of them can be idle until running actions finish. This is"
+              + " done for one action at a time: until it starts, younger actions can still pass"
+              + " other blocked ones."
+              + " Resources that are allocated by the load of the machine, see"
+              + " --experimental_cpu_load_scheduling and --experimental_memory_load_scheduling,"
+              + " are never kept free.")
+  public abstract boolean getPreventLocalActionStarvation();
 
   /**
    * Accepts a filesystem path, or boolean-like values selecting a default location or disabling the
