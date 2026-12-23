@@ -19,7 +19,7 @@ env:
   ANDROID_HOME: ""
   ANDROID_NDK_HOME: ""
   ANDROID_SDK_ROOT: ""
-  CHANGE: d6b801511b3c2c86a39040539ea0c358fe8fbb14
+  CHANGE: 437bf735aedc471cc4becdc765cb4b89f1fc3f83
   CPP_TESTS: //src/test/cpp:startup_options_test //src/test/cpp/util:file_test
   E2E: //src/test/shell/bazel:server_aot_cache_test
 
@@ -81,7 +81,7 @@ jobs:
           --without src/main/cpp/archive_utils.cc --without src/main/cpp/archive_utils.h "$E2E"
           -- --must-fail "$E2E"
           test_cache_is_used_after_install test_cache_is_used_on_cpu_with_fewer_features
-          test_cache_is_used_with_another_gc --because 'unused instead of used'
+          test_cache_is_used_with_another_gc --because 'not the one used while building the AOT cache'
 
   # Follows the steps in src/BUILD. Has no secrets, and the cache isn't uploaded.
   embed:
