@@ -458,41 +458,44 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
     // those events.
     Reporter reporter = env.getReporter();
     reporter.addHandler(storedEventHandler);
-    // This has to come before the profiler initialization, which truncates the profile. The
-    // previous command may have written its profile to the same path and still be uploading it.
-    long finishPreviousCommandStartNanos = runtime.getClock().nanoTime();
-    for (BlazeModule module : runtime.getBlazeModules()) {
-      module.finishPreviousCommand(env);
-    }
-    long finishPreviousCommandStopNanos = runtime.getClock().nanoTime();
-
-    // TODO(ulfjack): Move the profiler initialization as early in the startup sequence as possible.
-    // Profiler setup and shutdown must always happen in pairs. Shutdown is currently performed in
-    // the afterCommand call in the finally block below.
-    ProfilerStartedEvent profilerStartedEvent =
-        runtime.initProfiler(
-            tracerEnabled,
-            storedEventHandler,
-            workspace,
-            options,
-            env,
-            execStartTimeNanos,
-            waitTimeInMs);
-    storedEventHandler.post(profilerStartedEvent);
-    Profiler.instance()
-        .logSimpleTask(
-            finishPreviousCommandStartNanos,
-            finishPreviousCommandStopNanos,
-            ProfilerTask.INFO,
-            "finishPreviousCommand");
 
     BlazeCommandResult result =
         createDetailedCommandResult(
             "Unknown command failure", FailureDetails.Command.Code.COMMAND_FAILURE_UNKNOWN);
     boolean needToCallAfterCommand = false;
     boolean starlarkCpuProfileStarted = false;
+    // Null if the command crashed before the profiler was started.
+    @Nullable ProfilerStartedEvent profilerStartedEvent = null;
     OutErr.SystemPatcher systemOutErrPatcher = reporter.getOutErr().getSystemPatcher();
     try {
+      // This has to come before the profiler initialization, which truncates the profile. The
+      // previous command may have written its profile to the same path and still be uploading it.
+      long finishPreviousCommandStartNanos = runtime.getClock().nanoTime();
+      for (BlazeModule module : runtime.getBlazeModules()) {
+        module.finishPreviousCommand(env);
+      }
+      long finishPreviousCommandStopNanos = runtime.getClock().nanoTime();
+
+      // TODO(ulfjack): Move the profiler initialization as early in the startup sequence as
+      // possible. Profiler setup and shutdown must always happen in pairs. Shutdown is currently
+      // performed in the afterCommand call in the finally block below.
+      profilerStartedEvent =
+          runtime.initProfiler(
+              tracerEnabled,
+              storedEventHandler,
+              workspace,
+              options,
+              env,
+              execStartTimeNanos,
+              waitTimeInMs);
+      storedEventHandler.post(profilerStartedEvent);
+      Profiler.instance()
+          .logSimpleTask(
+              finishPreviousCommandStartNanos,
+              finishPreviousCommandStopNanos,
+              ProfilerTask.INFO,
+              "finishPreviousCommand");
+
       // Keep profiling setup inside the cleanup scope, including initialization failures.
       if (!commonOptions.getStarlarkCpuProfile().isEmpty()) {
         OutputStream out;
@@ -902,7 +905,8 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         // emitted or BlazeModule#completeCommand() is called. So we still need to try to stop the
         // profiler here.
         Profiler.instance().stop();
-        if (profilerStartedEvent.getProfile() instanceof LocalInstrumentationOutput profile) {
+        if (profilerStartedEvent != null
+            && profilerStartedEvent.getProfile() instanceof LocalInstrumentationOutput profile) {
           profile.makeConvenienceLink();
         }
       } catch (IOException e) {
