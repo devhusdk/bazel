@@ -1,5 +1,9 @@
 def _repo_impl(rctx):
-    rctx.download("http://127.0.0.1:8000/" + rctx.original_name, "file")
+    rctx.download(
+        "http://127.0.0.1:8000/" + rctx.original_name,
+        "file",
+        sha256 = "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df",
+    )
     rctx.file("BUILD", "exports_files(['file'], visibility = ['//visibility:public'])")
 
 repo = repository_rule(_repo_impl)

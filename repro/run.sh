@@ -13,7 +13,7 @@ sleep 2
 "$2" shutdown
 "$2" info release
 start=$EPOCHREALTIME
-"$2" fetch --repo_contents_cache= --loading_phase_threads=4 --http_max_parallel_downloads=64 @hub//:all
+"$2" fetch --repository_cache= --repo_contents_cache= --loading_phase_threads=4 --http_max_parallel_downloads=64 @hub//:all
 python3 -c "print('seconds: %.1f' % ($EPOCHREALTIME - $start))"
 "$2" shutdown
 most=$(tail -n1 server.log | grep -o '[0-9]*$')

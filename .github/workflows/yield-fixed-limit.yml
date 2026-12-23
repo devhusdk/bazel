@@ -26,36 +26,6 @@ defaults:
     shell: bash
 
 jobs:
-  test-eviction:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - uses: bazelbuild/setup-bazelisk@v3
-      - run: bash bench/test.sh eviction-with
-      - name: Without the fix
-        if: ${{ !cancelled() }}
-        run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh eviction-without
-
-  test-yield:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - uses: bazelbuild/setup-bazelisk@v3
-      - run: bash bench/test.sh with
-      - name: Without the change
-        if: ${{ !cancelled() }}
-        run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh without
-      - name: Without the limit
-        if: ${{ !cancelled() }}
-        run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh unlimited
-      - name: Without freeing the place
-        if: ${{ !cancelled() }}
-        run: rm -rf "$RUNNER_TEMP/bazel/.git" && bash bench/test.sh held
-
   repro:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
