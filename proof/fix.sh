@@ -40,7 +40,8 @@ case "$1: $FIX" in
 
   "without: leftover trash")
     arm --without "$cache" "$cache_tests" \
-      -- --must-fail "$cache_tests" LocalRepoContentsCacheTest#gc_deletesTheTrashOfAnInterruptedGcFirst
+      -- --must-fail "$cache_tests" LocalRepoContentsCacheTest#gc_deletesTheTrashOfAnInterruptedGcFirst \
+      LocalRepoContentsCacheTest#gc_goesOnPastTrashItCannotDelete
     ;;
   "without: entry added during fetch")
     arm --without "$lib/bazel/repository/RepositoryFetchFunction.java" "$fetch_tests" "$py_test" \
@@ -64,10 +65,20 @@ case "$1: $FIX" in
     ;;
   "without: query only")
     arm --without "$cache" "$py_test" \
-      -- --must-fail "$py_test" RepoContentsCacheTest#testGc_deletesReposThatOnlyQueriesUsedAfterADay
+      -- --must-fail "$py_test" RepoContentsCacheTest#testGc_deletesReposThatOnlyQueriesUsedAfterADay \
+      RepoContentsCacheTest#testFetchAfterQuery_entriesAreNoLongerQueryOnly
     arm --edit "$cache" 's/QUERY_ONLY_MAX_AGE = Duration.ofDays(1);/QUERY_ONLY_MAX_AGE = Duration.ofDays(1000);/' \
       "$cache_tests" \
       -- --must-fail "$cache_tests" LocalRepoContentsCacheTest#gc_deletesAnEntryThatOnlyQueriesUsedAfterADay
+    # A newer use by a Bazel version that doesn't know the query-only file is ignored.
+    arm --edit "$cache" 's/MTIME_TOLERANCE = Duration.ofSeconds(2);/MTIME_TOLERANCE = Duration.ofDays(1000);/' "$cache_tests" \
+      -- --must-fail "$cache_tests" \
+      LocalRepoContentsCacheTest#gc_keepsAnEntryOfAQueryThatAnotherBazelVersionUsedForMaxAge
+    # `fetch --repo` and `fetch --all` don't count as use of a repo that the server already has.
+    arm --edit "$lib/bazel/commands/RepositoryFetcher.java" '/new RequestedReposEvent/d' "$py_test" \
+      -- --must-fail "$py_test" RepoContentsCacheTest#testFetchAfterQuery_entriesAreNoLongerQueryOnly
+    arm --edit "$lib/bazel/BazelRepositoryModule.java" '/equals(SkyFunctions.BAZEL_FETCH_ALL)/d' "$py_test" \
+      -- --must-fail "$py_test" RepoContentsCacheTest#testFetchAfterQuery_entriesAreNoLongerQueryOnly
     ;;
   "without: sort")
     arm --without "$cache" "$cache_tests" \

@@ -30,18 +30,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Run 51385394643 tested the other fixes: free space b0702c8503, sort a1a96eb55a and size limit
-        # 2292b4ee36.
-        fix: [leftover trash, entry added during fetch, query only, share]
+        # Run 51385394643 tested free space b0702c8503, sort a1a96eb55a and size limit 2292b4ee36. Run
+        # 51409283222 tested entry added during fetch c8faa26d46 and share ccc9b69055.
+        fix: [leftover trash, query only]
         os: [ubuntu-22.04, windows-2022]
-        exclude:
-          # Entries are shared only on Unix.
-          - {fix: share, os: windows-2022}
         include:
-          - {fix: leftover trash, sha: 1206cf909184c0bb8707e172feb658f80701e463}
-          - {fix: entry added during fetch, sha: c8faa26d46575ef25b7d768b1288e2c8bdbe52ab}
-          - {fix: query only, sha: 5a1fc181d018498cc17b0451b060591305f805d3}
-          - {fix: share, sha: ccc9b69055caf9f8b47bd96b20ced0e15ca9e107}
+          - {fix: leftover trash, sha: 36098372fabfbd07e287c96197b20b6bc75d806b}
+          - {fix: query only, sha: 7744c5f3ba1ad2a80522cb2c0036bb7791a0f5c5}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:
