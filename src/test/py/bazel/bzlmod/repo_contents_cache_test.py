@@ -60,18 +60,21 @@ class RepoContentsCacheTest(test_base.TestBase):
     with open(self._test_bazelrc, 'at') as f:
       f.write('common --repo_contents_cache=%s\n' % self.repo_contents_cache)
 
-  def hasCacheEntry(self):
+  def recordedInputsFiles(self):
+    files = []
     entries_dir = os.path.join(self.repo_contents_cache, 'v2')
     if not os.path.isdir(entries_dir):
-      return False
+      return files
     for l1 in os.listdir(entries_dir):
       l1_path = os.path.join(entries_dir, l1)
       if not l1.startswith('_') and os.path.isdir(l1_path):
         for l2 in os.listdir(l1_path):
           if l2.endswith('.recorded_inputs'):
-            # we still have some cache entries!
-            return True
-    return False
+            files.append(os.path.join(l1_path, l2))
+    return files
+
+  def hasCacheEntry(self):
+    return bool(self.recordedInputsFiles())
 
   def sleepUntilCacheEmpty(self):
     for _ in range(10):
@@ -79,6 +82,31 @@ class RepoContentsCacheTest(test_base.TestBase):
         return
       time.sleep(0.5)
     self.fail('repo contents cache still not empty after 5 seconds')
+
+  def waitUntil(self, condition, description):
+    """Waits for what a Bazel server does once the command has ended."""
+    deadline = time.monotonic() + 60
+    while not condition():
+      if time.monotonic() > deadline:
+        self.fail('still waiting after a minute until ' + description)
+      time.sleep(0.1)
+
+  def isLocked(self, path):
+    """Returns whether a Bazel server holds a lock on a file."""
+    with open(path, 'r+b') as f:
+      try:
+        if self.IsWindows():
+          import msvcrt  # pylint: disable=g-import-not-at-top
+
+          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+          msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+          import fcntl  # pylint: disable=g-import-not-at-top
+
+          fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except OSError:
+        return True
+    return False
 
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
@@ -569,6 +597,110 @@ class RepoContentsCacheTest(test_base.TestBase):
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
     self.assertNoUnexpectedWarning(stderr)
+
+  def testGc_minFreeSpace(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    # The check holds a lock from before it deletes the trash until it ends.
+    cache_root = os.path.join(self.repo_contents_cache, 'v2')
+    trash = os.path.join(cache_root, '_trash', 'gc-interrupted')
+    os.makedirs(trash)
+
+    # No disk has this much free space. The check doesn't wait for the default
+    # idle delay.
+    args = [
+        'build',
+        '--repo_contents_cache_gc_min_free_space=1000000T',
+        '@my_repo//:haha',
+    ]
+    _, _, stderr = self.RunBazel(args)
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+
+    # Entries that were just used stay, for example for `bazel run`.
+    self.waitUntil(lambda: not os.path.exists(trash), 'the check has started')
+    self.waitUntil(
+        lambda: not self.isLocked(os.path.join(cache_root, 'free_space_lock')),
+        'the check has ended',
+    )
+    self.assertTrue(self.hasCacheEntry())
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+    self.RunBazel(args)
+
+    # GC'd while server is alive: not cached, but also no crash
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
+    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
+    stderr = '\n'.join(stderr)
+    self.assertIn('JUST FETCHED', stderr)
+    self.assertNoUnexpectedWarning(stderr)
+
+  def testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+            'repo(name = "flags", error = "No space left on device")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  if rctx.attr.error:',
+            '    fail(rctx.attr.error)',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(',
+            '  _repo_impl,',
+            '  attrs = {"error": attr.string()},',
+            ')',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    self.assertTrue(self.hasCacheEntry())
+    for recorded_inputs in self.recordedInputsFiles():
+      os.utime(recorded_inputs, (1000000000, 1000000000))
+
+    # The command fails while it parses its options. If the check didn't run
+    # then, the disk would stay full and every other attempt fail as well.
+    exit_code, _, stderr = self.RunBazel(
+        [
+            'build',
+            '--repo_contents_cache_gc_min_free_space=1000000T',
+            '--@flags//:flag=1',
+            '@my_repo//:haha',
+        ],
+        allow_failure=True,
+    )
+    self.assertNotEqual(exit_code, 0)
+    self.assertIn('No space left on device', '\n'.join(stderr))
+    self.waitUntil(
+        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
+    )
 
   def testGc_multipleServers(self):
     module_bazel_lines = [

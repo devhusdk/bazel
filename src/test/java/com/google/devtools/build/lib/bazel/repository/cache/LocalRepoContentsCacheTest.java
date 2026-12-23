@@ -29,6 +29,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache.CandidateRepo;
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache.LinkedEntry;
+import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache.UsableSpace;
+import com.google.devtools.build.lib.server.IdleTaskException;
 import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.ManualClock;
 import com.google.devtools.build.lib.testutil.TestUtils;
@@ -41,6 +43,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -50,6 +53,7 @@ import java.util.Collection;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.logging.Handler;
@@ -781,6 +785,40 @@ public final class LocalRepoContentsCacheTest {
     cache.endCommand();
   }
 
+  @Test
+  public void endCommand_marksLinkedEntriesAsUsedAfterALongCommand() throws Exception {
+    var cachePath = newCachePath();
+    var clock = new ManualClock();
+    var cache = new LocalRepoContentsCache(clock);
+    cache.setPath(cachePath);
+    cache.startCommand();
+    CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
+    cache.recordLink("repo", entry);
+    entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    clock.advance(Duration.ofHours(3));
+
+    cache.endCommand();
+
+    assertThat(recordedInputsMtime(entry)).isGreaterThan(OLD_MTIME_NANOS);
+  }
+
+  // Not 1: NTFS stores timestamps in 100ns ticks, so 1ns would read back as 0.
+  private static final long OLD_MTIME_NANOS = Duration.ofSeconds(1).toNanos();
+
+  private static long recordedInputsMtime(CandidateRepo entry) throws IOException {
+    return entry.recordedInputsFile().getLastModifiedTimeNanos();
+  }
+
+  /** Adds an entry whose recorded inputs file is old and leases it, as a cache hit does. */
+  private static CandidateRepo useOldEntry(
+      LocalRepoContentsCache cache, Path cachePath, String hashLabel) throws Exception {
+    var repoDir = addRepo(cachePath, hashLabel, "repo");
+    var entry = candidate(cache, hashLabel, repoDir);
+    entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
+    assertThat(cache.useEntry(entry)).isTrue();
+    return entry;
+  }
+
   /** Returns the entries listed in the lease of the running command. */
   private static ImmutableList<String> leasedEntries(Path cachePath) throws IOException {
     var entriesFiles =
@@ -1502,6 +1540,371 @@ public final class LocalRepoContentsCacheTest {
     assertThat(oldest.get().exists()).isTrue();
     assertThat(middle.exists()).isFalse();
     assertThat(newest.exists()).isTrue();
+  }
+
+  /** Runs the free space check with 500 bytes free, which don't change as entries are deleted. */
+  private static void freeSpace(Path cachePath, long minFreeSpace) throws Exception {
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.createFreeSpaceIdleTask(minFreeSpace).run();
+  }
+
+  @Test
+  public void freeSpace_deletesLeastRecentlyUsedUntilEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    freeSpace(cachePath, 2000);
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void freeSpace_keepsEntriesWhileEnoughIsFree() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+
+    freeSpace(cachePath, 500);
+
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_keepsLeasedEntriesAndDeletesTheNextOnes() throws Exception {
+    var cachePath = newCachePath();
+    var oldestLeased = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    leases(cachePath).createDirectoryAndParents();
+
+    try (var lease = ExternalFileSystemLock.getExclusive(leases(cachePath).getChild("x.lock"))) {
+      FileSystemUtils.writeContentAsLatin1(
+          leases(cachePath).getChild("x.entries"), id("a", "repo") + "\n");
+      freeSpace(cachePath, 1000);
+    }
+
+    assertThat(oldestLeased.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_deletesTheTrashBeforeAnyEntry() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+    var trashed =
+        root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getChild("gc-interrupted");
+    addContents(trashed, /* readOnly= */ false);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> trashed.exists() ? 0 : 1000);
+
+    cache.createFreeSpaceIdleTask(1000).run();
+
+    assertThat(trashed.exists()).isFalse();
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_freesTheSpaceOfEachEntryBeforeTheNext() throws Exception {
+    var trashedEntries = new ArrayList<PathFragment>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                super.renameTo(sourcePath, targetPath);
+                if (sourcePath.getBaseName().equals(uuidOf("repo"))) {
+                  trashedEntries.add(targetPath);
+                  if (trashedEntries.size() == 2) {
+                    // As a new command does.
+                    Thread.currentThread().interrupt();
+                  }
+                }
+              }
+            });
+    addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "b", 1000, 200);
+
+    assertThrows(InterruptedException.class, () -> freeSpace(cachePath, 2500));
+
+    assertThat(trashedEntries).hasSize(2);
+    assertThat(cachePath.getFileSystem().getPath(trashedEntries.get(0)).exists()).isFalse();
+  }
+
+  @Test
+  public void usableSpaceOf_tellsAFullDiskFromUnknownSpace() throws Exception {
+    assertThat(LocalRepoContentsCache.usableSpaceOf(fileOnDisk(/* usable= */ 0, /* total= */ 9)))
+        .isEqualTo(0);
+    // As a full disk, this would delete every entry that isn't in use.
+    var unknown = fileOnDisk(/* usable= */ 0, /* total= */ 0);
+    assertThrows(IOException.class, () -> LocalRepoContentsCache.usableSpaceOf(unknown));
+  }
+
+  private static File fileOnDisk(long usable, long total) {
+    return new File("file") {
+      @Override
+      public long getUsableSpace() {
+        return usable;
+      }
+
+      @Override
+      public long getTotalSpace() {
+        return total;
+      }
+    };
+  }
+
+  @Test
+  public void freeSpace_stopsOnceOtherFilesWereDeleted() throws Exception {
+    var cachePath = newCachePath();
+    var older = addSizedRepo(cachePath, "a", 1000, 100);
+    var newer = addSizedRepo(cachePath, "b", 1000, 200);
+    var cache = newCache(cachePath);
+    // Meanwhile, another process deletes far more than the entry.
+    cache.setUsableSpace(path -> older.exists() ? 500 : 10_000);
+
+    cache.createFreeSpaceIdleTask(10_000).run();
+
+    assertThat(older.exists()).isFalse();
+    assertThat(newer.exists()).isTrue();
+  }
+
+  @Test
+  public void deletingTheTrash_isInterruptedWithinAnEntry() throws Exception {
+    var interrupt = new AtomicBoolean(true);
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public boolean delete(PathFragment path) throws IOException {
+                boolean deleted = super.delete(path);
+                if (path.getBaseName().equals("file") && interrupt.getAndSet(false)) {
+                  // As a new command does.
+                  Thread.currentThread().interrupt();
+                }
+                return deleted;
+              }
+            });
+    Path trashed =
+        root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getChild("gc-interrupted");
+    var files = new ArrayList<Path>();
+    for (int i = 0; i < 5; i++) {
+      Path dir = trashed.getRelative("nested/dir" + i);
+      dir.createDirectoryAndParents();
+      Path file = dir.getChild("file");
+      FileSystemUtils.writeContentAsLatin1(file, "contents");
+      files.add(file);
+    }
+    var gc = newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO);
+
+    assertThrows(InterruptedException.class, gc::run);
+    int left = 0;
+    for (Path file : files) {
+      left += file.exists() ? 1 : 0;
+    }
+    assertThat(left).isEqualTo(4);
+
+    gc.run();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void deletingTheTrash_deletesProtectedDirectoriesButNoSymlinkTargets() throws Exception {
+    // Windows has no read-only directories.
+    assumeFalse(OS.getCurrent() == OS.WINDOWS);
+    var cachePath = newCachePath();
+    Path outside = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    Path outsideFile =
+        addContents(outside.getChild("dir"), /* readOnly= */ false).getRelative("sub/file");
+    Path trash = root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH);
+    Path trashed = trash.getChild("gc-interrupted");
+    addContents(trashed.getChild("readonly"), /* readOnly= */ false);
+    trashed.getRelative("readonly/link").createSymbolicLink(outside.getChild("dir"));
+    trashed.getRelative("readonly/sub").setWritable(false);
+    trashed.getChild("readonly").setWritable(false);
+    addContents(trashed.getChild("unreadable"), /* readOnly= */ false).chmod(0);
+    trash.getChild("gc-link").createSymbolicLink(outside.getChild("dir"));
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 0, Duration.ZERO).run();
+
+    assertTrashIsEmpty(root(cachePath));
+    assertThat(outsideFile.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_keepsRecentlyUsedEntriesEvenIfTooLittleIsFree() throws Exception {
+    var cachePath = newCachePath();
+    long now = System.currentTimeMillis() * 1_000_000;
+    var old = addSizedRepo(cachePath, "a", 1000, now - Duration.ofHours(4).toNanos());
+    var recent = addSizedRepo(cachePath, "b", 1000, now - Duration.ofHours(1).toNanos());
+
+    freeSpace(cachePath, 1_000_000);
+
+    assertThat(old.exists()).isFalse();
+    assertThat(recent.exists()).isTrue();
+  }
+
+  private static void letTimePass(CandidateRepo entry, Duration duration) throws IOException {
+    entry
+        .recordedInputsFile()
+        .setLastModifiedTimeNanos(recordedInputsMtime(entry) - duration.toNanos());
+  }
+
+  @Test
+  public void freeSpace_keepsAnEntryForTwoHoursAfterTheLastCommandThatUsedIt() throws Exception {
+    var cachePath = newCachePath();
+    var clock = new ManualClock();
+    var cache = new LocalRepoContentsCache(clock);
+    cache.setPath(cachePath);
+    cache.setUsableSpace(path -> 0);
+    cache.startCommand();
+    CandidateRepo entry = useOldEntry(cache, cachePath, "hash");
+    cache.recordLink("repo", entry);
+    entry.touch();
+    // The longest command that doesn't mark the entry as used again when it ends.
+    clock.advance(Duration.ofMinutes(59));
+    letTimePass(entry, Duration.ofMinutes(59));
+    cache.endCommand();
+
+    letTimePass(entry, Duration.ofMinutes(119));
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isTrue();
+
+    letTimePass(entry, Duration.ofHours(1));
+    cache.createFreeSpaceIdleTask(1).run();
+    assertThat(entry.contentsDir().exists()).isFalse();
+  }
+
+  /** Returns a file system on which the contents directory of {@link #addSizedRepo} is stuck. */
+  private static JavaIoFileSystem fileSystemWithStuckRepo(String hashLabel) {
+    return new JavaIoFileSystem(DigestHashFunction.SHA256) {
+      @Override
+      public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
+        // As on Windows while a process has a file in the directory open.
+        if (sourcePath.endsWith(PathFragment.create(id(hashLabel, "repo")))) {
+          throw new IOException(sourcePath + " (Permission denied)");
+        }
+        super.renameTo(sourcePath, targetPath);
+      }
+    };
+  }
+
+  private static void assertUsable(Path cachePath, String hashLabel, Path repo) throws Exception {
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    assertThat(cache.useEntry(candidate(cache, hashLabel, repo))).isTrue();
+    cache.endCommand();
+    assertThat(repo.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_keepsAnEntryItCannotMoveAndDeletesTheNextOne() throws Exception {
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithStuckRepo("a"));
+    var stuck = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    freeSpace(cachePath, 1500);
+
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertUsable(cachePath, "a", stuck);
+  }
+
+  @Test
+  public void gc_maxSizeKeepsAnEntryItCannotMoveAndDeletesTheNextOne() throws Exception {
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithStuckRepo("a"));
+    var stuck = addSizedRepo(cachePath, "a", 1000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertUsable(cachePath, "a", stuck);
+  }
+
+  @Test
+  public void gc_keepsAnEntryItCannotMoveWhileAnotherServerDeletesTheTrash() throws Exception {
+    var otherServer = new AtomicReference<LocalRepoContentsCache>();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                if (sourcePath.endsWith(PathFragment.create(id("a", "repo")))) {
+                  try {
+                    otherServer.get().createFreeSpaceIdleTask(1).run();
+                  } catch (InterruptedException | IdleTaskException e) {
+                    throw new AssertionError(e);
+                  }
+                  throw new IOException(sourcePath + " (Permission denied)");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    var stuck = addSizedRepo(cachePath, "a", 1000, 100);
+    // The disk is low at first, so the other server deletes the trash, which frees enough.
+    var freeSpaceReads = new AtomicInteger();
+    var other = newCache(cachePath);
+    other.setUsableSpace(path -> freeSpaceReads.getAndIncrement() == 0 ? 0 : 1);
+    otherServer.set(other);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1, Duration.ZERO).run();
+
+    assertThat(freeSpaceReads.get()).isEqualTo(2);
+    assertUsable(cachePath, "a", stuck);
+  }
+
+  @Test
+  public void freeSpace_keepsTheSpaceFreeWhileOtherProcessesUseIt() throws Exception {
+    var cachePath = newCachePath();
+    var repos = new ArrayList<Path>();
+    for (int i = 0; i < 40; i++) {
+      repos.add(addSizedRepo(cachePath, "repo" + i, 1000, 100 * (i + 1)));
+    }
+    var writtenBetweenChecks = new AtomicLong();
+    // While an entry is deleted, others write 60% of its size.
+    UsableSpace usableSpace =
+        path -> {
+          long usable = 5000 - writtenBetweenChecks.get();
+          for (Path repo : repos) {
+            usable += repo.exists() ? 0 : 400;
+          }
+          return usable;
+        };
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(usableSpace);
+
+    for (int check = 0; check < 10; check++) {
+      writtenBetweenChecks.addAndGet(1000);
+      cache.createFreeSpaceIdleTask(5000).run();
+
+      // Each check deletes what is missing, so what others write meanwhile doesn't add up.
+      assertThat(usableSpace.of(cachePath)).isAtLeast(3500);
+    }
+  }
+
+  @Test
+  public void freeSpace_leavesItToAServerThatIsFreeingSpace() throws Exception {
+    var cachePath = newCachePath();
+    var repo = addSizedRepo(cachePath, "a", 1000, 100);
+
+    try (var lock =
+        ExternalFileSystemLock.getExclusive(
+            root(cachePath).getChild(LocalRepoContentsCache.FREE_SPACE_LOCK_PATH))) {
+      freeSpace(cachePath, 1000);
+    }
+
+    assertThat(repo.exists()).isTrue();
   }
 
   @Test
