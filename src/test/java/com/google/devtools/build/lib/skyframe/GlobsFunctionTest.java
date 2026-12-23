@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.packages.Globber;
 import com.google.devtools.build.lib.packages.Globber.Operation;
 import com.google.devtools.build.lib.skyframe.GlobsValue.GlobRequest;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
@@ -307,8 +308,7 @@ public final class GlobsFunctionTest extends GlobTestBase {
   }
 
   private static GlobsValue globsValue(String... matches) {
-    return new GlobsValue(
-        ImmutableList.copyOf(matches).stream().map(PathFragment::create).collect(toImmutableSet()));
+    return new GlobsValue(fingerprint(matches));
   }
 
   @Test
