@@ -33,7 +33,7 @@ jobs:
         fix: [free space]
         os: [ubuntu-22.04, windows-2022]
         include:
-          - {fix: free space, sha: b0702c8503dd9278c59570e2ce31c5bdc8380034}
+          - {fix: free space, sha: f9d0c22eef358d3bc91c2abb95264fc4845dee7f}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
     env:

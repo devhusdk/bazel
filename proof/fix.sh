@@ -62,6 +62,15 @@ case "$1: $FIX" in
       BlazeCommandDispatcherTest#idleTasks_keptIfTheMainRepoMappingIsInterrupted \
       --must-fail "$py_test" \
       RepoContentsCacheTest#testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched
+    # The end of a command doesn't mark entries as used, the throttle for that uses the monotonic clock and
+    # ignores that the clock was set back, and an entry that can't be moved counts as freed.
+    arm --edit "$cache" '/public synchronized void endCommand/,/Lease ending/{/touchLinkedEntries();/d}' \
+      --edit "$cache" 's/clock.currentTimeMillis()/clock.nanoTime() \/ 1_000_000/;s/now >= last && //' \
+      --edit "$cache" 's/return moved ? entry.size() : 0;/return entry.size();/' "$cache_tests" \
+      -- --must-fail "$cache_tests" "$touch_test" \
+      LocalRepoContentsCacheTest#startCommand_marksLinkedEntriesAsUsedAfterTheMachineWasSuspended \
+      LocalRepoContentsCacheTest#startCommand_marksLinkedEntriesAsUsedAfterTheClockWasSetBack \
+      LocalRepoContentsCacheTest#freeSpace_doesNotCountAnEntryItCouldNotMoveAsFreed
     ;;
   "without: query only")
     arm --without "$cache" "$py_test" \
