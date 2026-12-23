@@ -1,0 +1,29 @@
+# Tests of no-coverage-tag, the version of dx11-no-coverage-tag for master. Not for a release.
+name: no-coverage tag on master
+
+on:
+  push:
+    branches: [test-master-no-coverage-tag]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CHANGE: 7a4201b3e61c093f233461e356bd92466c9f67ad
+  ANDROID_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  ANDROID_NDK_HOME: ""
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - run: bash bench/test.sh "$CHANGE"
