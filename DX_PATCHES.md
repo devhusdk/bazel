@@ -254,6 +254,10 @@ Filed upstream:
   is replaced and the request runs in another worker, at most once per action. Without it,
   keeping workers alive exposes #33112 (every later request to that worker fails with
   PREPARE_FAILURE).
+- Keep unchanged copies of inputs in the sandbox of a worker (Windows without symlinks) (#33113,
+  written anew for the older sandbox code here). A copy that still has the size and digest of its
+  input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
+  cached, so it is only read again after a change.
 - Deduplicate path mapped spawns also when results don't reach the cache or there is no cache
   (#33652).
 - Don't chmod another directory through a tree artifact's root symlink (#33655, fixes #33343).
@@ -532,8 +536,6 @@ Carried on 9.4.0-dxN, not here:
   (#33136).
 - Covered by a carried PR: removal of empty repo contents cache hash directories (#33310, part of
   #33172 here); the old-layout and command-end size limit of the repo contents cache GC.
-- Needs master-only sandbox code: keep unchanged input copies in the Windows worker sandbox
-  (#33113).
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
