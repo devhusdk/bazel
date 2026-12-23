@@ -1,0 +1,83 @@
+# Tests all parts of dx12 together, before the release's dry run. Pushing to the branch below starts
+# it. Not for a release.
+name: test dx12 candidate
+
+on:
+  push:
+    branches: [test-dx12-candidate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            targets: >-
+              //src/test/cpp:startup_options_test
+              //src/test/cpp/util:file_test
+              //src/test/java/com/google/devtools/build/lib/actions:ActionsTests
+              //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+              //src/test/java/com/google/devtools/build/lib/exec/local:ExecLocalTests
+              //src/test/java/com/google/devtools/build/lib/rules/cpp:CcCommonTest
+              //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
+              //src/test/java/com/google/devtools/build/lib/sandbox:SpawnRunnerTests
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsFunctionTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:GlobsValueTest
+              //src/test/java/com/google/devtools/build/lib/skyframe:PackageFunctionTest
+              //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+              //src/test/shell/bazel:bazel_execlog_test
+              //src/test/shell/bazel:bazel_test_test
+              //src/test/shell/bazel:path_mapping_test
+              //src/test/shell/integration:bazel_worker_test
+          - os: windows-2022
+            flags: >-
+              --copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC
+              --test_env=JAVA_HOME
+            targets: >-
+              //src/test/native/windows:file_test
+              //src/test/native/windows:process_test
+              //src/test/java/com/google/devtools/build/lib/windows:all
+              //src/test/java/com/google/devtools/build/lib/exec:ExecTests
+              //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
+              //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+              //src/test/py/bazel:bazel_windows_symlinks_test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS2_ARG_CONV_EXCL: "*"
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: >-
+          bazel ${{ runner.os == 'Windows' && '--output_user_root=C:/b' || '' }} test
+          --test_output=errors --keep_going --build_tests_only --verbose_failures
+          ${{ matrix.flags }} ${{ matrix.targets }}
