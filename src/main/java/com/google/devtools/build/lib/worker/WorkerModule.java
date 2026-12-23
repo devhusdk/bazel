@@ -169,6 +169,9 @@ public class WorkerModule extends BlazeModule {
           "Worker factory configuration has changed, restarting worker pool...",
           /* alwaysLog= */ true,
           options.getWorkerVerbose());
+      if (workerFactory != null) {
+        workerFactory.deleteUnusedInputs();
+      }
       workerFactory = newWorkerFactory;
       workerFactory.setReporter(options.getWorkerVerbose() ? env.getReporter() : null);
     }
@@ -369,6 +372,7 @@ public class WorkerModule extends BlazeModule {
 
     if (this.workerFactory != null) {
       this.workerFactory.setReporter(null);
+      this.workerFactory.deleteUnusedInputs();
     }
     WorkerMultiplexerManager.afterCommand();
   }
