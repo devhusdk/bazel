@@ -181,6 +181,30 @@ public final class SandboxHelpers {
    */
   public static void moveOutputs(SandboxOutputs outputs, Path sourceRoot, Path targetRoot)
       throws IOException, InterruptedException {
+    moveOutputs(outputs, sourceRoot, targetRoot, SharedFileChecker.NONE_SHARED);
+  }
+
+  /** Tells whether a file in a sandbox may be a hard link to a file outside of it. */
+  @FunctionalInterface
+  public interface SharedFileChecker {
+    /** The checker for sandboxes without hard links to files outside of them. */
+    SharedFileChecker NONE_SHARED = stat -> false;
+
+    boolean mayBeShared(FileStatus stat) throws IOException;
+  }
+
+  /**
+   * Like {@link #moveOutputs(SandboxOutputs, Path, Path)}, but always copies an output that is or
+   * contains a file that {@code sharedFileChecker} accepts. Moving a hard link to an input would
+   * make the output and the input the same file, so making the output read-only would do the same
+   * to the input.
+   */
+  public static void moveOutputs(
+      SandboxOutputs outputs,
+      Path sourceRoot,
+      Path targetRoot,
+      SharedFileChecker sharedFileChecker)
+      throws IOException, InterruptedException {
     for (Entry<PathFragment, PathFragment> output :
         Iterables.concat(outputs.files().entrySet(), outputs.dirs().entrySet())) {
       Path source = sourceRoot.getRelative(output.getValue());
@@ -205,6 +229,12 @@ public final class SandboxHelpers {
       // before action execution.
       target.getParentDirectory().createDirectoryAndParents();
 
+      if (sharedFileChecker != SharedFileChecker.NONE_SHARED
+          && mayContainSharedFile(source, stat, sharedFileChecker)) {
+        copyOutput(source, stat, target);
+        continue;
+      }
+
       try {
         // Prefer to move outputs through a rename, avoiding a more expensive copy.
         source.renameTo(target);
@@ -219,25 +249,62 @@ public final class SandboxHelpers {
               source, target);
         }
 
-        // Make a copy.
-        // Do as little work as possible, as any overhead adds up for large trees. In particular,
-        // avoid FileSystemUtils, which spends time deleting preexisting files and preserving
-        // attributes: we know output directories start out empty, and don't care about attributes.
-        // Speed up copying of large directory trees by parallelizing over files.
-        // Don't delete the original; leave it to the sandbox to clean up after itself.
-        if (stat.isFile()) {
-          copyFile(source, target);
-        } else if (stat.isDirectory()) {
-          DirectoryCopier copier = new DirectoryCopier(source, target);
-          copier.run();
-        } else if (stat.isSymbolicLink()) {
-          copySymlink(source, target);
-        } else {
-          throw new IOException(
-              "Don't know how to copy %s into %s because it has an unsupported type"
-                  .formatted(source, target));
-        }
+        copyOutput(source, stat, target);
       }
+    }
+  }
+
+  private static boolean mayContainSharedFile(
+      Path path, FileStatus stat, SharedFileChecker sharedFileChecker)
+      throws IOException, InterruptedException {
+    if (stat.isFile()) {
+      return sharedFileChecker.mayBeShared(stat);
+    }
+    if (!stat.isDirectory()) {
+      return false;
+    }
+    if (Thread.interrupted()) {
+      throw new InterruptedException();
+    }
+    Collection<Path> children;
+    try {
+      children = path.getDirectoryEntries();
+    } catch (FileAccessException e) {
+      // Actions may create unreadable output directories.
+      path.chmod(0755);
+      children = path.getDirectoryEntries();
+    }
+    for (Path child : children) {
+      FileStatus childStat = child.statIfFound(Symlinks.NOFOLLOW);
+      if (childStat != null && mayContainSharedFile(child, childStat, sharedFileChecker)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Copies the output {@code source}, whose status is {@code stat}, to {@code target}.
+   *
+   * <p>Does as little work as possible, as any overhead adds up for large trees. In particular,
+   * avoids FileSystemUtils, which spends time deleting preexisting files and preserving attributes:
+   * we know output directories start out empty, and don't care about attributes. Speeds up copying
+   * of large directory trees by parallelizing over files. Doesn't delete the original; leaves it to
+   * the sandbox to clean up after itself.
+   */
+  private static void copyOutput(Path source, FileStatus stat, Path target)
+      throws IOException, InterruptedException {
+    if (stat.isFile()) {
+      copyFile(source, target);
+    } else if (stat.isDirectory()) {
+      DirectoryCopier copier = new DirectoryCopier(source, target);
+      copier.run();
+    } else if (stat.isSymbolicLink()) {
+      copySymlink(source, target);
+    } else {
+      throw new IOException(
+          "Don't know how to copy %s into %s because it has an unsupported type"
+              .formatted(source, target));
     }
   }
 
