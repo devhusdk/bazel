@@ -15,8 +15,8 @@ package com.google.devtools.build.lib.skyframe;
 
 import static java.util.stream.Collectors.joining;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.ImmutableSortedSet;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.packages.Globber;
 import com.google.devtools.build.lib.packages.Globber.Operation;
@@ -31,31 +31,38 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import java.util.Arrays;
 import java.util.Objects;
-import java.util.Set;
 
 /**
- * {@link SkyValue} corresponding to the computation result of the {@link GlobsFunction}.
+ * Detects changes to any of the glob results that a package observed.
  *
- * <p>The packages that depend on this value match their globs themselves and only need to know
- * whether the matches changed, so it keeps a digest instead of every matching path.
+ * <p>The package already has its glob results when it requests this node. Retaining fingerprints is
+ * sufficient for change pruning. Comparing the union of all matches would miss changes if one glob
+ * stops matching a path and another still matches it.
  */
 public final class GlobsValue implements SkyValue {
+  private final byte[] fingerprint;
 
-  private final byte[] matchesDigest;
+  /** The fingerprints must follow the same request order on every evaluation of the key. */
+  GlobsValue(byte[]... fingerprints) {
+    var combined = new Fingerprint();
+    for (byte[] result : fingerprints) {
+      combined.addBytes(result);
+    }
+    fingerprint = combined.digestAndReset();
+  }
 
-  public GlobsValue(Set<PathFragment> matches) {
-    this.matchesDigest =
-        new Fingerprint().addPaths(ImmutableSortedSet.copyOf(matches)).digestAndReset();
+  static byte[] fingerprint(ImmutableSet<PathFragment> matches) {
+    return new Fingerprint().addPaths(ImmutableList.sortedCopyOf(matches)).digestAndReset();
   }
 
   @Override
   public boolean equals(Object other) {
-    return other instanceof GlobsValue that && Arrays.equals(matchesDigest, that.matchesDigest);
+    return other instanceof GlobsValue value && Arrays.equals(fingerprint, value.fingerprint);
   }
 
   @Override
   public int hashCode() {
-    return Arrays.hashCode(matchesDigest);
+    return Arrays.hashCode(fingerprint);
   }
 
   /**

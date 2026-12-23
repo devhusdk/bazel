@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.skyframe;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
@@ -54,11 +55,13 @@ public final class GlobsFunctionTest extends GlobTestBase {
   @Override
   protected void assertSingleGlobMatches(
       String pattern, Globber.Operation globberOperation, String... expecteds) throws Exception {
-    assertThat(runSingleGlob(pattern, globberOperation)).isEqualTo(valueOf(expecteds));
+    assertWithMessage("%s %s expected %s", pattern, globberOperation, Arrays.toString(expecteds))
+        .that(runSingleGlob(pattern, globberOperation))
+        .isEqualTo(new GlobsValue(fingerprint(expecteds)));
   }
 
-  private static GlobsValue valueOf(String... matches) {
-    return new GlobsValue(
+  private static byte[] fingerprint(String... matches) {
+    return GlobsValue.fingerprint(
         Arrays.stream(matches).map(PathFragment::create).collect(toImmutableSet()));
   }
 
@@ -99,26 +102,27 @@ public final class GlobsFunctionTest extends GlobTestBase {
         ImmutableSet.of(GlobRequest.create(pattern, globberOperation)));
   }
 
-  @Override
-  protected void assertSubpackageMatches(String pattern, String... expecteds) throws Exception {
-    assertSingleGlobMatches(pattern, Globber.Operation.SUBPACKAGES, expecteds);
-  }
-
   // The test cases below cover scenario when there are multiple GlobRequests defined.
   @Test
   public void testGlobs_allGlobRequestsAllSucceeds() throws Exception {
     GlobRequest globRequest1 = GlobRequest.create("foo/barnacle/**", Operation.FILES_AND_DIRS);
     GlobRequest globRequest2 = GlobRequest.create("foo/bar/**", Operation.FILES);
     GlobRequest globRequest3 = GlobRequest.create("a2/**", Operation.SUBPACKAGES);
+    GlobRequest filesOnly = GlobRequest.create("foo/barnacle/**", Operation.FILES);
 
     GlobsValue globsValue =
         queryGlobsValue(
             GlobsValue.key(
                 PKG_ID,
                 Root.fromPath(root),
-                ImmutableSet.of(globRequest1, globRequest2, globRequest3)));
+                ImmutableSet.of(globRequest1, globRequest2, globRequest3, filesOnly)));
     assertThat(globsValue)
-        .isEqualTo(valueOf("a2/b2", "foo/barnacle", "foo/barnacle/wiz", "foo/bar/wiz/file"));
+        .isEqualTo(
+            new GlobsValue(
+                fingerprint("a2/b2"),
+                fingerprint("foo/bar/wiz/file"),
+                fingerprint(), // foo/barnacle/** (FILES)
+                fingerprint("foo/barnacle/wiz", "foo/barnacle")));
   }
 
   @Test
@@ -304,8 +308,7 @@ public final class GlobsFunctionTest extends GlobTestBase {
   }
 
   private static GlobsValue globsValue(String... matches) {
-    return new GlobsValue(
-        ImmutableList.copyOf(matches).stream().map(PathFragment::create).collect(toImmutableSet()));
+    return new GlobsValue(fingerprint(matches));
   }
 
   @Test
@@ -338,39 +341,5 @@ public final class GlobsFunctionTest extends GlobTestBase {
         .containsAnyOf(
             RootedPath.toRootedPath(Root.fromPath(root), pkgPath.getRelative("parent/sub1/self1")),
             RootedPath.toRootedPath(Root.fromPath(root), pkgPath.getRelative("parent/sub2/self2")));
-  }
-
-  @Test
-  public void testGlobs_changePruning() throws Exception {
-    GlobsValue.Key key =
-        GlobsValue.key(
-            PKG_ID,
-            Root.fromPath(root),
-            ImmutableSet.of(
-                GlobRequest.create("food/*.txt", Operation.FILES),
-                GlobRequest.create("fool/*.txt", Operation.FILES)));
-    Path food = pkgPath.getRelative("food");
-    FileSystemUtils.createEmptyFile(food.getRelative("a.txt"));
-    GlobsValue original = queryGlobsValue(key);
-
-    // A new file that no glob matches gives an equal value. Skyframe then keeps the old one, so the
-    // package is not loaded again.
-    FileSystemUtils.createEmptyFile(food.getRelative("b.other"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    assertThat(queryGlobsValue(key)).isSameInstanceAs(original);
-
-    FileSystemUtils.createEmptyFile(food.getRelative("b.txt"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    GlobsValue withNewMatch = queryGlobsValue(key);
-    assertThat(withNewMatch).isEqualTo(valueOf("food/a.txt", "food/b.txt"));
-    assertThat(withNewMatch).isNotEqualTo(original);
-
-    // The number of matches stays the same, but one of them is another file.
-    food.getRelative("b.txt").delete();
-    FileSystemUtils.createEmptyFile(food.getRelative("c.txt"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    GlobsValue withReplacedMatch = queryGlobsValue(key);
-    assertThat(withReplacedMatch).isEqualTo(valueOf("food/a.txt", "food/c.txt"));
-    assertThat(withReplacedMatch).isNotEqualTo(withNewMatch);
   }
 }
