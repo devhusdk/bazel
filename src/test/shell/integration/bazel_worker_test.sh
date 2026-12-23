@@ -647,7 +647,9 @@ EOF
   expect_log "^INPUT ${mapped_bin}/mapped_tree/child.txt "
   expect_log "^INPUT ${mapped_bin}/generated.txt "
   expect_log "^INPUT ${WORKSPACE_SUBDIR}/input.txt "
-  assert_equals "" "$(grep "^INPUT ${PRODUCT_NAME}-out/" "$TEST_log" | grep -v "^INPUT ${PRODUCT_NAME}-out/cfg/")"
+  if grep "^INPUT ${PRODUCT_NAME}-out/" "$TEST_log" | grep -v "^INPUT ${PRODUCT_NAME}-out/cfg/"; then
+    fail "the request has unmapped paths"
+  fi
 
   bazel build --experimental_output_paths=off :mapped &> "$TEST_log" \
     || fail "build failed"
