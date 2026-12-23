@@ -194,8 +194,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {platform: linux-x86_64, os: ubuntu-22.04, target: "//src:bazel", out: bazel}
-          - {platform: linux-arm64, os: ubuntu-22.04-arm, target: "//src:bazel", out: bazel}
           # Cross-built on Intel: hosted macOS arm64 runners are often out of capacity, and the
           # target platform selects the arm64 embedded JDK. smoke-darwin-arm64 runs it natively.
           - {platform: darwin-arm64, os: macos-15-intel, target: "//src:bazel", out: bazel, flags: "--platforms=@apple_support//platforms:darwin_arm64", cross: true}
@@ -252,7 +250,8 @@ jobs:
             cat "$RUNNER_TEMP/not-arm64.txt" >&2
             exit 1
           fi
-      - name: Smoke test
+      - &smoke
+        name: Smoke test
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
@@ -265,11 +264,89 @@ jobs:
           "$bin" --ignore_all_rc_files mod graph
           echo 'genrule(name = "g", outs = ["g.txt"], cmd = "echo ok > $@")' > BUILD.bazel
           "$bin" --ignore_all_rc_files build //:g @bazel_tools//tools/jdk:proguard_allowlister
-      - uses: actions/upload-artifact@v4
+      - &upload
+        uses: actions/upload-artifact@v4
         with:
           name: bazel-${{ matrix.platform }}
           path: out/*
           if-no-files-found: error
+
+  # Builds twice: the second binary contains the AOT cache that a server of the first one wrote. The
+  # training must run on the target platform and with the jar that is shipped, so all of it is one job.
+  # It runs the CI build of a pinned rules_dx commit and must not have secrets, because the cache keeps
+  # strings of the training. setup-bazel only works from the root of the workspace, so that is rules_dx.
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, os: ubuntu-22.04}
+          - {platform: linux-arm64, os: ubuntu-22.04-arm}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    env:
+      LABEL: ${{ inputs.tag || '10.0.0-dx0' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: devhusdk/rules_dx
+          ref: 2e9e7223fdfae2befd86ac14d32f943f9abc9f77
+          persist-credentials: false
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dx[0-9]+$ ]]; then
+            echo "tag '$TAG' is not of the form 10.0.0-dxN" >&2
+            exit 1
+          fi
+          # setup-bazel deletes the Android SDK of the x86_64 image and changes the environment. Both
+          # builds need the same one, or the second doesn't reuse the first.
+          unset ANDROID_HOME ANDROID_SDK_ROOT ANDROID_NDK ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK_LATEST_HOME
+          export -p > "$RUNNER_TEMP/build-env.sh"
+          git init -q "$RUNNER_TEMP/bazel"
+          cd "$RUNNER_TEMP/bazel"
+          git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          bazel --nohome_rc build -c opt --stamp --embed_label="$LABEL" //src:bazel
+          cp bazel-bin/src/bazel "$RUNNER_TEMP/bazel-plain"
+          bazel --nohome_rc shutdown
+          echo "USE_BAZEL_VERSION=$RUNNER_TEMP/bazel-plain" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-bazel
+        with:
+          free-disk: true
+          local-cache: true
+          local-repo-contents-cache: false
+      - name: Train the AOT cache of the server
+        shell: bash
+        run: '"$RUNNER_TEMP/bazel/src/train_server_aot.sh" "$RUNNER_TEMP/bazel/src/server.aot"'
+      - name: Embed the AOT cache
+        shell: bash
+        run: |
+          env -i bash --noprofile --norc -euo pipefail -c '
+            . "$1"
+            cd "$2"
+            bazel --nohome_rc build -c opt --stamp --embed_label="$LABEL" --//src:server_aot_cache=//src:server.aot //src:bazel
+          ' - "$RUNNER_TEMP/build-env.sh" "$RUNNER_TEMP/bazel"
+          mkdir -p out
+          bin="$PWD/out/bazel-$TAG-${{ matrix.platform }}"
+          cp "$RUNNER_TEMP/bazel/bazel-bin/src/bazel" "$bin"
+          # The JVM compares only the size and mtime of the jar, so a rebuilt jar must not slip in.
+          python3 -I - "$RUNNER_TEMP/bazel-plain" "$bin" <<'EOF'
+          import sys, zipfile
+          old, new = (zipfile.ZipFile(p) for p in sys.argv[1:])
+          for name in ["A-server.jar", *(n for n in old.namelist() if n.startswith("embedded_tools/jdk/"))]:
+              if old.read(name) != new.read(name):
+                  sys.exit(f"{name} changed after the training")
+          i = new.getinfo("server.aot")
+          print(f"server.aot: {i.file_size} bytes, {i.compress_size} compressed")
+          EOF
+          ls -l "$RUNNER_TEMP/bazel-plain" "$bin"
+          "$RUNNER_TEMP/bazel/src/check_server_aot.sh" "$bin"
+      - *smoke
+      - *upload
 
   # Advisory: arm64 macOS runner capacity is scarce, so the release doesn't wait for this job.
   smoke-darwin-arm64:
@@ -296,7 +373,7 @@ jobs:
 
   release:
     if: ${{ inputs.publish }}
-    needs: [build, test-linux, test-windows]
+    needs: [build, build-linux, test-linux, test-windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
