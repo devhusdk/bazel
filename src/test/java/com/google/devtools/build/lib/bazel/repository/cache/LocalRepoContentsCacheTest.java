@@ -1044,6 +1044,28 @@ public final class LocalRepoContentsCacheTest {
     cache.endCommand();
   }
 
+  @Test
+  public void endCommand_marksLinkedEntriesAsUsedAfterALongCommand() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    // Not 1: NTFS stores timestamps in 100ns ticks, so 1ns would read back as 0.
+    long oldMtimeNanos = Duration.ofSeconds(1).toNanos();
+    var clock = new ManualClock();
+    var cache = new LocalRepoContentsCache(clock);
+    cache.setPath(cachePath);
+    cache.startCommand();
+    var candidate = candidate(cache, "first", used);
+    assertThat(cache.useEntry(candidate)).isTrue();
+    cache.recordLink("repo", candidate);
+    candidate.recordedInputsFile().setLastModifiedTimeNanos(oldMtimeNanos);
+    clock.advance(Duration.ofHours(3));
+
+    cache.endCommand();
+
+    assertThat(candidate.recordedInputsFile().getLastModifiedTimeNanos())
+        .isGreaterThan(oldMtimeNanos);
+  }
+
   /** Returns the entries listed in the lease of the running command. */
   private static ImmutableList<String> leasedEntries(Path cachePath) throws IOException {
     var entriesFiles =
@@ -1967,8 +1989,24 @@ public final class LocalRepoContentsCacheTest {
   /**
    * Fetches the repo of {@link #addFetchedRepo} again and moves it into the cache under the
    * predeclared inputs hash {@code hashLabel}, as after an edit to a .bzl file the repo rule loads.
+   * The entry looks unused for long enough to share its contents.
    */
   private static CandidateRepo fetchIntoCache(
+      LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
+      throws IOException, InterruptedException {
+    CandidateRepo entry = fetchIntoCacheNow(cache, outputBase, hashLabel, edit);
+    letTimePass(entry, Duration.ofHours(4));
+    return entry;
+  }
+
+  private static void letTimePass(CandidateRepo entry, Duration duration) throws IOException {
+    Path recordedInputs = entry.recordedInputsFile();
+    recordedInputs.setLastModifiedTimeNanos(
+        recordedInputs.getLastModifiedTimeNanos() - duration.toNanos());
+  }
+
+  /** Like {@link #fetchIntoCache}, but the entry was used just now. */
+  private static CandidateRepo fetchIntoCacheNow(
       LocalRepoContentsCache cache, Path outputBase, String hashLabel, RepoEdit edit)
       throws IOException, InterruptedException {
     Path repoDir = outputBase.getRelative("external/repo");
@@ -2752,5 +2790,66 @@ public final class LocalRepoContentsCacheTest {
 
     assertThat(ownsContents(small)).isFalse();
     assertThat(ownsContents(otherSmall)).isFalse();
+  }
+
+  @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryForTwoHoursAfterItsLastUse() throws Exception {
+    assumeUnixPermissions();
+    Path outputBase = newCachePath();
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+    // A program that `bazel run` started can still use this one, although no lease lists it.
+    var used = fetchIntoCacheNow(cache, outputBase, "used", repoDir -> {});
+
+    collectIdle(cache);
+
+    assertThat(ownsContents(used)).isTrue();
+    assertThat(ownsContents(first)).isFalse();
+    assertThat(ownsContents(second)).isFalse();
+
+    letTimePass(used, Duration.ofMinutes(119));
+    collectIdle(cache);
+    assertThat(ownsContents(used)).isTrue();
+
+    letTimePass(used, Duration.ofHours(2));
+    collectIdle(cache);
+    assertThat(ownsContents(used)).isFalse();
+    assertThat(sharedContents(outputBase)).hasSize(1);
+    assertIntact(first, second, used);
+  }
+
+  @Test
+  public void gc_readOnly_keepsTheContentsOfAnEntryUsedSinceItWasHashed() throws Exception {
+    assumeUnixPermissions();
+    var used = new AtomicReference<PathFragment>();
+    var fileSystem =
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            if (path.getBaseName().equals("data")) {
+              PathFragment contentsDir = path.getParentDirectory().getParentDirectory();
+              if (used.compareAndSet(null, contentsDir)) {
+                // As a command of another server that ends before this entry is linked.
+                getPath(contentsDir)
+                    .replaceName(
+                        contentsDir.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX)
+                    .setLastModifiedTimeNanos(Path.NOW_SENTINEL_TIME);
+              }
+            }
+            return super.getInputStream(path);
+          }
+        };
+    Path outputBase = TestUtils.createUniqueTmpDir(fileSystem);
+    var cache = newCache(outputBase.getChild("cache"), /* readOnly= */ true);
+    var first = fetchIntoCache(cache, outputBase, "first");
+    var second = fetchIntoCache(cache, outputBase, "second");
+
+    collectIdle(cache);
+
+    assertThat(used.get()).isNotNull();
+    var usedEntry = used.get().equals(first.contentsDir().asFragment()) ? first : second;
+    assertThat(ownsContents(usedEntry)).isTrue();
+    assertIntact(first, second);
   }
 }

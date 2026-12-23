@@ -1214,13 +1214,20 @@ class RepoContentsCacheTest(test_base.TestBase):
     # fetches it again into a new entry, which the idle garbage collection
     # makes share the contents with the first one.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
+    self.RunBazel(['build', '@my_repo//:haha'])
+    # Garbage collection leaves the contents of recently used entries alone.
+    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
+    long_unused = time.time() - 4 * 60 * 60
+    for recorded_inputs in pathlib.Path(entries_dir).glob(
+        '*/*.recorded_inputs'
+    ):
+      os.utime(recorded_inputs, (long_unused, long_unused))
     self.RunBazel(
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )
 
     # The cache also holds entries of other repos, so count only those whose
     # contents resolve to the same directory as my_repo.
-    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
     shared_dir = os.path.realpath(os.path.join(entries_dir, '_shared'))
     for _ in range(10):
       contents_dir = os.path.realpath(self.repoDir('my_repo'))

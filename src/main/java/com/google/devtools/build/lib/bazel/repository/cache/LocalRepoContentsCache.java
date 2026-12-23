@@ -106,8 +106,9 @@ import javax.annotation.concurrent.GuardedBy;
  * directories, apart from writable ones. Garbage collection then makes entries with identical
  * read-only contents share one copy in {@link #SHARED_CONTENTS_DIR}, which their contents directory
  * becomes a symlink to: a change to a .bzl file that a repo rule loads changes the predeclared
- * inputs hash of its repos, even if it doesn't change what they contain. A shared copy is deleted
- * once no entry links it.
+ * inputs hash of its repos, even if it doesn't change what they contain. Entries used recently keep
+ * their own contents until {@link #SHARING_MIN_AGE} has passed. A shared copy is deleted once no
+ * entry links it.
  */
 public final class LocalRepoContentsCache {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
@@ -215,6 +216,15 @@ public final class LocalRepoContentsCache {
    * the mtime must follow use, but a server may link thousands of entries in every command.
    */
   private static final Duration TOUCH_INTERVAL = Duration.ofHours(1);
+
+  /**
+   * How old the mtime of the recorded inputs file of an entry must be for its contents to be
+   * replaced by a symlink to identical shared ones. That moves its own contents away, which a
+   * program that {@code bazel run} started may still use after the lease of its command ended. The
+   * mtime can be up to {@link #TOUCH_INTERVAL} older than the end of the last command that used the
+   * entry.
+   */
+  private static final Duration SHARING_MIN_AGE = TOUCH_INTERVAL.plusHours(2);
 
   private final Clock clock;
 
@@ -474,13 +484,13 @@ public final class LocalRepoContentsCache {
       }
       lease = new Lease(id, lockFile, entriesFile, lock, entries);
     }
-    for (String entry : entries) {
-      touchAtMostHourly(entryOf(entry));
-    }
+    touchLinkedEntries();
   }
 
   /**
-   * Ends the lease of the running command, if any.
+   * Ends the lease of the running command, if any. Marks the entries that the repos of this server
+   * link as used again first, since a long command may have marked them hours ago, and garbage
+   * collection only goes by that once the lease has ended.
    *
    * <p>Failing to delete the lease files doesn't fail the command: once the lease lock is released,
    * garbage collection deletes the lease as one of a dead server.
@@ -489,6 +499,7 @@ public final class LocalRepoContentsCache {
     if (lease == null) {
       return;
     }
+    touchLinkedEntries();
     Lease ending = lease;
     lease = null;
     // Garbage collection reads the entries file while it holds the cache-wide lock exclusively. On
@@ -565,6 +576,15 @@ public final class LocalRepoContentsCache {
   /** Returns the entry {@code <predeclared inputs hash>/<UUID>}. */
   private CandidateRepo entryOf(String id) {
     return CandidateRepo.fromRecordedInputsFile(root.getRelative(id + RECORDED_INPUTS_SUFFIX));
+  }
+
+  /** Marks the entries in this cache that the repos of this server link as used. */
+  private void touchLinkedEntries() {
+    for (Path contentsDir : entryOfRepo.values()) {
+      if (contentsDir.startsWith(root)) {
+        touchAtMostHourly(entryOf(contentsDir.relativeTo(root).getPathString()));
+      }
+    }
   }
 
   /**
@@ -935,7 +955,7 @@ public final class LocalRepoContentsCache {
     }
     if (!leasesUnreadable) {
       if (readOnly) {
-        shareIdenticalContents(leases, trashDir);
+        shareIdenticalContents(leases, now.minus(SHARING_MIN_AGE), trashDir);
       }
       deleteUnusedSharedContents(leases, trashDir);
     }
@@ -1488,8 +1508,10 @@ public final class LocalRepoContentsCache {
    * <p>The next command interrupts this, and hashing a large cache for the first time can take
    * longer than a server is ever idle. So the entries of one size are linked before those of the
    * next are hashed, starting with the largest, which free the most space.
+   *
+   * <p>Entries used since {@code usedCutoff} keep their own contents and aren't hashed.
    */
-  private void shareIdenticalContents(LeaseReader leases, Path trashDir)
+  private void shareIdenticalContents(LeaseReader leases, Instant usedCutoff, Path trashDir)
       throws InterruptedException, IOException {
     var entriesBySize = new TreeMap<Long, List<CandidateRepo>>(Comparator.reverseOrder());
     for (Dirent dirent : root.readdir(Symlinks.NOFOLLOW)) {
@@ -1513,7 +1535,8 @@ public final class LocalRepoContentsCache {
         try {
           // Writable contents can't be shared, so they aren't measured.
           if (candidate.contentsDir().isDirectory(Symlinks.NOFOLLOW)
-              && ((int) unixAttributes(candidate.contentsDir()).get("mode") & 0222) == 0) {
+              && ((int) unixAttributes(candidate.contentsDir()).get("mode") & 0222) == 0
+              && !usedSince(candidate, usedCutoff)) {
             entriesBySize
                 .computeIfAbsent(getSize(candidate, trashDir), size -> new ArrayList<>())
                 .add(candidate);
@@ -1543,9 +1566,11 @@ public final class LocalRepoContentsCache {
           sharingsAmong(sameSize.getValue(), trashDir),
           leases,
           (sharing, leased) -> {
-            // A running command may read the contents, which would move away.
-            if (!leased.contains(sharing.candidate().id())) {
-              linkSharedContents(sharing.candidate(), sharing.sharedContents(), trashDir);
+            // A running command may read the contents, which would move away, and so may a program
+            // started by one that used the entry since it was hashed.
+            CandidateRepo candidate = sharing.candidate();
+            if (!leased.contains(candidate.id()) && !usedSince(candidate, usedCutoff)) {
+              linkSharedContents(candidate, sharing.sharedContents(), trashDir);
             }
           });
     }
@@ -2192,6 +2217,11 @@ public final class LocalRepoContentsCache {
       }
     }
     return size;
+  }
+
+  private static boolean usedSince(CandidateRepo candidate, Instant cutoff) {
+    return !Instant.ofEpochSecond(0, getLastModifiedTimeOrZero(candidate.recordedInputsFile()))
+        .isBefore(cutoff);
   }
 
   private static long getLastModifiedTimeOrZero(Path path) {
