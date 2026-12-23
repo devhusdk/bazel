@@ -84,7 +84,7 @@ def one(arm):
         if "remote cache hit" not in r["processes"][-1]:
             raise RuntimeError(f"nothing came from the cache: {r['processes'][-1]}")
     time.sleep(idle)
-    r.update(server_memory(s.pid), peak_mb=s.peak)
+    r.update(total_mb=server_memory(s.pid), peak_mb=s.peak)
     s.close()
     return r
 
@@ -106,8 +106,8 @@ try:
         result = {}
         for arm in names[n % len(names):] + names[:n % len(names)]:
             r = result[arm] = one(arm)
-            print(n, arm, [round(x, 1) for x in r["build_s"]], f"{r['total_mb']:.0f} MB, malloc {r['malloc_mb']:.0f} MB"
-                  f" in {r['malloc_heaps']} heaps, peak {r['peak_mb']:.0f} MB, {r['processes'][-1]}", flush=True)
+            print(n, arm, [round(x, 1) for x in r["build_s"]], f"{r['total_mb']:.0f} MB, "
+                  f"peak {r['peak_mb']:.0f} MB, {r['processes'][-1]}", flush=True)
         runs.append(result)
         (results / "rounds.json").write_text(json.dumps(runs, indent=1))
         now = time.monotonic()
@@ -120,7 +120,6 @@ finally:
 
 METRICS = {
     "memory MB": (lambda r: r["total_mb"], 0),
-    "of it malloc MB": (lambda r: r["malloc_mb"], 0),
     "peak MB": (lambda r: r["peak_mb"], 0),
     "first build s": (lambda r: r["build_s"][0], 1),
     "three builds s": (lambda r: sum(r["build_s"]), 1),

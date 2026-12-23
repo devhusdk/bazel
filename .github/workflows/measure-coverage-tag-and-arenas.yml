@@ -76,9 +76,9 @@ jobs:
       - name: Build the three versions
         run: |
           git init -q ~/source && cd ~/source
-          git fetch -q --depth=1 https://github.com/devhusdk/bazel "$BASE"
-          git fetch -q --depth=1 https://github.com/devhusdk/bazel "$ARENAS"
-          git fetch -q --depth=1 https://github.com/TrapsterDK/bazel "$TAG"
+          git fetch -q --no-auto-maintenance --depth=1 https://github.com/devhusdk/bazel "$BASE"
+          git fetch -q --no-auto-maintenance --depth=1 https://github.com/devhusdk/bazel "$ARENAS"
+          git fetch -q --no-auto-maintenance --depth=1 https://github.com/TrapsterDK/bazel "$TAG"
           mkdir ~/versions
           for version in "base:$BASE" "arenas:$ARENAS" "tag:$TAG"; do
             git checkout -q --detach "${version#*:}"
@@ -111,7 +111,7 @@ jobs:
       - name: With the change
         run: |
           git init -q ~/source && cd ~/source
-          git fetch -q --depth=2 https://github.com/devhusdk/bazel "$ARENAS"
+          git fetch -q --no-auto-maintenance --depth=2 https://github.com/devhusdk/bazel "$ARENAS"
           git checkout -q --detach "$ARENAS"
           code=0
           bazel --output_user_root="$HOME/b" test --keep_going --test_output=errors \
@@ -170,7 +170,7 @@ jobs:
           chmod +x ~/bazel-remote
           export BAZEL_REMOTE=$HOME/bazel-remote BAZEL_SOURCE=$HOME/source
           git init -q ~/source
-          git -C ~/source fetch -q --depth=1 https://github.com/devhusdk/bazel "$BASE"
+          git -C ~/source fetch -q --no-auto-maintenance --depth=1 https://github.com/devhusdk/bazel "$BASE"
           git -C ~/source checkout -q --detach "$BASE"
           python3 -u bench/arenas.py versions/base versions/arenas ${{ matrix.scenario }} ~/work results
       - name: Measure the coverage tag

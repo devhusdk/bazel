@@ -2,8 +2,6 @@
 import os, re, shutil, subprocess, threading, time
 from pathlib import Path
 
-ARENA = 64 * 1024 * 1024  # HEAP_MAX_SIZE of glibc on 64-bit.
-
 
 def remove(path):
     if Path(path).exists():
@@ -20,33 +18,10 @@ def spread(values, digits):
     return f"{median(values):.{digits}f} ({min(values):.{digits}f} to {max(values):.{digits}f})"
 
 
-def mappings(pid):
-    result, current = [], None
-    for line in open(f"/proc/{pid}/smaps"):
-        m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+) \S+ \S+ (\d+)\s*(.*)", line)
-        if m:
-            current = dict(start=int(m[1], 16), end=int(m[2], 16), perms=m[3], inode=int(m[4]), name=m[5], kb=0)
-            result.append(current)
-        elif line.startswith(("Rss:", "Swap:")):
-            current["kb"] += int(line.split()[1])
-    return result
-
-
 def server_memory(pid):
-    """RSS + swap in MB: of malloc's heaps, and of the whole process."""
-    maps = mappings(pid)
-    heaps = count = 0
-    for i, m in enumerate(maps):
-        if m["name"] == "[heap]":
-            heaps += m["kb"]
-        elif m["start"] % ARENA == 0 and m["inode"] == 0 and not m["name"] and m["perms"] == "rw-p":
-            size, rest = m["end"] - m["start"], maps[i + 1] if i + 1 < len(maps) else None
-            # malloc reserves 64 MB, aligned, and makes the start of it writable.
-            if size == ARENA or (size < ARENA and rest and rest["perms"] == "---p"
-                                 and rest["start"] == m["end"] and rest["end"] >= m["start"] + ARENA):
-                heaps += m["kb"]
-                count += 1
-    return dict(malloc_mb=heaps / 1024, malloc_heaps=count, total_mb=sum(m["kb"] for m in maps) / 1024)
+    """RSS + swap in MB."""
+    text = open(f"/proc/{pid}/smaps_rollup").read()
+    return sum(int(x) for x in re.findall(r"^(?:Rss|Swap):\s+(\d+)", text, re.M)) / 1024
 
 
 class Server:
