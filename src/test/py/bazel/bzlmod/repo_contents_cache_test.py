@@ -61,7 +61,7 @@ class RepoContentsCacheTest(test_base.TestBase):
       f.write('common --repo_contents_cache=%s\n' % self.repo_contents_cache)
 
   def hasCacheEntry(self):
-    entries_dir = os.path.join(self.repo_contents_cache, 'v2')
+    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
     if not os.path.isdir(entries_dir):
       return False
     for l1 in os.listdir(entries_dir):
@@ -141,7 +141,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.ScratchFile('MODULE.bazel')
     self.ScratchFile('BUILD.bazel')
     # A directory in place of the lock file makes acquiring the lock fail.
-    lock_path = os.path.join(self.repo_contents_cache, 'v2', 'gc_lock')
+    lock_path = os.path.join(self.repo_contents_cache, 'v3', 'gc_lock')
     os.makedirs(lock_path)
 
     try:
@@ -993,7 +993,7 @@ class RepoContentsCacheTest(test_base.TestBase):
       )
       # GC moved other_repo's entry to the trash and, after all entries, has
       # emptied the trash.
-      trash = os.path.join(self.repo_contents_cache, 'v2', '_trash')
+      trash = os.path.join(self.repo_contents_cache, 'v3', '_trash')
       for _ in range(600):
         if not os.path.exists(other_entry) and not any(
             name.startswith('gc-') for name in os.listdir(trash)
@@ -1220,7 +1220,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     # The cache also holds entries of other repos, so count only those whose
     # contents resolve to the same directory as my_repo.
-    entries_dir = os.path.join(self.repo_contents_cache, 'v2')
+    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
     shared_dir = os.path.realpath(os.path.join(entries_dir, '_shared'))
     for _ in range(10):
       contents_dir = os.path.realpath(self.repoDir('my_repo'))
@@ -1288,7 +1288,7 @@ class RepoContentsCacheTest(test_base.TestBase):
         '@my_repo//:haha',
     ])
     self.sleepUntilCacheEmpty()
-    trash_dir = os.path.join(self.repo_contents_cache, 'v2', '_trash')
+    trash_dir = os.path.join(self.repo_contents_cache, 'v3', '_trash')
     for _ in range(60):
       if not os.path.exists(contents_dir) and not os.listdir(trash_dir):
         return
