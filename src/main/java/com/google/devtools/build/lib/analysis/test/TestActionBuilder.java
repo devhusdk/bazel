@@ -48,6 +48,7 @@ import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
 import com.google.devtools.build.lib.collect.nestedset.Order;
+import com.google.devtools.build.lib.packages.TargetUtils;
 import com.google.devtools.build.lib.packages.TestTimeout;
 import com.google.devtools.build.lib.packages.Type;
 import com.google.devtools.build.lib.util.OS;
@@ -258,7 +259,11 @@ public final class TestActionBuilder {
             ruleContext, executionRequirements, actionOwner.getExecProperties());
 
     // If the test rule does not provide InstrumentedFilesProvider, there's not much that we can do.
-    final boolean collectCodeCoverage = config.isCodeCoverageEnabled() && instrumentedFiles != null;
+    // A test tagged "no-coverage" runs as if code coverage were disabled.
+    final boolean collectCodeCoverage =
+        config.isCodeCoverageEnabled()
+            && instrumentedFiles != null
+            && !TargetUtils.isNoCoverageTestRule(ruleContext.getRule());
 
     Artifact testActionExecutable =
         isExecutedOnWindows
