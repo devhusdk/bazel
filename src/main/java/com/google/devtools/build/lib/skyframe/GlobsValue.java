@@ -16,46 +16,49 @@ package com.google.devtools.build.lib.skyframe;
 import static java.util.stream.Collectors.joining;
 
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.ImmutableSortedSet;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
 import com.google.devtools.build.lib.packages.Globber;
 import com.google.devtools.build.lib.packages.Globber.Operation;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
-import com.google.devtools.build.lib.util.Fingerprint;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.UnixGlob;
 import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
-import java.util.Arrays;
 import java.util.Objects;
-import java.util.Set;
 
-/**
- * {@link SkyValue} corresponding to the computation result of the {@link GlobsFunction}.
- *
- * <p>The packages that depend on this value match their globs themselves and only need to know
- * whether the matches changed, so it keeps a digest instead of every matching path.
- */
-public final class GlobsValue implements SkyValue {
+/** {@link SkyValue} corresponding to the computation result of the {@link GlobsFunction}. */
+public class GlobsValue implements SkyValue {
 
-  private final byte[] matchesDigest;
+  // TODO: b/290998109 - Storing the matches seem unnecessary except for tests. Consider only
+  // storing `matches` when testing.
+  private final ImmutableSet<PathFragment> matches;
 
-  public GlobsValue(Set<PathFragment> matches) {
-    this.matchesDigest =
-        new Fingerprint().addPaths(ImmutableSortedSet.copyOf(matches)).digestAndReset();
+  public GlobsValue(ImmutableSet<PathFragment> matches) {
+    this.matches = matches;
+  }
+
+  public ImmutableSet<PathFragment> getMatches() {
+    return matches;
   }
 
   @Override
   public boolean equals(Object other) {
-    return other instanceof GlobsValue that && Arrays.equals(matchesDigest, that.matchesDigest);
+    if (other == this) {
+      return true;
+    }
+    if (!(other instanceof GlobsValue)) {
+      return false;
+    }
+
+    return getMatches().equals(((GlobsValue) other).getMatches());
   }
 
   @Override
   public int hashCode() {
-    return Arrays.hashCode(matchesDigest);
+    return matches.hashCode();
   }
 
   /**

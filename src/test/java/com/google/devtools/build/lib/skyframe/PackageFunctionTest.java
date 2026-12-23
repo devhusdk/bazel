@@ -2318,13 +2318,13 @@ public class PackageFunctionTest extends BuildViewTestCase {
       assertThat(packageNode.getDirectDeps()).contains(globsKey);
 
       InMemoryNodeEntry globsNode = graph.getIfPresent(globsKey);
-      assertThat(globsNode.getValue())
-          .isEqualTo(
-              new GlobsValue(
-                  ImmutableSet.of(
-                      PathFragment.create("subpkg"),
-                      PathFragment.create("dir/bar.sh"),
-                      PathFragment.create("dir/baz.sh"))));
+      SkyValue globsValue = globsNode.getValue();
+      assertThat(globsValue).isInstanceOf(GlobsValue.class);
+      assertThat(((GlobsValue) globsValue).getMatches())
+          .containsExactly(
+              PathFragment.create("subpkg"),
+              PathFragment.create("dir/bar.sh"),
+              PathFragment.create("dir/baz.sh"));
       ImmutableSet<SkyKey> globsDirectDeps = ImmutableSet.copyOf(globsNode.getDirectDeps());
       assertThat(globsDirectDeps)
           .containsAtLeast(

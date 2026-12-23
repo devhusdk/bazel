@@ -17,8 +17,10 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
+import com.google.common.base.Functions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.devtools.build.lib.actions.FileStateValue;
 import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.cmdline.PackageIdentifier;
@@ -28,7 +30,6 @@ import com.google.devtools.build.lib.packages.Globber;
 import com.google.devtools.build.lib.packages.Globber.Operation;
 import com.google.devtools.build.lib.skyframe.GlobsValue.GlobRequest;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
-import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
 import com.google.devtools.build.lib.vfs.RootedPath;
@@ -39,7 +40,6 @@ import com.google.devtools.build.skyframe.SkyFunctionName;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
-import java.util.Arrays;
 import java.util.Map;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -54,12 +54,13 @@ public final class GlobsFunctionTest extends GlobTestBase {
   @Override
   protected void assertSingleGlobMatches(
       String pattern, Globber.Operation globberOperation, String... expecteds) throws Exception {
-    assertThat(runSingleGlob(pattern, globberOperation)).isEqualTo(valueOf(expecteds));
-  }
-
-  private static GlobsValue valueOf(String... matches) {
-    return new GlobsValue(
-        Arrays.stream(matches).map(PathFragment::create).collect(toImmutableSet()));
+    ImmutableSet<PathFragment> matchesInPathFragment =
+        runSingleGlob(pattern, globberOperation).getMatches();
+    assertThat(
+            matchesInPathFragment.stream()
+                .map(PathFragment::getPathString)
+                .collect(toImmutableSet()))
+        .isEqualTo(ImmutableSet.copyOf(expecteds));
   }
 
   @Override
@@ -100,8 +101,10 @@ public final class GlobsFunctionTest extends GlobTestBase {
   }
 
   @Override
-  protected void assertSubpackageMatches(String pattern, String... expecteds) throws Exception {
-    assertSingleGlobMatches(pattern, Globber.Operation.SUBPACKAGES, expecteds);
+  protected Iterable<String> getSubpackagesMatches(String pattern) throws Exception {
+    SkyValue skyValue = runSingleGlob(pattern, Globber.Operation.SUBPACKAGES);
+    assertThat(skyValue).isInstanceOf(GlobsValue.class);
+    return Iterables.transform(((GlobsValue) skyValue).getMatches(), Functions.toStringFunction());
   }
 
   // The test cases below cover scenario when there are multiple GlobRequests defined.
@@ -117,8 +120,11 @@ public final class GlobsFunctionTest extends GlobTestBase {
                 PKG_ID,
                 Root.fromPath(root),
                 ImmutableSet.of(globRequest1, globRequest2, globRequest3)));
-    assertThat(globsValue)
-        .isEqualTo(valueOf("a2/b2", "foo/barnacle", "foo/barnacle/wiz", "foo/bar/wiz/file"));
+    assertThat(
+            globsValue.getMatches().stream()
+                .map(PathFragment::getPathString)
+                .collect(toImmutableSet()))
+        .containsExactly("a2/b2", "foo/barnacle", "foo/barnacle/wiz", "foo/bar/wiz/file");
   }
 
   @Test
@@ -338,39 +344,5 @@ public final class GlobsFunctionTest extends GlobTestBase {
         .containsAnyOf(
             RootedPath.toRootedPath(Root.fromPath(root), pkgPath.getRelative("parent/sub1/self1")),
             RootedPath.toRootedPath(Root.fromPath(root), pkgPath.getRelative("parent/sub2/self2")));
-  }
-
-  @Test
-  public void testGlobs_changePruning() throws Exception {
-    GlobsValue.Key key =
-        GlobsValue.key(
-            PKG_ID,
-            Root.fromPath(root),
-            ImmutableSet.of(
-                GlobRequest.create("food/*.txt", Operation.FILES),
-                GlobRequest.create("fool/*.txt", Operation.FILES)));
-    Path food = pkgPath.getRelative("food");
-    FileSystemUtils.createEmptyFile(food.getRelative("a.txt"));
-    GlobsValue original = queryGlobsValue(key);
-
-    // A new file that no glob matches gives an equal value. Skyframe then keeps the old one, so the
-    // package is not loaded again.
-    FileSystemUtils.createEmptyFile(food.getRelative("b.other"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    assertThat(queryGlobsValue(key)).isSameInstanceAs(original);
-
-    FileSystemUtils.createEmptyFile(food.getRelative("b.txt"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    GlobsValue withNewMatch = queryGlobsValue(key);
-    assertThat(withNewMatch).isEqualTo(valueOf("food/a.txt", "food/b.txt"));
-    assertThat(withNewMatch).isNotEqualTo(original);
-
-    // The number of matches stays the same, but one of them is another file.
-    food.getRelative("b.txt").delete();
-    FileSystemUtils.createEmptyFile(food.getRelative("c.txt"));
-    invalidateDirectoryListing(food, Root.fromPath(root));
-    GlobsValue withReplacedMatch = queryGlobsValue(key);
-    assertThat(withReplacedMatch).isEqualTo(valueOf("food/a.txt", "food/c.txt"));
-    assertThat(withReplacedMatch).isNotEqualTo(withNewMatch);
   }
 }

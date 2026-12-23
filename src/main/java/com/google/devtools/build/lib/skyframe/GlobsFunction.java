@@ -213,6 +213,6 @@ public final class GlobsFunction implements SkyFunction {
     }
 
     GlobException.handleExceptions(state.error);
-    return new GlobsValue(state.matchings);
+    return new GlobsValue(ImmutableSet.copyOf(state.matchings));
   }
 }

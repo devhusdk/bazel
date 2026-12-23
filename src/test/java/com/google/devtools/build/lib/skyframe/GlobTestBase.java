@@ -203,11 +203,6 @@ public abstract class GlobTestBase {
     return skyFunctions;
   }
 
-  protected void invalidateDirectoryListing(Path directory, Root root) {
-    differencer.invalidate(
-        ImmutableList.of(DirectoryListingStateValue.key(RootedPath.toRootedPath(root, directory))));
-  }
-
   @ForOverride
   protected abstract void createGlobSkyFunction(Map<SkyFunctionName, SkyFunction> skyFunctions);
 
@@ -1000,8 +995,12 @@ public abstract class GlobTestBase {
     }
   }
 
-  protected abstract void assertSubpackageMatches(String pattern, String... expecteds)
-      throws Exception;
+  private void assertSubpackageMatches(String pattern, String... expecteds) throws Exception {
+    assertThat(getSubpackagesMatches(pattern))
+        .containsExactlyElementsIn(ImmutableList.copyOf(expecteds));
+  }
+
+  protected abstract Iterable<String> getSubpackagesMatches(String pattern) throws Exception;
 
   private void makeEmptyPackage(Path newPackagePath) throws Exception {
     newPackagePath.createDirectoryAndParents();

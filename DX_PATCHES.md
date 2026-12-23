@@ -299,8 +299,6 @@ Not filed yet:
   copies the whole tree once per command, behind a flag that is off by default. A stamp file, which
   is deleted by such an update, makes the action behind `--build_runfile_links` run again after it.
   #33718 instead evaluates that action for every tree in every build, on all platforms.
-- Keep a digest of a package's glob matches in its `GLOBS` node, not the path of every match. The
-  node is only compared with its old value; the package matches its globs itself.
 - Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later
   ones from reusing them. Before, such a copy could miss files that rewinding deleted meanwhile.
   With the patch for #33652 above, which keeps executions for reuse until the end of the build if
