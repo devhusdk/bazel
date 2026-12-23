@@ -229,8 +229,7 @@ One commit per PR, its head adapted to the base where needed.
   needs 2 CPUs could wait until no more actions for 1 CPU came. In rules_dx run 51141426605, 6,905
   requests passed one that waited 3,170 s. With the flag, after 100 later requests took what the
   oldest blocked action misses first, this is kept free until it fits, so resources can be idle
-  meanwhile. Off by default. Requests that complete a started action, such as the spawn that writes
-  a `test.xml`, are neither counted nor held back.
+  meanwhile. Off by default.
 - Write the source directories of repos kept in memory to disk once per command instead of once per
   local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
   in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization
@@ -441,10 +440,11 @@ Not filed yet:
   "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
   identical one, its links are created at their final path, as Windows resolves a relative target
   when the link is created. Stacked on #33613.
-- Run the local spawn that writes a test's `test.xml` before all other waiting local spawns. It asks
-  for resources of its own after the test has run, and used to queue behind every local action that
-  was already waiting, so finished tests stayed unreported. Under dynamic execution it still queues
-  last, like every local branch. Split coverage post-processing keeps its place in the queue.
+- Write the `test.xml` of a test that didn't write one in the Bazel server, not with a spawn. The
+  spawn was cached and scheduled apart from its test: it asked for the test's resources a second
+  time, and a build that ended while it waited left a cached test without its `test.xml`. In one
+  rules_dx Windows job 3,412 of 4,655 such spawns ran, 1,514 of them for a cached test. The tools
+  `generate-xml.sh` and `xml.exe` stay in `@bazel_tools`, but Bazel doesn't run them anymore.
 - Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
   flags and didn't name `--experimental_output_paths=strip`. It now says which strategies can run
   the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
