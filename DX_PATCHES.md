@@ -76,6 +76,9 @@ Cherry-picked as they are; drop each once a release carries it.
   next build could fail with "Couldn't delete action output directory".
 - Map the param file path in the arguments of a path mapped C++ compile (682fe1bf167e), with the
   test of #32628. The sandbox has the file below `bazel-out/cfg`, so clang-cl didn't find it.
+- Remove the native workarounds for Windows 7 and for Windows 10 before 1703 (63aadb9563). They
+  included the wait in `WaitableProcess::Terminate` that crashed the server in rules_dx run
+  51010981884. Creating symlinks without admin rights now needs Windows 10 1703 or Server 2019.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
