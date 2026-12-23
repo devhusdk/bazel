@@ -33,11 +33,11 @@ jobs:
         version:
           - name: dx11
             repository: devhusdk/bazel
-            sha: b9252631f0f5ea3de609ab86854cf741f048b2ba
+            sha: edb3f8a062b0cca08987e4642057c9fd9925006e
             bazelrc: windows-dx11.bazelrc
           - name: master
             repository: TrapsterDK/bazel
-            sha: bd4b96c99a002bd8819e87ee186a91c14f022514
+            sha: 2787d291c12c34717e4a9e3aaa6925dac7a311e5
             bazelrc: windows.bazelrc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 350
@@ -57,8 +57,8 @@ jobs:
         with:
           repository: ${{ matrix.version.repository }}
           ref: ${{ matrix.version.sha }}
-          # The parent has no fix.
-          fetch-depth: 2
+          # HEAD~2 has no fix.
+          fetch-depth: 3
       - name: Prepare Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -98,7 +98,7 @@ jobs:
       - name: Without the fix, exactly the new tests fail
         if: ${{ !cancelled() }}
         run: |
-          git restore --source=HEAD^ -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
+          git restore --source=HEAD~2 -- src/main/java/com/google/devtools/build/lib/worker/WorkerSpawnRunner.java
           targets=("$LIB/worker:WorkerTests")
           must_fail=(--must-fail "$LIB/worker:WorkerTests"
             WorkerSpawnRunnerTest#testExecInWorker_pathMappedSpawn_listsMappedInputPaths
