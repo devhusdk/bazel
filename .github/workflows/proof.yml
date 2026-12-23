@@ -1,0 +1,145 @@
+# Tests "Write test.xml in the server instead of a spawn" on master, with and without the change.
+# Pushing to the branch below starts it. Not for a release.
+name: proof test xml in process
+
+on:
+  push:
+    branches: [proof-master-test-xml-in-process]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+  ANDROID_HOME: ""
+  ANDROID_NDK_HOME: ""
+  ANDROID_SDK_ROOT: ""
+  CHANGE: 40d159e3090cf976b052d97de78b5aee9a4543ea
+  LIB: //src/test/java/com/google/devtools/build/lib
+  SHELL_TESTS: //src/test/shell
+  MAIN: src/main/java/com/google/devtools/build/lib
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  with:
+    name: with the change, ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux Java and test tests
+            os: ubuntu-22.04
+            targets: >-
+              $LIB/exec:ExecTests
+              $LIB/sandbox:SmallTests
+              $LIB/sandbox:SpawnRunnerTests
+              $LIB/analysis/test:TestActionBuilderTest
+              $LIB/analysis/test:TestRunnerActionTest
+              $LIB/starlark:StarlarkRuleClassFunctionsTest
+              $SHELL_TESTS/bazel:bazel_execlog_test
+              $SHELL_TESTS/bazel:bazel_test_test
+              $SHELL_TESTS/bazel:path_mapping_test
+              $SHELL_TESTS/integration:execution_graph_test
+          - name: Linux remote tests
+            os: ubuntu-22.04
+            targets: >-
+              $SHELL_TESTS/bazel/remote:build_without_the_bytes_test
+              $SHELL_TESTS/bazel/remote:remote_build_event_uploader_test
+              $SHELL_TESTS/bazel/remote:remote_execution_test
+          - name: macOS
+            os: macos-15
+            targets: $LIB/exec:ExecTests $SHELL_TESTS/bazel:bazel_test_test
+          - name: Windows
+            os: windows-2022
+            targets: $LIB/exec:ExecTests //src/test/py/bazel:test_wrapper_test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof-branch
+      # The next checkout empties the directory.
+      - run: cp -r proof-branch/proof "$RUNNER_TEMP/proof"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHANGE }}
+          fetch-depth: 2
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: The tests pass
+        run: '"$RUNNER_TEMP/proof/arm.sh" "$CHANGE" ${{ matrix.targets }}'
+
+  # TestLogXmlWriter and its test stay, unused, because the test doesn't compile without the class.
+  without:
+    name: without the change
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: proof-branch
+      # The next checkout empties the directory.
+      - run: cp -r proof-branch/proof "$RUNNER_TEMP/proof"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CHANGE }}
+          fetch-depth: 2
+      - name: Prepare Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Exactly the tests of the change fail
+        run: >
+          "$RUNNER_TEMP/proof/arm.sh" "$CHANGE"
+          --without "$MAIN/analysis/starlark/StarlarkRuleClassFunctions.java"
+          --without "$MAIN/analysis/test/TestActionBuilder.java"
+          --without "$MAIN/analysis/test/TestConfiguration.java"
+          --without "$MAIN/analysis/test/TestRunnerAction.java"
+          --without "$MAIN/exec/StandaloneTestStrategy.java"
+          --without "$MAIN/sandbox/SandboxStash.java"
+          "$LIB/exec:ExecTests" "$SHELL_TESTS/integration:execution_graph_test"
+          -- --must-fail "$LIB/exec:ExecTests"
+          StandaloneTestStrategyTest#generatedXmlHasStatusOfItsAttempt
+          StandaloneTestStrategyTest#testExperimentalCancelConcurrentTests
+          StandaloneTestStrategyTest#testExperimentalCancelConcurrentTestsAllUnexpected
+          StandaloneTestStrategyTest#testExperimentalCancelConcurrentTestsDoesNotTriggerOnUnexpectedResult
+          StandaloneTestStrategyTest#testRunFlakyTest
+          StandaloneTestStrategyTest#testSkipCoverageOnFailure
+          StandaloneTestStrategyTest#testThatTestLogAndOutputAreReturned
+          StandaloneTestStrategyTest#testXmlIsGeneratedFromTestLogWithoutSpawn
+          --must-fail "$SHELL_TESTS/integration:execution_graph_test"
+          test_flaky_sh_test test_sh_test_with_genrule_dep test_simple_sh_test
