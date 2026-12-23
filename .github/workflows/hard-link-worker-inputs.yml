@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FIX: 78392cb2a5cf834d0d779a1cb98c62582ff383e7
+  FIX: da9c0597c1ba4df44f5af21d4c77aee73f583f09
   RULES_DX: d7c32bc3abeca945227b6ff54cb38a6c917e6900
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
