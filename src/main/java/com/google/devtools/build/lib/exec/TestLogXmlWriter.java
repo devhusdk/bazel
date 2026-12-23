@@ -28,6 +28,8 @@ import java.nio.charset.CodingErrorAction;
 
 /** Writes the test.xml of a test that didn't write one itself, with the contents of its test.log. */
 final class TestLogXmlWriter {
+  private static final int CHARS_BETWEEN_INTERRUPT_CHECKS = 1 << 16;
+
   private TestLogXmlWriter() {}
 
   /**
@@ -37,10 +39,11 @@ final class TestLogXmlWriter {
    *     since it can be large.
    * @param testXml the file to write
    * @param testName the name of the test, as an internal string
+   * @throws InterruptedException if the thread is interrupted, which can leave an incomplete file
    */
   static void write(
       Path testLog, Path testXml, String testName, int durationInSeconds, int exitCode)
-      throws IOException {
+      throws IOException, InterruptedException {
     String name = escapeAttribute(internalToUnicode(testName));
     try (Reader log =
             new BufferedReader(
@@ -83,11 +86,19 @@ final class TestLogXmlWriter {
   }
 
   /** Copies text into a CDATA section, without the newlines at its end. */
-  private static void copyToCdata(Reader in, Writer out) throws IOException {
+  private static void copyToCdata(Reader in, Writer out)
+      throws IOException, InterruptedException {
+    int untilInterruptCheck = 0;
     int newlines = 0;
     int brackets = 0;
     int c;
     while ((c = in.read()) != -1) {
+      if (untilInterruptCheck-- == 0) {
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+        untilInterruptCheck = CHARS_BETWEEN_INTERRUPT_CHECKS;
+      }
       if (c == '\n') {
         newlines++;
         brackets = 0;
