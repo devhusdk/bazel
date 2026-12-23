@@ -29,19 +29,32 @@ function Get-WrittenBytes {
 
 New-Item -ItemType Directory -Force D:/profiles | Out-Null
 $failed = $false
-$rows = @('| build | exit code | seconds | GB written to D: | processes |', '|---|---|---|---|---|')
+$rows = @('| build | exit code | seconds | GB written to D: | GB free before | peak GB used | processes |', '|---|---|---|---|---|---|---|')
 foreach ($name in 'fill', 'before', 'after', 'before', 'after') {
     $bazel = if ($name -eq 'after') { $After } else { $Before }
     & $bazel clean
     $start = Get-WrittenBytes
+    # The sandboxes are gone after the build, so look at the free space while it runs.
+    $free = ([IO.DriveInfo]'D').AvailableFreeSpace
+    $disk = [hashtable]::Synchronized(@{ Least = $free; Stop = $false })
+    $sampler = Start-ThreadJob {
+        $disk = $using:disk
+        while (-not $disk.Stop) {
+            $disk.Least = [math]::Min($disk.Least, ([IO.DriveInfo]'D').AvailableFreeSpace)
+            Start-Sleep -Milliseconds 500
+        }
+    }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     & $bazel @arguments "--profile=D:/profiles/$($rows.Count)-$name.gz" 2>&1 | ForEach-Object { "$_" } | Tee-Object build.log
     $code = $LASTEXITCODE
     $seconds = [int]$watch.Elapsed.TotalSeconds
     $gb = [math]::Round(((Get-WrittenBytes) - $start) / 1e9, 2)
+    $disk.Stop = $true
+    Receive-Job $sampler -Wait -AutoRemoveJob
+    $peak = [math]::Round(($free - $disk.Least) / 1e9, 2)
     $processes = Select-String -Path build.log -Pattern 'processes?: .*' | Select-Object -Last 1 | ForEach-Object { $_.Matches[0].Value }
     if ($code -ne 0 -or $processes -notmatch 'worker') { $failed = $true }
-    $rows += "| $name | $code | $seconds | $gb | $processes |"
+    $rows += "| $name | $code | $seconds | $gb | $([math]::Round($free / 1e9, 2)) | $peak | $processes |"
     & $bazel shutdown
 }
 $rows | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
