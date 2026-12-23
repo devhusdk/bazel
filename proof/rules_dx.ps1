@@ -45,4 +45,8 @@ foreach ($name in 'fill', 'before', 'after', 'before', 'after') {
     & $bazel shutdown
 }
 $rows | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+# The change looks up each input of a worker request twice more, about 1000 in these actions.
+& "$env:JAVA_HOME_21_X64\bin\java.exe" "$PSScriptRoot\StatCost.java" D:/dx-repo-contents 1000 |
+    Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+if ($LASTEXITCODE -ne 0) { $failed = $true }
 if ($failed) { throw 'a build failed or ran no worker' }

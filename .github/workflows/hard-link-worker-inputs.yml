@@ -1,4 +1,4 @@
-# Tests "Hard link the inputs of a worker's sandbox on Windows without symlinks" with and without
+# Tests "Copy the inputs of worker sandboxes only once on Windows without symlinks" with and without
 # the change, and measures quality actions of rules_dx with both. Pushing to the branch below starts
 # it. Not for a release.
 name: hard link worker inputs
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FIX: fa78fa57024e9ab7db4f677d7a0908ed1f04e99c
+  FIX: 8e84ccc51fdd49b1ea0c81e61f5a5f8492dfca3d
   RULES_DX: d7c32bc3abeca945227b6ff54cb38a6c917e6900
   # Bazel labels aren't paths.
   MSYS2_ARG_CONV_EXCL: "//"
