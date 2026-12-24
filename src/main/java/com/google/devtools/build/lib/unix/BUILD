@@ -72,6 +72,12 @@ java_library(
 )
 
 java_library(
+    name = "native_posix_pipe",
+    srcs = ["NativePosixPipe.java"],
+    deps = ["//src/main/java/com/google/devtools/build/lib/jni"],
+)
+
+java_library(
     name = "procmeminfo_parser",
     srcs = ["ProcMeminfoParser.java"],
     deps = [

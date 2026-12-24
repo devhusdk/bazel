@@ -599,6 +599,13 @@ Not filed yet:
   `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails.
   A toolchain error in a dependency now keeps its own code instead of a generic one. The command
   still exits with 1; on master, it exits with 36 if the cause is an I/O error.
+- Read the responses of singleplex workers in a thread per worker that blocks, as for multiplex
+  workers, instead of checking every 10 ms, so that a response is no longer noticed up to 10 ms late.
+  On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on master) 2.63 and
+  0.14 s if each needs about 0.1 ms, 2.60 and 1.05 s for 1 to 8 ms, and 8.14 and 6.98 s for 12 to
+  50 ms. Each worker costs the server one more thread and two more file descriptors. On Unix, the
+  read also ends when the worker has exited but a child of it still has its output open.
+  A worker's process that can't be added to its cgroup is now killed instead of left running.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
