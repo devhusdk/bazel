@@ -457,13 +457,15 @@ Not filed yet:
   spawn was cached and scheduled apart from its test: it asked for the test's resources a second
   time, and a build that ended while it waited left a cached test without its `test.xml`. In one
   rules_dx Windows job 3,412 of 4,655 such spawns ran, 1,514 of them for a cached test. The file has
-  the test status and marks timeouts like the one that rc5's spawn writes (#32951). The tools
-  `generate-xml.sh` and `xml.exe` stay in `@bazel_tools`, but Bazel doesn't run them anymore.
+  the test status and marks timeouts like the one that rc5's spawn writes (#32951). A
+  `test.xml` that couldn't be written completely is deleted. The tools `generate-xml.sh` and
+  `xml.exe`, which nothing runs anymore, are gone from `@bazel_tools`.
 - Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
-  flags and didn't name `--experimental_output_paths=strip`. It now says which strategies can run
-  the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
-  the `local` strategy. The strategy flags needn't be at fault: with the default strategies, a
-  `no-sandbox` spawn also fails unless a worker or remote execution can run it.
+  flags and didn't name `--experimental_output_paths=strip`. It now says which kinds of
+  strategy can run the spawn, and names the flag that turns off path mapping for just its mnemonic,
+  `--modify_execution_info=<mnemonic>=-supports-path-mapping`, instead of for the whole build
+  (#33917). The strategy flags needn't be at fault: with the default strategies, a `no-sandbox`
+  spawn also fails unless a worker or remote execution can run it.
 - Tell Starlark transitions apart by the order of the dicts they read, and by the package they are
   defined in (devhusdk/bazel#149). Two transitions with equal dicts in another order, or with the
   same function and setting strings in two modules, could get each other's cached result: flags in

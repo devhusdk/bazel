@@ -42,9 +42,31 @@ final class TestLogXmlWriter {
    * @param testName the name of the test, as an internal string
    * @param status the result of this attempt. It can be a failure even if the exit code is 0, for
    *     example if the test exited prematurely.
-   * @throws InterruptedException if the thread is interrupted, which can leave an incomplete file
+   * @throws InterruptedException if the thread is interrupted while the log is copied
    */
   static void write(
+      Path testLog,
+      Path testXml,
+      String testName,
+      int durationInSeconds,
+      int exitCode,
+      BlazeTestStatus status)
+      throws IOException, InterruptedException {
+    try {
+      writeXml(testLog, testXml, testName, durationInSeconds, exitCode, status);
+    } catch (IOException | InterruptedException e) {
+      // A test that is cancelled by --experimental_cancel_concurrent_tests still reports the
+      // test.xml if it exists, so don't leave an incomplete one.
+      try {
+        testXml.delete();
+      } catch (IOException deleteException) {
+        e.addSuppressed(deleteException);
+      }
+      throw e;
+    }
+  }
+
+  private static void writeXml(
       Path testLog,
       Path testXml,
       String testName,

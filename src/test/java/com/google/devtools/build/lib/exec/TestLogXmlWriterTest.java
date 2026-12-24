@@ -31,6 +31,8 @@ import com.google.testing.junit.testparameterinjector.TestParameterInjector;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.junit.Test;
@@ -137,41 +139,81 @@ public final class TestLogXmlWriterTest extends FoundationTestCase {
   }
 
   @Test
-  public void interruptStopsReadingTheLog() throws Exception {
-    int interruptedAt = 1 << 20;
+  public void interruptStopsReadingTheLogAndDeletesTheXml() throws Exception {
+    assertFailedCopyLeavesNoXml(
+        InterruptedException.class, () -> Thread.currentThread().interrupt());
+  }
+
+  @Test
+  public void readErrorDeletesTheXml() throws Exception {
+    IOException readError = new IOException("read error");
+
+    IOException e =
+        assertFailedCopyLeavesNoXml(
+            IOException.class,
+            () -> {
+              throw readError;
+            });
+
+    assertThat(e).isSameInstanceAs(readError);
+  }
+
+  /** Runs {@code failure} after a part of an endless log has been copied. */
+  private static <T extends Exception> T assertFailedCopyLeavesNoXml(
+      Class<T> expected, ReadFailure failure) throws Exception {
+    int failsAt = 1 << 20;
     AtomicInteger bytesRead = new AtomicInteger();
-    InputStream endlessLog =
-        new InputStream() {
-          @Override
-          public int read() throws IOException {
-            int position = bytesRead.incrementAndGet();
-            if (position == interruptedAt) {
-              Thread.currentThread().interrupt();
-            }
-            if (position > 2 * interruptedAt) {
-              throw new IOException("still reading after the interrupt");
-            }
-            return 'x';
-          }
-        };
+    AtomicBoolean xmlWasWritten = new AtomicBoolean();
     FileSystem fileSystem =
         new InMemoryFileSystem(DigestHashFunction.SHA256) {
           @Override
           public InputStream getInputStream(PathFragment path) {
-            return endlessLog;
+            return new InputStream() {
+              @Override
+              public int read() throws IOException {
+                byte[] one = new byte[1];
+                return read(one, 0, 1) == -1 ? -1 : one[0];
+              }
+
+              // The default implementation drops an exception if it has already read a byte.
+              @Override
+              public int read(byte[] buffer, int offset, int length) throws IOException {
+                int start = bytesRead.getAndAdd(length);
+                int end = start + length;
+                if (start < failsAt && end >= failsAt) {
+                  xmlWasWritten.set(getPath("/test.xml").getFileSize() > 0);
+                  failure.run();
+                }
+                if (end > 2 * failsAt) {
+                  throw new IOException("still reading after the failure");
+                }
+                Arrays.fill(buffer, offset, offset + length, (byte) 'x');
+                return length;
+              }
+            };
           }
         };
+    Path testXml = fileSystem.getPath("/test.xml");
 
-    assertThrows(
-        InterruptedException.class,
-        () ->
-            TestLogXmlWriter.write(
-                fileSystem.getPath("/test.log"),
-                fileSystem.getPath("/test.xml"),
-                "pkg/test",
-                /* durationInSeconds= */ 0,
-                /* exitCode= */ 0,
-                BlazeTestStatus.PASSED));
+    T e =
+        assertThrows(
+            expected,
+            () ->
+                TestLogXmlWriter.write(
+                    fileSystem.getPath("/test.log"),
+                    testXml,
+                    "pkg/test",
+                    /* durationInSeconds= */ 0,
+                    /* exitCode= */ 0,
+                    BlazeTestStatus.PASSED));
+
+    assertThat(xmlWasWritten.get()).isTrue();
+    assertThat(testXml.exists()).isFalse();
+    return e;
+  }
+
+  private interface ReadFailure {
+    void run() throws IOException;
   }
 
   private void assertError(int exitCode, BlazeTestStatus status, String message, String type)
