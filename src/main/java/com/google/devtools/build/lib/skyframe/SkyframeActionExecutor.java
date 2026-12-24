@@ -1350,8 +1350,17 @@ public final class SkyframeActionExecutor {
       } catch (IOException e) {
         // An idle persistent worker may run or have loaded a previous output, which Windows then
         // can't delete. Posted to the reporter since the listener drops events of rewound actions.
-        reporter.post(new ActionOutputsInUseEvent(action));
-        prepareActionOnce();
+        var outputsInUse = new ActionOutputsInUseEvent(action);
+        reporter.post(outputsInUse);
+        if (!outputsInUse.released()) {
+          throw e;
+        }
+        try {
+          prepareActionOnce();
+        } catch (IOException retryException) {
+          retryException.addSuppressed(e);
+          throw retryException;
+        }
       }
     }
 

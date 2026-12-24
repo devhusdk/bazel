@@ -107,10 +107,12 @@ public class WorkerPoolImpl implements WorkerPool {
   }
 
   @Override
-  public void destroyIdleWorkers() {
+  public int destroyIdleWorkers() {
+    int destroyed = 0;
     for (WorkerKeyPool pool : pools.values()) {
-      pool.destroyIdleWorkers();
+      destroyed += pool.destroyIdleWorkers();
     }
+    return destroyed;
   }
 
   @Override
@@ -265,10 +267,18 @@ public class WorkerPoolImpl implements WorkerPool {
       return evictedWorkerIds;
     }
 
-    private synchronized void destroyIdleWorkers() {
+    private synchronized int destroyIdleWorkers() {
+      int destroyed = 0;
       for (Worker worker : idleWorkers) {
         invalidateWorker(worker, /* shouldShrinkPool= */ false);
+        destroyed++;
+        logger.atInfo().log(
+            "Destroyed idle %s worker (id %d, key hash %d).",
+            worker.getWorkerKey().getMnemonic(),
+            worker.getWorkerId(),
+            worker.getWorkerKey().hashCode());
       }
+      return destroyed;
     }
 
     private synchronized void retireWorkers() {

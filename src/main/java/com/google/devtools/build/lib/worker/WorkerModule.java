@@ -65,6 +65,21 @@ public class WorkerModule extends BlazeModule {
   @VisibleForTesting WorkerPool workerPool;
   @Nullable private WorkerLifecycleManager workerLifecycleManager;
 
+  /**
+   * Whether a worker that runs or has opened a file prevents its deletion, which is only the case on
+   * Windows.
+   */
+  private final boolean idleWorkersMayHoldOutputs;
+
+  public WorkerModule() {
+    this(/* idleWorkersMayHoldOutputs= */ OS.getCurrent() == OS.WINDOWS);
+  }
+
+  @VisibleForTesting
+  WorkerModule(boolean idleWorkersMayHoldOutputs) {
+    this.idleWorkersMayHoldOutputs = idleWorkersMayHoldOutputs;
+  }
+
   @Override
   public Iterable<Class<? extends OptionsBase>> getCommandOptions(String commandName) {
     return commandName.equals("build") ? ImmutableList.of(WorkerOptions.class) : ImmutableList.of();
@@ -296,14 +311,20 @@ public class WorkerModule extends BlazeModule {
   }
 
   /**
-   * Destroys the idle workers, since a worker from an earlier build may run or have loaded a
-   * previous output of the action. Such a worker is idle, because the actions that use it depend on
-   * this one.
+   * Destroys the idle workers on Windows, where a worker from an earlier build that runs or has
+   * opened a previous output of the action prevents its deletion. A worker that runs a tool built
+   * by the action is idle, since the actions that use it depend on this one. One that has merely
+   * opened an output may be active, or share its process with an active multiplex worker, and is
+   * left alone.
+   *
+   * <p>The event is released even if no worker was idle: another action may have destroyed the
+   * worker that held this action's outputs since their deletion failed.
    */
   @Subscribe
   public void actionOutputsInUse(ActionOutputsInUseEvent event) {
-    if (workerPool != null) {
+    if (idleWorkersMayHoldOutputs && workerPool != null) {
       workerPool.destroyIdleWorkers();
+      event.markReleased();
     }
   }
 

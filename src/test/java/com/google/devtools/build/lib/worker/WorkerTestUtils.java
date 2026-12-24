@@ -367,7 +367,9 @@ public class WorkerTestUtils {
       }
 
       @Override
-      public void destroyIdleWorkers() {}
+      public int destroyIdleWorkers() {
+        return 0;
+      }
 
       @Override
       public void retireWorkers() {}

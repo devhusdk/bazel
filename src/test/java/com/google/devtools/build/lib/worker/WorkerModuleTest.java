@@ -456,7 +456,44 @@ public class WorkerModuleTest {
 
   @Test
   public void actionOutputsInUse_destroysIdleWorkers() throws Exception {
-    WorkerModule module = new WorkerModule();
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ true);
+    var unused = startBuildWithIdleWorker(module);
+    var event = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(event);
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+    assertThat(event.released()).isTrue();
+  }
+
+  @Test
+  public void actionOutputsInUse_idleWorkersDestroyedForOtherAction_released() throws Exception {
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ true);
+    var unused = startBuildWithIdleWorker(module);
+    // Both actions failed to delete their outputs before either event was handled.
+    var first = new ActionOutputsInUseEvent(mock(Action.class));
+    var second = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(first);
+    env.getEventBus().post(second);
+
+    assertThat(first.released()).isTrue();
+    assertThat(second.released()).isTrue();
+  }
+
+  @Test
+  public void actionOutputsInUse_whereWorkersDontHoldOutputs_keepsIdleWorkers() throws Exception {
+    WorkerModule module = new WorkerModule(/* idleWorkersMayHoldOutputs= */ false);
+    Worker worker = startBuildWithIdleWorker(module);
+    var event = new ActionOutputsInUseEvent(mock(Action.class));
+
+    env.getEventBus().post(event);
+
+    assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
+    assertThat(event.released()).isFalse();
+  }
+
+  private Worker startBuildWithIdleWorker(WorkerModule module) throws Exception {
     when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
     setupEnvironment("/outputRoot");
     module.beforeCommand(env);
@@ -465,10 +502,7 @@ public class WorkerModuleTest {
     Worker worker = module.workerPool.borrowWorker(workerKey);
     module.workerPool.returnWorker(workerKey, worker);
     assertThat(module.workerPool.getIdleWorkers()).containsExactly(worker.getWorkerId());
-
-    module.actionOutputsInUse(new ActionOutputsInUseEvent(mock(Action.class)));
-
-    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+    return worker;
   }
 
   @Test

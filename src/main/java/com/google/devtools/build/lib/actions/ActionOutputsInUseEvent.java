@@ -19,7 +19,27 @@ import com.google.devtools.build.lib.events.ExtendedEventHandler.Postable;
  * Posted when the previous outputs of an action couldn't be deleted before executing it, which on
  * Windows happens while a process uses one of them.
  *
- * <p>Subscribers must release the files that Bazel's own idle processes use before they return,
- * because the outputs are then deleted again.
+ * <p>A subscriber that stops processes of its own that may use them must do so before it returns
+ * and call {@link #markReleased}, upon which the outputs are deleted once more.
  */
-public record ActionOutputsInUseEvent(ActionExecutionMetadata action) implements Postable {}
+public final class ActionOutputsInUseEvent implements Postable {
+  private final ActionExecutionMetadata action;
+  private volatile boolean released = false;
+
+  public ActionOutputsInUseEvent(ActionExecutionMetadata action) {
+    this.action = action;
+  }
+
+  public ActionExecutionMetadata action() {
+    return action;
+  }
+
+  /** Records that a subscriber's processes that may have used the outputs are stopped by now. */
+  public void markReleased() {
+    released = true;
+  }
+
+  public boolean released() {
+    return released;
+  }
+}

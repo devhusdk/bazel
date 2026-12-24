@@ -397,7 +397,7 @@ public class WorkerPoolTest {
     workerPool.returnWorker(key, idle);
     int maxTotal = workerPool.getMaxTotalPerKey(key);
 
-    workerPool.destroyIdleWorkers();
+    assertThat(workerPool.destroyIdleWorkers()).isEqualTo(1);
 
     verify(factoryMock).destroyWorker(key, idle);
     verify(factoryMock, never()).destroyWorker(key, active);

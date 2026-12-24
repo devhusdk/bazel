@@ -13,7 +13,6 @@
 // limitations under the License.
 package com.google.devtools.build.lib.buildtool;
 
-import static com.google.common.truth.Truth.assertThat;
 import static org.junit.Assert.assertThrows;
 
 import com.google.common.eventbus.Subscribe;
@@ -72,6 +71,7 @@ public class OutputsInUseTest extends BuildIntegrationTestCase {
           @Subscribe
           public void release(ActionOutputsInUseEvent event) {
             outputInUse = false;
+            event.markReleased();
           }
         });
 
@@ -85,6 +85,21 @@ public class OutputsInUseTest extends BuildIntegrationTestCase {
     assertThrows(BuildFailedException.class, () -> buildTarget("//foo:foo"));
 
     events.assertContainsError("failed to delete output files before executing action");
-    assertThat(outputInUse).isTrue();
+  }
+
+  @Test
+  public void outputNotReleasedFailsTheAction() throws Exception {
+    runtimeWrapper.registerSubscriber(
+        new Object() {
+          @Subscribe
+          public void ignore(ActionOutputsInUseEvent event) {
+            outputInUse = false;
+          }
+        });
+
+    // Even though the output could now be deleted, it isn't retried without a release.
+    assertThrows(BuildFailedException.class, () -> buildTarget("//foo:foo"));
+
+    events.assertContainsError("failed to delete output files before executing action");
   }
 }
