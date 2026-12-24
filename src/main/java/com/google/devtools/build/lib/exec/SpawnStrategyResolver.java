@@ -26,6 +26,7 @@ import com.google.devtools.build.lib.actions.UserExecException;
 import com.google.devtools.build.lib.server.FailureDetails;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.Spawn.Code;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -105,18 +106,33 @@ public final class SpawnStrategyResolver implements ActionContext {
       return "Your " + strategyFlags + " flags are probably too strict.";
     }
     // This can also happen without any strategy flags, if none of the default strategies both
-    // supports the spawn and can run it outside the main execroot. Turning off path mapping may not
-    // be enough either: apart from the local strategy, which runs all spawns without mapped paths,
-    // the available strategies may reject the spawn for another reason, such as its tags.
-    String usableStrategies =
-        Spawns.mayBeSandboxed(spawn)
-            ? "a sandboxed, worker or remote strategy"
-            : "a worker or remote strategy, since the spawn is marked as no-sandbox";
-    return "Path mapping is enabled by --experimental_output_paths=strip and needs "
-        + usableStrategies
-        + ". If one of them supports the spawn, allow it with "
-        + strategyFlags
-        + ". To run the spawn without path mapping, pass --experimental_output_paths=off and allow"
-        + " the local strategy.";
+    // supports the spawn and can run it outside the main execroot.
+    List<String> usableStrategies = new ArrayList<>();
+    if (Spawns.mayBeSandboxed(spawn)) {
+      usableStrategies.add("sandboxed");
+    }
+    if (Spawns.supportsWorkers(spawn) || Spawns.supportsMultiplexWorkers(spawn)) {
+      usableStrategies.add("worker");
+    }
+    if (Spawns.mayBeExecutedRemotely(spawn)) {
+      usableStrategies.add("remote");
+    }
+    String usableStrategiesAdvice =
+        usableStrategies.isEmpty()
+            ? "but the spawn's execution requirements rule out every strategy that supports it."
+            : "and needs a strategy of one of these kinds: "
+                + String.join(", ", usableStrategies)
+                + ". If one of them is available, allow it with "
+                + strategyFlags
+                + ".";
+    // Turning off path mapping may not be enough: apart from the local strategy, which runs all
+    // spawns without mapped paths, the available strategies may reject the spawn for another
+    // reason, such as its tags.
+    return "Path mapping is enabled by --experimental_output_paths=strip "
+        + usableStrategiesAdvice
+        + " To run the spawn without path mapping, pass "
+        + ActionExecutionContext.disablePathMappingFlag(spawn)
+            .orElse("--experimental_output_paths=off")
+        + " and allow the local strategy.";
   }
 }

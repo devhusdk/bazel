@@ -42,6 +42,7 @@ import com.google.devtools.common.options.OptionsProvider;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.Map;
+import java.util.Optional;
 import java.util.SortedMap;
 import javax.annotation.Nullable;
 
@@ -542,6 +543,24 @@ public class ActionExecutionContext implements Closeable, ActionContext.ActionCo
             spawn.getExecutionPlatformLabel(),
             spawnRunner);
     getEventHandler().handle(Event.of(EventKind.SUBCOMMAND, null, "# " + reason + "\n" + message));
+  }
+
+  /** Returns the flag that turns off path mapping for spawns like this one, if it can be. */
+  public static Optional<String> disablePathMappingFlag(Spawn spawn) {
+    ImmutableMap<String, String> executionInfo = spawn.getExecutionInfo();
+    String mnemonic = spawn.getMnemonic();
+    ImmutableList.Builder<String> removals = ImmutableList.builder();
+    if (executionInfo.containsKey(ExecutionRequirements.SUPPORTS_PATH_MAPPING)) {
+      removals.add(mnemonic + "=-" + ExecutionRequirements.SUPPORTS_PATH_MAPPING);
+    }
+    if (executionInfo.containsKey(ExecutionRequirements.SUPPORTS_HEURISTIC_PATH_MAPPING)) {
+      removals.add(mnemonic + "=-" + ExecutionRequirements.SUPPORTS_HEURISTIC_PATH_MAPPING);
+    }
+    ImmutableList<String> specs = removals.build();
+    if (specs.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of("--modify_execution_info=" + String.join(",", specs));
   }
 
   public ImmutableMap<String, String> getClientEnv() {

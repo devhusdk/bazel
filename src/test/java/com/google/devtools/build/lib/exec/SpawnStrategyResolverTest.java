@@ -49,8 +49,9 @@ public final class SpawnStrategyResolverTest {
       };
 
   private static final String RUN_UNMAPPED_ADVICE =
-      "To run the spawn without path mapping, pass --experimental_output_paths=off and allow the"
-          + " local strategy.";
+      "To run the spawn without path mapping, pass"
+          + " --modify_execution_info=Mnemonic=-supports-path-mapping and allow the local"
+          + " strategy.";
 
   // These accept the same spawns as the strategies of the same name.
   private final SpawnStrategy local =
@@ -69,22 +70,21 @@ public final class SpawnStrategyResolverTest {
 
   @Test
   public void pathMappedSpawn_onlyLocal_errorNamesStrategyAndPathMappingFlags() throws Exception {
-    Spawn spawn =
-        createSpawnBuilder().withMnemonic("CppCompile").setPathMapper(PATH_MAPPER).build();
+    Spawn spawn = createSpawnBuilder().setPathMapper(PATH_MAPPER).build();
 
     UserExecException e = assertNoUsableStrategy(spawn, local);
 
     assertThat(e)
         .hasMessageThat()
         .contains(
-            "CppCompile spawn, which requires sandboxing due to path mapping, cannot be executed"
+            "Mnemonic spawn, which requires sandboxing due to path mapping, cannot be executed"
                 + " with any of the available strategies: [local].");
     assertThat(e)
         .hasMessageThat()
         .contains(
-            "Path mapping is enabled by --experimental_output_paths=strip and needs a sandboxed,"
-                + " worker or remote strategy.");
-    assertThat(e).hasMessageThat().contains("allow it with --spawn_strategy");
+            "Path mapping is enabled by --experimental_output_paths=strip and needs a strategy of"
+                + " one of these kinds: sandboxed, remote. If one of them is available, allow it"
+                + " with --spawn_strategy");
     assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
     // These can be the default strategies, so the flags needn't be at fault.
     assertThat(e).hasMessageThat().doesNotContain("too strict");
@@ -93,16 +93,40 @@ public final class SpawnStrategyResolverTest {
   @Test
   public void pathMappedNoSandboxSpawn_errorDoesNotSuggestSandboxedStrategy() throws Exception {
     Spawn spawn =
-        createSpawnBuilder().withExecutionInfo("no-sandbox", "").setPathMapper(PATH_MAPPER).build();
+        createSpawnBuilder()
+            .withExecutionInfo("no-sandbox", "")
+            .withExecutionInfo("supports-workers", "1")
+            .setPathMapper(PATH_MAPPER)
+            .build();
 
     UserExecException e = assertNoUsableStrategy(spawn, sandboxed, local);
 
     assertThat(e).hasMessageThat().contains("strategies: [sandboxed, local].");
     assertThat(e)
         .hasMessageThat()
-        .contains("needs a worker or remote strategy, since the spawn is marked as no-sandbox.");
+        .contains("needs a strategy of one of these kinds: worker, remote. If");
     assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
     assertThat(e).hasMessageThat().doesNotContain("too strict");
+  }
+
+  @Test
+  public void pathMappedSpawn_supportsNoStrategyWithMapping_errorOnlySuggestsUnmapped()
+      throws Exception {
+    Spawn spawn =
+        createSpawnBuilder()
+            .withExecutionInfo("no-sandbox", "")
+            .withExecutionInfo("no-remote-exec", "")
+            .setPathMapper(PATH_MAPPER)
+            .build();
+
+    UserExecException e = assertNoUsableStrategy(spawn, remote, worker, sandboxed, local);
+
+    assertThat(e)
+        .hasMessageThat()
+        .contains(
+            "but the spawn's execution requirements rule out every strategy that supports it.");
+    assertThat(e).hasMessageThat().doesNotContain("--spawn_strategy");
+    assertThat(e).hasMessageThat().contains(RUN_UNMAPPED_ADVICE);
   }
 
   @Test
@@ -173,7 +197,9 @@ public final class SpawnStrategyResolverTest {
 
   private static SpawnBuilder createSpawnBuilder() {
     // The registry rejects spawns without an execution platform.
-    return new SpawnBuilder().withPlatform(PlatformInfo.EMPTY_PLATFORM_INFO);
+    return new SpawnBuilder()
+        .withExecutionInfo("supports-path-mapping", "")
+        .withPlatform(PlatformInfo.EMPTY_PLATFORM_INFO);
   }
 
   /** Returns a context in which only the given strategies are available, in this order. */

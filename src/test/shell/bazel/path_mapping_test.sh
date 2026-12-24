@@ -98,12 +98,13 @@ function test_path_stripping_local_fails() {
     --strategy=Javac=local \
     //src/main/java/com/example:Main &> $TEST_log && fail "build succeeded unexpectedly"
   expect_log 'Javac spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
-  expect_log 'enabled by --experimental_output_paths=strip and needs a sandboxed, worker or remote strategy'
-  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
+  expect_log 'enabled by --experimental_output_paths=strip and needs a strategy of one of these kinds: sandboxed, worker, remote'
+  expect_log 'pass --modify_execution_info=Javac=-supports-path-mapping and allow the local strategy'
 
   bazel build -c fastbuild \
     --disk_cache=$cache_dir \
-    --experimental_output_paths=off \
+    --experimental_output_paths=strip \
+    --modify_execution_info=Javac=-supports-path-mapping \
     --strategy=Javac=local \
     //src/main/java/com/example:Main &> $TEST_log || fail "build failed unexpectedly"
 }
@@ -487,11 +488,20 @@ EOF
   bazel build --experimental_output_paths=strip \
     //pkg:no_sandbox_target &> $TEST_log && fail "build succeeded unexpectedly"
   expect_log 'MyAction spawn, which requires sandboxing due to path mapping, cannot be executed with any of the available strategies'
-  expect_log 'needs a worker or remote strategy, since the spawn is marked as no-sandbox'
-  expect_log 'pass --experimental_output_paths=off and allow the local strategy'
+  expect_log 'needs a strategy of one of these kinds: remote'
+  expect_log 'pass --modify_execution_info=MyAction=-supports-path-mapping and allow the local strategy'
   expect_not_log 'flags are probably too strict'
 
-  bazel build --experimental_output_paths=off \
+  # Dynamic execution without a remote executor only has the same strategies.
+  bazel build --experimental_output_paths=strip \
+    --internal_spawn_scheduler --strategy=MyAction=dynamic \
+    --dynamic_local_strategy=sandboxed,standalone \
+    //pkg:no_sandbox_target &> $TEST_log && fail "build succeeded unexpectedly"
+  expect_log 'cannot be executed with any of the available strategies: \[dynamic\]'
+  expect_log 'needs a strategy of one of these kinds: remote'
+
+  bazel build --experimental_output_paths=strip \
+    --modify_execution_info=MyAction=-supports-path-mapping \
     //pkg:no_sandbox_target &> $TEST_log || fail "build failed unexpectedly"
 }
 
