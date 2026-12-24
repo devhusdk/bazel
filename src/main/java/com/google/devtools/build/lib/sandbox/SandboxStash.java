@@ -170,9 +170,18 @@ public class SandboxStash {
               Path stashedRunfilesDir = sandboxExecroot.getRelative(relativeStashedRunfilesDir);
               String relativeCurrentRunfilesDir = getCurrentRunfilesDir(environment);
               Path currentRunfiles = sandboxExecroot.getRelative(relativeCurrentRunfilesDir);
-              currentRunfiles.getParentDirectory().createDirectoryAndParents();
-              stashedRunfilesDir.renameTo(currentRunfiles);
-              if (useInMemoryStashes() && stashContents != null) {
+              boolean moved = false;
+              try {
+                currentRunfiles.getParentDirectory().createDirectoryAndParents();
+                stashedRunfilesDir.renameTo(currentRunfiles);
+                moved = true;
+              } catch (IOException e) {
+                // The previous test may have deleted the directory or made it immovable. Whatever
+                // is left is also cleaned up like any other stale sandbox content.
+                logger.atInfo().withCause(e).log(
+                    "Not reusing runfiles directory %s", stashedRunfilesDir);
+              }
+              if (moved && useInMemoryStashes() && stashContents != null) {
                 updateStashContentsAfterRunfilesMove(
                     relativeStashedRunfilesDir, relativeCurrentRunfilesDir, stashContents);
               }
@@ -214,6 +223,7 @@ public class SandboxStash {
   /** Atomically moves the sandboxPath directory aside for later reuse. */
   static void stashSandbox(
       Path path,
+      Path execRoot,
       String mnemonic,
       Map<String, String> environment,
       SandboxOutputs outputs,
@@ -245,6 +255,7 @@ public class SandboxStash {
           stashName,
           sandboxes,
           path,
+          execRoot,
           mnemonic,
           environment,
           treeDeleter,
@@ -261,6 +272,7 @@ public class SandboxStash {
       String stashName,
       Path sandboxes,
       Path path,
+      Path execRoot,
       String mnemonic,
       Map<String, String> environment,
       TreeDeleter treeDeleter,
@@ -276,7 +288,7 @@ public class SandboxStash {
     Path stashPathExecroot = stashPath.getChild("execroot");
     try {
       if (stashContents != null) {
-        SandboxHelpers.updateContentMap(sandboxExecroot, lastModified, stashContents);
+        SandboxHelpers.updateContentMap(sandboxExecroot, execRoot, lastModified, stashContents);
         setPathContents(stashPath, stashContents);
       }
       stashPath.createDirectory();

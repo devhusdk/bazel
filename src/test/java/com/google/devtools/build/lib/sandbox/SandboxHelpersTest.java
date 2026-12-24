@@ -53,6 +53,7 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import com.google.devtools.build.lib.vfs.util.FileSystems;
 import com.google.devtools.common.options.Options;
 import com.google.testing.junit.testparameterinjector.TestParameter;
 import com.google.testing.junit.testparameterinjector.TestParameterInjector;
@@ -392,7 +393,7 @@ public class SandboxHelpersTest {
     long timestamp = SandboxHelpers.takeContentMapTimestamp(workDir.getParentDirectory());
 
     Path unexpectedFile = scratch.file("/execroot/api/unexpected", "unexpected");
-    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), timestamp, contents);
+    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), execRoot, timestamp, contents);
 
     assertThat(emptyFile.isFile()).isTrue();
     assertThat(unexpectedFile.exists()).isFalse();
@@ -424,7 +425,8 @@ public class SandboxHelpersTest {
     unexpectedSymlink.createSymbolicLink(sourceFile.asFragment());
     FileSystemUtils.appendIsoLatin1(sourceFile, "_modified");
 
-    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), timestamp, contents);
+    SandboxHelpers.updateContentMap(
+        workDir.getParentDirectory(), sourceFile.getParentDirectory(), timestamp, contents);
 
     assertThat(knownSymlink.isSymbolicLink()).isTrue();
     assertThat(unexpectedSymlink.exists()).isFalse();
@@ -432,6 +434,256 @@ public class SandboxHelpersTest {
         .containsEntry("input.txt", PathFragment.create("input.txt"));
     assertThat(contents.dirMap().get("execroot").dirMap().get("pkg").fileMap())
         .doesNotContainKey("unexpected");
+  }
+
+  @Test
+  public void updateContentMap_deletesSymlinksWithReplacedTarget() throws Exception {
+    Path realExecRoot = scratch.dir("/real_execroot");
+    Path belowExecRoot = realExecRoot.getRelative("pkg/below");
+    Path outsideExecRoot = fs.getPath("/outside/outside");
+    PathFragment symlinkTarget = PathFragment.create("target");
+    var inputs =
+        new SandboxInputs(
+            ImmutableMap.of(
+                PathFragment.create("pkg/below"),
+                belowExecRoot,
+                PathFragment.create("pkg/replaced_below"),
+                realExecRoot.getRelative("pkg/replaced_below"),
+                PathFragment.create("pkg/outside"),
+                outsideExecRoot,
+                PathFragment.create("pkg/replaced_outside"),
+                outsideExecRoot),
+            ImmutableMap.of(),
+            ImmutableMap.of(
+                PathFragment.create("pkg/symlink"), symlinkTarget,
+                PathFragment.create("pkg/replaced_symlink"), symlinkTarget));
+    SandboxContents contents =
+        SandboxHelpers.createContentMap(
+            execRoot, realExecRoot, inputs, SandboxOutputs.getEmptyInstance());
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(execRoot.getParentDirectory());
+    // What is on disk after the action: it has replaced three of its six inputs.
+    Path pkg = execRoot.getRelative("pkg");
+    pkg.createDirectoryAndParents();
+    pkg.getRelative("below").createSymbolicLink(belowExecRoot);
+    pkg.getRelative("replaced_below").createSymbolicLink(belowExecRoot);
+    pkg.getRelative("outside").createSymbolicLink(outsideExecRoot);
+    pkg.getRelative("replaced_outside").createSymbolicLink(belowExecRoot);
+    pkg.getRelative("symlink").createSymbolicLink(symlinkTarget);
+    pkg.getRelative("replaced_symlink").createSymbolicLink(PathFragment.create("other"));
+
+    SandboxHelpers.updateContentMap(
+        execRoot.getParentDirectory(), realExecRoot, timestamp, contents);
+
+    SandboxContents pkgContents = contents.dirMap().get(execRoot.getBaseName()).dirMap().get("pkg");
+    assertThat(pkgContents.fileMap().keySet()).containsExactly("below", "outside");
+    assertThat(pkgContents.symlinkMap().keySet()).containsExactly("symlink");
+    assertThat(pkg.getDirectoryEntries())
+        .containsExactly(
+            pkg.getRelative("below"), pkg.getRelative("outside"), pkg.getRelative("symlink"));
+  }
+
+  @Test
+  public void updateContentMap_deletesEmptyInputWrittenInPlace() throws Exception {
+    ManualClock clock = new ManualClock();
+    Scratch scratch = new Scratch(new InMemoryFileSystem(clock, DigestHashFunction.SHA256));
+    Path workDir = scratch.dir("/sandbox/workdir");
+    Path written = scratch.file("/sandbox/workdir/pkg/written");
+    Path untouched = scratch.file("/sandbox/workdir/pkg/untouched");
+    Map<PathFragment, Path> files = new HashMap<>();
+    files.put(written.relativeTo(workDir), null);
+    files.put(untouched.relativeTo(workDir), null);
+    SandboxContents contents = createContentMap(workDir, files);
+    clock.advanceMillis(1);
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(workDir.getFileSystem().getPath("/"));
+
+    // This changes the file, but not its parent directory.
+    FileSystemUtils.appendIsoLatin1(written, "content");
+    SandboxHelpers.updateContentMap(
+        workDir.getParentDirectory(), workDir, timestamp, contents);
+
+    assertThat(written.exists()).isFalse();
+    assertThat(untouched.exists()).isTrue();
+    assertThat(contents.dirMap().get("workdir").dirMap().get("pkg").fileMap().keySet())
+        .containsExactly("untouched");
+  }
+
+  @Test
+  public void updateContentMap_deletesInputWrittenInPlaceIfSymlinksAreCopies() throws Exception {
+    ManualClock clock = new ManualClock();
+    InMemoryFileSystem copyingFs =
+        new InMemoryFileSystem(clock, DigestHashFunction.SHA256) {
+          @Override
+          public boolean supportsSymbolicLinksNatively(PathFragment path) {
+            return false;
+          }
+        };
+    Scratch scratch = new Scratch(copyingFs);
+    Path workDir = scratch.dir("/sandbox/workdir");
+    Path written = scratch.file("/sandbox/workdir/pkg/written", "input");
+    Path untouched = scratch.file("/sandbox/workdir/pkg/untouched", "input");
+    SandboxContents contents =
+        createContentMap(
+            workDir,
+            ImmutableMap.of(
+                written.relativeTo(workDir), copyingFs.getPath("/source/written"),
+                untouched.relativeTo(workDir), copyingFs.getPath("/source/untouched")));
+    clock.advanceMillis(1);
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(workDir.getFileSystem().getPath("/"));
+
+    FileSystemUtils.appendIsoLatin1(written, "changed");
+    SandboxHelpers.updateContentMap(
+        workDir.getParentDirectory(), workDir, timestamp, contents);
+
+    assertThat(written.exists()).isFalse();
+    assertThat(untouched.exists()).isTrue();
+    assertThat(contents.dirMap().get("workdir").dirMap().get("pkg").fileMap().keySet())
+        .containsExactly("untouched");
+  }
+
+  /** Uses the native file system, as the change times after a move are up to the file system. */
+  @Test
+  public void updateContentMap_readsTreeBelowMovedDirectory(@TestParameter boolean moveWorkDir)
+      throws Exception {
+    Path root = TestUtils.createUniqueTmpDir(FileSystems.getNativeFileSystem());
+    Path source = root.getRelative("source");
+    source.createDirectory();
+    Path from = root.getRelative("sandbox/workdir/from");
+    Path to = root.getRelative(moveWorkDir ? "sandbox/workdir" : "sandbox/workdir/to");
+    Path workDir = root.getRelative("sandbox/workdir");
+    Map<PathFragment, Path> files = new HashMap<>();
+    for (Path dir : ImmutableList.of(from, to)) {
+      dir.getRelative("sub").createDirectoryAndParents();
+      for (String name : ImmutableList.of("both", "only_" + dir.getBaseName())) {
+        Path target = source.getRelative(dir.getBaseName() + "_" + name);
+        FileSystemUtils.createEmptyFile(target);
+        Path input = dir.getRelative("sub").getRelative(name);
+        input.createSymbolicLink(target);
+        files.put(input.relativeTo(workDir), target);
+      }
+    }
+    SandboxContents contents = createContentMap(workDir, files);
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(root);
+
+    // `sub` now has other entries, but neither its change time nor that of the symlinks is new.
+    Path aside = root.getRelative("sandbox/aside");
+    from.renameTo(aside);
+    to.deleteTree();
+    aside.renameTo(to);
+    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), workDir, timestamp, contents);
+
+    SandboxContents toContents = contents.dirMap().get("workdir");
+    if (!moveWorkDir) {
+      assertThat(toContents.dirMap().keySet()).containsExactly("to");
+      toContents = toContents.dirMap().get("to");
+    }
+    assertThat(toContents.dirMap().get("sub").fileMap()).isEmpty();
+    assertThat(to.getRelative("sub").getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
+  public void updateContentMap_doesNotReadUnchangedDirectories() throws Exception {
+    ManualClock clock = new ManualClock();
+    List<String> readDirs = new ArrayList<>();
+    InMemoryFileSystem trackingFs =
+        new InMemoryFileSystem(clock, DigestHashFunction.SHA256) {
+          @Override
+          public Collection<Dirent> readdir(PathFragment path, boolean followSymlinks)
+              throws IOException {
+            readDirs.add(path.getBaseName());
+            return super.readdir(path, followSymlinks);
+          }
+        };
+    Scratch scratch = new Scratch(trackingFs);
+    Path workDir = scratch.dir("/sandbox/workdir");
+    Path input = scratch.file("/sandbox/workdir/unchanged/sub/empty");
+    Map<PathFragment, Path> files = new HashMap<>();
+    files.put(input.relativeTo(workDir), null);
+    SandboxContents contents = createContentMap(workDir, files);
+    clock.advanceMillis(1);
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(workDir.getFileSystem().getPath("/"));
+
+    scratch.file("/sandbox/workdir/unexpected");
+    readDirs.clear();
+    SandboxHelpers.updateContentMap(
+        workDir.getParentDirectory(), workDir, timestamp, contents);
+
+    assertThat(readDirs).containsExactly("workdir");
+    assertThat(input.exists()).isTrue();
+  }
+
+  @Test
+  public void reusedSandbox_restoresDirectoryPermissions(
+      @TestParameter boolean inMemoryContents, @TestParameter({"0555", "0700", "0777"}) String mode)
+      throws Exception {
+    ManualClock clock = new ManualClock();
+    Scratch scratch = new Scratch(new InMemoryFileSystem(clock, DigestHashFunction.SHA256));
+    Path workDir = scratch.dir("/sandbox/workdir");
+    Path root = workDir.getParentDirectory();
+    Path pkg = scratch.dir("/sandbox/workdir/pkg");
+    Path sub = scratch.dir("/sandbox/workdir/pkg/sub");
+    Path input = scratch.file("/sandbox/workdir/pkg/sub/empty");
+    Map<PathFragment, Path> files = new HashMap<>();
+    files.put(input.relativeTo(workDir), null);
+    var inputs = new SandboxInputs(files, ImmutableMap.of(), ImmutableMap.of());
+    ImmutableList<Path> dirs = ImmutableList.of(workDir, pkg, sub);
+    for (Path dir : Iterables.concat(ImmutableList.of(root), dirs)) {
+      dir.chmod(0755);
+    }
+    SandboxContents contents = inMemoryContents ? createContentMap(workDir, files) : null;
+    clock.advanceMillis(1);
+    long timestamp = SandboxHelpers.takeContentMapTimestamp(workDir.getFileSystem().getPath("/"));
+
+    for (Path dir : dirs) {
+      dir.chmod(Integer.parseInt(mode, 8));
+    }
+    if (inMemoryContents) {
+      SandboxHelpers.updateContentMap(root, workDir, timestamp, contents);
+    }
+    SandboxHelpers.cleanExisting(
+        root,
+        inputs,
+        new LinkedHashSet<>(files.keySet()),
+        new LinkedHashSet<>(ImmutableList.of(PathFragment.create("pkg/sub"))),
+        workDir,
+        treeDeleter,
+        workDir,
+        contents);
+
+    for (Path dir : dirs) {
+      assertThat(dir.stat().getPermissions()).isEqualTo(0755);
+    }
+  }
+
+  @Test
+  public void cleanExisting_deletesSymlinkInPlaceOfEmptyInput() throws Exception {
+    // Creating the empty input would otherwise truncate the target of the symlink.
+    Path target = scratch.file("/source/file", "content");
+    PathFragment emptyInput = PathFragment.create("pkg/empty");
+    Path symlink = execRoot.getRelative(emptyInput);
+    symlink.getParentDirectory().createDirectory();
+    symlink.createSymbolicLink(target);
+    Map<PathFragment, Path> files = new HashMap<>();
+    files.put(emptyInput, null);
+    Set<PathFragment> inputsToCreate = new LinkedHashSet<>(files.keySet());
+
+    SandboxHelpers.cleanExisting(
+        execRoot.getParentDirectory(),
+        new SandboxInputs(files, ImmutableMap.of(), ImmutableMap.of()),
+        inputsToCreate,
+        new LinkedHashSet<>(ImmutableList.of(PathFragment.create("pkg"))),
+        execRoot,
+        treeDeleter);
+
+    assertThat(symlink.exists(Symlinks.NOFOLLOW)).isFalse();
+    assertThat(inputsToCreate).containsExactly(emptyInput);
+  }
+
+  private static SandboxContents createContentMap(Path workDir, Map<PathFragment, Path> files) {
+    return SandboxHelpers.createContentMap(
+        workDir,
+        /* execRoot= */ workDir,
+        new SandboxInputs(files, ImmutableMap.of(), ImmutableMap.of()),
+        SandboxOutputs.getEmptyInstance());
   }
 
   @Test
@@ -904,8 +1156,8 @@ public class SandboxHelpersTest {
     ManualClock clock = new ManualClock();
     Scratch scratch = new Scratch(new InMemoryFileSystem(clock, DigestHashFunction.SHA256));
     Path workDir = scratch.dir("/execroot");
-    Path unmodifiedFile = scratch.file("/execroot/api/unmodified.txt", "");
-    Path modifiedFile = scratch.file("/execroot/api/modified.txt", "");
+    Path unmodifiedFile = scratch.file("/execroot/api/unmodified.txt");
+    Path modifiedFile = scratch.file("/execroot/api/modified.txt");
     PathFragment unmodifiedInput = PathFragment.create("api/unmodified.txt");
     PathFragment modifiedInput = PathFragment.create("api/modified.txt");
     Map<PathFragment, Path> files = new HashMap<>();
@@ -924,7 +1176,7 @@ public class SandboxHelpersTest {
     Path unexpectedFile = scratch.file("/execroot/api/unexpected.txt", "unexpected");
     FileSystemUtils.appendIsoLatin1(modifiedFile, "modified");
 
-    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), timestamp, contents);
+    SandboxHelpers.updateContentMap(workDir.getParentDirectory(), execRoot, timestamp, contents);
 
     assertThat(unmodifiedFile.exists()).isTrue();
     assertThat(modifiedFile.exists()).isFalse();
@@ -1009,6 +1261,7 @@ public class SandboxHelpersTest {
 
       SandboxStash.stashSandbox(
           sandbox1,
+          execRoot,
           "Mnemonic",
           ImmutableMap.of(),
           SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
@@ -1074,6 +1327,7 @@ public class SandboxHelpersTest {
 
       SandboxStash.stashSandbox(
           sandbox1,
+          execRoot,
           "Mnemonic",
           ImmutableMap.of(),
           SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
@@ -1138,6 +1392,7 @@ public class SandboxHelpersTest {
 
         SandboxStash.stashSandbox(
             sandbox,
+            execRoot,
             "Mnemonic",
             ImmutableMap.of(),
             SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
@@ -1244,7 +1499,13 @@ public class SandboxHelpersTest {
       assertThat(stash).isNotNull();
 
       SandboxStash.stashSandbox(
-          sandbox1, "TestRunner", firstEnv, testOutputs, new SynchronousTreeDeleter(), null);
+          sandbox1,
+          execRoot,
+          "TestRunner",
+          firstEnv,
+          testOutputs,
+          new SynchronousTreeDeleter(),
+          null);
 
       Path stashDir = sandboxBase.getChild(SandboxStash.SANDBOX_STASH_BASE).getChild("TestRunner");
       Path stashedSandbox = Iterables.getOnlyElement(stashDir.getDirectoryEntries());
@@ -1337,6 +1598,60 @@ public class SandboxHelpersTest {
   }
 
   @Test
+  public void sandboxStash_reportsReuseIfTestDeletedItsRunfilesDir(
+      @TestParameter boolean inMemoryStashes) throws Exception {
+    SandboxOptions options =
+        Options.parse(
+                SandboxOptions.class,
+                "--reuse_sandbox_directories",
+                "--experimental_inmemory_sandbox_stashes=" + inMemoryStashes)
+            .getOptions();
+    Path sandboxBase = scratch.dir("/sandbox_stash_deleted_runfiles");
+    ImmutableMap<String, String> env =
+        ImmutableMap.of(
+            "TEST_WORKSPACE",
+            "ws",
+            "TEST_SRCDIR",
+            "bazel-out/bin/pkg/test.runfiles",
+            "TEST_TMPDIR",
+            "/tmp");
+    SandboxOutputs testOutputs =
+        SandboxOutputs.create(
+            ImmutableSet.of(PathFragment.create("test.log"), PathFragment.create("test.xml")),
+            ImmutableSet.of());
+
+    SandboxStash.initialize(sandboxBase, options, new SynchronousTreeDeleter());
+    try {
+      Path sandbox1 = scratch.dir("/sandbox_stash_deleted_runfiles/1");
+      Path workDir = scratch.dir("/sandbox_stash_deleted_runfiles/1/execroot/ws");
+      Path source = scratch.file("/source/stale", "stale");
+      Path stale = workDir.getChild("stale");
+      stale.createSymbolicLink(source);
+      if (inMemoryStashes) {
+        SandboxStash.setPathContents(
+            sandbox1, createContentMap(workDir, ImmutableMap.of(stale.relativeTo(workDir), source)));
+        SandboxStash.setLastModified(
+            sandbox1, stale.stat(Symlinks.NOFOLLOW).getLastChangeTimeNanos() + 1);
+      }
+      SandboxStash.stashSandbox(
+          sandbox1, execRoot, "TestRunner", env, testOutputs, treeDeleter, /* target= */ null);
+
+      Path sandbox2 = scratch.dir("/sandbox_stash_deleted_runfiles/2");
+      Optional<SandboxContents> taken =
+          SandboxStash.takeStashedSandbox(sandbox2, "TestRunner", env, testOutputs, null);
+
+      // Null would mean that there is nothing to clean up in the new sandbox.
+      assertThat(sandbox2.getRelative("execroot/ws/stale").exists()).isTrue();
+      assertThat(taken).isNotNull();
+    } finally {
+      SandboxStash.initialize(
+          sandboxBase,
+          Options.parse(SandboxOptions.class, "--noreuse_sandbox_directories").getOptions(),
+          null);
+    }
+  }
+
+  @Test
   public void sandboxStash_prefersStashFromSamePackage() throws Exception {
     SandboxOptions options =
         Options.parse(
@@ -1354,6 +1669,7 @@ public class SandboxHelpersTest {
         scratch.file(sandbox.getRelative("execroot/" + pkg + "/marker").getPathString());
         SandboxStash.stashSandbox(
             sandbox,
+            execRoot,
             "Mnemonic",
             ImmutableMap.of(),
             outputs,
@@ -1405,6 +1721,7 @@ public class SandboxHelpersTest {
 
       SandboxStash.stashSandbox(
           sandbox,
+          execRoot,
           "Mnemonic",
           ImmutableMap.of(),
           SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
@@ -1473,6 +1790,7 @@ public class SandboxHelpersTest {
 
                     SandboxStash.stashSandbox(
                         sandbox,
+                        execRoot,
                         "Mnemonic_" + threadId,
                         ImmutableMap.of(),
                         SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
@@ -1537,6 +1855,7 @@ public class SandboxHelpersTest {
               ImmutableSet.of(PathFragment.create("test.xml")), ImmutableSet.of());
       SandboxStash.stashSandbox(
           xmlSpawnSandbox,
+          execRoot,
           "TestRunner",
           ImmutableMap.of(),
           singleOutput,
@@ -1552,6 +1871,7 @@ public class SandboxHelpersTest {
       SandboxStash.setPathContents(abortedSandbox, new SandboxContents());
       SandboxStash.stashSandbox(
           abortedSandbox,
+          execRoot,
           "Mnemonic",
           ImmutableMap.of(),
           SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
