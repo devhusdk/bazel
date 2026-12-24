@@ -1,0 +1,74 @@
+name: repository cache gc check
+
+on:
+  push:
+    branches: [scratch-repo-cache-gc-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MSYS_NO_PATHCONV: "1"
+  MSYS2_ARG_CONV_EXCL: "*"
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install MSYS2 tools
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - name: Use JDK 21 for local_jdk
+        run: |
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      # Without bazel_repository_cache_test, which is tagged no_windows.
+      - name: Test
+        shell: bash
+        run: >-
+          bazel --output_user_root=C:/b test --test_output=errors --keep_going
+          --build_tests_only --verbose_failures --copt=-w --host_copt=-w
+          --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:DownloadCacheGcIntegrationTest
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-windows
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        run: >-
+          bazel test --test_output=errors --keep_going --build_tests_only --verbose_failures
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:RepositoryCacheTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository/cache:DownloadCacheGcIntegrationTest
+          //src/test/shell/bazel:bazel_repository_cache_test
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testlogs-macos
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
