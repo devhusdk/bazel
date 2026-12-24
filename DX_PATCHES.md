@@ -64,6 +64,8 @@ Cherry-picked as they are; drop each once a release carries it.
   the fix that 9.4.0-dx47 carried.
 - Map the param file path in the arguments of a path mapped C++ compile (682fe1bf167e), with the
   test of #32628. The sandbox has the file below `bazel-out/cfg`, so clang-cl didn't find it.
+- Store no `.` and `..` entries in in-memory directories (aa05f0978b, 5c2dd1f60b), which #33745
+  below builds on.
 
 The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
 #32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
@@ -255,6 +257,9 @@ One commit per PR, its head adapted to the base where needed.
   hidden lockfile in a cache (#33334), which `BazelRepositoryModule` now gives to
   `BazelLockFileModule`, as the commands couldn't depend on that module otherwise. A fork addition
   tests that the diff can be applied and gives the files that `tidy` writes.
+- Allocate the inodes of cached repos in memory on first lookup (#33745). Goes on top of the two
+  master commits that drop the `.` and `..` entries. Adapted: injecting a repo again only replaces
+  its tree in memory and keeps the files it has downloaded if its contents are the same.
 
 ## Fork patches
 
@@ -625,32 +630,30 @@ Dropped in dx6, with what replaces them:
 
 Carried on 9.4.0-dxN, not here:
 
-- Already in 10.0.0rc4: the Windows `sh_binary` launcher bash fix, the JSON worker output parse
-  fix, the idle server ping fix, and the earlier master cherry-picks that rc4 contains.
-- Closed upstream: treat remote repo contents cache hits with lost files as misses (#33001), skip
-  only the repository cache entries in use (#33323), Merkle subtree keying by exec path and
-  contents (#33408, #33409), MSVC params file quoting (#31570), lockfile write invalidation
-  (#33136).
-- Covered by a carried PR: removal of empty repo contents cache hash directories (#33310, part of
-  #33172 here).
+- Already in the base: the Windows `sh_binary` launcher bash fix, the JSON worker output parse
+  fix, the idle server ping fix, MSVC params file quoting (#31570), and the earlier master
+  cherry-picks that it contains.
+- Closed upstream: reuse of Merkle subtrees with equal contents (#33409). In-flight subtrees keyed
+  by exec path (#33408): the base does it for uploads. Lockfile write invalidation (#33136): the
+  hidden lockfile is no longer in Skyframe (#33334, above); a write to `MODULE.bazel.lock` still
+  invalidates.
+- Covered by other patches here:
+  - remote repo contents cache hits with lost files as misses (#33001): the repo is fetched again;
+  - skipping only the repository cache entries in use (#33323): part of #33000;
+  - removal of empty repo contents cache hash directories (#33310) and holding entry locks only
+    during commands: the leases of #33172;
+  - local resource reservation: `--experimental_prevent_local_action_starvation` (#33858);
+  - shared copies for the hard links of Windows worker sandboxes: `bazel-workers/_inputs`.
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
   transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
-  `--experimental_strict_java_deps` (general version: #33253),
-  `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
-  (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
-  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
-  during commands, the
-  low-local-priority queue and local resource reservation, the remote cache recheck after a long
-  wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
-  request and upload limits, in-memory reuse of remote repo contents cache hits across commands
-  and their storage in the local repo contents cache and disk cache, shared copies for Windows
-  worker sandbox hard links, hardlink-sandbox execroot reuse, download cache GC at command end,
-  concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
-  `remote_repo_contents_cache_test`.
-
-Not carried yet:
-
-- Allocate cached repository inodes on first lookup (#33745): opened on 2026-12-21 and not reviewed
-  upstream. Look at it again once it is.
+  `--experimental_strict_java_deps` (general version for the first: #33253),
+  `--experimental_exclude_xcode_from_exec_config`, `--repo_contents_cache_gc_keep_recent` (the size
+  limit here also deletes recently used entries), the low-local-priority queue, the remote cache
+  recheck after a long wait, refusing cached downloads, the disk cache write limit, the remote repo
+  contents cache request and upload limits, reuse of remote repo contents cache hits in memory
+  without another lookup once Skyframe dropped its state, and their storage in the local repo
+  contents cache and disk cache, hardlink-sandbox execroot reuse, download cache GC at command end
+  (here it only runs when the server is idle), and concurrent `xcode_configure` queries (moved to
+  apple_support#722).
