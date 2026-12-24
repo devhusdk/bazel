@@ -256,11 +256,6 @@ public class Retrier {
     this.sleeper = sleeper;
   }
 
-  /** Returns the scheduler that runs delayed retries. */
-  ListeningScheduledExecutorService getScheduler() {
-    return retryService;
-  }
-
   /**
    * Returns an id identifying a new logical call. When non-null it is propagated to the gRPC {@link
    * Context} (wrapped in a {@link RpcLogContext}, together with the attempt number) around each
