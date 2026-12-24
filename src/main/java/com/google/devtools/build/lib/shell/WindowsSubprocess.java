@@ -22,10 +22,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.Cleaner;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -179,7 +179,7 @@ public class WindowsSubprocess implements Subprocess {
 
   private final NativeState nativeState;
   private final Cleaner.Cleanable cleanable;
-  private final Future<WaitResult> processFuture;
+  private final CompletableFuture<WaitResult> processFuture;
   private final long timeoutMillis;
   private boolean timedout = false;
 
@@ -205,7 +205,7 @@ public class WindowsSubprocess implements Subprocess {
     this.timeoutMillis = timeoutMillis <= 0 ? -1 : timeoutMillis;
     // Every Windows process we start consumes a thread here. This is suboptimal, but seems to be
     // the sanest way to reconcile WaitForMultipleObjects() and Java-style interruption.
-    processFuture = WAITER_POOL.submit(this::waiterThreadFunc);
+    processFuture = CompletableFuture.supplyAsync(this::waiterThreadFunc, WAITER_POOL);
   }
 
   // Waits for the process to finish.
@@ -277,6 +277,12 @@ public class WindowsSubprocess implements Subprocess {
       // checked exceptions.
       throw new IllegalStateException("Unexpected exception", e);
     }
+  }
+
+  @Override
+  public CompletableFuture<?> onExit() {
+    // If waiting failed, we can't know more about the process, so isAlive() returns false, too.
+    return processFuture.handle((result, e) -> null);
   }
 
   @Override

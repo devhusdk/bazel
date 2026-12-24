@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.SortedMap;
+import java.util.concurrent.CompletableFuture;
 
 /** Utilities that come in handy when unit-testing the worker code. */
 public class WorkerTestUtils {
@@ -267,6 +268,7 @@ public class WorkerTestUtils {
     private final InputStream inputStream;
     private final ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
     private final ByteArrayInputStream errStream = new ByteArrayInputStream(new byte[0]);
+    private final CompletableFuture<Void> exit = new CompletableFuture<>();
     private boolean wasDestroyed = false;
 
     /** Creates a fake Subprocess that writes {@code bytes} to its "stdout". */
@@ -304,6 +306,7 @@ public class WorkerTestUtils {
       }
 
       wasDestroyed = true;
+      exit.complete(null);
       return true;
     }
 
@@ -325,6 +328,11 @@ public class WorkerTestUtils {
     @Override
     public void waitFor() throws InterruptedException {
       // Do nothing.
+    }
+
+    @Override
+    public CompletableFuture<?> onExit() {
+      return exit;
     }
 
     @Override

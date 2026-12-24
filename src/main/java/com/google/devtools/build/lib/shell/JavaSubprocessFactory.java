@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ProcessBuilder.Redirect;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -95,6 +96,11 @@ public class JavaSubprocessFactory implements SubprocessFactory {
         // sole caller assumes that waitFor only exits when the process is gone (or throws).
         process.waitFor();
       }
+    }
+
+    @Override
+    public CompletableFuture<?> onExit() {
+      return process.onExit();
     }
 
     @Override

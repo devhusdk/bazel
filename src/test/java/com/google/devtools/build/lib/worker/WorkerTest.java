@@ -42,6 +42,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -304,5 +306,213 @@ public final class WorkerTest {
 
     WorkResponse readResponse = testWorker.getResponse(0);
     assertThat(readResponse).isEqualTo(WorkResponse.getDefaultInstance());
+  }
+
+  /**
+   * The output of a worker, whose reads block until there is data, like those of a pipe. Closing it
+   * doesn't end a read, as is the case if a child of the worker still has the pipe open.
+   */
+  private static class BlockingStream extends InputStream {
+    private final ByteArrayOutputStream data = new ByteArrayOutputStream();
+    private int position = 0;
+    private boolean atEnd = false;
+    private boolean blocked = false;
+    private Thread readerThread = null;
+
+    synchronized void write(String s) {
+      data.writeBytes(s.getBytes(UTF_8));
+      blocked = false;
+      notifyAll();
+    }
+
+    synchronized void end() {
+      atEnd = true;
+      notifyAll();
+    }
+
+    /** Waits until a thread needs more data than there is. */
+    synchronized void awaitBlocked() throws InterruptedException {
+      while (!blocked) {
+        wait();
+      }
+    }
+
+    synchronized Thread getReaderThread() {
+      return readerThread;
+    }
+
+    /** Fails, so that a worker that waits for data in any other way than by reading fails, too. */
+    @Override
+    public synchronized int available() throws IOException {
+      if (readerThread == null) {
+        blocked = true;
+        notifyAll();
+      }
+      throw new IOException("available() can't tell when there is data");
+    }
+
+    @Override
+    public int read() throws IOException {
+      byte[] b = new byte[1];
+      return read(b, 0, 1) == -1 ? -1 : b[0] & 0xff;
+    }
+
+    @Override
+    public synchronized int read(byte[] b, int off, int len) throws IOException {
+      readerThread = Thread.currentThread();
+      while (position == data.size() && !atEnd) {
+        blocked = true;
+        notifyAll();
+        try {
+          wait();
+        } catch (InterruptedException e) {
+          throw new AssertionError("A read of a pipe can't be interrupted", e);
+        }
+      }
+      int count = Math.min(len, data.size() - position);
+      if (count == 0) {
+        return -1;
+      }
+      System.arraycopy(data.toByteArray(), position, b, off, count);
+      position += count;
+      return count;
+    }
+  }
+
+  private TestWorker createTestWorker(InputStream output) throws Exception {
+    WorkerKey key = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Path logFile = fs.getPath("/outputbase/bazel-workers/test-log-file.log");
+    TestWorker worker =
+        new TestWorker(key, 1, key.getExecRoot(), logFile, new FakeSubprocess(output), options);
+    worker.prepareExecution(
+        null, null, key.getWorkerFilesWithDigests().keySet(), ImmutableMap.of());
+    workerForCleanup = worker;
+    return worker;
+  }
+
+  /** Calls getResponse() on a new thread. */
+  private static final class ResponseWaiter {
+    private final FutureTask<WorkResponse> response;
+    private final Thread thread;
+
+    ResponseWaiter(TestWorker worker) {
+      response = new FutureTask<>(() -> worker.getResponse(0));
+      thread = new Thread(response);
+      thread.start();
+    }
+
+    WorkResponse get() throws Exception {
+      return response.get();
+    }
+
+    void interruptAndCheck() {
+      thread.interrupt();
+      ExecutionException e = assertThrows(ExecutionException.class, response::get);
+      assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
+    }
+  }
+
+  private static WorkResponse responseWithOutput(String output) {
+    return WorkResponse.newBuilder().setOutput(output).build();
+  }
+
+  @Test
+  public void testGetResponse_responseArrivesWhileWaiting_success() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+
+    for (String name : new String[] {"first", "second"}) {
+      ResponseWaiter waiter = new ResponseWaiter(testWorker);
+      output.awaitBlocked();
+      output.write("{\"output\":\"" + name + "\"}\n");
+      assertThat(waiter.get()).isEqualTo(responseWithOutput(name));
+    }
+
+    output.end();
+  }
+
+  @Test
+  public void testGetResponse_interrupted_nextCallTakesLateResponse() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+    ResponseWaiter waiter = new ResponseWaiter(testWorker);
+    output.awaitBlocked();
+    waiter.interruptAndCheck();
+
+    output.write("{\"output\":\"late\"}\n{\"output\":\"next\"}\n");
+
+    assertThat(testWorker.getResponse(0)).isEqualTo(responseWithOutput("late"));
+    assertThat(testWorker.getResponse(0)).isEqualTo(responseWithOutput("next"));
+    output.end();
+  }
+
+  @Test
+  public void testGetResponse_interruptedInMidResponse_throws() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+    output.write("{\"output\":\"par");
+    ResponseWaiter waiter = new ResponseWaiter(testWorker);
+    output.awaitBlocked();
+
+    waiter.interruptAndCheck();
+
+    // The reader has to end when the worker does.
+    testWorker.destroy();
+    output.end();
+    output.getReaderThread().join();
+  }
+
+  @Test
+  public void testGetResponse_processExitsButOutputStaysOpen_returnsNull() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+    ResponseWaiter waiter = new ResponseWaiter(testWorker);
+    output.awaitBlocked();
+
+    testWorker.getFakeSubprocess().destroy();
+
+    assertThat(waiter.get()).isNull();
+    // This must not wait for the read, which is still blocked.
+    testWorker.destroy();
+    output.end();
+    output.getReaderThread().join();
+  }
+
+  @Test
+  public void testGetResponse_processExitsInMidResponse_throws() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+    output.write("{\"output\":\"par");
+    ResponseWaiter waiter = new ResponseWaiter(testWorker);
+    output.awaitBlocked();
+
+    testWorker.getFakeSubprocess().destroy();
+    output.end();
+
+    ExecutionException e = assertThrows(ExecutionException.class, waiter::get);
+    assertThat(e).hasCauseThat().isInstanceOf(IOException.class);
+    assertThat(testWorker.getRecordingStreamMessage()).isEqualTo("{\"output\":\"par");
+  }
+
+  @Test
+  public void testGetResponse_garbage_isRecorded() throws Exception {
+    String garbage = "Exception in thread \"main\"\n";
+    TestWorker testWorker = createTestWorker(garbage.getBytes(UTF_8), JSON);
+
+    assertThrows(IOException.class, () -> testWorker.getResponse(0));
+
+    assertThat(testWorker.getRecordingStreamMessage()).isEqualTo(garbage);
+  }
+
+  @Test
+  public void testDestroy_idleWorker_endsReaderThread() throws Exception {
+    BlockingStream output = new BlockingStream();
+    TestWorker testWorker = createTestWorker(output);
+    output.write("{\"output\":\"done\"}\n");
+    assertThat(testWorker.getResponse(0)).isEqualTo(responseWithOutput("done"));
+
+    testWorker.destroy();
+
+    output.getReaderThread().join();
   }
 }

@@ -599,6 +599,11 @@ Not filed yet:
   `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails.
   A toolchain error in a dependency now keeps its own code instead of a generic one. The command
   still exits with 1; on master, it exits with 36 if the cause is an I/O error.
+- Read the responses of singleplex workers in a thread per worker that blocks, as for multiplex
+  workers, instead of checking every 10 ms, which made almost every request take at least that long.
+  On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on master) 1.94 and
+  0.40 s if each needs about 0.1 ms, 3.23 and 1.53 s for 1 to 8 ms, and 9.23 and 7.73 s for 12 to
+  50 ms. 100 idle workers mean 100 more threads, with no measurable difference in memory.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

@@ -17,6 +17,7 @@ package com.google.devtools.build.lib.shell;
 import java.io.Closeable;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.CompletableFuture;
 import javax.annotation.Nullable;
 
 /** A process started by Bazel. */
@@ -47,6 +48,12 @@ public interface Subprocess extends Closeable {
 
   /** Waits for the process to finish. */
   void waitFor() throws InterruptedException;
+
+  /**
+   * Returns a future that completes when the process has finished, no matter how. This can happen
+   * before its output streams reach their end, because other processes may still hold them open.
+   */
+  CompletableFuture<?> onExit();
 
   /**
    * Returns a stream into which the stdin of the process can be written, or null if the stdin was
