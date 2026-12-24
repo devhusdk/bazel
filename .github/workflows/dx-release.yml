@@ -4,6 +4,11 @@
 # version because the suffix after the single hyphen is one word.
 # Binaries are built like upstream's release binaries (//src:bazel, -c opt, embedded JDK, stamped
 # with --embed_label) and named like upstream's so Bazelisk's fork syntax `devhusdk/<version>` works.
+#
+# To release: start a run with publish=false. If a job fails because of GitHub, for example because no
+# macOS machine was free, `gh run rerun <run ID> --failed` repeats only that job once the run has ended.
+# When all jobs are green, start a run on the same commit with the same tag, publish=true and
+# from_run=<run ID>. It publishes those binaries and builds nothing.
 name: dx release
 
 on:
@@ -18,6 +23,9 @@ on:
         description: "Create the GitHub release, or replace the assets of an existing one"
         type: boolean
         default: false
+      from_run:
+        description: "ID of a dry run of the same commit and tag: publish its binaries, build and test nothing"
+        default: ""
 
 permissions:
   contents: read
@@ -33,6 +41,7 @@ env:
 
 jobs:
   test-linux:
+    if: ${{ !inputs.from_run }}
     runs-on: ubuntu-22.04
     timeout-minutes: 300
     env:
@@ -145,6 +154,7 @@ jobs:
           if-no-files-found: ignore
 
   test-windows:
+    if: ${{ !inputs.from_run }}
     runs-on: windows-2022
     timeout-minutes: 300
     env:
@@ -191,6 +201,7 @@ jobs:
           if-no-files-found: ignore
 
   build:
+    if: ${{ !inputs.from_run }}
     strategy:
       fail-fast: false
       matrix:
@@ -277,6 +288,7 @@ jobs:
   # It runs the CI build of a pinned rules_dx commit and must not have secrets, because the cache keeps
   # strings of the training. setup-bazel only works from the root of the workspace, so that is rules_dx.
   build-linux:
+    if: ${{ !inputs.from_run }}
     strategy:
       fail-fast: false
       matrix:
@@ -373,22 +385,60 @@ jobs:
           "$bin" --ignore_all_rc_files build //:g @bazel_tools//tools/jdk:proguard_allowlister
 
   release:
-    if: ${{ inputs.publish }}
+    # With from_run the needed jobs are skipped, and a step checks that the dry run was successful.
+    if: >-
+      ${{ !cancelled() && inputs.publish && (inputs.from_run ||
+      (needs.build.result == 'success' && needs.build-linux.result == 'success' &&
+      needs.test-linux.result == 'success' && needs.test-windows.result == 'success')) }}
     needs: [build, build-linux, test-linux, test-windows]
     runs-on: ubuntu-22.04
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.from_run }}
         with:
           # Only the binaries: failed test jobs also upload testlogs-* artifacts, which would
           # otherwise be merged into dist/ and published.
           pattern: bazel-*
           path: dist
           merge-multiple: true
+      # download-artifact only warns if an artifact doesn't have the digest that its upload recorded.
+      - name: Check the dry run and download its binaries
+        if: inputs.from_run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM_RUN: ${{ inputs.from_run }}
+        run: |
+          [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "from_run '$FROM_RUN' is not a run ID" >&2; exit 1; }
+          run="repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN"
+          actual=$(gh api "$run" --jq '"\(.path | sub("@.*"; "")) \(.head_sha) \(.status) \(.conclusion)"')
+          expected=".github/workflows/dx-release.yml $GITHUB_SHA completed success"
+          [[ "$actual" == "$expected" ]] || { echo "run is '$actual', not '$expected'" >&2; exit 1; }
+          mkdir dist
+          for platform in darwin-arm64 darwin-x86_64 linux-arm64 linux-x86_64 windows-arm64 windows-x86_64; do
+            # A job that was run again can have left an older artifact with the same name.
+            artifact=$(gh api "$run/artifacts?name=bazel-$platform&per_page=100" \
+              --jq '.artifacts | max_by(.created_at) | select(. != null and (.expired | not)) | "\(.id) \(.digest)"')
+            [[ "$artifact" =~ ^([0-9]+)\ sha256:([0-9a-f]{64})$ ]] ||
+              { echo "The run has no bazel-$platform with a digest: '$artifact'" >&2; exit 1; }
+            zip="$RUNNER_TEMP/$platform.zip"
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${BASH_REMATCH[1]}/zip" > "$zip"
+            sha256sum -c <<< "${BASH_REMATCH[2]}  $zip"
+            unzip -d dist "$zip"
+          done
+      # The tag of a run is only in the names of its binaries, which are made from the same variable
+      # as their build label.
+      - name: Check that all binaries of this tag are there
+        shell: bash
+        run: |
+          diff <(ls dist | LC_ALL=C sort) <(printf "bazel-$TAG-%s\n" darwin-arm64 darwin-x86_64 \
+            linux-arm64 linux-x86_64 windows-arm64.exe windows-x86_64.exe | LC_ALL=C sort)
       - name: Checksums
         working-directory: dist
         run: |
