@@ -1350,6 +1350,34 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void useLinkedEntryWithoutFetching_locksAnOldLayoutWithSeveralPathsOnce()
+      throws Exception {
+    var cachePath = newCachePath();
+    var old = addOldLayoutEntry(cachePath, hashOf("a"), uuidOf("a"), 1);
+    var otherPath = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("cache");
+    otherPath.createSymbolicLink(cachePath);
+    var repoRoots = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var link = repoRoots.getChild("link");
+    link.createSymbolicLink(old);
+    var otherLink = repoRoots.getChild("other_link");
+    otherLink.createSymbolicLink(otherPath.getRelative(old.relativeTo(cachePath)));
+    var cache = newCache(cachePath);
+
+    cache.startCommand();
+    assertThat(cache.useLinkedEntryWithoutFetching("link", link)).isTrue();
+    assertThat(cache.useLinkedEntryWithoutFetching("other_link", otherLink)).isTrue();
+    assertOldLayoutIsInUse(cachePath);
+    cache.endCommand();
+    assertOldLayoutIsNotInUse(cachePath);
+
+    // A later command locks the caches of all links at its start.
+    cache.startCommand();
+    assertOldLayoutIsInUse(cachePath);
+    cache.endCommand();
+    assertOldLayoutIsNotInUse(cachePath);
+  }
+
+  @Test
   public void useLinkedEntryWithoutFetching_usesAnOldLayoutEntryThatCannotBeLocked()
       throws Exception {
     var cachePath = newCachePath();

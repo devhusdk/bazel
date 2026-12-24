@@ -58,6 +58,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
@@ -358,11 +359,15 @@ public final class LocalRepoContentsCache {
 
   /**
    * The cache-wide locks of older Bazel versions that the running command holds shared, as commands
-   * of these versions do, by the path of the cache. Their garbage collection and that of this
-   * version only delete entries in the old layout while no command holds the lock.
+   * of these versions do, by the {@link #directoryKey} of the cache. Their garbage collection and
+   * that of this version only delete entries in the old layout while no command holds the lock.
    */
   @GuardedBy("this")
-  private final Map<Path, FileSystemLock> oldLayoutLocks = new HashMap<>();
+  private final Map<Object, FileSystemLock> oldLayoutLocks = new HashMap<>();
+
+  /** The paths, as repos link to them, of the caches that {@link #oldLayoutLocks} covers. */
+  @GuardedBy("this")
+  private final Set<Path> lockedOldLayouts = new HashSet<>();
 
   private boolean readOnlyRequested;
 
@@ -680,11 +685,24 @@ public final class LocalRepoContentsCache {
   /** Keeps the entries in the layout of older Bazel versions until the running command ends. */
   @GuardedBy("this")
   private void lockOldLayout(Path cachePath) throws IOException, InterruptedException {
-    // Locking it twice fails, and on POSIX this would release the lock this process holds.
-    if (commandLeases != null && !oldLayoutLocks.containsKey(cachePath)) {
-      oldLayoutLocks.put(
-          cachePath, FileSystemLock.get(cachePath.getChild(LOCK_PATH), LockMode.SHARED));
+    if (commandLeases == null || lockedOldLayouts.contains(cachePath)) {
+      return;
     }
+    // Repos can link to the same cache through different paths. The JVM throws if a process locks a
+    // file twice, and on POSIX, closing the second channel would release the first lock.
+    Object key = directoryKey(cachePath);
+    if (!oldLayoutLocks.containsKey(key)) {
+      oldLayoutLocks.put(key, FileSystemLock.get(cachePath.getChild(LOCK_PATH), LockMode.SHARED));
+    }
+    lockedOldLayouts.add(cachePath);
+  }
+
+  /** Returns a key that is the same for all paths of an existing directory. */
+  private static Object directoryKey(Path dir) throws IOException {
+    java.nio.file.Path nioPath = dir.getPathFile().toPath();
+    Object fileKey = Files.readAttributes(nioPath, BasicFileAttributes.class).fileKey();
+    // Windows has no file keys, but there the real path also has the letter case on disk.
+    return fileKey != null ? fileKey : nioPath.toRealPath();
   }
 
   private static Lease startLease(Path entriesPath, Set<String> entries)
@@ -733,15 +751,16 @@ public final class LocalRepoContentsCache {
     commandLeases = null;
     ending.forEach(LocalRepoContentsCache::endLease);
     oldLayoutLocks.forEach(
-        (cachePath, lock) -> {
+        (key, lock) -> {
           try {
             lock.close();
           } catch (IOException e) {
             logger.atWarning().withCause(e).log(
-                "Could not unlock the old layout of the repo contents cache %s", cachePath);
+                "Could not unlock the old layout of the repo contents cache %s", key);
           }
         });
     oldLayoutLocks.clear();
+    lockedOldLayouts.clear();
   }
 
   private static void endLease(Path entriesPath, Lease ending) {
@@ -886,7 +905,7 @@ public final class LocalRepoContentsCache {
       }
     }
     for (Path contentsDir : oldLayoutEntryOfRepo.values()) {
-      if (oldLayoutLocks.containsKey(entriesPathOf(contentsDir))) {
+      if (lockedOldLayouts.contains(entriesPathOf(contentsDir))) {
         touchAtMostHourly(entryOf(contentsDir));
       }
     }
