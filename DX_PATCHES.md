@@ -165,7 +165,8 @@ One commit per PR, its head adapted to the base where needed.
   the `hasExactSymlinkTarget` API of 10.0.0rc4, which the fork keeps beside the base's
   `readSymbolicLinkRaw`.
 - Wait for materializations that outlive their callers before deleting a repo (#33734, fixes
-  #33733). Without it, refetching a repo can fail with "Directory not empty".
+  #33733). Without it, refetching a repo can fail with "Directory not empty", or leave a marker file
+  behind that makes a deleted repo count as up to date.
 - Fix modification times for standalone gzip extraction (#32327). Without it, extracting taplo's
   `.gz` fails with "Invalid argument".
 - Replace the hardcoded `-g0` of the exec transition with toolchain features (#29048, fixes #13308
@@ -175,7 +176,8 @@ One commit per PR, its head adapted to the base where needed.
   `CppSysrootTest.testExecCoptsAreTheHostCopts` is the fork's test for it.
 - Key configurations by the platform an alias in `--platforms` points to (#33736, fixes #33735),
   so an alias and its platform no longer get conflicting configurations with one output
-  directory. Replaces the fork's `--experimental_resolve_platform_aliases`, by default.
+  directory. Replaces the fork's `--experimental_resolve_platform_aliases`, by default. A
+  `platform_mappings` entry that sets `--platforms` itself keeps its platform.
 - With the legacy platform-in-output-dir heuristic, the default, a configuration whose platform
   isn't the baseline's has the platform label in its `-ST-<hash>` unless an
   `--override_platform_cpu_name` entry names it (#33760, fixes #33759). Same-named platforms
@@ -243,9 +245,9 @@ One commit per PR, its head adapted to the base where needed.
   them excludes directories, an incremental build reused the package with the target of the old
   match. The node now keeps a digest over the sorted matches of each glob instead of every path.
   Replaces the fork's own digest of the union (devhusdk/bazel#131), which had this bug too.
-- Prefer IPv6 in the Python integration tests on macOS only if there is a route to IPv6 addresses
-  (#33836). macOS lists a default route for each tunnel interface, so tests that need the registry
-  failed with "No route to host" on GitHub's macOS runners.
+- Prefer IPv6 in the integration tests on macOS only if there is a route to IPv6 addresses (Python:
+  #33836, shell and Java: #33923). macOS lists a default route for each tunnel interface, so tests
+  that need the registry failed with "No route to host" on GitHub's macOS runners.
 
 ## Fork patches
 
@@ -312,8 +314,29 @@ Filed upstream:
   Windows runner with a local cache, and 2.2 s instead of 91.2 s on Linux with a 10 ms round trip
   (devhusdk/bazel run 51320105033).
 
+- Don't hold a Skyframe thread while a repo waits for a download (#33853, issue #33852).
+  `--experimental_max_background_repo_downloads` limits how many downloads run without one; 0 turns
+  this off.
+- Log source directories from their metadata in the compact execution log (#33833), instead of
+  reading and digesting all their files again on the thread of the first action that uses them.
+- Handle a crash while the previous command is finished like any other crash (#33810). It escaped
+  the command dispatcher.
+- Resolve labels in platform `flags` against the platform's repository (#33818).
+- Read a file of 1 MiB or more once to digest it, not once per symlink that leads to it (#33902).
+- Always expose `Action.execution_info` to Starlark (#33950, issue #33949), not only with
+  `--experimental_google_legacy_api`.
+- Ignore the `Class-Path` of jars on the compile class path (#33915, issue #12968). With
+  `-Xlint:path`, each missing file it names gave a warning, or an error with `-Werror`.
+- Reset `--experimental_use_llvm_covmap` in the exec transition (#33919, issue #33918), so tools of
+  targets that set it share the regular exec configuration.
+- Document that `rdeps` loads the whole universe for every depth (#33904, issue #13190).
+- Fix a hang of `MerkleTreeComputerTest` (#33732). Only the test was wrong.
+
 Not filed yet:
 
+- Use the same Bash path in a nested Bazel on Windows. If `BAZEL_SH` isn't set, the client detected
+  Bash with backslashes in its path and a client under `bazel run` read it with forward slashes, so
+  each restarted the server of the other.
 - Remote repo contents cache: keep the files that were downloaded for a repo if a later command
   looks the repo up again and gets the same contents. After `--nokeep_state_after_build`, every
   repo served from memory was looked up again and its directory deleted. On Windows, that fails if
@@ -322,8 +345,9 @@ Not filed yet:
   prefetch and after a command without a cache. Files that were added to the directory, e.g. a
   `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
   changed contents), but moves the directory away first; drop this once it lands.
-- Let an interrupt end the wait for the remote cache's capabilities. A cancelled build no longer
-  prints "Remote Cache: java.lang.InterruptedException".
+- Let an interrupt end the wait for the remote cache's capabilities (#33822, issue #33856), also for
+  the actions that wait for the request of another one. A cancelled build no longer prints "Remote
+  Cache: java.lang.InterruptedException".
 - End a remote cache download whose blob has arrived in full and matches its digest, even if the
   server doesn't end the call. Bazel gives it one second and then cancels the call. It waited for
   `--remote_grpc_download_idle_timeout` (60 s): 30 downloads of a rules_dx server took that much
@@ -439,9 +463,9 @@ Not filed yet:
   message.
 - Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
   find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
-  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
-  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
-  stops with an error that names the path.
+  the code page that its `java.exe` reads it in (#33935, issue #33907): UTF-8 if the manifest of
+  `java.exe` sets that, otherwise the ANSI code page. If that code page lacks a character of the
+  classpath, the launcher stops with an error that names the path.
 - Delete the outputs of a rewound action that fails or loses an input. With `--keep_going` and the
   remote cache losing an output, an action rewound twice could fail the second time while another
   action, which had read the output's metadata before that, used the partial file. Its wrong result
@@ -518,8 +542,9 @@ Not filed yet:
   unless its options failed to parse. On a full disk, no command can write its lease in the repo
   contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
   never runs. Needs none of the patches above.
-- Restart idle persistent workers when a repo links to another directory than before, because its
-  entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
+- Restart persistent workers when a repo links to another directory than before, because its entry
+  in the repo contents cache was deleted or `bazel fetch --force` added a new one (#33948, issue
+  #33947). Active workers, multiplex ones too, are replaced once they are returned. The key of
   a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
   directory, also after garbage collection deleted it. Needs none of the patches above.
 - Lease the entries that repos still link in the repo contents cache of an earlier
@@ -542,10 +567,10 @@ Not filed yet:
   message overflows: at 2 to 4 GiB/s, or within less than a millisecond. The time left out full
   minutes, so slow ones crashed too: 1 GiB in 60.4 s counted as 2.5 GiB/s, and exactly 60 s divided
   by zero.
-- Run a test tagged `no-coverage` without coverage collection when coverage is enabled. Its action
-  gets no coverage inputs, outputs or environment and has the same key as without
-  `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests and share
-  the results of tagged ones, unless they use binaries that are built differently for coverage.
+- Run a test tagged `no-coverage` without coverage collection when coverage is enabled (#33885,
+  issue #33884). Its action gets no coverage inputs, outputs or environment and has the same key as
+  without `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests
+  and share the results of tagged ones, unless they use binaries that are built differently for coverage.
   Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
   second command to run them. If no test and no baseline has coverage, the missing report is now a
   warning instead of an error.
