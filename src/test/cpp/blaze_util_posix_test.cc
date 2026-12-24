@@ -16,6 +16,7 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 
+#include <signal.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -27,6 +28,7 @@
 
 #include "src/main/cpp/blaze_util.h"
 #include "src/main/cpp/blaze_util_platform.h"
+#include "src/main/cpp/util/path_platform.h"
 #include "googletest/include/gtest/gtest.h"
 
 namespace blaze {
@@ -207,6 +209,55 @@ TEST_F(UnlimitResourcesTest, Coredumps) {
     Die("UnlimitCoredumps did not increase the soft RLIMIT_CORE to the system "
         "limit\n");
   }
+}
+
+// A server can leave processes behind in its process group, for example a
+// daemon that a workspace status command started.
+TEST(VerifyServerProcessTest, IgnoresProcessesTheServerLeftBehind) {
+  int pid_pipe[2];
+  int exit_pipe[2];
+  ASSERT_EQ(0, pipe(pid_pipe));
+  ASSERT_EQ(0, pipe(exit_pipe));
+
+  const pid_t server = fork();
+  ASSERT_NE(-1, server);
+  if (server == 0) {
+    // Like the real server, lead an own process group.
+    setsid();
+    // Only the test keeps this end open, so that closing it is noticed.
+    close(exit_pipe[1]);
+    const pid_t child = fork();
+    if (child == 0) {
+      pause();
+      _exit(EXIT_SUCCESS);
+    }
+    if (write(pid_pipe[1], &child, sizeof child) != sizeof child) {
+      _exit(EXIT_FAILURE);
+    }
+    // Exit when the test closes its end of the pipe.
+    char c;
+    _exit(read(exit_pipe[0], &c, 1) == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
+  }
+
+  pid_t child;
+  ASSERT_EQ(sizeof child, read(pid_pipe[0], &child, sizeof child));
+  ASSERT_NE(-1, child);
+  const blaze_util::Path output_base(testing::TempDir());
+  EXPECT_TRUE(VerifyServerProcess(server, output_base));
+
+  close(exit_pipe[1]);
+  int status;
+  ASSERT_EQ(server, waitpid(server, &status, 0));
+  EXPECT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(EXIT_SUCCESS, WEXITSTATUS(status));
+  // The child is still there, and still in the group of the server.
+  EXPECT_EQ(server, getpgid(child));
+  EXPECT_FALSE(VerifyServerProcess(server, output_base));
+
+  EXPECT_EQ(0, kill(child, SIGKILL));
+  close(pid_pipe[0]);
+  close(pid_pipe[1]);
+  close(exit_pipe[0]);
 }
 
 }  // namespace blaze

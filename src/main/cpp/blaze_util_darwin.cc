@@ -252,7 +252,11 @@ bool VerifyServerProcess(int pid, const blaze_util::Path &output_base) {
   // TODO(lberki): This only checks for the process's existence, not whether
   // its start time matches. Therefore this might accidentally kill an
   // unrelated process if the server died and the PID got reused.
-  return killpg(pid, 0) == 0;
+  //
+  // The server leads its own process group, but the group can outlive it: a
+  // child of the server, or a process that such a child left behind, stays in
+  // the group. So ask for the process, not for the group.
+  return kill(pid, 0) == 0;
 }
 
 std::string ParseProcStatDiagnosis(absl::string_view /*statline*/,
