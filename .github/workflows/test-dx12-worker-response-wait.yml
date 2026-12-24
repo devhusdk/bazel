@@ -1,0 +1,35 @@
+# Runs the tests of "Read the responses of singleplex workers without polling" on macOS. This branch
+# is that change on dx12 plus this file. Never merged, not for a release.
+name: test worker response wait on macOS
+
+on:
+  push:
+    branches: [test-dx12-worker-response-wait-3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Worker and process tests
+        run: |
+          tests=src/test/java/com/google/devtools/build/lib
+          bazel test -c opt --verbose_failures --test_output=errors \
+            "//$tests/worker:WorkerTests" "//$tests/shell:JavaSubprocessFactoryTest"
+          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/worker/WorkerTests/test.log"
+          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/shell/JavaSubprocessFactoryTest/test.log"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: testlogs
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
