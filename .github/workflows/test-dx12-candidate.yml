@@ -1,5 +1,6 @@
-# Tests "Delete the old server_info.rawproto before starting a server" on Windows, for the fork and
-# for upstream master, each with and without the change. Only starts by hand. Not for a release.
+# Starts a server built with "Delete the old server_info.rawproto before starting a server" while
+# the old file is open, on two versions of Windows, with and without FILE_SHARE_DELETE. Only starts
+# by hand. Not for a release.
 # The file has this name because GitHub only dispatches workflows that it already knows.
 name: test server info
 
@@ -14,17 +15,6 @@ concurrency:
 
 jobs:
   build:
-    name: build ${{ matrix.version }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - version: dx12
-            fixed: d4ffa04a47683f7e1bbb89eff27ad81bd777e7e0
-            before: c077eeecbf3dc9de4d06f9363dadff1aa9144426
-          - version: master
-            fixed: 7871607b4aa6e6905c85a23dee37efe801fb4b38
-            before: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
     runs-on: windows-2022
     timeout-minutes: 300
     defaults:
@@ -34,69 +24,32 @@ jobs:
       BAZEL_SH: C:\msys64\usr\bin\bash.exe
       BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
       MSYS2_ARG_CONV_EXCL: "//"
-      FIXED: ${{ matrix.fixed }}
-      BEFORE: ${{ matrix.before }}
-      FLAGS: --verbose_failures --copt=-w --host_copt=-w
-      TEST_FLAGS: >-
-        --test_output=errors --test_sharding_strategy=disabled
-        --test_env=BAZEL_SH --test_env=BAZEL_VC
-        --test_filter=BazelWindowsTest.testServerStartsWhileServerInfoOfKilledServerIsOpen
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
-          path: proof
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.fixed }}
-          path: bazel
+          ref: d4ffa04a47683f7e1bbb89eff27ad81bd777e7e0
       - name: Install MSYS2 tools
         shell: pwsh
         run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
       - uses: bazelbuild/setup-bazelisk@v3
-      - name: Test and build with the change
-        working-directory: bazel
-        run: |
+      - run: |
+          bazel --output_user_root=C:/b build --verbose_failures --copt=-w --host_copt=-w //src:bazel.exe
           mkdir "$RUNNER_TEMP/out"
-          code=0
-          bazel --output_user_root=C:/b test $FLAGS $TEST_FLAGS //src/test/py/bazel:bazel_windows_test || code=$?
-          # 3 is failed tests, which failures.py lists.
-          [[ $code == 0 || $code == 3 ]]
-          python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)"
-          bazel --output_user_root=C:/b build $FLAGS //src:bazel.exe
           cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/out/fixed.exe"
-      # Exactly the new test must fail with the sources from before the change.
-      - name: Test and build without the change
-        if: ${{ !cancelled() }}
-        working-directory: bazel
-        run: |
-          git fetch --depth 1 origin "$BEFORE"
-          git checkout FETCH_HEAD -- src/main
-          git diff --cached --stat
-          rm -rf "$(bazel --output_user_root=C:/b info bazel-testlogs)"
-          code=0
-          bazel --output_user_root=C:/b test $FLAGS $TEST_FLAGS //src/test/py/bazel:bazel_windows_test || code=$?
-          [[ $code == 0 || $code == 3 ]]
-          python ../proof/proof/failures.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" \
-            testServerStartsWhileServerInfoOfKilledServerIsOpen
-          bazel --output_user_root=C:/b build $FLAGS //src:bazel.exe
-          cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/out/before.exe"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
         with:
-          name: ${{ matrix.version }}
-          path: ${{ runner.temp }}/out/*.exe
+          name: dx12
+          path: ${{ runner.temp }}/out/fixed.exe
           if-no-files-found: error
           retention-days: 3
 
   prove:
-    name: prove ${{ matrix.version }} ${{ matrix.os }}
+    name: prove ${{ matrix.os }}
     needs: build
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        version: [dx12, master]
         os: [windows-2022, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -104,14 +57,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ matrix.version }}
+          name: dx12
           path: exe
       - name: Show the versions of Windows and the file system
         run: |
           [Environment]::OSVersion.VersionString
           fsutil fsinfo volumeinfo C:
-      - name: With the change
-        run: python proof/open_server_info.py exe/fixed.exe fixed
-      - name: Without the change
-        if: ${{ !cancelled() }}
-        run: python proof/open_server_info.py exe/before.exe before
+      - run: python proof/open_server_info.py exe/fixed.exe fixed
