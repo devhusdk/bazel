@@ -493,8 +493,9 @@ Not filed yet:
 - Limit the size of the repo contents cache at the end of a command too, at most every 10 minutes,
   and count the entries that older Bazel versions keep in the previous layout. Servers that run one
   command after the other or are shut down after each task never reach the idle delay, and an
-  upstream release that shares the cache adds entries that only the age limit deleted. Goes on top
-  of `--repo_contents_cache_gc_max_size`.
+  upstream release that shares the cache adds entries that only the age limit deleted. A command
+  with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
+  other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
 - `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
   cache has less free space, delete the least recently used entries that no running command uses,
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
