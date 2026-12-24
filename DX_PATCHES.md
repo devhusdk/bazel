@@ -599,6 +599,10 @@ Filed upstream:
 
 Not filed yet:
 
+- Don't empty a source file when reusing a sandbox (issue #26615). Without in-memory contents
+  (`--noexperimental_inmemory_sandbox_stashes`, and most sandboxed workers), creating an empty input
+  such as an implicit `__init__.py` emptied the target of a symlink that an earlier action had left
+  in its place.
 - Shut down the channel to a remote cache or executor when a command ends before the server has sent
   its capabilities, and when they can't be fetched. Until then, each such command left a channel
   behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
