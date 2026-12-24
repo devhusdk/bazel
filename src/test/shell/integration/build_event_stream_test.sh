@@ -1738,4 +1738,99 @@ EOF
   expect_log "HELLO_FROM_BINARY"
 }
 
+# Builds the given targets, which must fail, and logs the subject and location
+# from the failure detail of the BuildFinished event.
+function log_failure_subject_and_location() {
+  bazel build --build_event_text_file=bep.txt "$@" >& "$TEST_log" \
+    && fail "build succeeded"
+  sed -n '/^finished {/,/^}/p' bep.txt \
+    | grep -A 3 -E '^    (location \{|subject:)' > "$TEST_log" || true
+}
+
+function test_failure_detail_of_missing_package() {
+  mkdir -p failing
+  cat > failing/BUILD <<'EOF'
+filegroup(name = "ok")
+filegroup(name = "bad", srcs = ["//missing/pkg:lib"])
+filegroup(name = "top", srcs = [":bad"])
+EOF
+
+  log_failure_subject_and_location //missing/pkg:lib
+  expect_log 'subject: "missing/pkg"'
+
+  # The location is that of the target with the wrong dependency.
+  log_failure_subject_and_location //failing:top
+  expect_log 'subject: "missing/pkg"'
+  expect_log 'file: ".*/failing/BUILD"'
+  expect_log 'line: 2'
+}
+
+function test_failure_detail_of_missing_target() {
+  mkdir -p failing
+  cat > failing/BUILD <<'EOF'
+filegroup(name = "ok")
+filegroup(name = "bad", srcs = ["//pkg:nope"])
+filegroup(name = "top", srcs = [":bad"])
+EOF
+
+  log_failure_subject_and_location //pkg:nope
+  expect_log 'subject: "//pkg:nope"'
+
+  log_failure_subject_and_location //failing:top
+  expect_log 'subject: "//pkg:nope"'
+  expect_log 'file: ".*/failing/BUILD"'
+  expect_log 'line: 2'
+}
+
+function test_failure_detail_of_failing_rule() {
+  mkdir -p failing
+  cat > failing/defs.bzl <<'EOF'
+def _impl(ctx):
+    fail("not today")
+
+failing_rule = rule(implementation = _impl)
+EOF
+  cat > failing/BUILD <<'EOF'
+load(":defs.bzl", "failing_rule")
+
+failing_rule(name = "bad")
+
+filegroup(name = "top", srcs = [":bad"])
+EOF
+
+  # Names the target that failed, not the one that was requested.
+  log_failure_subject_and_location //failing:top
+  expect_log 'subject: "//failing:bad"'
+  expect_log 'file: ".*/failing/BUILD"'
+  expect_log 'line: 3'
+}
+
+function test_failure_detail_of_missing_toolchain() {
+  mkdir -p failing
+  cat > failing/defs.bzl <<'EOF'
+def _impl(ctx):
+    pass
+
+needs_toolchain = rule(
+    implementation = _impl,
+    toolchains = ["//failing:some_toolchain_type"],
+)
+EOF
+  cat > failing/BUILD <<'EOF'
+load(":defs.bzl", "needs_toolchain")
+
+toolchain_type(name = "some_toolchain_type")
+
+needs_toolchain(name = "bad")
+
+filegroup(name = "top", srcs = [":bad"])
+EOF
+
+  log_failure_subject_and_location //failing:top
+  expect_log 'subject: "//failing:some_toolchain_type"'
+  expect_log 'code: NO_MATCHING_TOOLCHAIN'
+  expect_log 'file: ".*/failing/BUILD"'
+  expect_log 'line: 5'
+}
+
 run_suite "Integration tests for the build event stream"
