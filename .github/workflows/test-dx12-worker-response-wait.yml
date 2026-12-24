@@ -12,8 +12,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: macos-15
-    timeout-minutes: 180
+    runs-on: macos-15-intel
+    timeout-minutes: 300
     env:
       ANDROID_HOME: ""
       ANDROID_NDK_HOME: ""
