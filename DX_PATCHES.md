@@ -491,6 +491,11 @@ Not filed yet:
   before looking at the entries. Without it, a server that is never idle for long enough to finish
   a run moves entries to the trash without freeing disk space. Goes on top of
   `--repo_contents_cache_gc_max_size`.
+- Limit the size of the repo contents cache at the end of a command too, at most every 10 minutes,
+  and count the entries that older Bazel versions keep in the previous layout. Servers that run one
+  command after the other or are shut down after each task never reach the idle delay, and an
+  upstream release that shares the cache adds entries that only the age limit deleted. Goes on top
+  of `--repo_contents_cache_gc_max_size`.
 - `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
   cache has less free space, delete the least recently used entries that no running command uses,
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
@@ -582,7 +587,7 @@ Carried on 9.4.0-dxN, not here:
   contents (#33408, #33409), MSVC params file quoting (#31570), lockfile write invalidation
   (#33136).
 - Covered by a carried PR: removal of empty repo contents cache hash directories (#33310, part of
-  #33172 here); the old-layout and command-end size limit of the repo contents cache GC.
+  #33172 here).
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
