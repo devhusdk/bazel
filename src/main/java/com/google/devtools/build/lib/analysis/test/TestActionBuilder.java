@@ -255,7 +255,9 @@ public final class TestActionBuilder {
     }
 
     // If the test rule does not provide InstrumentedFilesProvider, there's not much that we can do.
-    // A test tagged "no-coverage" runs as if code coverage were disabled.
+    // The action of a test tagged "no-coverage" gets no coverage inputs, outputs or environment.
+    // The configuration still has coverage enabled, so what the rule itself chose for coverage,
+    // such as the test runner of java_test, stays.
     final boolean collectCodeCoverage =
         config.isCodeCoverageEnabled()
             && instrumentedFiles != null
