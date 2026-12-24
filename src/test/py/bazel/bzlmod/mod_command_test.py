@@ -16,6 +16,7 @@
 
 import json
 import os
+import re
 import tempfile
 from typing import Dict, List, Optional, Union
 from absl.testing import absltest
@@ -1776,6 +1777,81 @@ class ModCommandTest(test_base.TestBase):
               b'' if contents == b'\n' else b'module(name = "foo")\n',
               module_file.read(),
           )
+
+  def applyUnifiedDiff(self, files, diff_lines):
+    """Applies a diff to a dict from path to lines, checking all positions."""
+    result = dict(files)
+    i = 0
+    while i < len(diff_lines):
+      self.assertStartsWith(diff_lines[i], '--- a/')
+      path = diff_lines[i].removeprefix('--- a/')
+      self.assertEqual('+++ b/' + path, diff_lines[i + 1])
+      i += 2
+      old = files[path]
+      new = []
+      old_pos = 0
+      while i < len(diff_lines) and diff_lines[i].startswith('@@ '):
+        match = re.fullmatch(
+            r'@@ -(\d+),(\d+) \+(\d+),(\d+) @@', diff_lines[i]
+        )
+        self.assertIsNotNone(match, diff_lines[i])
+        old_start, old_count, new_start, new_count = map(int, match.groups())
+        i += 1
+        # An empty range names the line before it.
+        old_begin = old_start - 1 if old_count else old_start
+        new_begin = new_start - 1 if new_count else new_start
+        new += old[old_pos:old_begin]
+        old_pos = old_begin
+        self.assertLen(new, new_begin)
+        while (
+            old_pos < old_begin + old_count or len(new) < new_begin + new_count
+        ):
+          # RunBazel strips the only space of an empty context line.
+          diff_line = diff_lines[i] or ' '
+          kind, line = diff_line[0], diff_line[1:]
+          i += 1
+          if kind in ' -':
+            self.assertEqual(old[old_pos], line)
+            old_pos += 1
+          if kind in ' +':
+            new.append(line)
+      result[path] = new + old[old_pos:]
+    return result
+
+  def testModTidyDiffCanBeApplied(self):
+    blocks = ['# Block %d\n' % i + '# text\n' * 8 for i in range(3)]
+    files = {
+        # Changes in several places, one of them at the end of the file.
+        'MODULE.bazel': (
+            'include("//deps:a.MODULE.bazel")\n'
+            + 'include("//deps:empty.MODULE.bazel")\n\n'
+            + '\nprint(  "x")\n\n'.join(blocks)
+            + '\n\n\n'
+        ),
+        'deps/a.MODULE.bazel': 'print(  "a", "b")\n\n\n\nprint("c")\n',
+        # All lines are removed.
+        'deps/empty.MODULE.bazel': '\n',
+    }
+    self.ScratchFile('deps/BUILD.bazel')
+    for path, contents in files.items():
+      with open(path, 'w', encoding='utf-8', newline='\n') as module_file:
+        module_file.write(contents)
+
+    exit_code, stdout, stderr = self.RunBazel(
+        ['mod', 'tidy', '--diff'], allow_failure=True, rstrip=True
+    )
+    self.AssertExitCode(exit_code, 1, stderr)
+    patched = self.applyUnifiedDiff(
+        {path: contents.splitlines() for path, contents in files.items()},
+        stdout,
+    )
+
+    self.RunBazel(['mod', 'tidy'])
+    for path, contents in files.items():
+      with open(path, 'r', encoding='utf-8') as module_file:
+        tidy = module_file.read()
+      self.assertNotEqual(contents, tidy)
+      self.assertEqual(tidy.splitlines(), patched[path], path)
 
   def testModTidyFormatsIncludedFile(self):
     with open(
