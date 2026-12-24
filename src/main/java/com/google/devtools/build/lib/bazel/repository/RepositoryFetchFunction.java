@@ -194,17 +194,16 @@ public final class RepositoryFetchFunction implements SkyFunction {
       while (true) {
         var state = env.getState(WorkerSkyKeyComputeState<RepositoryDirectoryValue>::new);
         try {
-          return reportMovedContents(
-              state.startOrContinueWork(
-                  env,
-                  "starlark-repository-" + repositoryName.getName(),
-                  (workerEnv) -> {
-                    return computeInternal(
-                        workerEnv, repositoryName, starlarkSemantics, repoRoot, repoDefinition);
-                  }),
-              repositoryName,
-              repoRoot,
-              env.getListener());
+          return state.startOrContinueWork(
+              env,
+              "starlark-repository-" + repositoryName.getName(),
+              (workerEnv) ->
+                  reportMovedContents(
+                      computeInternal(
+                          workerEnv, repositoryName, starlarkSemantics, repoRoot, repoDefinition),
+                      repositoryName,
+                      repoRoot,
+                      workerEnv.getListener()));
         } catch (ExecutionException e) {
           Throwables.throwIfInstanceOf(e.getCause(), RepositoryFunctionException.class);
           Throwables.throwIfInstanceOf(e.getCause(), InterruptedException.class);

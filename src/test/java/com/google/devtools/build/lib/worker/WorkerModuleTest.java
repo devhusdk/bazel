@@ -576,6 +576,23 @@ public class WorkerModuleTest {
     return worker;
   }
 
+  /** If a command is interrupted, a sandboxed worker can stay active into the next command. */
+  @Test
+  public void repoContentsMoved_destroysActiveWorkerWhenReturned() throws Exception {
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    WorkerKey workerKey = WorkerTestUtils.createWorkerKey(JSON, fs);
+    Worker worker = module.workerPool.borrowWorker(workerKey);
+
+    env.getEventBus().post(new RepoContentsMovedEvent(RepositoryName.createUnvalidated("jdk")));
+    module.workerPool.returnWorker(workerKey, worker);
+
+    assertThat(module.workerPool.getIdleWorkers()).isEmpty();
+  }
+
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {
     storedEventHandler = new StoredEventHandler();
     Path root = fs.getPath(rootDir);

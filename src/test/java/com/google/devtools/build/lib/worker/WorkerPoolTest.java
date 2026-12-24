@@ -361,6 +361,35 @@ public class WorkerPoolTest {
   }
 
   @Test
+  public void testRetireWorkers_replacesIdleAndActiveWorkers() throws Exception {
+    WorkerKey key = createWorkerKey(fileSystem, "mnem", false);
+    Worker idle = workerPool.borrowWorker(key);
+    Worker active = workerPool.borrowWorker(key);
+    workerPool.returnWorker(key, idle);
+    int maxTotal = workerPool.getMaxTotalPerKey(key);
+
+    workerPool.retireWorkers();
+
+    verify(factoryMock).destroyWorker(key, idle);
+    verify(factoryMock, never()).destroyWorker(key, active);
+    assertThat(workerPool.getIdleWorkers()).isEmpty();
+    assertThat(workerPool.getNumActive(key)).isEqualTo(1);
+
+    workerPool.returnWorker(key, active);
+
+    verify(factoryMock).destroyWorker(key, active);
+    assertThat(workerPool.getIdleWorkers()).isEmpty();
+    assertThat(workerPool.getNumActive(key)).isEqualTo(0);
+    assertThat(workerPool.getMaxTotalPerKey(key)).isEqualTo(maxTotal);
+
+    // New workers aren't affected.
+    Worker next = workerPool.borrowWorker(key);
+    assertThat(next).isNotSameInstanceAs(active);
+    workerPool.returnWorker(key, next);
+    assertThat(workerPool.getIdleWorkers()).containsExactly(next.getWorkerId());
+  }
+
+  @Test
   public void testDestroyIdleWorkers_keepsActiveWorkersAndPoolSize() throws Exception {
     WorkerKey key = createWorkerKey(fileSystem, "mnem", false);
     Worker idle = workerPool.borrowWorker(key);
