@@ -1,0 +1,89 @@
+# Tests of two branches for upstream, with and without their fix. Not for upstream.
+name: windows launcher manifest and process errors
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  windows:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: launcher-manifest-entries
+            head: 7f9f85bea1a6b444ce58b8e97b96fe69a359a14c
+            source: src/tools/launcher/launcher.cc
+            target: //src/tools/launcher:launcher_test
+            tests: LauncherManifestTest.ResolvesNonAsciiAndEscapedKeys
+          - name: windows-process-error-text
+            head: 519d6361c2db7be42f301fc1340ba1a235c9a1f4
+            source: src/main/native/windows/processes-jni.cc
+            target: //src/test/java/com/google/devtools/build/lib/windows:windows-tests
+            tests: >-
+              WindowsProcessesTest.testErrorOfWriteIsKeptWhileOtherThreadWaits
+              WindowsProcessesTest.testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes
+              WindowsProcessesTest.testGetExitCodeClearsErrorOfEarlierCall
+    runs-on: windows-2022
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+        working-directory: bazel
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+      MSYS2_ARG_CONV_EXCL: "//"
+      TARGET: ${{ matrix.target }}
+      TESTS: ${{ matrix.tests }}
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          sparse-checkout: proof
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.head }}
+          # The commit with the fix and the one before it.
+          fetch-depth: 2
+          path: bazel
+      - name: Prepare Windows
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          Copy-Item ..\proof\proof\windows.bazelrc user.bazelrc
+      # Maven Central often answers "429 Too Many Requests".
+      - name: Use the mirror of Maven Central
+        run: |
+          printf '%s\n' \
+            'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
+            'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: With the fix, everything passes
+        run: |
+          git diff --stat HEAD~1 HEAD
+          bazel --output_user_root=C:/b test "$TARGET"
+          python ../proof/proof/check.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" "$TARGET" passed $TESTS
+      # The new tests stay, so that they run against the old code.
+      - name: Without the fix, exactly the new tests fail
+        run: |
+          git checkout HEAD~1 -- "$SOURCE"
+          git diff --stat HEAD
+          testlogs="$(bazel --output_user_root=C:/b info bazel-testlogs)"
+          rm -rf "$testlogs"
+          code=0
+          bazel --output_user_root=C:/b test "$TARGET" || code=$?
+          # 3 is failed tests.
+          [[ $code == 3 ]]
+          python ../proof/proof/check.py "$testlogs" "$TARGET" failed $TESTS
