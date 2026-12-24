@@ -1469,12 +1469,13 @@ function test_server_start_not_reported_in_batch_mode() {
 function test_server_start_reports_moved_workspace_directory() {
   local -r output_base="${TEST_TMPDIR}/moved_workspace_output_base"
   mkdir -p nested/ws
-  touch nested/ws/MODULE.bazel
+  setup_module_dot_bazel nested/ws/MODULE.bazel
   (cd nested/ws && bazel --output_base="${output_base}" info) \
     >& "$TEST_log" || fail "info failed"
   mv nested nested_old
   mkdir -p nested/ws
-  touch nested/ws/MODULE.bazel nested/ws/BUILD
+  setup_module_dot_bazel nested/ws/MODULE.bazel
+  touch nested/ws/BUILD
   (cd nested/ws \
     && bazel --output_base="${output_base}" build --nobuild \
       --build_event_text_file=bep.txt //:all) \
