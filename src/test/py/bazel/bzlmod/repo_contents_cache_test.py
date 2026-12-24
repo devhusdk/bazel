@@ -70,11 +70,17 @@ class RepoContentsCacheTest(test_base.TestBase):
     return bool(self.recordedInputsFiles())
 
   def sleepUntilCacheEmpty(self):
-    for _ in range(10):
-      if not self.hasCacheEntry():
-        return
-      time.sleep(0.5)
-    self.fail('repo contents cache still not empty after 5 seconds')
+    """Waits until garbage collection has deleted all entries.
+
+    When a command ends, it marks the entries that its server uses as used. So
+    even for a maximum age of 1 ms, the idle delay must be longer than that and
+    the resolution of file times, or these entries are too new and stay. The
+    server ignores fractions of a second in idle delays, so use 1 s.
+
+    There is no deadline: if this never happens, the test times out.
+    """
+    while self.hasCacheEntry():
+      time.sleep(0.1)
 
   def waitUntil(self, condition):
     """Waits for what a Bazel server does once the command has ended.
@@ -146,7 +152,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.ScratchFile('MODULE.bazel')
     self.ScratchFile('BUILD.bazel')
     # A directory in place of the lock file makes acquiring the lock fail.
-    lock_path = os.path.join(self.repo_contents_cache, 'v3', 'gc_lock')
+    lock_path = os.path.join(self.repo_contents_cache, 'dx1', 'gc_lock')
     os.makedirs(lock_path)
 
     try:
@@ -826,7 +832,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel([
         'build',
         '--repo_contents_cache_gc_max_age=1ms',
-        '--repo_contents_cache_gc_idle_delay=1ms',
+        '--repo_contents_cache_gc_idle_delay=1s',
         '@my_repo//:haha',
     ])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
@@ -861,7 +867,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel([
         'build',
         '--repo_contents_cache_gc_max_age=1ms',
-        '--repo_contents_cache_gc_idle_delay=1ms',
+        '--repo_contents_cache_gc_idle_delay=1s',
         '@my_repo//:haha',
     ])
     self.assertIn('JUST FETCHED', '\n'.join(stderr))
@@ -1028,7 +1034,7 @@ class RepoContentsCacheTest(test_base.TestBase):
         [
             'build',
             '--repo_contents_cache_gc_max_age=1ms',
-            '--repo_contents_cache_gc_idle_delay=1ms',
+            '--repo_contents_cache_gc_idle_delay=1s',
             '//:gen',
         ]
         + extra_args
@@ -1189,8 +1195,16 @@ class RepoContentsCacheTest(test_base.TestBase):
     linked_repo = os.readlink(repo_dir)
 
     # Make the linked entry the older duplicate, which GC removes regardless of
-    # its age.
-    os.utime(linked_repo + '.recorded_inputs', (1000000000, 1000000000))
+    # its age, as if another server were still using the other entry after the
+    # next command, which marks the linked entry as used when it ends.
+    entry_dir = os.path.dirname(linked_repo)
+    (other_inputs,) = [
+        os.path.join(entry_dir, name)
+        for name in os.listdir(entry_dir)
+        if name.endswith('.recorded_inputs')
+        and name != os.path.basename(linked_repo) + '.recorded_inputs'
+    ]
+    os.utime(other_inputs, (4000000000, 4000000000))
     self.RunBazel([
         'build',
         '--repo_contents_cache_gc_max_age=3650d',
@@ -1276,7 +1290,7 @@ class RepoContentsCacheTest(test_base.TestBase):
         [
             'build',
             '--repo_contents_cache_gc_max_age=1ms',
-            '--repo_contents_cache_gc_idle_delay=1ms',
+            '--repo_contents_cache_gc_idle_delay=1s',
             '@my_repo//:haha',
         ],
         cwd=dir_b,
@@ -1290,7 +1304,7 @@ class RepoContentsCacheTest(test_base.TestBase):
         [
             'build',
             '--repo_contents_cache_gc_max_age=1ms',
-            '--repo_contents_cache_gc_idle_delay=1ms',
+            '--repo_contents_cache_gc_idle_delay=1s',
             '@my_repo//:haha',
         ],
         cwd=dir_a,
@@ -1413,13 +1427,9 @@ class RepoContentsCacheTest(test_base.TestBase):
     thread_a = threading.Thread(target=RunA)
     thread_a.start()
     try:
-      for _ in range(600):
-        if os.path.exists(os.path.join(wait_dir, 'started')):
-          break
+      while not os.path.exists(os.path.join(wait_dir, 'started')):
         self.assertTrue(thread_a.is_alive(), 'A ended early: %s' % result)
         time.sleep(0.1)
-      else:
-        self.fail('command in A did not start waiting')
 
       # Collect everything no running command uses, in B, while A's command
       # runs.
@@ -1427,22 +1437,17 @@ class RepoContentsCacheTest(test_base.TestBase):
           [
               'build',
               '--repo_contents_cache_gc_max_age=1ms',
-              '--repo_contents_cache_gc_idle_delay=1ms',
+              '--repo_contents_cache_gc_idle_delay=1s',
               '@other_repo//:haha',
           ],
           cwd=dir_b,
       )
       # GC moved other_repo's entry to the trash and, after all entries, has
-      # emptied the trash.
-      trash = os.path.join(self.repo_contents_cache, 'v3', '_trash')
-      for _ in range(600):
-        if not os.path.exists(other_entry) and not any(
-            name.startswith('gc-') for name in os.listdir(trash)
-        ):
-          break
+      # emptied the trash. There is no deadline: if this never happens, the test
+      # times out.
+      trash = os.path.join(self.repo_contents_cache, 'dx1', '_trash')
+      while os.path.exists(other_entry) or os.listdir(trash):
         time.sleep(0.1)
-      else:
-        self.fail('GC in B did not finish')
     finally:
       with open(os.path.join(wait_dir, 'go'), 'w'):
         pass
@@ -1530,7 +1535,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     def CollectGarbage(digit):
       # An entry that nobody uses shows how far the garbage collection is.
-      entries_dir = os.path.join(self.repo_contents_cache, 'v3')
+      entries_dir = os.path.join(self.repo_contents_cache, 'dx1')
       unused = os.path.join(
           entries_dir, digit * 64, '00000000-0000-0000-0000-000000000000'
       )
@@ -1540,15 +1545,13 @@ class RepoContentsCacheTest(test_base.TestBase):
       self.RunBazel([
           'info',
           '--repo_contents_cache_gc_max_age=1ms',
-          '--repo_contents_cache_gc_idle_delay=0',
+          '--repo_contents_cache_gc_idle_delay=1s',
           'release',
       ])
       # The trash is emptied after all entries were checked. There is no
       # deadline: if this never happens, the test times out.
       trash = os.path.join(entries_dir, '_trash')
-      while os.path.exists(unused) or any(
-          name.startswith('gc-') for name in os.listdir(trash)
-      ):
+      while os.path.exists(unused) or os.listdir(trash):
         time.sleep(0.1)
 
     result = {}
@@ -1789,7 +1792,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
 
     shared_dir = os.path.realpath(
-        os.path.join(self.repo_contents_cache, 'v3', '_shared')
+        os.path.join(self.repo_contents_cache, 'dx1', '_shared')
     )
 
     # Runs no Bazel command, which would interrupt the garbage collection.
@@ -1852,10 +1855,10 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel([
         'build',
         '--repo_contents_cache_gc_max_age=1ms',
-        '--repo_contents_cache_gc_idle_delay=1ms',
+        '--repo_contents_cache_gc_idle_delay=1s',
         '@my_repo//:haha',
     ])
-    trash_dir = os.path.join(self.repo_contents_cache, 'v3', '_trash')
+    trash_dir = os.path.join(self.repo_contents_cache, 'dx1', '_trash')
     self.waitUntil(
         lambda: not self.hasCacheEntry()
         and not os.path.exists(contents_dir)
@@ -2256,7 +2259,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
   def recordedInputsFiles(self):
     files = []
-    entries_dir = os.path.join(self.repo_contents_cache, 'v3')
+    entries_dir = os.path.join(self.repo_contents_cache, 'dx1')
     if not os.path.isdir(entries_dir):
       return files
     for l1 in os.listdir(entries_dir):
@@ -2357,7 +2360,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertEqual(mtimes['other_tool'], long_ago)
 
   def queryOnlyEntries(self):
-    # LocalRepoContentsCacheTest checks that GC deletes these after a day.
+    # LocalRepoContentsCacheTest checks that the limits delete these first.
     names = []
     for name, recorded_inputs in self.toolEntries().items():
       marker = recorded_inputs[: -len('.recorded_inputs')] + '.query_only'

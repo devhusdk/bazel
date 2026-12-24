@@ -409,6 +409,29 @@ int ConfigureDaemonProcess(posix_spawnattr_t* attrp,
 void WriteSystemSpecificProcessIdentifier(const blaze_util::Path& server_dir,
                                           pid_t server_pid);
 
+// Returns the open file descriptors other than the standard streams that a
+// process executed by this one inherits.
+static std::vector<int> InheritableFileDescriptors() {
+  std::vector<int> result;
+  DIR* dir = opendir("/dev/fd");
+  if (dir == nullptr) {
+    return result;
+  }
+  while (struct dirent* entry = readdir(dir)) {
+    int fd;
+    if (!blaze_util::safe_strto32(entry->d_name, &fd) || fd <= STDERR_FILENO ||
+        fd == dirfd(dir)) {
+      continue;
+    }
+    int flags = fcntl(fd, F_GETFD);
+    if (flags != -1 && (flags & FD_CLOEXEC) == 0) {
+      result.push_back(fd);
+    }
+  }
+  closedir(dir);
+  return result;
+}
+
 int ExecuteDaemon(
     const blaze_util::Path& exe, const std::vector<string>& args_vector,
     const std::map<string, EnvVarValue>& env,
@@ -457,6 +480,17 @@ int ExecuteDaemon(
     BAZEL_DIE(blaze_exit_code::INTERNAL_ERROR)
         << "Failed to modify posix_spawn_file_actions: "
         << GetLastErrorString();
+  }
+
+  // A daemon must not keep files open that whoever started the client passed on
+  // to it, or a lock on one of them is held until the server exits.
+  for (int fd : InheritableFileDescriptors()) {
+    if (fd != fds[0] && fd != fds[1] &&
+        posix_spawn_file_actions_addclose(&file_actions, fd) != 0) {
+      BAZEL_DIE(blaze_exit_code::INTERNAL_ERROR)
+          << "Failed to modify posix_spawn_file_actions: "
+          << GetLastErrorString();
+    }
   }
 
   posix_spawnattr_t attrp;
