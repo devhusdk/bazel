@@ -20,7 +20,6 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
-import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -107,23 +106,6 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
   }
 
   /**
-   * Waits for one of the permits that the workers of an evaluation share, and returns a handle that
-   * gives it back. There are as many as the evaluation's parallelism.
-   *
-   * <p>More workers than that can run at once, since the pool adds spare threads while host threads
-   * wait for them. Workers should hold a permit for work that needs too many resources for that.
-   *
-   * <p>This doesn't wait if {@code env} isn't the environment passed to a {@link WorkerCallable},
-   * or if the evaluation's pool has no spare threads.
-   */
-  public static SilentCloseable acquireEvaluationPermit(Environment env)
-      throws InterruptedException {
-    return env instanceof WorkerSkyFunctionEnvironment workerEnv
-        ? workerEnv.acquireEvaluationPermit()
-        : () -> {};
-  }
-
-  /**
    * Starts a worker performing the given {@link WorkerCallable}, or if such a worker already exists
    * and is waiting for a Skyframe restart, sends over a fresh Environment and asks it to continue
    * its work. This method blocks until the worker thread finishes (either successfully or
@@ -194,16 +176,13 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
     signalSemaphore.drainPermits();
     delegateEnvQueue.clear();
 
-    // This state only lives as long as its evaluation, so the worker never needs another pool's
-    // permits.
-    Semaphore evaluationPermits = NamedForkJoinPool.getCurrentPoolPermits();
     // Start the worker.
     workerFuture =
         workerExecutorService.submit(
             () -> {
               var workerEnv =
                   new WorkerSkyFunctionEnvironment(
-                      delegateEnvQueue.take(), this::signalForFreshEnv, evaluationPermits);
+                      delegateEnvQueue.take(), this::signalForFreshEnv);
               return workerCallable.call(workerEnv);
             });
     workerFuture.addListener(signalSemaphore::release, directExecutor());

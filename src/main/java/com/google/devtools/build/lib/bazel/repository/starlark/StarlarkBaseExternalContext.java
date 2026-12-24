@@ -77,7 +77,6 @@ import com.google.devtools.build.lib.vfs.Symlinks;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import com.google.devtools.build.skyframe.SkyKey;
-import com.google.devtools.build.skyframe.WorkerSkyKeyComputeState;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.ForOverride;
 import java.io.File;
@@ -2428,13 +2427,9 @@ Strip the given number of leading components from file paths on extraction. Only
     createDirectory(workingDirectoryPath);
 
     final List<String> fargs = args;
-    // Programs can need a lot of memory. So the spare threads that Skyframe adds while it waits for
-    // fetches must not raise the number of programs that run at once.
-    try (SilentCloseable permit = WorkerSkyKeyComputeState.acquireEvaluationPermit(env);
-        SilentCloseable c =
-            Profiler.instance()
-                .profile(
-                    ProfilerTask.STARLARK_REPOSITORY_FN, () -> profileArgsDesc("local", fargs))) {
+    try (SilentCloseable c =
+        Profiler.instance()
+            .profile(ProfilerTask.STARLARK_REPOSITORY_FN, () -> profileArgsDesc("local", fargs))) {
       return StarlarkExecutionResult.builder(osObject.getEnvironmentVariables())
           .addArguments(args)
           .setDirectory(workingDirectoryPath.getPathFile())
