@@ -1,0 +1,20 @@
+# Records what macOS says about IPv6 routes, for the route check in src/test/shell/testenv.sh.
+# Pushing to the branch below starts it. Not for a release.
+name: probe ipv6 routes
+on:
+  push:
+    branches: [probe-ipv6-routes]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: /bin/bash probe.sh
