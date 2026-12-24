@@ -47,6 +47,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -350,8 +351,47 @@ void ExecuteServerJvm(const blaze_util::Path& exe,
   ExecuteProgram(exe, server_jvm_args, run_in_user_cgroup);
 }
 
+// Names the locks that HoldLockForRunRequest took for a program, and so also for
+// the Bazel clients it starts, as space-separated <fd>:<device>:<inode>. With
+// the device and inode, a file descriptor that the program closed and reused
+// isn't mistaken for a lock.
+static const char kRunLocksEnv[] = "BAZEL_RUN_LOCKS";
+
+// The locks that this process took, in the format above.
+static string& RunLocks() {
+  static string* locks = new string();
+  return *locks;
+}
+
+static string DescribeRunLock(int fd, const struct stat& file) {
+  return std::to_string(fd) + ":" +
+         std::to_string(static_cast<uintmax_t>(file.st_dev)) + ":" +
+         std::to_string(static_cast<uintmax_t>(file.st_ino));
+}
+
+// Returns the locks that this process inherited, if a program that `bazel run`
+// executed started it.
+static std::vector<int> InheritedRunLocks() {
+  std::vector<int> result;
+  std::istringstream locks(GetEnv(kRunLocksEnv));
+  string lock;
+  while (locks >> lock) {
+    int fd;
+    struct stat file;
+    if (blaze_util::safe_strto32(lock.substr(0, lock.find(':')), &fd) &&
+        fstat(fd, &file) == 0 && DescribeRunLock(fd, file) == lock) {
+      result.push_back(fd);
+    }
+  }
+  return result;
+}
+
 void ExecuteRunRequest(const blaze_util::Path& exe,
                        const std::vector<string>& run_request_args) {
+  if (!RunLocks().empty()) {
+    // This client may itself run in such a program and pass its locks on.
+    SetEnv(kRunLocksEnv, GetEnv(kRunLocksEnv) + RunLocks());
+  }
   ExecuteProgram(exe, run_request_args,
                  /* run_in_user_cgroup= */ false);
 }
@@ -409,29 +449,6 @@ int ConfigureDaemonProcess(posix_spawnattr_t* attrp,
 void WriteSystemSpecificProcessIdentifier(const blaze_util::Path& server_dir,
                                           pid_t server_pid);
 
-// Returns the open file descriptors other than the standard streams that a
-// process executed by this one inherits.
-static std::vector<int> InheritableFileDescriptors() {
-  std::vector<int> result;
-  DIR* dir = opendir("/dev/fd");
-  if (dir == nullptr) {
-    return result;
-  }
-  while (struct dirent* entry = readdir(dir)) {
-    int fd;
-    if (!blaze_util::safe_strto32(entry->d_name, &fd) || fd <= STDERR_FILENO ||
-        fd == dirfd(dir)) {
-      continue;
-    }
-    int flags = fcntl(fd, F_GETFD);
-    if (flags != -1 && (flags & FD_CLOEXEC) == 0) {
-      result.push_back(fd);
-    }
-  }
-  closedir(dir);
-  return result;
-}
-
 int ExecuteDaemon(
     const blaze_util::Path& exe, const std::vector<string>& args_vector,
     const std::map<string, EnvVarValue>& env,
@@ -482,11 +499,12 @@ int ExecuteDaemon(
         << GetLastErrorString();
   }
 
-  // A daemon must not keep files open that whoever started the client passed on
-  // to it, or a lock on one of them is held until the server exits.
-  for (int fd : InheritableFileDescriptors()) {
-    if (fd != fds[0] && fd != fds[1] &&
-        posix_spawn_file_actions_addclose(&file_actions, fd) != 0) {
+  // The locks are for the program of a `bazel run` command that started this
+  // client. A server would hold them long after that program has exited. Other
+  // inherited files stay open, since flags can name them, as in
+  // --query_file=/dev/fd/9.
+  for (int fd : InheritedRunLocks()) {
+    if (posix_spawn_file_actions_addclose(&file_actions, fd) != 0) {
       BAZEL_DIE(blaze_exit_code::INTERNAL_ERROR)
           << "Failed to modify posix_spawn_file_actions: "
           << GetLastErrorString();
@@ -858,7 +876,12 @@ bool HoldLockForRunRequest(const blaze_util::Path& path) {
   int dup_errno = errno;
   close(fd);
   errno = dup_errno;
-  return inherited_fd >= 0;
+  struct stat file;
+  if (inherited_fd < 0 || fstat(inherited_fd, &file) != 0) {
+    return false;
+  }
+  RunLocks() += " " + DescribeRunLock(inherited_fd, file);
+  return true;
 }
 
 void ReleaseLock(LockHandle lock_handle) {

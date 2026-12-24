@@ -1544,8 +1544,14 @@ class RepoContentsCacheTest(test_base.TestBase):
         [
             'import os',
             'import socket',
+            'import subprocess',
             'import sys',
-            'port, data = sys.argv[1:]',
+            'port, data, workspace = sys.argv[1:4]',
+            'start_server = sys.argv[4:]',
+            # The server inherits what the program did, unless its client
+            # prevents it.
+            'subprocess.run(',
+            '    start_server, cwd=workspace, close_fds=False, check=True)',
             'with socket.create_connection(("127.0.0.1", int(port))) as s:',
             '  s.sendall(b"started")',
             '  s.recv(1)',  # Returns once the test closes the connection.
@@ -1593,6 +1599,17 @@ class RepoContentsCacheTest(test_base.TestBase):
       while os.path.exists(unused) or os.listdir(trash):
         time.sleep(0.1)
 
+    # The program starts another server, which outlives it.
+    other_server = ['--output_base=' + self.ScratchDir('other_output_base')]
+    start_server = [
+        self.Rlocation('io_bazel/src/bazel'),
+        '--bazelrc=' + self._test_bazelrc,
+        *other_server,
+        '--max_idle_secs=0',
+        'info',
+        'server_pid',
+    ]
+
     result = {}
     with socket.create_server(('127.0.0.1', 0)) as listener:
       port = listener.getsockname()[1]
@@ -1600,7 +1617,9 @@ class RepoContentsCacheTest(test_base.TestBase):
       def Run():
         try:
           result['run'] = self.RunBazel(
-              ['run', '//:program', '--', str(port), data], allow_failure=True
+              ['run', '//:program', '--', str(port), data, self._test_cwd]
+              + start_server,
+              allow_failure=True,
           )
         finally:
           # Wakes up the test if the program never connected.
@@ -1625,6 +1644,8 @@ class RepoContentsCacheTest(test_base.TestBase):
     # Nobody uses the entry any more.
     CollectGarbage('b')
     self.assertFalse(os.path.exists(data))
+    # Without its flag, this server would be a new one.
+    self.RunBazel([*other_server, '--max_idle_secs=0', 'shutdown'])
 
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two

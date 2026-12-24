@@ -43,37 +43,37 @@ class BazelServerModeTest(test_base.TestBase):
         self.assertEqual(last_pid, new_pid)
       last_pid = new_pid
 
-  def testServerDoesNotInheritFiles(self):
+  def testNewServerReadsFileItsClientInherited(self):
     if self.IsWindows():
-      self.skipTest('the client passes no handles to the server on Windows')
+      self.skipTest('there is no /dev/fd on Windows')
     self.ScratchFile('MODULE.bazel')
+    self.ScratchFile('BUILD.bazel', ['filegroup(name = "queried")'])
     self.RunBazel(['shutdown'])
 
-    # As if the client was started by a program that holds a lock on a file it
-    # passes on, which would stay locked until the server exits.
+    # What a shell does for --query_file=<(echo //:queried).
     read_fd, write_fd = os.pipe()
     try:
-      try:
-        subprocess.run(
-            [
-                self.Rlocation('io_bazel/src/bazel'),
-                '--bazelrc=' + self._test_bazelrc,
-                'info',
-                'server_pid',
-            ],
-            cwd=self._test_cwd,
-            env=self._EnvMap(),
-            pass_fds=[write_fd],
-            check=True,
-        )
-      finally:
-        os.close(write_fd)
-      # Reading raises BlockingIOError if the server, which still runs, has the
-      # other end open.
-      os.set_blocking(read_fd, False)
-      self.assertEqual(os.read(read_fd, 1), b'')
+      os.write(write_fd, b'//:queried')
+      os.close(write_fd)
+      result = subprocess.run(
+          [
+              self.Rlocation('io_bazel/src/bazel'),
+              '--bazelrc=' + self._test_bazelrc,
+              'query',
+              '--query_file=/dev/fd/%d' % read_fd,
+          ],
+          cwd=self._test_cwd,
+          env=self._EnvMap(),
+          pass_fds=[read_fd],
+          stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE,
+      )
     finally:
       os.close(read_fd)
+    self.assertEqual(
+        result.returncode, 0, result.stderr.decode(errors='replace')
+    )
+    self.assertEqual(result.stdout.decode().split(), ['//:queried'])
 
 
 if __name__ == '__main__':
