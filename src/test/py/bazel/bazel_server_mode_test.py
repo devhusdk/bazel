@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
+
 from absl.testing import absltest
 from src.test.py.bazel import test_base
 
@@ -39,6 +42,38 @@ class BazelServerModeTest(test_base.TestBase):
       if last_pid is not None:
         self.assertEqual(last_pid, new_pid)
       last_pid = new_pid
+
+  def testServerDoesNotInheritFiles(self):
+    if self.IsWindows():
+      self.skipTest('the client passes no handles to the server on Windows')
+    self.ScratchFile('MODULE.bazel')
+    self.RunBazel(['shutdown'])
+
+    # As if the client was started by a program that holds a lock on a file it
+    # passes on, which would stay locked until the server exits.
+    read_fd, write_fd = os.pipe()
+    try:
+      try:
+        subprocess.run(
+            [
+                self.Rlocation('io_bazel/src/bazel'),
+                '--bazelrc=' + self._test_bazelrc,
+                'info',
+                'server_pid',
+            ],
+            cwd=self._test_cwd,
+            env=self._EnvMap(),
+            pass_fds=[write_fd],
+            check=True,
+        )
+      finally:
+        os.close(write_fd)
+      # Reading raises BlockingIOError if the server, which still runs, has the
+      # other end open.
+      os.set_blocking(read_fd, False)
+      self.assertEqual(os.read(read_fd, 1), b'')
+    finally:
+      os.close(read_fd)
 
 
 if __name__ == '__main__':

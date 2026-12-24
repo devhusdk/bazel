@@ -89,6 +89,23 @@ waits for all Merkle subtrees before it reports a failed one (#32567, as #33541)
 
 One commit per PR, its head adapted to the base where needed.
 
+- Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
+  Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
+  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
+  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
+  copy only together with all entries that link it. Read-only entries are in `dx1/_read_only_<hash>`
+  and shared copies in `dx1/_shared`.
+- The entries of the repo contents cache live in the layout directory `dx1`. Upstream uses `v2`
+  (#33172) and may use `v3` later with another protocol, so the fork has a name of its own. Earlier
+  releases used `v2` (9.4.0-dxN from dx7 on with per-entry `.lock` files, 10.0.0rc4-dx1 to dx5 with
+  leases) and `v3`, whose servers keep files they need in the trash, which this one deletes. Such
+  releases can use the same cache path, but don't share entries with this one, and it neither
+  deletes nor counts theirs. Delete `v2` and `v3` by hand once no Bazel that uses them is left.
+- Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
+  running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). No time limit decides
+  what is still needed: every file that a command may need is protected by its lease, a command
+  marks the entries its repos link as used once when it ends, and garbage collection releases its
+  lock after each hash or deletion.
 - Remote repo contents cache: keep files and symlinks in place while prefetching them (#31442),
   reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
   file system (#31446), don't add repos whose root is a symlink (from #31452).
@@ -116,11 +133,6 @@ One commit per PR, its head adapted to the base where needed.
   has both the requested type and the module that owns it. A fork addition follows aliases without
   a `select()` to the declared type. Without it, #33336, which makes the C++, Java and Python types
   in `@bazel_tools` aliases, brings every declaration of those types back into each configuration.
-- Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
-  running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
-  the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
-  which marks entries in use with per-entry `.lock` files in `v2`, and 10.0.0rc4-dx1 to dx5 used
-  `v2` for leases, so each one's GC deleted the entries the other used.
 - Propagate analysis phase flags to the no-config configuration (#31309).
 - Path mapping support for `cc_common` (#30789).
 - Reset `--allow_analysis_failures` in the exec transition (#33254).
@@ -136,13 +148,6 @@ One commit per PR, its head adapted to the base where needed.
   entry leases of #33172.
 - `--experimental_repo_contents_cache_read_only` (#33316): make the repos that move into the repo
   contents cache read-only. Off by default. Goes on top of #33172.
-- Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
-  Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
-  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
-  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
-  copy only together with all entries that link it. Read-only entries are in `v3/_read_only_<hash>`
-  and shared copies in `v3/_shared`. Releases before dx11 skip both, so they never write to a shared
-  copy, but they don't delete them or count them for their limits either.
 - Fix query crashes on a failing module extension (#33494).
 - Wait for a server that is shutting down instead of killing it (#33495).
 - Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).
@@ -598,13 +603,22 @@ Filed upstream:
 
 Not filed yet:
 
+- Repo contents cache GC: the limits on the size and the free space first delete the entries that
+  only commands without analysis, such as queries, ever used, and then the least recently used ones.
+  One query over `deps(//...)` fetches the toolchains of every host, which this machine doesn't
+  build with. Up to dx11 they were deleted after a day without use. Without either limit they now
+  stay until `--repo_contents_cache_gc_max_age`. Goes on top of the free space limit above. `fetch`
+  and `vendor` also count as a use of the repos they ask for (from #33897, which has a simpler
+  version of this patch).
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
-  collection no longer has to guess from the last use of an entry how long a program needs it. Not
+  collection no longer has to guess from the last use of an entry how long a program needs it. A
+  Bazel server that the program starts closes the inherited files, so it doesn't keep the lock. Not
   covered: programs that close inherited files, and programs started by a `--script_path` script or
   directly from `bazel-bin`. Goes on top of the leases of the repo contents cache.
 - Limit the size of the repo contents cache at the end of a command that added an entry too, and
-  count the entries that older Bazel versions keep in the previous layout. Servers that run one
+  count the entries that older Bazel versions keep in the previous layout. If entries in use keep
+  the cache over the limit, each later command of the server tries again. Servers that run one
   command after the other or are shut down after each task never reach the idle delay, and an
   upstream release that shares the cache adds entries that only the age limit deleted. A command
   with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no

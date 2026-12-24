@@ -137,10 +137,8 @@ public abstract class RepositoryOptions extends OptionsBase {
       help =
           """
           Specifies the amount of time an entry in the repo contents cache can stay unused before
-          it's garbage collected. An entry that was only used by commands that don't analyze, such as
-          query, is garbage collected after about a day: uses are recorded at most once an hour, so
-          it can be up to an hour less. If set to zero, only duplicate entries will be garbage
-          collected.
+          it's garbage collected. Commands that don't analyze, such as query, don't count as a use.
+          If set to zero, only duplicate entries will be garbage collected.
           """)
   public abstract Duration getRepoContentsCacheGcMaxAge();
 
@@ -152,18 +150,20 @@ public abstract class RepositoryOptions extends OptionsBase {
       converter = ByteSizeConverter.class,
       help =
           """
-          Specifies the maximum size of the repo contents cache. After the entries that are too old
-          or duplicated have been garbage collected, the least recently used entries are garbage
-          collected until the cache is at most this size. Entries a running command uses are kept,
-          so the cache can stay larger. The size is the total apparent size of the files in the
-          entries, so files hard-linked into an entry, for example with
-          --experimental_repository_cache_hardlinks, count in full even though they take no extra
-          disk space. Entries of Bazel versions that use the previous layout of the cache count too,
-          except while such a version runs a command. When a command that added an entry ends, the
-          size is limited right away, without waiting for --repo_contents_cache_gc_idle_delay, but
-          a new command interrupts it. With --experimental_repo_contents_cache_read_only, entries
-          with identical contents count once, but only after garbage collection has made them share
-          these, which it does last. If set to zero, the size is not limited.
+          Specifies the maximum size of the repo contents cache. The least recently used entries are
+          garbage collected until the cache is at most this size, at the end of each command that
+          added an entry and whenever the cache is garbage collected after
+          --repo_contents_cache_gc_idle_delay. A new command interrupts this. Entries that only
+          commands that don't analyze, such as query, ever used go first. Entries that a running
+          command or a program started by `bazel run` uses are kept, so the cache can stay larger.
+          In that case, the size is checked again after each command of this server. The size is the
+          total apparent size of the files in the entries, so files hard-linked into an entry, for
+          example with --experimental_repository_cache_hardlinks, count in full even though they
+          take no extra disk space. Entries of Bazel versions that use the previous layout of the
+          cache count too, except while a command uses them. With
+          --experimental_repo_contents_cache_read_only, entries with identical contents count once,
+          but only after garbage collection has made them share these, which it does last. The limit
+          has no effect with --batch. If set to zero, the size is not limited.
           """)
   public abstract long getRepoContentsCacheGcMaxSize();
 
@@ -178,17 +178,20 @@ public abstract class RepositoryOptions extends OptionsBase {
           Specifies how much disk space garbage collection of the repo contents cache keeps free.
           Whenever a command ends and the disk that holds the cache has less free space, the least
           recently used entries are garbage collected right away until that much is free, no matter
-          how small the cache is. This doesn't wait for `--repo_contents_cache_gc_idle_delay`, but a
+          how small the cache is. Entries that only commands that don't analyze, such as query, ever
+          used go first. This doesn't wait for `--repo_contents_cache_gc_idle_delay`, but a
           new command interrupts it. Entries that a running command or a program started by
           `bazel run` uses are kept, so less space can stay free. A program keeps them until it and
           the processes that inherited its file descriptors have exited. Programs started in another
           way, such as from `bazel-bin` or by a script of `--script_path`, don't keep entries.
           Servers see which entries others use only if they see each other's file locks. If they
           don't, for example because a container mounts the cache of its host through a file system
-          that doesn't pass locks on, running commands can lose their entries. If other files take up the space, or while the file system
-          hasn't freed the space of deleted files yet, each command can delete more entries until
-          only those are left. Bazel prints a warning if the disk is smaller than this or stays too
-          full after that. If set to zero, the free space is not checked.
+          that doesn't pass locks on, running commands can lose their entries. Entries of Bazel
+          versions that use the previous layout of the cache are kept too. If other files take up
+          the space, or while the file system hasn't freed the space of deleted files yet, each
+          command can delete more entries until only those are left. Bazel prints a warning if the
+          disk is smaller than this or stays too full after that. This has no effect with --batch.
+          If set to zero, the free space is not checked.
           """)
   public abstract long getRepoContentsCacheGcMinFreeSpace();
 
