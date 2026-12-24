@@ -779,6 +779,8 @@ static void RunServerMode(
 
   EnsureServerDir(server_dir);
 
+  // See StartServerAndConnect. Here, other clients may read the old file.
+  (void)blaze_util::UnlinkPath(server_dir.GetRelative("server_info.rawproto"));
   blaze_util::WriteFile(blaze::GetProcessIdAsString(),
                         server_dir.GetRelative("server.pid.txt"));
   blaze_util::WriteFile(GetArgumentString(server_exe_args),
@@ -1043,6 +1045,12 @@ static void StartServerAndConnect(
   // A server killed while shutting down leaves its shutdown PID file behind.
   // Delete it so that it cannot match the new server if it reuses the PID.
   (void)blaze_util::UnlinkPath(server_dir.GetRelative(kShutdownPidFile));
+
+  // A server that was killed or crashed leaves its server_info.rawproto behind.
+  // Delete it before the new server starts. Otherwise we would read it in
+  // ConnectOrDie, and on Windows the new server can't replace a file that is
+  // open and exits.
+  (void)blaze_util::UnlinkPath(server_dir.GetRelative("server_info.rawproto"));
 
   // cmdline file is used to validate the server running in this server_dir.
   // There's no server running now so we're safe to unconditionally write this.
