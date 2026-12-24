@@ -989,6 +989,11 @@ public final class ModCommand implements BlazeCommand {
     var out = env.getReporter().getOutErr().getOutputStream();
     for (int i = 0; i < diff.size(); i++) {
       String line = diff.get(i);
+      if (line.startsWith("@@")) {
+        // The library numbers the lines of an empty file from 1, but the format wants 0. With
+        // context lines, a range is only empty if the whole file is.
+        line = line.replace("-1,0 ", "-0,0 ").replace("+1,0 ", "+0,0 ");
+      }
       out.write(line.getBytes(ISO_8859_1));
       if (!line.endsWith("\n")) {
         out.write('\n');
