@@ -280,7 +280,11 @@ final class DependencyProducer
       Target parentTarget = parameters.target();
       parameters
           .transitiveState()
-          .addTransitiveCause(new LoadingFailedCause(toLabel, e.getDetailedExitCode()));
+          .addTransitiveCause(
+              new LoadingFailedCause(
+                  toLabel,
+                  e.getDetailedExitCode()
+                      .withLocationIfAbsent(TargetUtils.getLocationMaybe(parentTarget))));
       parameters
           .eventHandler()
           .handle(

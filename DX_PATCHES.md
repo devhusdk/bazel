@@ -595,6 +595,10 @@ Not filed yet:
   why the analysis cache was discarded (`BuildMetrics.analysis_cache_discard`), with the names of the
   options that changed, but not their values, which may contain secrets. Before, only the warnings in
   the terminal said this.
+- Add the subject (package, target or toolchain type) and the location in the BUILD file to
+  `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails.
+  A toolchain error in a dependency now keeps its own code instead of a generic one. The command
+  still exits with 1; on master, it exits with 36 if the cause is an I/O error.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
