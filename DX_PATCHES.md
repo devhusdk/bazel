@@ -592,6 +592,10 @@ Filed upstream:
 
 Not filed yet:
 
+- On macOS and the BSDs, check whether the server itself still runs, not its process group.
+  Processes that the server started, such as a daemon of a workspace status command, stay in that
+  group, so the client waited 60 seconds for a server that was gone. After a crash, the next client
+  still kills them, but doesn't wait for them.
 - Free the Skyframe thread while a repo rule or module extension runs a program with `execute`. Each
   fetch held one of the `--loading_phase_threads` until the program ended, so with as many programs
   as threads nothing else could be loaded. The program now runs in the background and the thread
