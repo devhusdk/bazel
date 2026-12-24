@@ -701,6 +701,8 @@ void RunServerMode(const string& install_md5,
   // VerifyServerProcess checks /proc/<pid>/stat without comparing against an
   // outdated start time.
   (void)blaze_util::UnlinkPath(server_dir.GetRelative("server.starttime"));
+  // See StartServerAndConnect. Here, other clients may read the old file.
+  (void)blaze_util::UnlinkPath(server_dir.GetRelative("server_info.rawproto"));
   blaze_util::WriteFile(blaze::GetProcessIdAsString(),
                         server_dir.GetRelative("server.pid.txt"));
   blaze_util::WriteFile(GetArgumentString(server_exe_args),
