@@ -1,0 +1,38 @@
+# Runs the sandbox tests of the change below this commit on macOS. Never merged, not for a release.
+name: test sandbox stash on macOS
+
+on:
+  push:
+    branches: [test-sandbox-stash-macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Sandbox and worker tests
+        run: |
+          tests=src/test/java/com/google/devtools/build/lib
+          bazel test --keep_going --verbose_failures --test_output=errors \
+            "//$tests/sandbox:SmallTests" "//$tests/worker:WorkerTests" \
+            //src/test/shell/integration:sandboxing_test
+          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/sandbox/SmallTests/test.log"
+          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/worker/WorkerTests/test.log"
+          # The tests that reuse a sandbox must have run, not been skipped.
+          grep -hE 'PASSED: test_sandbox_reuse_restores' \
+            bazel-testlogs/src/test/shell/integration/sandboxing_test/shard_*/test.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: testlogs
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
