@@ -603,6 +603,12 @@ Not filed yet:
   `Aborted` event with the new id `package`, for each such package with `--keep_going`, otherwise for
   at least the first. `bazel query --keep_going` only named these packages in the text of its error
   messages. Repos that can't be fetched already have such an event.
+- Report targets that don't exist, but that another target refers to, in the build event protocol: an
+  `Aborted` event with the existing id `unconfigured_label`, the reason `LOADING_FAILURE` and the
+  error message. `query` had no event, and `cquery` and `build` had at most one without a message.
+  For `cquery` and `build`, this includes `select()` conditions, aspects, toolchains and platforms.
+  The event names the missing target, not the one that refers to it. A query can also report labels
+  outside its result, and `labels()` has no event.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

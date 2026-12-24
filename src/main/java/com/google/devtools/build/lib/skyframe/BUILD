@@ -1528,6 +1528,20 @@ java_library(
 )
 
 java_library(
+    name = "missing_target_event",
+    srcs = ["MissingTargetEvent.java"],
+    deps = [
+        "//src/main/java/com/google/devtools/build/lib/buildeventstream",
+        "//src/main/java/com/google/devtools/build/lib/buildeventstream/proto:build_event_stream_java_proto",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/java/com/google/devtools/build/lib/events",
+        "//src/main/java/com/google/devtools/build/lib/packages",
+        "//third_party/java/guava:base",
+        "//third_party/java/guava:collect",
+    ],
+)
+
+java_library(
     name = "mutable_supplier",
     srcs = ["MutableSupplier.java"],
     deps = ["//third_party/java/guava:base"],
@@ -2780,6 +2794,7 @@ java_library(
     name = "transitive_base_traversal_function",
     srcs = ["TransitiveBaseTraversalFunction.java"],
     deps = [
+        ":missing_target_event",
         ":target_loading_util",
         "//src/main/java/com/google/devtools/build/lib/cmdline",
         "//src/main/java/com/google/devtools/build/lib/events",
@@ -3622,6 +3637,7 @@ java_library(
         ":configured_target_key",
         ":configured_value_creation_exception",
         ":load_aspects_key",
+        ":missing_target_event",
         ":precomputed_value",
         ":prerequisite_package_function",
         "//src/main/java/com/google/devtools/build/lib/analysis:analysis_core",
@@ -4086,6 +4102,7 @@ java_library(
         ":macro_instance_function",
         ":map_as_package_roots",
         ":metadata_consumer_for_metrics",
+        ":missing_target_event",
         ":non_finalizer_package_pieces_function",
         ":package_declarations_function",
         ":package_error_function",
