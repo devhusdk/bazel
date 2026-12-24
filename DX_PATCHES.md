@@ -49,7 +49,8 @@ Cherry-picked as they are; drop each once a release carries it.
 - Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
 - Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
   file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
-  Not filed yet: the same for an invalid escape such as `%zz` in the excludes of a watched tree.
+  The same for an invalid escape such as `%zz` in the excludes of a watched tree (#33925, issue
+  #33906).
 - Don't depend on each discovered input that is also a scheduling dependency (92bf1f5ae7). Without
   include scanning, a C++ compile action requested every header its dependencies declare, one
   Skyframe edge each, before it compiled. It now uses its edge to the nested set of those headers.
@@ -159,8 +160,9 @@ One commit per PR, its head adapted to the base where needed.
   checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
   file was added to a fetched repo, and it fails on a subpackage that can't be listed.
 - Key persistent workers on the paths of their tool files (#33642, fixes #33641).
-- Only treat inputs as lost if the cache can't provide them and report why (from #30759), reworked:
-  the PR lets the build fail when the cache is unavailable, this one still recreates the inputs.
+- Only treat inputs as lost if the cache can't provide them and report why (#33821, issue #33842;
+  idea from #30759, which lets the build fail when the cache is unavailable, while this one still
+  recreates the inputs).
 - Reject Starlark flags from packages with errors in platform `flags` and platform mappings
   (#33661).
 - Follow symlinks from native repos into cached repos in the overlay (#31497, fixes #32346), on
@@ -263,6 +265,8 @@ heads target master and can differ.
 
 Filed upstream:
 
+- Don't start a second worker for a repo while one that was evicted under memory pressure is still
+  running (#33851, issue #33526). Both then wrote to the same directory.
 - Drop stale remote metadata when an action rewrites an output locally after its spawn (#33662,
   issue #33660).
 - Install base GC collects `<md5>.tmp.*` extractions that a killed client left behind (#33659,
@@ -281,13 +285,14 @@ Filed upstream:
   file of an earlier request open (another JDK's `jrt-fs.jar`), is replaced by a newly created
   worker, at most once per request. An idle worker isn't used, since it often has the same file
   open. Without this, keeping workers alive exposes #33112 (every later request to that worker
-  fails with PREPARE_FAILURE).
+  fails with PREPARE_FAILURE), which #33882 fixes upstream.
 - Keep unchanged copies of inputs in the sandbox of a worker (Windows without symlinks) (#33113,
   written anew for the older sandbox code here). A copy that still has the size and digest of its
   input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
   cached, so it is only read again after a change.
 - Copy each input of singleplex worker sandboxes only once (Windows without symlinks), into
-  `bazel-workers/_inputs`, and hard link it into the sandboxes. In rules_dx run 51327556892, two
+  `bazel-workers/_inputs`, and hard link it into the sandboxes (#33892, issue
+  #33891). In rules_dx run 51327556892, two
   builds copied an estimated 55 GB into worker sandboxes, of 62 GB written to the disk, which was 0%
   idle at up to 287 MB/s while tools waited for it. They have 3.1 GB of different inputs, and 88% of
   the staged bytes are from external repos. The sandboxes have no links to the original files: a
@@ -340,159 +345,156 @@ Filed upstream:
   `-Xlint:path`, each missing file it names gave a warning, or an error with `-Werror`.
 - Reset `--experimental_use_llvm_covmap` in the exec transition (#33919, issue #33918), so tools of
   targets that set it share the regular exec configuration.
-- Rename `--experimental_generate_llvm_lcov` to `--generate_llvm_lcov` (#33253, issue #33252), so
-  that Starlark transitions can set it. The old name still works on the command line, in rc files
-  and in `config_setting`, but transitions, also those of analysis tests, have to use the new one.
-- Reset `--generate_llvm_lcov` in the exec transition (#33959), so tools of targets that set it
-  share the regular exec configuration. Rule sets read it only for coverage, which is off for
-  tools.
 - Document that `rdeps` loads the whole universe for every depth (#33904, issue #13190).
-- Fix a hang of `MerkleTreeComputerTest` (#33732). Its new check needs one line of master's 6fac96a2ba:
-  a Merkle subtree without subtrees of its own is built on the thread that prepared it, so
-  canceling it now interrupts it. Before, it ran to the end for nothing.
-
-Not filed yet:
-
-- Use the same Bash path in a nested Bazel on Windows. If `BAZEL_SH` isn't set, the client detected
-  Bash with backslashes in its path and a client under `bazel run` read it with forward slashes, so
-  each restarted the server of the other.
+- Fix a hang of `MerkleTreeComputerTest` (#33732). Its new check needs one line of master's
+  6fac96a2ba: a Merkle subtree without subtrees of its own is built on the thread that prepared it,
+  so canceling it now interrupts it. Before, it ran to the end for nothing.
+- Use the same Bash path in a nested Bazel on Windows (#33952, issue #33951). If `BAZEL_SH` isn't
+  set, the client detected Bash with backslashes in its path and a client under `bazel run` read it
+  with forward slashes, so each restarted the server of the other.
 - Remote repo contents cache: keep the files that were downloaded for a repo if a later command
-  looks the repo up again and gets the same contents. After `--nokeep_state_after_build`, every
-  repo served from memory was looked up again and its directory deleted. On Windows, that fails if
-  a process uses a file in it, and so did the fetch that followed (rules_dx run 50992966862:
-  `java.dll (Permission denied)` in the JDK's repo). This also holds after an interrupted or failed
-  prefetch and after a command without a cache. Files that were added to the directory, e.g. a
-  `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
-  changed contents), but moves the directory away first; drop this once it lands.
+  looks the repo up again and gets the same contents (#33937, part of #32179). After
+  `--nokeep_state_after_build`, every repo served from memory was looked up again and its directory
+  deleted. On Windows, that fails if a process uses a file in it, and so did the fetch that followed
+  (rules_dx run 50992966862: `java.dll (Permission denied)` in the JDK's repo). This also holds
+  after an interrupted or failed prefetch and after a command without a cache. Files that were added
+  to the directory, e.g. a `__pycache__`, are deleted, unless they are in use. #31607 is broader
+  (server restarts, changed contents), but moves the directory away first; drop this once it lands.
 - Let an interrupt end the wait for the remote cache's capabilities (#33822, issue #33856), also for
   the actions that wait for the request of another one. A cancelled build no longer prints "Remote
   Cache: java.lang.InterruptedException".
 - Complete a remote cache download as soon as its blob has arrived in full and matches its digest,
-  without waiting for the server to end the call. The call keeps running, but if another call finds
-  no free connection permit, it is cancelled and its permit taken. If the end didn't arrive, a
-  download waited for `--remote_grpc_download_idle_timeout` (60 s).
-- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
-  event protocol names the dependency chain and the constraint that the target platform lacks, as
-  the error for an explicitly requested target does.
+  without waiting for the server to end the call (#33826, issue #33825). The call keeps running, but
+  if another call finds no free connection permit, it is cancelled and its permit taken. If the end
+  didn't arrive, a download waited for `--remote_grpc_download_idle_timeout` (60 s).
 - Update copied runfiles when their contents change (Windows without `--windows_enable_symlinks`)
-  (devhusdk/bazel#146). With `--nobuild_runfile_links`, a tree was trusted if its manifest, which
-  only lists paths, hadn't changed. Copies are now compared with their targets by digest and only
-  those that differ are replaced, after releasing idle workers that hold one open. #29566 instead
-  copies the whole tree once per command, behind a flag that is off by default. A stamp file, which
-  is deleted by such an update, makes the action behind `--build_runfile_links` run again after it.
-  #33718 instead evaluates that action for every tree in every build, on all platforms.
-- Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later
-  ones from reusing them. Before, such a copy could miss files that rewinding deleted meanwhile.
+  (devhusdk/bazel#146, #33942, issue #33941). With `--nobuild_runfile_links`, a tree was trusted if
+  its manifest, which only lists paths, hadn't changed. Copies are now compared with their targets
+  by digest and only those that differ are replaced, after releasing idle workers that hold one
+  open. #29566 instead copies the whole tree once per command, behind a flag that is off by default.
+  A stamp file, which is deleted by such an update, makes the action behind `--build_runfile_links`
+  run again after it. #33718 instead evaluates that action for every tree in every build, on all
+  platforms.
+- Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later ones
+  from reusing them (#33652). Before, such a copy could miss files that rewinding deleted meanwhile.
   With the patch for #33652 above, which keeps executions for reuse until the end of the build if
   later spawns can't read their results from a cache, a rewound action could also copy its own
   deleted outputs and succeed with an empty directory output.
-- Finish the previous command's build event upload before a command opens its `--profile`. With
-  `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the same
-  profile path emptied the file while it was being uploaded, so the upload failed or had 10 bytes.
-- `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
-  records that they were requested together, so the marker file and the remote repo contents cache
-  also check them in parallel. Before, both the fetch and those checks went through them one after
-  the other, even if the remote cache had all of them. Unlike with a label passed as the only path,
-  the repos aren't materialized, since a rule that watches a file in each of many repos rarely needs
-  their other files. In a marker file, a `+` precedes each input requested together with the one
-  before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
-  cache leave out the `+`, so they don't change.
-- Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
-  that the client's reaction to it is checked against.
-- List the inputs of a path mapped action in its work request by their mapped paths, as its arguments
-  and its sandbox have them. The request had `bazel-out/<config>/bin/...`, where a sandboxed worker
-  has no file, so a worker that looks up the digest of a file that its arguments name found none.
-  Without digests, rules_dx didn't copy hosted jars before opening them, and the next request failed
-  with `(Permission denied)` on Windows (rules_dx run 51258178678).
+- Finish the previous command's build event upload before a command opens its `--profile` (#33810).
+  With `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the
+  same profile path emptied the file while it was being uploaded, so the upload failed or had 10
+  bytes.
+- `repository_ctx.watch` with several labels fetches their repos in parallel (#33813). The fetched
+  repo records that they were requested together, so the marker file and the remote repo contents
+  cache also check them in parallel. Before, both the fetch and those checks went through them one
+  after the other, even if the remote cache had all of them. Unlike with a label passed as the only
+  path, the repos aren't materialized, since a rule that watches a file in each of many repos rarely
+  needs their other files. In a marker file, a `+` precedes each input requested together with the
+  one before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo
+  contents cache leave out the `+`, so they don't change.
+- Rename `--experimental_generate_llvm_lcov` to `--generate_llvm_lcov` (#33253, issue #33252), so
+  that Starlark transitions can set it. The old name still works on the command line, in rc files
+  and in `config_setting`, but transitions, also those of analysis tests, have to use the new one.
+- Reset `--generate_llvm_lcov` in the exec transition (devhusdk/bazel#122, #33959, issue #33918), so
+  tools of targets that set it share the regular exec configuration. Rule sets read it only for
+  coverage, which is off for tools.
+- Deflake `ByteStreamUploaderTest` (#33806): its fake servers sent an error before they had updated
+  the state that the client's reaction to it is checked against.
+- List the inputs of a path mapped action in its work request by their mapped paths, as its
+  arguments and its sandbox have them (#33861, issue #33860). The request had
+  `bazel-out/<config>/bin/...`, where a sandboxed worker has no file, so a worker that looks up the
+  digest of a file that its arguments name found none. Without digests, rules_dx didn't copy hosted
+  jars before opening them, and the next request failed with `(Permission denied)` on Windows
+  (rules_dx run 51258178678).
 - On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
-  (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
-  `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
-  (rules_dx run 50936305232): `Error occurred during initialization of VM / Unable to load
-  ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime returns a size of 0
-  for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
-  50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
-  linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
-  link changes the ChangeTime of the source file, so the next build checks its contents again. On
-  another drive or without a free hard link (NTFS allows 1024) the file is copied, with a warning
-  in the server log.
+  (devhusdk/bazel#130, #33887, issue #33886; deleting hard links: #33883). Path mapped Javac actions
+  always run in a worker sandbox, and with `--windows_enable_symlinks` their JVM couldn't start from
+  a JDK staged through symlinks (rules_dx run 50936305232): `Error occurred during initialization of
+  VM / Unable to load ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime
+  returns a size of 0 for the symlink to that file; on Server 2022 the same JVM starts. A probe
+  (devhusdk/bazel run 50974519153) shows that a hard link or copy of this one file is enough.
+  9.4.0-dx24 to dx51 hard linked all inputs for this, and dx6 to dx9 had nothing. All other files
+  stay symlinks: a new link changes the ChangeTime of the source file, so the next build checks its
+  contents again. On another drive or without a free hard link (NTFS allows 1024) the file is
+  copied, with a warning in the server log.
   With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
-  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
-  A worker's own files now stay in place while their contents are the same.
+  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906. A
+  worker's own files now stay in place while their contents are the same.
   A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
   server left and Windows didn't let Bazel delete (see below), and the first request would fail on
   it too.
   `DeleteFileW` on Server 2022 deletes no link to a file that a process has mapped, so a running JVM
-  kept Bazel from deleting the sandboxes of all other workers with the same JDK
-  (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
-  semantics, as it already does for read-only files. Server 2025 doesn't need that.
+  kept Bazel from deleting the sandboxes of all other workers with the same JDK (devhusdk/bazel run
+  50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX semantics, as it
+  already does for read-only files. Server 2025 doesn't need that.
   This covers every file that `DeleteFileW` may not delete, so on Server 2022 Bazel may now also
-  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did
-  that in the same run, for a `java.exe` with other links.
-- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
-  next command took a server for gone once its main thread was a zombie, although other threads
-  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
-- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
-  server deletes them only when it destroys its workers, so those of a killed or crashed server
-  stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
-  build of a server now renames them, and one background task deletes them all. (With one task each,
-  the queue was full after 256, and the build waited for the others.) A worker also deletes the
-  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
-  deleted, for example because Windows has a file in them open, one warning has their number and
-  the first path.
-- Leave the log out of the error of a worker that has none, because its process never started. The
-  stack trace of the failed read stood there as if it were the log (8,344 times in 8 runs of
-  rules_dx, e.g. 50992966862). A log that can't be read gives one line.
-- Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
-  when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
-- Name the reason why a directory can't be created on Windows. `File.mkdir()` doesn't tell it, so a
-  full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862). Only the
-  second attempt, which follows a failed one, asks for the reason.
-- Shut down the channel to a remote cache or executor when a command ends before the server has sent
-  its capabilities, and when they can't be fetched. Until then, each such command left a channel
-  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
-- `shutdown` no longer discards repos that came from the remote repo contents cache. It did so when
-  it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a macOS
-  runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free memory
-  (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to stop.
-- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
-  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
-  reasons. Changed environment variables are named without their values, also in the warnings about
-  outdated vendored and remotely cached repos.
-- Name the combined coverage reports in the build event protocol only if they were built. If a test
-  can't be built, the merged report is missing or left over from an earlier build. Until now, Bazel
-  tried to upload it anyway, with a "No such file or directory" warning or an old report.
+  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did that
+  in the same run, for a `java.exe` with other links.
+- Wait for all threads of the server to exit on Linux (#33946, issue #33945). `bazel shutdown`, a
+  server restart and the next command took a server for gone once its main thread was a zombie,
+  although other threads could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers` (#33803,
+  issue #33840). A server deletes them only when it destroys its workers, so those of a killed or
+  crashed server stayed until `clean --expunge`, and each destroyed worker left an empty directory.
+  The first build of a server now renames them, and one background task deletes them all. (With one
+  task each, the queue was full after 256, and the build waited for the others.) A worker also
+  deletes the parent of its working directory. One output base had 701 of them, 389 empty. If some
+  can't be deleted, for example because Windows has a file in them open, one warning has their
+  number and the first path.
+- Leave the log out of the error of a worker that has none, because its process never started
+  (#33805). The stack trace of the failed read stood there as if it were the log (8,344 times in 8
+  runs of rules_dx, e.g. 50992966862). A log that can't be read gives one line.
+- Write recorded inputs that this version can't parse back to the lockfile unchanged (#33924, issue
+  #33905). Bazel crashed when it had to write such an entry again, with `MODULE.bazel.lock` already
+  open for writing.
+- Name the reason why a directory can't be created on Windows (#33804). `File.mkdir()` doesn't tell
+  it, so a full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862).
+  Only the second attempt, which follows a failed one, asks for the reason.
+- `shutdown` no longer discards repos that came from the remote repo contents cache (#33807). It did
+  so when it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a
+  macOS runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free
+  memory (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to
+  stop.
+- Name the combined coverage reports in the build event protocol only if they were built (#33812,
+  issue #33811). If a test can't be built, the merged report is missing or left over from an earlier
+  build. Until now, Bazel tried to upload it anyway, with a "No such file or directory" warning or
+  an old report.
 - Don't use a closed handle when a process is terminated while Bazel cleans up after its exit
-  (Windows). The next look at the exit code failed with `WaitableProcess::Terminate: The handle is
-  invalid`, and for a worker that crashed the server (rules_dx run 51010981884).
+  (Windows) (#33835; error texts: #33931, issue #33912). The next look at the exit code failed with
+  `WaitableProcess::Terminate: The handle is invalid`, and for a worker that crashed the server
+  (rules_dx run 51010981884).
   Each thread now has its own error text for processes and their output streams. Before, the cleanup
   could clear the error of a failed write in another thread, which gave an `IOException` without a
   message.
-- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
-  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
-  the code page that its `java.exe` reads it in (#33935, issue #33907): UTF-8 if the manifest of
-  `java.exe` sets that, otherwise the ANSI code page. If that code page lacks a character of the
-  classpath, the launcher stops with an error that names the path.
-- Delete the outputs of a rewound action that fails or loses an input. With `--keep_going` and the
-  remote cache losing an output, an action rewound twice could fail the second time while another
-  action, which had read the output's metadata before that, used the partial file. Its wrong result
-  was then cached under the digest of the complete input. Now it downloads the missing file again or
-  reports it as lost, also if a symlink output leads to it. Before the deletion, the action's
-  uploads and, with dynamic execution, the other attempt have to end, so nothing stores a
-  half-deleted directory or writes a file after it.
-- Download files in subdirectories of a directory output again after rewinding deleted it. This
-  failed with "No such file or directory", since only the top directory was created again.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries
+  and find manifest entries whose key isn't ASCII (#33930, issue #33908), and write the classpath
+  flagfile of `java_binary` in the code page that its `java.exe` reads it in (#33935, issue #33907):
+  UTF-8 if the manifest of `java.exe` sets that, otherwise the ANSI code page. If that code page
+  lacks a character of the classpath, the launcher stops with an error that names the path.
+- Delete the outputs of a rewound action that fails or loses an input (#33926, issue #33909; dynamic
+  execution: #33928, issue #33913). With `--keep_going` and the remote cache losing an output, an
+  action rewound twice could fail the second time while another action, which had read the output's
+  metadata before that, used the partial file. Its wrong result was then cached under the digest of
+  the complete input. Now it downloads the missing file again or reports it as lost, also if a
+  symlink output leads to it. Before the deletion, the action's uploads and, with dynamic execution,
+  the other attempt have to end, so nothing stores a half-deleted directory or writes a file after
+  it.
+- Download files in subdirectories of a directory output again after rewinding deleted it (#33927,
+  issue #33910). This failed with "No such file or directory", since only the top directory was
+  created again.
 - Restore outputs declared with `ctx.actions.declare_symlink` as links on Windows when symlinks are
   emulated, instead of copying a target that is an existing file, which failed the action with
-  "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
-  identical one, its links are created at their final path, as Windows resolves a relative target
-  when the link is created. Stacked on #33613.
-- Write the `test.xml` of a test that didn't write one in the Bazel server, not with a spawn. The
-  spawn was cached and scheduled apart from its test: it asked for the test's resources a second
-  time, and a build that ended while it waited left a cached test without its `test.xml`. In one
-  rules_dx Windows job 3,412 of 4,655 such spawns ran, 1,514 of them for a cached test. The file has
-  the test status and marks timeouts like the one that rc5's spawn writes (#32951). A
-  `test.xml` that couldn't be written completely is deleted. The tools `generate-xml.sh` and
-  `xml.exe`, which nothing runs anymore, are gone from `@bazel_tools`.
+  "declared output ... is not a symlink" (#33940, issue #33939). When a path mapped action reuses
+  the outputs of an identical one, its links are created at their final path, as Windows resolves a
+  relative target when the link is created. Stacked on #33613.
+- Write the `test.xml` of a test that didn't write one in the Bazel server, not with a spawn
+  (#33960, issue #33841; removal of the old tools: #33962, issue #33961). The spawn was cached and
+  scheduled apart from its test: it asked for the test's resources a second time, and a build that
+  ended while it waited left a cached test without its `test.xml`. In one rules_dx Windows job 3,412
+  of 4,655 such spawns ran, 1,514 of them for a cached test. The file has the test status and marks
+  timeouts like the one that rc5's spawn writes (#32951). A `test.xml` that couldn't be written
+  completely is deleted. The tools `generate-xml.sh` and `xml.exe`, which nothing runs anymore, are
+  gone from `@bazel_tools`.
 - Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
   flags and didn't name `--experimental_output_paths=strip`. It now says which kinds of
   strategy can run the spawn, and names the flag that turns off path mapping for just its mnemonic,
@@ -500,41 +502,117 @@ Not filed yet:
   (#33917). The strategy flags needn't be at fault: with the default strategies, a `no-sandbox`
   spawn also fails unless a worker or remote execution can run it.
 - Tell Starlark transitions apart by the order of the dicts they read, and by the package they are
-  defined in (devhusdk/bazel#149). Two transitions with equal dicts in another order, or with the
-  same function and setting strings in two modules, could get each other's cached result: flags in
-  the wrong order, or the setting of the other module.
-- Download the `MODULE.bazel` file of a module with patches once instead of three times. The patch
-  files were only requested after the download, and each of the two Skyframe restarts that followed
-  downloaded the file again. In rules_dx, which patches 36 modules, that was 72 of 543 downloads of a
-  cold module resolution.
+  defined in (devhusdk/bazel#149, #33794, issue #33793). Two transitions with equal dicts in another
+  order, or with the same function and setting strings in two modules, could get each other's cached
+  result: flags in the wrong order, or the setting of the other module.
+- Download the `MODULE.bazel` file of a module with patches once instead of three times (#33824,
+  issue #33823). The patch files were only requested after the download, and each of the two
+  Skyframe restarts that followed downloaded the file again. In rules_dx, which patches 36 modules,
+  that was 72 of 543 downloads of a cold module resolution.
 - Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
-  tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
-  both run the tests and build only group `x` of the other targets.
-- Limit glibc's malloc arenas of the server on Linux: the client sets `MALLOC_ARENA_MAX` for it
-  unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
-  there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
-  `bazel run` don't see the variable, and batch mode doesn't set it.
-- Start the server with an AOT cache (JEP 483, 514 and 515) in the Linux binaries: the release job
-  trains one server on the CI build of a pinned rules_dx commit and packs the cache into the binary
-  (`//src:server_aot_cache`). The JVM only takes it with the JDK, the server jar and the mtime of
-  that jar it was trained with, so the client gives the jar a fixed mtime, and starts without the
-  cache when it doesn't fit. On a CPU with other features the JVM drops the machine code in the
-  cache and uses the rest. The client leaves the cache out for another `--server_javabase`, an
-  `--extra_classpath` and JVM options that can't be combined with it. A cache trained on Bazel's own
-  source tree gained almost nothing. In a warm rules_dx CI job on another runner (4 CPUs, 4
-  interleaved runs), the median of setup and build is 267 s without and 232 s with the cache on
-  x86_64, and 258 s and 222 s on arm64. The binary grows from 67 to 119 MB and from 65 to 116 MB
-  (rules_dx runs 51344488914 and 51312932150).
-- Delete what an interrupted garbage collection of the repo contents cache left in the trash
-  before looking at the entries. Without it, a server that is never idle for long enough to finish
-  a run moves entries to the trash without freeing disk space. Goes on top of
+  tests run (#33815, issue #33814). Bazel added it for every target and aspect of the command, so
+  one `bazel test` couldn't both run the tests and build only group `x` of the other targets.
+- Limit glibc's malloc arenas of the server on Linux (#33944, issue #33943): the client sets
+  `MALLOC_ARENA_MAX` for it unless the user has set that or `glibc.malloc.arena_max` in
+  `GLIBC_TUNABLES`. Without a limit there are up to 8 arenas per CPU, and each keeps freed memory.
+  Actions, repository rules and `bazel run` don't see the variable, and batch mode doesn't set it.
+- Start the server with an AOT cache (JEP 483, 514 and 515) in the Linux binaries (#33893, issue
+  #33881): the release job trains one server on the CI build of a pinned rules_dx commit and packs
+  the cache into the binary (`//src:server_aot_cache`). The JVM only takes it with the JDK, the
+  server jar and the mtime of that jar it was trained with, so the client gives the jar a fixed
+  mtime, and starts without the cache when it doesn't fit. On a CPU with other features the JVM
+  drops the machine code in the cache and uses the rest. The client leaves the cache out for another
+  `--server_javabase`, an `--extra_classpath` and JVM options that can't be combined with it. A
+  cache trained on Bazel's own source tree gained almost nothing. In a warm rules_dx CI job on
+  another runner (4 CPUs, 4 interleaved runs), the median of setup and build is 267 s without and
+  232 s with the cache on x86_64, and 258 s and 222 s on arm64. The binary grows from 67 to 119 MB
+  and from 65 to 116 MB (rules_dx runs 51344488914 and 51312932150).
+- Delete what an interrupted garbage collection of the repo contents cache left in the trash before
+  looking at the entries (#33896, issue #33895). Without it, a server that is never idle for long
+  enough to finish a run moves entries to the trash without freeing disk space. Goes on top of
   `--repo_contents_cache_gc_max_size`.
+- `--repo_contents_cache_gc_min_free_space` (#33899, issue #33898): when a command ends and the disk
+  of the repo contents cache has less free space, delete the least recently used entries that no
+  running command uses, without waiting for the idle delay. The other limits don't look at the disk:
+  many busy servers can fill it before one of them is idle for long enough, and a size limit doesn't
+  know what else takes up space. Entries used in the last two hours stay, since `bazel run` and
+  other processes use their files after the command ends. Goes on top of
+  `--repo_contents_cache_gc_max_size` and the patch that only marks entries as used in commands that
+  analyze. Replaces the flag of the same name on 9.4.0-dxN, which read the free space again after
+  each entry and so could empty the cache on file systems that free space late.
+- Run the idle tasks of a command that fails between the setup of the modules and its own start,
+  unless its options failed to parse (#33929, issue #33911). On a full disk, no command can write
+  its lease in the repo contents cache or fetch the repo of a Starlark flag, so without it the free
+  space limit above never runs. Needs none of the patches above.
+- Restart persistent workers when a repo links to another directory than before, because its entry
+  in the repo contents cache was deleted or `bazel fetch --force` added a new one (#33948, issue
+  #33947). Active workers, multiplex ones too, are replaced once they are returned. The key of
+  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
+  directory, also after garbage collection deleted it. Needs none of the patches above.
+- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
+  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age` (#33897).
+  One query over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks.
+  The day starts again with every command of a server whose repos link the entry, also if the server
+  answers a query from memory. Goes on top of the free space limit above, which records that time.
+  In 9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything
+  again. `fetch` and `vendor` also count as a use of the repos they ask for (from #33897, which has
+  a simpler version of this patch).
+- Use the repo contents cache entry that another server added while this one fetched the same repo
+  (branch `dx10-reuse-concurrent-fetch`) (#33894). Before, both servers kept their copy until
+  garbage collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
+- Don't crash the server after a disk cache garbage collection when the deletion rate in its log
+  message overflows (#33850, issue #33849): at 2 to 4 GiB/s, or within less than a millisecond. The
+  time left out full minutes, so slow ones crashed too: 1 GiB in 60.4 s counted as 2.5 GiB/s, and
+  exactly 60 s divided by zero.
+- Run a test tagged `no-coverage` without coverage collection when coverage is enabled (#33885,
+  issue #33884). Its action gets no coverage inputs, outputs or environment and has the same key as
+  without `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests
+  and share the results of tagged ones, unless they use binaries that are built differently for
+  coverage. Before, the tag had no meaning to Bazel, and skipping such tests with
+  `--test_tag_filters` took a second command to run them. If no test and no baseline has coverage,
+  the missing report is now a warning instead of an error. `java_test` still runs a tagged test with
+  its coverage runner.
+- Keep the output of actions when `--ui_event_filters` hides the events that carry it, with
+  `--ui_keep_action_output` (off by default) (#33955, issue #33954). `--ui_event_filters=-info`
+  hides Bazel's own INFO messages, but also compiler warnings and the test logs of
+  `--test_output=errors` and `all`.
+- Report in the build event protocol why a new server was started (`BuildStarted.server_start`) and
+  why the analysis cache was discarded (`BuildMetrics.analysis_cache_discard`), with the names of
+  the options that changed, but not their values, which may contain secrets (#33964, issue #33963).
+  Before, only the warnings in the terminal said this.
+- Add the subject (package, target or toolchain type) and the location in the BUILD file to
+  `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails
+  (#33958, issue #33957). A toolchain error in a dependency now keeps its own code instead of a
+  generic one. The command still exits with 1; on master, it exits with 36 if the cause is an I/O
+  error.
+- Report packages that can't be loaded, or are loaded with errors, in the build event protocol
+  (#33966): an `Aborted` event with the new id `package`, for each such package with `--keep_going`,
+  otherwise for at least the first. `bazel query --keep_going` only named these packages in the text
+  of its error messages. Repos that can't be fetched already have such an event.
+- Say why an incompatible target was skipped (#33986): the description of its `SKIPPED` event in the
+  build event protocol names the dependency chain and the constraint that the target platform lacks,
+  as the error for an explicitly requested target does.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
+
+Not filed yet:
+
+- Shut down the channel to a remote cache or executor when a command ends before the server has sent
+  its capabilities, and when they can't be fetched. Until then, each such command left a channel
+  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
 - Limit the size of the repo contents cache at the end of a command too, at most every 10 minutes,
   and count the entries that older Bazel versions keep in the previous layout. Servers that run one
   command after the other or are shut down after each task never reach the idle delay, and an
   upstream release that shares the cache adds entries that only the age limit deleted. A command
   with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
   other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
+  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
+  running command uses.
 - Collect garbage in the repository cache at the end of a command too if the server has stored an
   entry since it last started to, and delete leftover trash after any other command. Servers that
   run one command after the other never reach the idle delay, so the limits weren't applied and what
@@ -543,75 +621,15 @@ Not filed yet:
   limits stored, or what a lowered limit no longer allows, before it is idle. Goes on top of
   #33000. Unlike the patch on 9.4.0-dxN, `shutdown` doesn't wait for it, so `build && shutdown` may
   end it before it deletes anything.
-- `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
-  cache has less free space, delete the least recently used entries that no running command uses,
-  without waiting for the idle delay. The other limits don't look at the disk: many busy servers
-  can fill it before one of them is idle for long enough, and a size limit doesn't know what else
-  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
-  use their files after the command ends. Goes on top of `--repo_contents_cache_gc_max_size` and
-  the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
-  name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
-  on file systems that free space late.
-- Run the idle tasks of a command that fails between the setup of the modules and its own start,
-  unless its options failed to parse. On a full disk, no command can write its lease in the repo
-  contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
-  never runs. Needs none of the patches above.
-- Restart persistent workers when a repo links to another directory than before, because its entry
-  in the repo contents cache was deleted or `bazel fetch --force` added a new one (#33948, issue
-  #33947). Active workers, multiplex ones too, are replaced once they are returned. The key of
-  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
-  directory, also after garbage collection deleted it. Needs none of the patches above.
-- Lease the entries that repos still link in the repo contents cache of an earlier
-  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
-  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
-  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
-  running command uses.
-- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
-  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age`. One query
-  over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks. The day
-  starts again with every command of a server whose repos link the entry, also if the server answers
-  a query from memory. Goes on top of the free space limit above, which records that time. In
-  9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything again.
-  `fetch` and `vendor` also count as a use of the repos they ask for (from #33897, which has a
-  simpler version of this patch).
-- Use the repo contents cache entry that another server added while this one fetched the same repo
-  (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
-  collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
-- Don't crash the server after a disk cache garbage collection when the deletion rate in its log
-  message overflows: at 2 to 4 GiB/s, or within less than a millisecond. The time left out full
-  minutes, so slow ones crashed too: 1 GiB in 60.4 s counted as 2.5 GiB/s, and exactly 60 s divided
-  by zero.
-- Run a test tagged `no-coverage` without coverage collection when coverage is enabled (#33885,
-  issue #33884). Its action gets no coverage inputs, outputs or environment and has the same key as
-  without `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests
-  and share the results of tagged ones, unless they use binaries that are built differently for coverage.
-  Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
-  second command to run them. If no test and no baseline has coverage, the missing report is now a
-  warning instead of an error. `java_test` still runs a tagged test with its coverage runner.
-- Keep the output of actions when `--ui_event_filters` hides the events that carry it, with
-  `--ui_keep_action_output` (off by default). `--ui_event_filters=-info` hides Bazel's own INFO
-  messages, but also compiler warnings and the test logs of `--test_output=errors` and `all`.
-- Report in the build event protocol why a new server was started (`BuildStarted.server_start`) and
-  why the analysis cache was discarded (`BuildMetrics.analysis_cache_discard`), with the names of the
-  options that changed, but not their values, which may contain secrets. Before, only the warnings in
-  the terminal said this.
-- Add the subject (package, target or toolchain type) and the location in the BUILD file to
-  `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails.
-  A toolchain error in a dependency now keeps its own code instead of a generic one. The command
-  still exits with 1; on master, it exits with 36 if the cause is an I/O error.
-- Report packages that can't be loaded, or are loaded with errors, in the build event protocol: an
-  `Aborted` event with the new id `package`, for each such package with `--keep_going`, otherwise for
-  at least the first. `bazel query --keep_going` only named these packages in the text of its error
-  messages. Repos that can't be fetched already have such an event.
 - Read the responses of singleplex workers in a thread per worker that blocks, as for multiplex
-  workers, instead of checking every 10 ms, so that a response is no longer noticed up to 10 ms late.
-  On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on master) 2.63 and
-  0.14 s if each needs about 0.1 ms, 2.60 and 1.05 s for 1 to 8 ms, and 8.14 and 6.98 s for 12 to
-  50 ms. Each worker costs the server one more thread and two more file descriptors. On Unix, the
-  read also ends when the worker has exited but a child of it still has its output open.
-  A worker's process that can't be added to its cgroup is now killed instead of left running.
-- Report targets that don't exist, but that another target refers to, in the build event protocol: an
-  `Aborted` event with the existing id `unconfigured_label`, the reason `LOADING_FAILURE` and the
+  workers, instead of checking every 10 ms, so that a response is no longer noticed up to 10 ms
+  late. On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on master)
+  2.63 and 0.14 s if each needs about 0.1 ms, 2.60 and 1.05 s for 1 to 8 ms, and 8.14 and 6.98 s for
+  12 to 50 ms. Each worker costs the server one more thread and two more file descriptors. On Unix,
+  the read also ends when the worker has exited but a child of it still has its output open. A
+  worker's process that can't be added to its cgroup is now killed instead of left running.
+- Report targets that don't exist, but that another target refers to, in the build event protocol:
+  an `Aborted` event with the existing id `unconfigured_label`, the reason `LOADING_FAILURE` and the
   error message. `query` had no event, and `cquery` and `build` had at most one without a message.
   For `cquery` and `build`, this includes `select()` conditions, aspects, toolchains, platforms and
   their `flags`, and the build settings of transitions. The event names the missing target, not the
