@@ -203,16 +203,6 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
-- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
-  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
-  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
-  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
-  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
-  and of target patterns. Query resolves its patterns with 200 threads whatever the flag says, so it
-  can now run up to 400 fetches at once. `execute` in repo rules and module extensions gets no
-  spares: as before, no more programs run at once than the evaluation has threads without them.
-  `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
-  now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
 - Let the remote worker of the integration tests pick its own ports and report them (#33708). The
   tests looked for a free port first, which a Bazel server of a parallel test could take or already
   hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
@@ -553,14 +543,13 @@ Filed upstream:
   #33947). Active workers, multiplex ones too, are replaced once they are returned. The key of
   a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
   directory, also after garbage collection deleted it. Needs none of the patches above.
-- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
-  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age` (#33897).
-  One query over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks.
-  The day starts again with every command of a server whose repos link the entry, also if the server
-  answers a query from memory. Goes on top of the free space limit above, which records that time.
-  In 9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything
-  again. `fetch` and `vendor` also count as a use of the repos they ask for (from #33897, which has
-  a simpler version of this patch).
+- Repo contents cache GC: the limits on the size and the free space first delete the entries that
+  only commands without analysis, such as queries, ever used, and then the least recently used ones.
+  One query over `deps(//...)` fetches the toolchains of every host, which this machine doesn't
+  build with. Up to dx11 they were deleted after a day without use. Without either limit they now
+  stay until `--repo_contents_cache_gc_max_age`. Goes on top of the free space limit above. `fetch`
+  and `vendor` also count as a use of the repos they ask for (from #33897, which has a simpler
+  version of this patch).
 - Use the repo contents cache entry that another server added while this one fetched the same repo
   (branch `dx10-reuse-concurrent-fetch`) (#33894). Before, both servers kept their copy until
   garbage collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
@@ -603,13 +592,12 @@ Filed upstream:
 
 Not filed yet:
 
-- Repo contents cache GC: the limits on the size and the free space first delete the entries that
-  only commands without analysis, such as queries, ever used, and then the least recently used ones.
-  One query over `deps(//...)` fetches the toolchains of every host, which this machine doesn't
-  build with. Up to dx11 they were deleted after a day without use. Without either limit they now
-  stay until `--repo_contents_cache_gc_max_age`. Goes on top of the free space limit above. `fetch`
-  and `vendor` also count as a use of the repos they ask for (from #33897, which has a simpler
-  version of this patch).
+- Free the Skyframe thread while a repo rule or module extension runs a program with `execute`. Each
+  fetch held one of the `--loading_phase_threads` until the program ended, so with as many programs
+  as threads nothing else could be loaded. The program now runs in the background and the thread
+  does other work until it is done. Each evaluation pool has as many permits as threads and a
+  program needs one, so no more programs run at once than before. Replaces the spare threads of
+  #33285, which let up to twice as many threads analyze.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A
