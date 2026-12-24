@@ -115,8 +115,9 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
    *
    * <p>This is for blocking work that needs too many resources to run as often at once as there are
    * workers, such as running a program. At most as many callables run at once as the pool of the
-   * host thread has threads; the others wait. If that pool has no permits to count them (see {@link
-   * NamedForkJoinPool#getCurrentPoolPermits}), the callable keeps the host thread instead.
+   * host thread has threads, not counting spares; the others wait. If that pool has no permits to
+   * count them (see {@link NamedForkJoinPool#getCurrentPoolPermits}), the callable keeps the host
+   * thread instead.
    *
    * <p>If the worker is interrupted, so is the callable. This method doesn't wait for it to end
    * then; closing {@code executor} does.
@@ -160,7 +161,8 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
     ListenableFuture<T> workerFuture = getOrStartWorker(workerThreadName, workerCallable);
     try {
       delegateEnvQueue.put(env);
-      signalSemaphore.acquire();
+      // Repository workers may wait on disk or the remote cache before yielding a dependency.
+      NamedForkJoinPool.acquire(signalSemaphore);
       if (!workerFuture.isDone()) {
         // This means that the worker is still running, and expecting a fresh Environment. Return
         // null to trigger a Skyframe restart, but *don't* shut down the worker executor.

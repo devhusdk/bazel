@@ -211,6 +211,20 @@ One commit per PR, its head adapted to the base where needed.
   entries also work without the remote (#33676).
 - Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
   empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. A fetch
+  holds one of the `--loading_phase_threads` while it extracts an archive or does other work that
+  doesn't free the thread. The pool now adds up to one spare thread per loading thread, so at most
+  twice as many fetches do such work at once. A spare thread stays busy after the wait while there
+  is work, so twice as many threads can analyze too. The fork also covers evaluations that create
+  their own pool, such as those of `bazel fetch` and of target patterns. Query resolves its patterns
+  with 200 threads whatever the flag says, so up to 400 of its fetches can now do such work at once.
+  Programs of `execute` hold no thread and don't count the spares, see "Free the Skyframe thread"
+  below. `execute_wasm` (experimental, off by default) has no such limit: up to twice as many
+  modules can now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by
+  default 64 MiB.
+  Measured before programs freed their thread: the median time from the first to the last fetch fell
+  from 7.1 s to 6.7 s on a runner with 4 CPUs (devhusdk/bazel run 50983437881, 5 rounds, 8 archives
+  of 300 MB and 200 small ones).
 - Let the remote worker of the integration tests pick its own ports and report them (#33708). The
   tests looked for a free port first, which a Bazel server of a parallel test could take or already
   hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
@@ -604,9 +618,9 @@ Not filed yet:
 - Free the Skyframe thread while a repo rule or module extension runs a program with `execute`. Each
   fetch held one of the `--loading_phase_threads` until the program ended, so with as many programs
   as threads nothing else could be loaded. The program now runs in the background and the thread
-  does other work until it is done. Each evaluation pool has as many permits as threads and a
-  program needs one, so no more programs run at once than before. Replaces the spare threads of
-  #33285, which let up to twice as many threads analyze.
+  does other work until it is done. Each evaluation pool has as many permits as threads, not
+  counting the spare threads of #33285 above, and a program needs one, so no more programs run at
+  once than before. The spare threads stay for work that still holds its thread, such as extraction.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A

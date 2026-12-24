@@ -18,6 +18,7 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
@@ -51,11 +52,63 @@ public class NamedForkJoinPool extends ForkJoinPool {
   }
 
   /**
+   * A named pool with one spare per worker for managed waits during analysis.
+   *
+   * <p>A spare that was added for a wait keeps running tasks after the wait ends, until it finds
+   * none. So up to {@code 2 * parallelism} threads can be busy.
+   */
+  public static NamedForkJoinPool newBlockingPool(String name, int parallelism) {
+    return new BlockingPool(name, parallelism);
+  }
+
+  private static final class BlockingPool extends NamedForkJoinPool {
+    BlockingPool(String name, int parallelism) {
+      super(name, parallelism, /* maximumPoolSize= */ Math.min(32767, parallelism * 2));
+    }
+  }
+
+  /** Acquires a permit, compensating for the wait only on a pool with bounded spares. */
+  public static void acquire(Semaphore signal) throws InterruptedException {
+    if (ForkJoinTask.getPool() instanceof BlockingPool) {
+      ForkJoinPool.managedBlock(new SemaphoreBlocker(signal));
+    } else {
+      signal.acquire();
+    }
+  }
+
+  private static final class SemaphoreBlocker implements ForkJoinPool.ManagedBlocker {
+    private final Semaphore signal;
+    private boolean acquired;
+
+    SemaphoreBlocker(Semaphore signal) {
+      this.signal = signal;
+    }
+
+    @Override
+    public boolean isReleasable() {
+      if (!acquired && !Thread.currentThread().isInterrupted()) {
+        acquired = signal.tryAcquire();
+      }
+      return acquired;
+    }
+
+    @Override
+    public boolean block() throws InterruptedException {
+      if (!acquired) {
+        signal.acquire();
+        acquired = true;
+      }
+      return true;
+    }
+  }
+
+  /**
    * Returns the permits of the pool that the current thread belongs to, or null if it belongs to no
-   * {@link NamedForkJoinPool}. There are as many as the pool has threads.
+   * {@link NamedForkJoinPool}. There are as many as the pool has threads, not
+   * counting spares.
    *
    * <p>They are for blocking work that tasks move off the pool to free their threads. With one
-   * permit each, no more of it runs at once than if it had stayed on the pool.
+   * permit each, no more of it runs at once than if it had stayed on a pool without spares.
    */
   @Nullable
   public static Semaphore getCurrentPoolPermits() {
@@ -69,6 +122,22 @@ public class NamedForkJoinPool extends ForkJoinPool {
         new NamedForkJoinWorkerThreadFactory(name + "-%s"),
         uncaughtExceptionHandler,
         /* asyncMode= */ false);
+    this.permits = new Semaphore(poolSize);
+  }
+
+  /** Creates a pool that adds threads for managed waits, up to {@code maximumPoolSize} in total. */
+  private NamedForkJoinPool(String name, int poolSize, int maximumPoolSize) {
+    super(
+        poolSize,
+        new NamedForkJoinWorkerThreadFactory(name + "-%s"),
+        /* handler= */ null,
+        /* asyncMode= */ false,
+        /* corePoolSize= */ poolSize,
+        maximumPoolSize,
+        /* minimumRunnable= */ poolSize,
+        /* saturate= */ pool -> true,
+        /* keepAliveTime= */ 60,
+        TimeUnit.SECONDS);
     this.permits = new Semaphore(poolSize);
   }
 

@@ -1377,30 +1377,65 @@ EOF
 }
 
 function test_program_does_not_block_other_repos() {
-  # Each program waits until the rule of the other repo has started. With one thread, that only
-  # works if a running program doesn't hold it.
+  # Each program waits until the rules of all repos have started. With one thread and its spare, that
+  # only works if a running program holds neither.
   cat >> $(setup_module_dot_bazel) <<'EOF'
 wait_for = use_repo_rule("//:repo.bzl", "wait_for")
 
-wait_for(name = "one", other = "two")
+wait_for(name = "one")
 
-wait_for(name = "two", other = "one")
+wait_for(name = "two")
+
+wait_for(name = "three")
 EOF
   touch BUILD
   cat > repo.bzl <<'EOF'
 def _impl(ctx):
   ctx.file("started")
-  other = "../+wait_for+%s/started" % ctx.attr.other
-  st = ctx.execute(["bash", "-c", "until [[ -e %s ]]; do sleep 0.1; done" % other])
+  st = ctx.execute(["bash", "-c", """
+for repo in one two three; do
+  until [[ -e ../+wait_for+$repo/started ]]; do sleep 0.1; done
+done
+"""])
   if st.return_code:
-    fail("The rule of the other repo did not start: " + st.stderr)
+    fail("The rule of another repo did not start: " + st.stderr)
   ctx.file("BUILD")
 
-wait_for = repository_rule(attrs = {"other": attr.string()}, implementation = _impl)
+wait_for = repository_rule(implementation = _impl)
 EOF
 
-  bazel fetch --loading_phase_threads=1 --repo=@one --repo=@two >& $TEST_log \
-      || fail "expected both repos to be fetched at the same time"
+  bazel fetch --loading_phase_threads=1 --repo=@one --repo=@two --repo=@three >& $TEST_log \
+      || fail "expected all repos to be fetched at the same time"
+}
+
+function test_query_with_one_loading_thread_runs_programs_in_parallel() {
+  if is_windows; then
+    # no FIFOs on windows
+    return
+  fi
+
+  # Opening a FIFO waits until the other side opens it too, so neither program can finish alone.
+  # Query uses many threads for target patterns, whatever the value of --loading_phase_threads.
+  mkfifo "$TEST_TMPDIR/meeting_point"
+  cat >> $(setup_module_dot_bazel) <<EOF
+run = use_repo_rule("//:run.bzl", "run")
+
+run(name = "reader", command = ": < '$TEST_TMPDIR/meeting_point'")
+run(name = "writer", command = ": > '$TEST_TMPDIR/meeting_point'")
+EOF
+  touch BUILD
+  cat > run.bzl <<'EOF'
+def _impl(ctx):
+  st = ctx.execute(["bash", "-c", ctx.attr.command], timeout = 60)
+  if st.return_code:
+    fail("The other program did not run at the same time")
+  ctx.file("BUILD", "filegroup(name = 'files')")
+
+run = repository_rule(attrs = {"command": attr.string()}, implementation = _impl)
+EOF
+
+  bazel query --loading_phase_threads=1 '@reader//:all + @writer//:all' >& $TEST_log \
+      || fail "expected both programs to run at the same time"
 }
 
 # Common setup logic for test_auth_*.
