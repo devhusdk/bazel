@@ -651,13 +651,13 @@ Filed upstream:
   aspects, toolchains, platforms and their `flags`, and the build settings of transitions. The event
   names the missing target, not the one that refers to it. A query can also report labels outside
   its result, and `labels()` has no event.
+- Let only the request fail whose worker fails to start (#34002, issue #34001). Its resources and
+  its place in the worker pool stayed in use, so with `--keep_going` the other actions had to do
+  without them. If the request was waiting in the queue, the action that had just released its
+  resources got the error, and the others in the queue could wait forever.
 
 Not filed yet:
 
-- Let only the request fail whose worker fails to start. Its resources and its place in the worker
-  pool stayed in use, so with `--keep_going` the other actions had to do without them. If the
-  request was waiting in the queue, the action that had just released its resources got the error,
-  and the others in the queue could wait forever.
 - On macOS and the BSDs, check whether the server itself still runs, not its process group.
   Processes that the server started, such as a daemon of a workspace status command, stay in that
   group, so the client waited 60 seconds for a server that was gone. After a crash, the next client
