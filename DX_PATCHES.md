@@ -606,6 +606,13 @@ Not filed yet:
   50 ms. Each worker costs the server one more thread and two more file descriptors. On Unix, the
   read also ends when the worker has exited but a child of it still has its output open.
   A worker's process that can't be added to its cgroup is now killed instead of left running.
+- Report targets that don't exist, but that another target refers to, in the build event protocol: an
+  `Aborted` event with the existing id `unconfigured_label`, the reason `LOADING_FAILURE` and the
+  error message. `query` had no event, and `cquery` and `build` had at most one without a message.
+  For `cquery` and `build`, this includes `select()` conditions, aspects, toolchains, platforms and
+  their `flags`, and the build settings of transitions. The event names the missing target, not the
+  one that refers to it. A query can also report labels outside its result, and `labels()` has no
+  event.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

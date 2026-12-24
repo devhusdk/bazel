@@ -36,6 +36,7 @@ import com.google.devtools.build.lib.packages.Rule;
 import com.google.devtools.build.lib.packages.RuleVisibility;
 import com.google.devtools.build.lib.packages.Target;
 import com.google.devtools.build.lib.runtime.StarlarkOptionsParser;
+import com.google.devtools.build.lib.skyframe.MissingTargetEvent;
 import com.google.devtools.build.lib.skyframe.PackageValue;
 import com.google.devtools.build.skyframe.SkyFunction;
 import com.google.devtools.build.skyframe.SkyFunctionException;
@@ -289,6 +290,7 @@ public final class ParsedFlagsFunction implements SkyFunction {
         }
         return pkg.getTarget(asLabel.getName());
       } catch (NoSuchPackageException | NoSuchTargetException e) {
+        MissingTargetEvent.maybePost(env.getListener(), e);
         throw new TargetParsingException(
             String.format("Failed to load %s", name), e, DEPENDENCY_NOT_FOUND);
       }
