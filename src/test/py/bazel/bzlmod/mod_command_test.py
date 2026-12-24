@@ -1985,9 +1985,9 @@ class ModCommandTest(test_base.TestBase):
     self.assertEqual([], stdout)
     self.assertIn('ERROR: Failed to process 1 extension due to errors.', stderr)
     stderr = '\n'.join(stderr)
-    # Neither extension should be reevaluated after --diff.
+    # Only the failed extension is reevaluated after --diff.
     self.assertNotIn('ext1 is being evaluated', stderr)
-    self.assertNotIn('ext2 is being evaluated', stderr)
+    self.assertIn('ext2 is being evaluated', stderr)
     # baze mod tidy doesn't show fixup warnings.
     self.assertNotIn(
         'Not imported, but reported as direct dependencies by the extension'
