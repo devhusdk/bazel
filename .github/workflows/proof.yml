@@ -1,11 +1,11 @@
-# Tests "Write test.xml in the server instead of a spawn" on master, on macOS only.
-# Run 51409282835 has the other systems and the run without the change.
-# Pushing to the branch below starts it. Not for a release.
-name: proof test xml macos
+# Tests "Write test.xml in the server instead of a spawn" on master, on macOS only,
+# with the commit that deletes an incomplete test.xml. Run 51409282835 has the other systems, and
+# run 51557409547 has macOS, both for 1714d465b8, the commit before that fix.
+# Start it by hand; a push doesn't. Not for a release.
+name: proof test xml delete partial
 
 on:
-  push:
-    branches: [proof-master-test-xml-macos]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,7 +20,7 @@ env:
   ANDROID_HOME: ""
   ANDROID_NDK_HOME: ""
   ANDROID_SDK_ROOT: ""
-  CHANGE: 1714d465b87707e0b455b1bf121a4dbd2ee5683b
+  CHANGE: 71d4a8ca429d66919fc9b3f555ac81d2f40c245e
   LIB: //src/test/java/com/google/devtools/build/lib
   SHELL_TESTS: //src/test/shell
 
