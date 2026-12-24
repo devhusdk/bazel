@@ -22,7 +22,7 @@ jobs:
           - version: master
             fixed: 1950560f139f3c7a143684b2095be024f3afbe73
             before: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
-            flags: ""
+            flags: --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1
     runs-on: windows-2022
     timeout-minutes: 300
     defaults:
