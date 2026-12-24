@@ -566,7 +566,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
             storedEventHandler,
             env,
             new NoBuildEvent(
-                commandName, firstContactTime, false, true, env.getCommandId().toString()));
+                commandName,
+                firstContactTime,
+                false,
+                true,
+                env.getCommandId().toString(),
+                env.getServerStart()));
         result = earlyExitResult(earlyExitCode, parseResults, env);
         return result;
       }
@@ -714,7 +719,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         if (!earlyExitCode.isSuccess()) {
           reporter.post(
               new NoBuildEvent(
-                  commandName, firstContactTime, false, true, env.getCommandId().toString()));
+                  commandName,
+                  firstContactTime,
+                  false,
+                  true,
+                  env.getCommandId().toString(),
+                  env.getServerStart()));
           result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
@@ -752,7 +762,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         if (!earlyExitCode.isSuccess()) {
           reporter.post(
               new NoBuildEvent(
-                  commandName, firstContactTime, false, true, env.getCommandId().toString()));
+                  commandName,
+                  firstContactTime,
+                  false,
+                  true,
+                  env.getCommandId().toString(),
+                  env.getServerStart()));
           result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
@@ -776,7 +791,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         if (!earlyExitCode.isSuccess()) {
           reporter.post(
               new NoBuildEvent(
-                  commandName, firstContactTime, false, true, env.getCommandId().toString()));
+                  commandName,
+                  firstContactTime,
+                  false,
+                  true,
+                  env.getCommandId().toString(),
+                  env.getServerStart()));
           result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }
@@ -789,7 +809,12 @@ public class BlazeCommandDispatcher implements CommandDispatcher {
         if (!earlyExitCode.isSuccess()) {
           reporter.post(
               new NoBuildEvent(
-                  commandName, firstContactTime, false, true, env.getCommandId().toString()));
+                  commandName,
+                  firstContactTime,
+                  false,
+                  true,
+                  env.getCommandId().toString(),
+                  env.getServerStart()));
           result = earlyExitResult(earlyExitCode, parseResults, env);
           return result;
         }

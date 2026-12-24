@@ -591,6 +591,10 @@ Not filed yet:
 - Keep the output of actions when `--ui_event_filters` hides the events that carry it, with
   `--ui_keep_action_output` (off by default). `--ui_event_filters=-info` hides Bazel's own INFO
   messages, but also compiler warnings and the test logs of `--test_output=errors` and `all`.
+- Report in the build event protocol why a new server was started (`BuildStarted.server_start`) and
+  why the analysis cache was discarded (`BuildMetrics.analysis_cache_discard`), with the names of the
+  options that changed, but not their values, which may contain secrets. Before, only the warnings in
+  the terminal said this.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

@@ -34,6 +34,7 @@ import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.Bui
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.ActionSummary;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.ActionSummary.ActionData;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.ActionSummary.RunnerCount;
+import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.AnalysisCacheDiscard;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.ArtifactMetrics;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.BuildGraphMetrics;
 import com.google.devtools.build.lib.buildeventstream.BuildEventStreamProtos.BuildMetrics.BuildGraphMetrics.AspectCount;
@@ -74,6 +75,7 @@ import com.google.devtools.build.lib.profiler.Profiler;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.runtime.LocationPrinter;
 import com.google.devtools.build.lib.runtime.SpawnStats;
+import com.google.devtools.build.lib.skyframe.AnalysisCacheDiscardedEvent;
 import com.google.devtools.build.lib.skyframe.BuildResultListener;
 import com.google.devtools.build.lib.skyframe.ExecutionFinishedEvent;
 import com.google.devtools.build.lib.skyframe.SkyframeStats;
@@ -107,6 +109,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAccumulator;
 import java.util.function.LongConsumer;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 
 class MetricsCollector {
 
@@ -125,6 +128,7 @@ class MetricsCollector {
   private final TargetMetrics.Builder targetMetrics = TargetMetrics.newBuilder();
   private final PackageMetrics.Builder packageMetrics = PackageMetrics.newBuilder();
   private final BzlMetrics.Builder bzlMetrics = BzlMetrics.newBuilder();
+  @Nullable private volatile AnalysisCacheDiscard analysisCacheDiscard;
 
   private final TimingMetrics.Builder timingMetrics = TimingMetrics.newBuilder();
   private final ArtifactMetrics.Builder artifactMetrics = ArtifactMetrics.newBuilder();
@@ -165,6 +169,16 @@ class MetricsCollector {
   @Subscribe
   public synchronized void logAnalysisStartingEvent(AnalysisPhaseStartedEvent event) {
     numAnalyses.getAndIncrement();
+  }
+
+  @SuppressWarnings("unused")
+  @Subscribe
+  public void onAnalysisCacheDiscarded(AnalysisCacheDiscardedEvent event) {
+    analysisCacheDiscard =
+        AnalysisCacheDiscard.newBuilder()
+            .setReason(event.reason())
+            .addAllChangedOptions(event.changedOptions())
+            .build();
   }
 
   @SuppressWarnings("unused")
@@ -384,6 +398,10 @@ class MetricsCollector {
     NetworkMetrics networkMetrics = NetworkMetricsCollector.instance().collectMetrics();
     if (networkMetrics != null) {
       buildMetrics.setNetworkMetrics(networkMetrics);
+    }
+
+    if (analysisCacheDiscard != null) {
+      buildMetrics.setAnalysisCacheDiscard(analysisCacheDiscard);
     }
 
     return buildMetrics.build();

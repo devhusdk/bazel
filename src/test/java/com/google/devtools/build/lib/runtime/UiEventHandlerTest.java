@@ -125,7 +125,8 @@ public class UiEventHandlerTest {
             /* usesInMemoryFileSystem= */ false,
             mock(BuildRequest.class),
             /* workspace= */ null,
-            "/pwd"));
+            "/pwd",
+            /* serverStart= */ null));
   }
 
   private static Event.ProcessOutput processOutput(String stdout, String stderr) {

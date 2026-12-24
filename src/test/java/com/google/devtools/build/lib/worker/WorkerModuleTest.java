@@ -635,7 +635,8 @@ public class WorkerModuleTest {
   }
 
   private static BuildStartingEvent buildStartingEvent(BuildRequest request) {
-    return BuildStartingEvent.create("", false, request, "/workspace", "/workspace");
+    return BuildStartingEvent.create(
+        "", false, request, "/workspace", "/workspace", /* serverStart= */ null);
   }
 
   /**
