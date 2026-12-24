@@ -543,6 +543,14 @@ Not filed yet:
   upstream release that shares the cache adds entries that only the age limit deleted. A command
   with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
   other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
+- Collect garbage in the repository cache at the end of a command too if the server has stored an
+  entry since it last started to, and delete leftover trash after any other command. Servers that
+  run one command after the other never reach the idle delay, so the limits weren't applied and what
+  a killed server left in the trash stayed. The next command interrupts it, and it is due again
+  after that command. A busy server that stores nothing still doesn't collect what a server without
+  limits stored, or what a lowered limit no longer allows, before it is idle. Goes on top of
+  #33000. Unlike the patch on 9.4.0-dxN, `shutdown` doesn't wait for it, so `build && shutdown` may
+  end it before it deletes anything.
 - `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
   cache has less free space, delete the least recently used entries that no running command uses,
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
@@ -665,6 +673,5 @@ Carried on 9.4.0-dxN, not here:
   recheck after a long wait, refusing cached downloads, the disk cache write limit, the remote repo
   contents cache request and upload limits, reuse of remote repo contents cache hits in memory
   without another lookup once Skyframe dropped its state, and their storage in the local repo
-  contents cache and disk cache, hardlink-sandbox execroot reuse, download cache GC at command end
-  (here it only runs when the server is idle), and concurrent `xcode_configure` queries (moved to
-  apple_support#722).
+  contents cache and disk cache, hardlink-sandbox execroot reuse, and concurrent `xcode_configure`
+  queries (moved to apple_support#722).
