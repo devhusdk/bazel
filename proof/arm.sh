@@ -17,6 +17,14 @@ done
 printf '%s\n' \
   'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
   'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
+# macOS lists an IPv6 default route for each tunnel interface (utun0, ...), also without IPv6.
+# The shell tests then make Bazel prefer IPv6, and downloads fail with "No route to host".
+if [[ "$RUNNER_OS" == macOS ]]; then
+  netstat -rn -f inet6 | grep '^default' || true
+  sed -i.bak "s/grep -q '^default'/grep '^default' | grep -qv utun/" src/test/shell/testenv.sh
+  rm src/test/shell/testenv.sh.bak
+  grep -qF 'grep -qv utun' src/test/shell/testenv.sh
+fi
 targets=()
 while (($#)) && [[ "$1" != -- ]]; do
   targets+=("$1")
