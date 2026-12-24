@@ -717,8 +717,7 @@ public abstract class CommonCommandOptions extends OptionsBase {
       effectTags = {OptionEffectTag.BAZEL_INTERNAL_CONFIGURATION},
       help =
           "The maximum timeout for http download retries. With a value of 0, no timeout maximum is"
-              + " defined. Bazel stops retrying an unknown host if the next backoff delay exceeds"
-              + " this maximum.")
+              + " defined.")
   public abstract Duration getHttpConnectorRetryMaxTimeout();
 
   @Option(

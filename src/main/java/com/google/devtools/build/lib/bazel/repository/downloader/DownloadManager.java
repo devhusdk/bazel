@@ -397,7 +397,7 @@ public class DownloadManager {
   }
 
   private boolean shouldRetryDownload(IOException e, int attempt) {
-    if (attempt >= retries || e instanceof UnknownHostRetriesExhaustedException) {
+    if (attempt >= retries) {
       return false;
     }
 
