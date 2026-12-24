@@ -314,7 +314,8 @@ Filed upstream:
 - Hold no zstd buffers in a compressed download between writes (#33750, issue #33749). Every
   in-flight compressed ByteStream read held a 128 KiB input buffer: 1.69 GB in 12,863 buffers in
   a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
-  GC fell from 6.5 GiB to 0.65 GiB.
+  GC fell from 6.5 GiB to 0.65 GiB. The decompressor also passes on no empty writes anymore, which a
+  stream that has already computed its digest rejects.
 - Check all directories that a repo listed in one batch (#33865), right after the other inputs. Each
   listing was one more request to the remote repo contents cache, made after the previous one, and
   restarted the lookup. A cache hit for a repo with 3,961 listings took 2.0 s instead of 10.5 s on a
@@ -325,7 +326,10 @@ Filed upstream:
   `--experimental_max_background_repo_downloads` limits how many downloads run without one; 0 turns
   this off.
 - Log source directories from their metadata in the compact execution log (#33833), instead of
-  reading and digesting all their files again on the thread of the first action that uses them.
+  reading and digesting all their files again on the thread of the first action that uses them. For
+  that, Bazel now also keeps the digests of files that the remote repo contents cache has in memory.
+  The digest of a source directory with such files changes once, so the actions that use it can run
+  again.
 - Handle a crash while the previous command is finished like any other crash (#33810). It escaped
   the command dispatcher.
 - Resolve labels in platform `flags` against the platform's repository (#33818).
@@ -583,7 +587,7 @@ Not filed yet:
   and share the results of tagged ones, unless they use binaries that are built differently for coverage.
   Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
   second command to run them. If no test and no baseline has coverage, the missing report is now a
-  warning instead of an error.
+  warning instead of an error. `java_test` still runs a tagged test with its coverage runner.
 - Keep the output of actions when `--ui_event_filters` hides the events that carry it, with
   `--ui_keep_action_output` (off by default). `--ui_event_filters=-info` hides Bazel's own INFO
   messages, but also compiler warnings and the test logs of `--test_output=errors` and `all`.
