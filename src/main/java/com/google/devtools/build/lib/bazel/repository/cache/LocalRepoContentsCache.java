@@ -73,6 +73,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
@@ -759,23 +760,25 @@ public final class LocalRepoContentsCache {
    * Adds a cache entry to the lease of the running command, so that garbage collection keeps it
    * until the command ends.
    *
-   * @return false if the entry is gone or can't be leased; the caller must then treat it as a miss
+   * @return empty if the entry can be used until the command ends; otherwise, a description of why
+   *     it can't, and the caller must treat it as a miss
    */
-  public synchronized boolean useEntry(CandidateRepo candidate) throws InterruptedException {
+  public synchronized Optional<String> useEntry(CandidateRepo candidate)
+      throws InterruptedException {
     Preconditions.checkState(root != null);
     try (var gcLock = FileSystemLock.get(root.getChild(LOCK_PATH), LockMode.SHARED)) {
       // An entry without contents, or whose contents link shared contents that are gone, is left
       // by a garbage collection that died while it made the entry share its contents. Garbage
       // collection deletes it.
-      if (!isComplete(candidate)) {
-        return false;
+      Optional<String> missingPart = describeMissingPart(candidate);
+      if (missingPart.isEmpty()) {
+        addToLease(candidate);
       }
-      addToLease(candidate);
-      return true;
+      return missingPart;
     } catch (IOException e) {
       logger.atWarning().withCause(e).log(
           "Could not lease repo contents cache entry %s", candidate.contentsDir());
-      return false;
+      return Optional.of("an entry couldn't be protected from garbage collection");
     }
   }
 
@@ -1045,7 +1048,18 @@ public final class LocalRepoContentsCache {
    * inputs file of an entry exist.
    */
   private static boolean isComplete(CandidateRepo candidate) throws IOException {
-    return candidate.recordedInputsFile().exists() && candidate.contentsDir().isDirectory();
+    return describeMissingPart(candidate).isEmpty();
+  }
+
+  /** Describes what an entry that isn't {@linkplain #isComplete complete} is missing. */
+  private static Optional<String> describeMissingPart(CandidateRepo candidate) throws IOException {
+    if (!candidate.recordedInputsFile().exists()) {
+      return Optional.of("the recorded inputs of an entry are missing");
+    }
+    if (!candidate.contentsDir().isDirectory()) {
+      return Optional.of("the contents of an entry are missing");
+    }
+    return Optional.empty();
   }
 
   /**
@@ -1098,7 +1112,7 @@ public final class LocalRepoContentsCache {
     byte[] recordedInputs = FileSystemUtils.readContent(fetchedRepoMarkerFile);
     for (CandidateRepo candidate : getCandidateRepos(predeclaredInputHash)) {
       // Until the entry is leased, garbage collection can delete it.
-      if (!hasRecordedInputs(candidate, recordedInputs) || !useEntry(candidate)) {
+      if (!hasRecordedInputs(candidate, recordedInputs) || useEntry(candidate).isPresent()) {
         continue;
       }
       // Delete the marker file first: if a following operation fails, the repo is out-of-date.

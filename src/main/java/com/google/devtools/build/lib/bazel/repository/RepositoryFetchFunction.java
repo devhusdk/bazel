@@ -338,8 +338,9 @@ public final class RepositoryFetchFunction implements SkyFunction {
         // Many candidates can be outdated for the same reason.
         var missReasons = new LinkedHashSet<String>();
         for (CandidateRepo candidate : candidateRepos) {
-          if (!repoContentsCache.useEntry(candidate)) {
-            missReasons.add("an entry was deleted or couldn't be leased");
+          Optional<String> unusableReason = repoContentsCache.useEntry(candidate);
+          if (unusableReason.isPresent()) {
+            missReasons.add(unusableReason.get());
             continue;
           }
           Optional<String> candidateOutdatedReason =
@@ -366,11 +367,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
           if (env.valuesMissing()) {
             return null;
           }
-          // The recorded inputs file was listed, so it has only just been deleted if it is missing.
-          missReasons.add(
-              candidateOutdatedReason.get().equals(DigestWriter.NOT_FETCHED_YET)
-                  ? "the recorded inputs of an entry are missing"
-                  : candidateOutdatedReason.get());
+          missReasons.add(candidateOutdatedReason.get());
         }
         if (missReasons.isEmpty()) {
           missReasons.add("no entry for the current " + digestWriter.predeclaredInputs);

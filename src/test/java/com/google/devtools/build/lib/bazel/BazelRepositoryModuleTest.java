@@ -197,7 +197,7 @@ public final class BazelRepositoryModuleTest {
       CandidateRepo entry, Class<? extends BlazeCommand> commandClass) throws Exception {
     module.beforeCommand(initCommand(commandClass, cacheOption()));
     var cache = module.getRepoContentsCache();
-    assertThat(cache.useEntry(entry)).isTrue();
+    assertThat(cache.useEntry(entry)).isEmpty();
     cache.recordHit("repo", entry);
     module.afterCommand();
   }

@@ -797,7 +797,7 @@ public final class LocalRepoContentsCacheTest {
       out.write(hashOf("other").substring(0, 10).getBytes(UTF_8));
     }
 
-    assertThat(cache.useEntry(candidate(cache, "first", used))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "first", used))).isEmpty();
 
     assertThat(entriesIn(entriesFile)).contains(id("first", "used"));
     cache.endCommand();
@@ -911,7 +911,7 @@ public final class LocalRepoContentsCacheTest {
     var unused = addRepo(cachePath, "first", "unused");
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, "first", used))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "first", used))).isEmpty();
 
     runGc(cache);
 
@@ -932,7 +932,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
-    assertThat(cache.useEntry(candidate)).isTrue();
+    assertThat(cache.useEntry(candidate)).isEmpty();
     cache.recordHit("repo", candidate);
     cache.endCommand();
 
@@ -957,7 +957,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
-    assertThat(cache.useEntry(candidate)).isTrue();
+    assertThat(cache.useEntry(candidate)).isEmpty();
     cache.recordHit("repo", candidate);
     cache.endCommand();
 
@@ -1085,7 +1085,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(earlierPath);
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
-    assertThat(cache.useEntry(candidate)).isTrue();
+    assertThat(cache.useEntry(candidate)).isEmpty();
     cache.recordHit("used", candidate);
     cache.endCommand();
 
@@ -1102,7 +1102,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.startCommand();
     var candidate = candidate(cache, "first", used);
-    assertThat(cache.useEntry(candidate)).isTrue();
+    assertThat(cache.useEntry(candidate)).isEmpty();
     cache.recordHit("repo", candidate);
     cache.endCommand();
     // As RepositoryFetchFunction does before it sets up the repo again, for example by fetching it
@@ -1125,7 +1125,8 @@ public final class LocalRepoContentsCacheTest {
     runGc(cache);
     cache.startCommand();
 
-    assertThat(cache.useEntry(candidate)).isFalse();
+    assertThat(cache.useEntry(candidate))
+        .hasValue("the recorded inputs of an entry are missing");
     cache.endCommand();
   }
 
@@ -1333,7 +1334,7 @@ public final class LocalRepoContentsCacheTest {
     var used = addRepo(cachePath, "first", "used");
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, "first", used))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "first", used))).isEmpty();
     var lockFile =
         leases(cachePath).getDirectoryEntries().stream()
             .filter(file -> file.getBaseName().endsWith(".lock"))
@@ -1790,7 +1791,7 @@ public final class LocalRepoContentsCacheTest {
     var ours = addRepo(cachePath, "first", "ours");
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, "first", ours))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "first", ours))).isEmpty();
 
     // While a command of each protocol uses its entry, each protocol collects garbage.
     try (var theirCommand = ExternalFileSystemLock.getShared(entryLock(theirs))) {
@@ -1826,7 +1827,7 @@ public final class LocalRepoContentsCacheTest {
     var used = addRepo(cachePath, "first", "used");
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, "first", used))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "first", used))).isEmpty();
 
     cache.endCommand();
     failDeletes.set(false);
@@ -2617,7 +2618,7 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.setUsableSpace(path -> 500);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, "a", used))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, "a", used))).isEmpty();
     var execLock = cache.handOverLeases().stream().collect(onlyElement());
     cache.endCommand();
     // As if the program had been running for years.
@@ -2821,7 +2822,7 @@ public final class LocalRepoContentsCacheTest {
   private static void assertUsable(Path cachePath, String hashLabel, Path repo) throws Exception {
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(candidate(cache, hashLabel, repo))).isTrue();
+    assertThat(cache.useEntry(candidate(cache, hashLabel, repo))).isEmpty();
     cache.endCommand();
     assertThat(repo.exists()).isTrue();
   }
@@ -3295,7 +3296,7 @@ public final class LocalRepoContentsCacheTest {
     var repoDir = addRepo(cachePath, hashLabel, "repo");
     var entry = candidate(cache, hashLabel, repoDir);
     entry.recordedInputsFile().setLastModifiedTimeNanos(OLD_MTIME_NANOS);
-    assertThat(cache.useEntry(entry)).isTrue();
+    assertThat(cache.useEntry(entry)).isEmpty();
     return entry;
   }
 
@@ -3427,7 +3428,7 @@ public final class LocalRepoContentsCacheTest {
       LocalRepoContentsCache cache, CandidateRepo entry, boolean commandAnalyzes) throws Exception {
     cache.setCommandAnalyzes(commandAnalyzes);
     cache.startCommand();
-    assertThat(cache.useEntry(entry)).isTrue();
+    assertThat(cache.useEntry(entry)).isEmpty();
     cache.recordHit("repo", entry);
     cache.endCommand();
   }
@@ -3565,7 +3566,7 @@ public final class LocalRepoContentsCacheTest {
     letTimePass(entry, Duration.ofDays(2));
     var cache = newCache(cachePath);
     cache.startCommand();
-    assertThat(cache.useEntry(entry)).isTrue();
+    assertThat(cache.useEntry(entry)).isEmpty();
 
     cache.createGcIdleTask(Duration.ofDays(14), 1, Duration.ZERO).run();
 
@@ -4374,6 +4375,24 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void useEntry_failsIfTheCacheCannotBeLocked() throws Exception {
+    var cachePath = newCachePath();
+    addRepo(cachePath, "first", "repo");
+    var cache = newCache(cachePath);
+    var candidate = cache.getCandidateRepos(hashOf("first")).get(0);
+    cache.startCommand();
+    Path lock = cache.getEntriesPath().getChild(LocalRepoContentsCache.LOCK_PATH);
+    lock.delete();
+    lock.createDirectory();
+
+    assertThat(cache.useEntry(candidate))
+        .hasValue("an entry couldn't be protected from garbage collection");
+
+    lock.delete();
+    cache.endCommand();
+  }
+
+  @Test
   public void gc_readOnly_recoversFromACrashBetweenMovingContentsAndLinkingThem() throws Exception {
     assumeUnixPermissions();
     var crash = new AtomicBoolean();
@@ -4393,7 +4412,8 @@ public final class LocalRepoContentsCacheTest {
     assertThat(sharedContents(outputBase)).hasSize(1);
     // Lookups skip the entry, so the repo is fetched again.
     var otherServer = newCache(cachePath, /* readOnly= */ true);
-    assertThat(otherServer.useEntry(broken)).isFalse();
+    assertThat(otherServer.useEntry(broken))
+        .hasValue("the contents of an entry are missing");
     Path brokenRepo = outputBase.getRelative("external/broken");
     brokenRepo.createSymbolicLink(broken.contentsDir());
     assertThat(otherServer.useLinkedEntry("broken", brokenRepo)).isEqualTo(LinkedEntry.UNUSABLE);
@@ -4426,7 +4446,8 @@ public final class LocalRepoContentsCacheTest {
         third.contentsDir().replaceName(third.contentsDir().getBaseName() + ".unshared");
     assertThat(leftover.isDirectory(Symlinks.NOFOLLOW)).isTrue();
     var otherServer = newCache(cachePath, /* readOnly= */ true);
-    assertThat(otherServer.useEntry(third)).isFalse();
+    assertThat(otherServer.useEntry(third))
+        .hasValue("the contents of an entry are missing");
 
     // Only a garbage collection that holds the cache-wide lock exclusively sets contents aside, and
     // it moves them on before it releases the lock, so the next one sweeps them however recent they
@@ -4796,7 +4817,7 @@ public final class LocalRepoContentsCacheTest {
     assertIntact(firstSmall, secondSmall, firstLarge, secondLarge);
     var otherServer = newCache(cachePath, /* readOnly= */ true);
     for (var entry : ImmutableList.of(firstSmall, secondSmall, firstLarge, secondLarge)) {
-      assertThat(otherServer.useEntry(entry)).isTrue();
+      assertThat(otherServer.useEntry(entry)).isEmpty();
     }
 
     collectIdle(cache);
