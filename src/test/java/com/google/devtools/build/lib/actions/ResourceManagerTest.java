@@ -1044,6 +1044,20 @@ public final class ResourceManagerTest {
   }
 
   @Test
+  public void acquireResources_workerFailsToStart_keepsNoResources() throws Exception {
+    WorkerPool workerPool = mock(WorkerPool.class);
+    when(workerPool.hasAvailableQuota(any())).thenReturn(true);
+    when(workerPool.borrowWorker(any())).thenThrow(new IOException("failed to start"));
+    manager.setWorkerPool(workerPool);
+
+    assertThrows(
+        IOException.class,
+        () -> acquire(/* ram= */ 100, /* cpu= */ 1, /* tests= */ 1, /* mnemonic= */ "dummy"));
+
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
   public void testInvalidateAndClose() throws IOException, InterruptedException, ExecException {
     ResourceHandle handle;
     verify(workerStatus, times(0)).maybeUpdateStatus(any());

@@ -483,6 +483,11 @@ public class ResourceManager implements ResourceEstimator {
   private synchronized Worker incrementResources(ResourceRequest request)
       throws IOException, InterruptedException {
     ResourceSet resources = request.getResourceSet();
+    // Must come first: if the worker fails to start, nobody releases what was marked as used.
+    Worker worker =
+        resources.getWorkerKey() == null
+            ? null
+            : workerPool.borrowWorker(resources.getWorkerKey());
     countPass(request);
 
     resources
@@ -499,12 +504,10 @@ public class ResourceManager implements ResourceEstimator {
     windowEstimationCpu += resources.getResources().getOrDefault(ResourceSet.CPU, 0.0);
     windowEstimationMemory += resources.getResources().getOrDefault(ResourceSet.MEMORY, 0.0);
     usedLocalTestCount += resources.getLocalTestCount();
-    if (resources.getWorkerKey() != null) {
-      return this.workerPool.borrowWorker(resources.getWorkerKey());
+    if (worker == null) {
+      runningActions++;
     }
-
-    runningActions++;
-    return null;
+    return worker;
   }
 
   /** Return true if any resources have been claimed through this manager. */

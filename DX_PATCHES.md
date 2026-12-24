@@ -89,6 +89,8 @@ waits for all Merkle subtrees before it reports a failed one (#32567, as #33541)
 
 One commit per PR, its head adapted to the base where needed.
 
+- Keep no resources for a request whose worker fails to start. They stayed in use until the end of
+  the build, so with `--keep_going` the other actions had to do without them.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
