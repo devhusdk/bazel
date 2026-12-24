@@ -1,0 +1,605 @@
+Patched Bazel 10.0.0 (the `release-10.0.0` branch). Bazelisk: put `devhusdk/<tag>` in
+`.bazelversion`.
+
+Releases are tagged `10.0.0-dxN`, which Bazelisk accepts; the build label is the tag. Bazel's
+`bazel_compatibility` check reads it as release 10.0.0 with the suffix `-dxN`. Up to dx8, releases
+were based on 10.0.0rc4 and tagged `10.0.0-rc4dxN`.
+
+Base: the upstream tag 10.0.0rc5 (220b36d59e). dx10 and dx11 were based on the branch
+`release-10.0.0` at 3aa13ffe25, 26 commits before it.
+
+This fork carries only general fixes and improvements: commits from upstream master that the base
+doesn't have, open upstream PRs, and fixes still to be filed upstream. None of them is specific to
+one project. Fork-only files: this one and `.github/workflows/dx-release.yml`.
+
+## From upstream master
+
+Cherry-picked as they are; drop each once a release carries it.
+
+- Intern flag alias maps in CoreOptions (5d8de659ad).
+- Set JACOCO_MAIN_CLASS in the Windows Java launcher (#32480).
+- Print wide strings in the Windows launcher with `%ls` (8274078843). Without it, a launcher built
+  with `_CRT_STDIO_ISO_WIDE_SPECIFIERS`, which libc++ needs, prints one character of each path. The
+  commit also keeps singlejar off `_fwrite_nolock` in MinGW builds without the UCRT.
+- Deduplicate resolved execution platforms after alias expansion (62b93b56d1).
+- Retry deleting the working directory of a repo rule or module extension (#33092).
+- Tolerate a concurrent directory create in the Windows MakeDirectories (#33086).
+- Preserve trailing dots and Unix backslashes in cached repository filenames (#31107).
+- Treat local repo contents cache entries without contents as misses (#33102).
+- Give the remote downloader its own circuit breaker (#33106).
+- Don't reopen a LazyFileOutputStream after close (#33104).
+- Report a clear error when the repo contents cache lock can't be acquired (#33098).
+- Download source directories in the runfiles of top-level targets from the remote repo contents
+  cache (#31473), so that `bazel run` finds them. 9.4.0 has it.
+- Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
+- Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
+- Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
+- Bound the backlog of asynchronous sandbox deletions to 256 trees (#31886); past that, an action
+  deletes its own tree.
+- Store targets in in-memory sandbox stash contents relative to the exec root (#32392).
+- Update a stash's in-memory contents before moving it (545428cda1). A move changes the ctimes of a
+  directory on APFS, so without this the update above lists every directory again on the action
+  thread on macOS.
+- Hand Skyframe's dirty keys to the evaluator when all of them are deleted (#32506).
+- Keep no `Depset`s in computed template substitutions (#32895).
+- Reuse the maps of a finished Skyframe evaluation (#32870).
+- Reuse dirty dependency sets when a Skyframe node is reevaluated in part (#32499).
+- Intern the sets of transitive packages (#32896). Adapted: the base's sets have no owner, so the
+  method is called `internSet` and doesn't check for one.
+- Add the missing BUILD target for proc_stat_parse_test.cc (b12cdbd00b).
+- Treat recorded inputs with a malformed path as unparsable (2656c1ed3d). Without this, a marker
+  file with the right hash and a damaged entry crashes the server instead of causing a new fetch.
+  Not filed yet: the same for an invalid escape such as `%zz` in the excludes of a watched tree.
+- Don't depend on each discovered input that is also a scheduling dependency (92bf1f5ae7). Without
+  include scanning, a C++ compile action requested every header its dependencies declare, one
+  Skyframe edge each, before it compiled. It now uses its edge to the nested set of those headers.
+  With include scanning, the headers the scanner finds keep an edge each. The action cache stores
+  the two kinds of inputs apart, so a cache hit after a server restart adds no edges for the
+  headers in the nested set. An action that is evaluated again after such a hit, for example
+  because a shared header changed, still requests each recorded header, as in the base. The base
+  reverted the previous fix (#31767, #31882) because of its cost: it built a new nested set for each
+  action. This one doesn't. Adapted: the base's action cache has string keys and no delta encoding,
+  so its format gets a version of its own, 2601. The first build after switching from or to a Bazel
+  without this starts with an empty action cache. Not measured here. Replaces the early version of
+  the fix that 9.4.0-dx47 carried.
+- Map the param file path in the arguments of a path mapped C++ compile (682fe1bf167e), with the
+  test of #32628. The sandbox has the file below `bazel-out/cfg`, so clang-cl didn't find it.
+
+The base has the other master commits that dx8 picked: #31880, #32511, #32318 (through #33336),
+#32517, #32509, #32793, #31519, #32694, #32833, #33062, #33115, #32998, #32772, #32216, #33260,
+#31563 with #32887 and #32975, #32831 (as #33117), #31609 (as #32943), and the fix for a negative
+`--cache_computed_file_digests` (f09cb507af). It also has #31592 (as #33752), which dx9 picked, and
+waits for all Merkle subtrees before it reports a failed one (#32567, as #33541).
+
+10.0.0rc5 brought these, which dx11 or the first builds of dx12 picked:
+
+- Compute compact execution log entries outside the global lock (#32637, as #33145), with
+  ObjectToIntMap.
+- Take the hidden lockfile out of Skyframe (#33334, as #33878).
+- Replace the tree artifact directory when reusing a deduplicated spawn's outputs (#33412, as
+  #33538). rc5 does this only on Windows; other systems replace an empty directory by the rename.
+- Keep the real paths of files in cached repos stable (#32446, as #33868), which replaces #32391.
+- Don't path map the workspace status files (#33156, as #33753).
+- Close an action's stdout and stderr files before a postprocessing restart (#33503, as #33574).
+
+## Open upstream PRs
+
+One commit per PR, its head adapted to the base where needed.
+
+- Remote repo contents cache: keep files and symlinks in place while prefetching them (#31442),
+  reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
+  file system (#31446), don't add repos whose root is a symlink (from #31452).
+- Create the parent directory of a prefetched output symlink (#33004, fixes #33003).
+- Link runfiles directories that aren't on disk yet with junctions on Windows (#31423, closed as
+  stale), and replace the links that earlier versions made with the wrong type.
+- Recreate directories of empty tree artifacts on action cache hits (#32474).
+- Don't crash when rewinding is asked to recover a lost repo file (#33099).
+- Stop using the remote repo contents cache once the remote cache is unreachable (#33089, fixes
+  #32930).
+- Propagate analysis failures of toolchains with `--allow_analysis_failures` (#33095, fixes #32421).
+- Use the actual target's key when an aspect follows an alias (#33171).
+- Remote downloader: check the blob digest before reading the blob (#33187).
+- Retry replacing `server_info.rawproto` when access is denied (#33445, fixes #33444).
+- Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
+- Garbage collection for the repository cache; lookups and stores no longer recreate or age
+  entries (#33000).
+- Filter toolchain declarations by requested type (#31046), adapted to the base's
+  `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
+  has both the requested type and the module that owns it. A fork addition follows aliases without
+  a `select()` to the declared type. Without it, #33336, which makes the C++, Java and Python types
+  in `@bazel_tools` aliases, brings every declaration of those types back into each configuration.
+- Repo contents cache GC: collect directories without recorded inputs (#33308), delete entries no
+  running command uses (#33172), `--repo_contents_cache_gc_max_size` (#33173). The entries live in
+  the layout directory `v3`: the 9.4.0-dxN releases from dx7 on carry the first revision of #33172,
+  which marks entries in use with per-entry `.lock` files in `v2`, and 10.0.0rc4-dx1 to dx5 used
+  `v2` for leases, so each one's GC deleted the entries the other used.
+- Propagate analysis phase flags to the no-config configuration (#31309).
+- Path mapping support for `cc_common` (#30789).
+- Reset `--allow_analysis_failures` in the exec transition (#33254).
+- Skip `select()` branches set to None in the `values` check (#33304, fixes #33303).
+- Delegate `select()` key visibility to symbolic macros (#33302).
+- Redact credential flags in `--announce_rc` output (#33373, fixes #33372).
+- Reduce the per-input cost of Merkle trees (#32679) and reuse external subtrees (#33353),
+  reimplemented in one commit; the faster hex encoding and the benchmark of #32679 aren't carried.
+- Run path mapped spawns on Windows in a hard link execroot, the `hardlink-sandbox` strategy
+  (#33406, fixes #33405).
+- Resolve each external parent directory once per prefetcher (#33493).
+- Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the
+  entry leases of #33172.
+- `--experimental_repo_contents_cache_read_only` (#33316): make the repos that move into the repo
+  contents cache read-only. Off by default. Goes on top of #33172.
+- Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
+  Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
+  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
+  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
+  copy only together with all entries that link it. Read-only entries are in `v3/_read_only_<hash>`
+  and shared copies in `v3/_shared`. Releases before dx11 skip both, so they never write to a shared
+  copy, but they don't delete them or count them for their limits either.
+- Fix query crashes on a failing module extension (#33494).
+- Wait for a server that is shutting down instead of killing it (#33495).
+- Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).
+- Action conflict checks: reuse one thread pool in FilesystemValueChecker (#33554), remember
+  several conflict-free top-level key sets (#33555), reset `foundActionConflictInLatestCheck`
+  after a conflict-free check (#33560), redo an incomplete check in the next build (#33563).
+- Remove the targets of a negative pattern without rebuilding the set (#32639).
+- Always create a link for an unresolved symlink on Windows (#33613).
+- Don't keep remote metadata of outputs if downloading a cache hit fails (#33611).
+- Download a worker's inputs before creating its tools' runfiles trees (#33619).
+- Windows launcher: use the manifest if the runfiles tree wasn't built (#33620).
+- Download outputs of replayed completion events with the running command's prefetcher (#33621).
+- Exclude ignored directories from GlobCache directory and subpackage results (#31832, fixes
+  #31831).
+- Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
+  checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
+  file was added to a fetched repo, and it fails on a subpackage that can't be listed.
+- Key persistent workers on the paths of their tool files (#33642, fixes #33641).
+- Only treat inputs as lost if the cache can't provide them and report why (from #30759), reworked:
+  the PR lets the build fail when the cache is unavailable, this one still recreates the inputs.
+- Reject Starlark flags from packages with errors in platform `flags` and platform mappings
+  (#33661).
+- Follow symlinks from native repos into cached repos in the overlay (#31497, fixes #32346), on
+  the `hasExactSymlinkTarget` API of 10.0.0rc4, which the fork keeps beside the base's
+  `readSymbolicLinkRaw`.
+- Wait for materializations that outlive their callers before deleting a repo (#33734, fixes
+  #33733). Without it, refetching a repo can fail with "Directory not empty".
+- Fix modification times for standalone gzip extraction (#32327). Without it, extracting taplo's
+  `.gz` fails with "Invalid argument".
+- Replace the hardcoded `-g0` of the exec transition with toolchain features (#29048, fixes #13308
+  and #24545). Toolchains that don't take `-g0` (clang-cl) or set debug info themselves are no
+  longer overridden; rules_cc 0.2.30 and later add `-g0` in exec configurations through its
+  `exec_cfg` feature. Replaces the fork's patch that left out `-g0`;
+  `CppSysrootTest.testExecCoptsAreTheHostCopts` is the fork's test for it.
+- Key configurations by the platform an alias in `--platforms` points to (#33736, fixes #33735),
+  so an alias and its platform no longer get conflicting configurations with one output
+  directory. Replaces the fork's `--experimental_resolve_platform_aliases`, by default.
+- With the legacy platform-in-output-dir heuristic, the default, a configuration whose platform
+  isn't the baseline's has the platform label in its `-ST-<hash>` unless an
+  `--override_platform_cpu_name` entry names it (#33760, fixes #33759). Same-named platforms
+  (`@llvm//platforms:linux_x86_64`, `//tools/platforms:linux_x86_64`) no longer share an output
+  directory and conflict; the baseline platform keeps the bare name.
+- Report a failed repo fetch behind a source symlink as an I/O error (#33758, fixes #33757),
+  not a crash with exit code 37.
+- Keep no completion contexts in Skyframe: replayed target and aspect events rebuild theirs from
+  the graph (#32757). Its author measured 14.97 GiB of live heap before and 10.90 GiB after, with
+  72,138 top-level targets. A replayed event also gets its file system, and with it the prefetcher,
+  from the running build's output service, so #33621 above is redundant and can be dropped.
+  The test depends on `actions`, because the base has no `completion_context` target.
+- Store blobs that the remote cache inlined in an action result in the disk cache too, so its
+  entries also work without the remote (#33676).
+- Sync disk cache writes on Windows, where flushing needs a writable handle, so a crash leaves no
+  empty or cut-off entries (#33649). Writing 1000 files of 20 KB takes 1.8 s instead of 0.9 s.
+- Compensate for threads that wait on repository workers (#33285, adapted), with tests. Each fetch
+  held one of the `--loading_phase_threads` until it was done or needed a dependency. The pool now
+  adds up to one spare thread per loading thread, so at most twice as many fetches run at once.
+  A spare thread stays busy after the wait while there is work, so twice as many threads can analyze
+  too. The fork also covers evaluations that create their own pool, such as those of `bazel fetch`
+  and of target patterns. Query resolves its patterns with 200 threads whatever the flag says, so it
+  can now run up to 400 fetches at once. `execute` in repo rules and module extensions gets no
+  spares: as before, no more programs run at once than the evaluation has threads without them.
+  `execute_wasm` (experimental, off by default) has no such limit: up to twice as many modules can
+  now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by default 64 MiB.
+- Let the remote worker of the integration tests pick its own ports and report them (#33708). The
+  tests looked for a free port first, which a Bazel server of a parallel test could take or already
+  hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
+  fork's test for it. It is a medium test, so that a worker that hangs in both of its cases fails
+  them with its output, after 120 s each, before the test's limit of 300 s.
+- Move a fresh fetch into the local repo contents cache before uploading it to the remote one
+  (#32656). The upload makes the overlay serve the repo from memory, so with both caches on the
+  move failed and Bazel copied and hashed every file instead. Adapted: the entry is still recorded
+  as used (#33448) after the move and before the upload.
+- Build only the attributes a Starlark transition can read (#33295, adapted), with tests. A rule or
+  attribute transition was a different one for each target, because it held all attributes of its
+  target, so its cached result was hardly ever reused. Now it holds only the attributes its function
+  reads from `attr`; for a function that passes `attr` on, still all of them. An attribute
+  transition also holds all of them if any value it reads isn't a string or a boolean.
+- Make source directory metadata independent of its location (#33792, fixes #33773). A source
+  directory and its only subdirectory had equal metadata, so two actions that were prepared at the
+  same time could swap their subtrees and store results under the wrong remote and disk cache keys.
+  A fork addition names empty directories below the symlink they were reached through. With the PR
+  alone, a source directory with a symlink to a directory that has an empty subdirectory crashes
+  Bazel.
+- Retry downloads after an unknown host (#32795, fixes #32743): if no URL of a file works and a host
+  couldn't be resolved, all are tried again after 11 s and after another 22 s. A host that doesn't
+  exist thus takes 33 s longer to fail. Adapted: there is no wait if the last URL of a registry file
+  reports it as missing, and `--experimental_repository_downloader_retries` doesn't repeat the wait.
+- Give a blocked local action its turn, with `--experimental_prevent_local_action_starvation`
+  (#33858). A request that didn't fit was passed by every later one that did, so an action that
+  needs 2 CPUs could wait until no more actions for 1 CPU came. In rules_dx run 51141426605, 6,905
+  requests passed one that waited 3,170 s. With the flag, after 100 later requests took what the
+  oldest blocked action misses first, this is kept free until it fits, so resources can be idle
+  meanwhile. Off by default.
+- Write the source directories of repos kept in memory to disk once per command instead of once per
+  local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
+  in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization
+  locks, so that a repo isn't deleted or injected again while its files are being written. A file
+  that something other than Bazel deletes or modifies during a command, such as an unsandboxed
+  action, is restored by the next command, not by the next action.
+- Invalidate a package when the matches of any of its globs change (#33741). The `GLOBS` node only
+  kept the union of the matches, so when a file that two globs match became a directory and one of
+  them excludes directories, an incremental build reused the package with the target of the old
+  match. The node now keeps a digest over the sorted matches of each glob instead of every path.
+  Replaces the fork's own digest of the union (devhusdk/bazel#131), which had this bug too.
+
+## Fork patches
+
+The fork's own commits. Those filed upstream stay as they are here until their PR merges; the PR
+heads target master and can differ.
+
+Filed upstream:
+
+- Drop stale remote metadata when an action rewrites an output locally after its spawn (#33662,
+  issue #33660).
+- Install base GC collects `<md5>.tmp.*` extractions that a killed client left behind (#33659,
+  issue #33658).
+- Release idle workers when an action's outputs can't be deleted (Windows) (#33730, issue #33729).
+- Remote repo contents cache: don't open a repo file while it is moved into place (Windows)
+  (#33664, issue #33663).
+- Include path mapping in the key of the action that writes args to a file (#33657, issue
+  #33656).
+- Keep unmeasurable workers alive on Windows instead of taking them for dead (#33722, issue
+  #33721). Complements #31724, which covers a missing `ps`. On windows-latest runners
+  (TrapsterDK run 50640413797, 10 runs, 80 `java_library` targets), median wall time is 39.4 s on
+  master and 34.6 s with this for a clean build, and 19.4 s and 14.0 s for an incremental one.
+  With the PR's second commit and "Replace a stale sandboxed worker by a new one, not by an idle
+  one", a sandboxed worker whose sandbox can't be cleaned for the next request, because it holds a
+  file of an earlier request open (another JDK's `jrt-fs.jar`), is replaced by a newly created
+  worker, at most once per request. An idle worker isn't used, since it often has the same file
+  open. Without this, keeping workers alive exposes #33112 (every later request to that worker
+  fails with PREPARE_FAILURE).
+- Keep unchanged copies of inputs in the sandbox of a worker (Windows without symlinks) (#33113,
+  written anew for the older sandbox code here). A copy that still has the size and digest of its
+  input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
+  cached, so it is only read again after a change.
+- Copy each input of singleplex worker sandboxes only once (Windows without symlinks), into
+  `bazel-workers/_inputs`, and hard link it into the sandboxes. In rules_dx run 51327556892, two
+  builds copied an estimated 55 GB into worker sandboxes, of 62 GB written to the disk, which was 0%
+  idle at up to 287 MB/s while tools waited for it. They have 3.1 GB of different inputs, and 88% of
+  the staged bytes are from external repos. The sandboxes have no links to the original files: a
+  tool could change these, and nothing repairs the repo contents cache. A copy is only used if it
+  has the digest of the input. If a request changes one, all actions that use it at that time fail,
+  as in the hermetic Linux sandbox, and the next one gets a new copy. The copies are read-only,
+  like outputs. Copies without a link are deleted after each command, and during one if they exceed
+  4 GiB. An output that may be a hard link to an input is copied out of the
+  sandbox. The links don't change the ChangeTime of the original files, unlike in dx6 (see below).
+- Deduplicate path mapped spawns also when results don't reach the cache or there is no cache
+  (#33652).
+- Don't chmod another directory through a tree artifact's root symlink (#33655, fixes #33343).
+- Say which path is missing when copying in place of a Windows symlink fails (#33739, issue
+  #33737): the source, the link's parent directory, or a parent that is a file.
+- Compact execution log: walk a directory on the thread that logs the spawn (#33755, issue
+  #33754; #33738 had the wrong cause). The walks of all spawns shared one pool of one thread per
+  CPU, and each waited for its tasks behind those of every walk submitted before it, so a spawn
+  waited for every other spawn's walk: on a loaded Windows runner (rules_dx run 50688752777),
+  `logSpawn` took 85 s at p50 and 400 s at most. Pool threads now only help the walking thread. In
+  a GitHub-runner A/B with busy CPUs (devhusdk/bazel run 50774391353, 5 runs), the median total
+  `logSpawn` time fell from 1006 s to 230 s and p90 from 3.04 s to 0.99 s on Linux, and the total
+  from 73.0 s to 30.3 s on Windows, where p90 stayed at about 3 s. Replaces #33740 (lock-free entry
+  hand-off), which measured no gain (devhusdk/bazel run 50706161956).
+- Hold no zstd buffers in a compressed download between writes (#33750, issue #33749). Every
+  in-flight compressed ByteStream read held a 128 KiB input buffer: 1.69 GB in 12,863 buffers in
+  a rules_dx nested server. In a local A/B with 60,000 small cache hits, the largest heap after a
+  GC fell from 6.5 GiB to 0.65 GiB.
+- Check all directories that a repo listed in one batch (#33865), right after the other inputs. Each
+  listing was one more request to the remote repo contents cache, made after the previous one, and
+  restarted the lookup. A cache hit for a repo with 3,961 listings took 2.0 s instead of 10.5 s on a
+  Windows runner with a local cache, and 2.2 s instead of 91.2 s on Linux with a 10 ms round trip
+  (devhusdk/bazel run 51320105033).
+
+Not filed yet:
+
+- Remote repo contents cache: keep the files that were downloaded for a repo if a later command
+  looks the repo up again and gets the same contents. After `--nokeep_state_after_build`, every
+  repo served from memory was looked up again and its directory deleted. On Windows, that fails if
+  a process uses a file in it, and so did the fetch that followed (rules_dx run 50992966862:
+  `java.dll (Permission denied)` in the JDK's repo). This also holds after an interrupted or failed
+  prefetch and after a command without a cache. Files that were added to the directory, e.g. a
+  `__pycache__`, are deleted, unless they are in use. #31607 is broader (server restarts,
+  changed contents), but moves the directory away first; drop this once it lands.
+- Let an interrupt end the wait for the remote cache's capabilities. A cancelled build no longer
+  prints "Remote Cache: java.lang.InterruptedException".
+- End a remote cache download whose blob has arrived in full and matches its digest, even if the
+  server doesn't end the call. Bazel gives it one second and then cancels the call. It waited for
+  `--remote_grpc_download_idle_timeout` (60 s): 30 downloads of a rules_dx server took that much
+  longer.
+- Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
+  event protocol names the dependency chain and the constraint that the target platform lacks, as
+  the error for an explicitly requested target does.
+- Update copied runfiles when their contents change (Windows without `--windows_enable_symlinks`)
+  (devhusdk/bazel#146). With `--nobuild_runfile_links`, a tree was trusted if its manifest, which
+  only lists paths, hadn't changed. Copies are now compared with their targets by digest and only
+  those that differ are replaced, after releasing idle workers that hold one open. #29566 instead
+  copies the whole tree once per command, behind a flag that is off by default. A stamp file, which
+  is deleted by such an update, makes the action behind `--build_runfile_links` run again after it.
+  #33718 instead evaluates that action for every tree in every build, on all platforms.
+- Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later
+  ones from reusing them. Before, such a copy could miss files that rewinding deleted meanwhile.
+  With the patch for #33652 above, which keeps executions for reuse until the end of the build if
+  later spawns can't read their results from a cache, a rewound action could also copy its own
+  deleted outputs and succeed with an empty directory output.
+- Finish the previous command's build event upload before a command opens its `--profile`. With
+  `--bes_upload_mode=fully_async` or `nowait_for_upload_complete`, a second command with the same
+  profile path emptied the file while it was being uploaded, so the upload failed or had 10 bytes.
+- `repository_ctx.watch` with several labels fetches their repos in parallel. The fetched repo
+  records that they were requested together, so the marker file and the remote repo contents cache
+  also check them in parallel. Before, both the fetch and those checks went through them one after
+  the other, even if the remote cache had all of them. Unlike with a label passed as the only path,
+  the repos aren't materialized, since a rule that watches a file in each of many repos rarely needs
+  their other files. In a marker file, a `+` precedes each input requested together with the one
+  before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
+  cache leave out the `+`, so they don't change.
+- Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
+  share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
+  which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
+  reset the new name.
+- Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
+  that the client's reaction to it is checked against.
+- List the inputs of a path mapped action in its work request by their mapped paths, as its arguments
+  and its sandbox have them. The request had `bazel-out/<config>/bin/...`, where a sandboxed worker
+  has no file, so a worker that looks up the digest of a file that its arguments name found none.
+  Without digests, rules_dx didn't copy hosted jars before opening them, and the next request failed
+  with `(Permission denied)` on Windows (rules_dx run 51258178678).
+- On Windows, hard link the `lib/modules` of the JDK that a worker runs from into its sandbox
+  (devhusdk/bazel#130). Path mapped Javac actions always run in a worker sandbox, and with
+  `--windows_enable_symlinks` their JVM couldn't start from a JDK staged through symlinks
+  (rules_dx run 50936305232): `Error occurred during initialization of VM / Unable to load
+  ...\lib\modules`. Cause: on Windows Server 2025, `stat()` of the C runtime returns a size of 0
+  for the symlink to that file; on Server 2022 the same JVM starts. A probe (devhusdk/bazel run
+  50974519153) shows that a hard link or copy of this one file is enough. 9.4.0-dx24 to dx51 hard
+  linked all inputs for this, and dx6 to dx9 had nothing. All other files stay symlinks: a new
+  link changes the ChangeTime of the source file, so the next build checks its contents again. On
+  another drive or without a free hard link (NTFS allows 1024) the file is copied, with a warning
+  in the server log.
+  With `--nowindows_enable_symlinks` all staged files are copies, and Bazel failed to replace those
+  that the worker has open: `(Permission denied)` for 1463 log lines of rules_dx run 50948408906.
+  A worker's own files now stay in place while their contents are the same.
+  A new worker skips IDs whose sandbox directory still exists. It would be one that an earlier
+  server left and Windows didn't let Bazel delete (see below), and the first request would fail on
+  it too.
+  `DeleteFileW` on Server 2022 deletes no link to a file that a process has mapped, so a running JVM
+  kept Bazel from deleting the sandboxes of all other workers with the same JDK
+  (devhusdk/bazel run 50988513591, `open hard link, windows-2022`). Bazel now tries again with POSIX
+  semantics, as it already does for read-only files. Server 2025 doesn't need that.
+  This covers every file that `DeleteFileW` may not delete, so on Server 2022 Bazel may now also
+  delete a program that is still running; that wasn't tried. On Server 2025, `DeleteFileW` did
+  that in the same run, for a `java.exe` with other links.
+- Wait for all threads of the server to exit on Linux. `bazel shutdown`, a server restart and the
+  next command took a server for gone once its main thread was a zombie, although other threads
+  could still hold its memory, files and sockets (since 9bafb5c623, in rc4).
+- Delete the worker sandboxes that an earlier server left in `<output base>/bazel-workers`. A
+  server deletes them only when it destroys its workers, so those of a killed or crashed server
+  stayed until `clean --expunge`, and each destroyed worker left an empty directory. The first
+  build of a server now renames them, and one background task deletes them all. (With one task each,
+  the queue was full after 256, and the build waited for the others.) A worker also deletes the
+  parent of its working directory. One output base had 701 of them, 389 empty. If some can't be
+  deleted, for example because Windows has a file in them open, one warning has their number and
+  the first path.
+- Leave the log out of the error of a worker that has none, because its process never started. The
+  stack trace of the failed read stood there as if it were the log (8,344 times in 8 runs of
+  rules_dx, e.g. 50992966862). A log that can't be read gives one line.
+- Write recorded inputs that this version can't parse back to the lockfile unchanged. Bazel crashed
+  when it had to write such an entry again, with `MODULE.bazel.lock` already open for writing.
+- Name the reason why a directory can't be created on Windows. `File.mkdir()` doesn't tell it, so a
+  full disk was reported as `(Not a directory)` (9 runs of rules_dx, e.g. 50992966862). Only the
+  second attempt, which follows a failed one, asks for the reason.
+- Shut down the channel to a remote cache or executor when a command ends before the server has sent
+  its capabilities, and when they can't be fetched. Until then, each such command left a channel
+  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
+- `shutdown` no longer discards repos that came from the remote repo contents cache. It did so when
+  it ran without `--remote_cache`, and scanned the whole Skyframe graph for that: 40 s on a macOS
+  runner (rules_dx run 50029315858), 24 s at the median with 160,000 targets and little free memory
+  (devhusdk/bazel run 51062102502). The client kills a server that takes more than 60 s to stop.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
+  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
+  reasons. Changed environment variables are named without their values, also in the warnings about
+  outdated vendored and remotely cached repos.
+- Name the combined coverage reports in the build event protocol only if they were built. If a test
+  can't be built, the merged report is missing or left over from an earlier build. Until now, Bazel
+  tried to upload it anyway, with a "No such file or directory" warning or an old report.
+- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
+  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
+  every other fetch, downloads included.
+  Together with the spare threads for waiting fetches (#33285 above), the median time from the first
+  to the last fetch fell from 7.1 s to 6.5 s on a runner with 4 CPUs (devhusdk/bazel run
+  50983437881, 5 rounds, 8 archives of 300 MB and 200 small ones), with peak memory within 1%. The
+  longest pause of the small fetches varied too much between rounds to show a change.
+- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
+  threads through it, and with none left the fetch would hang and keep its place.
+- Don't use a closed handle when a process is terminated while Bazel cleans up after its exit
+  (Windows). The next look at the exit code failed with `WaitableProcess::Terminate: The handle is
+  invalid`, and for a worker that crashed the server (rules_dx run 51010981884).
+  Each thread now has its own error text for processes and their output streams. Before, the cleanup
+  could clear the error of a failed write in another thread, which gave an `IOException` without a
+  message.
+- Paths with spaces and non-ASCII characters in the Windows launcher: read escaped manifest entries,
+  find manifest entries whose key isn't ASCII, and write the classpath flagfile of `java_binary` in
+  the code page that its `java.exe` reads it in: UTF-8 if the manifest of `java.exe` sets that,
+  otherwise the ANSI code page. If that code page lacks a character of the classpath, the launcher
+  stops with an error that names the path.
+- Delete the outputs of a rewound action that fails or loses an input. With `--keep_going` and the
+  remote cache losing an output, an action rewound twice could fail the second time while another
+  action, which had read the output's metadata before that, used the partial file. Its wrong result
+  was then cached under the digest of the complete input. Now it downloads the missing file again or
+  reports it as lost, also if a symlink output leads to it. Before the deletion, the action's
+  uploads and, with dynamic execution, the other attempt have to end, so nothing stores a
+  half-deleted directory or writes a file after it.
+- Download files in subdirectories of a directory output again after rewinding deleted it. This
+  failed with "No such file or directory", since only the top directory was created again.
+- Restore outputs declared with `ctx.actions.declare_symlink` as links on Windows when symlinks are
+  emulated, instead of copying a target that is an existing file, which failed the action with
+  "declared output ... is not a symlink". When a path mapped action reuses the outputs of an
+  identical one, its links are created at their final path, as Windows resolves a relative target
+  when the link is created. Stacked on #33613.
+- Write the `test.xml` of a test that didn't write one in the Bazel server, not with a spawn. The
+  spawn was cached and scheduled apart from its test: it asked for the test's resources a second
+  time, and a build that ended while it waited left a cached test without its `test.xml`. In one
+  rules_dx Windows job 3,412 of 4,655 such spawns ran, 1,514 of them for a cached test. The file has
+  the test status and marks timeouts like the one that rc5's spawn writes (#32951). The tools
+  `generate-xml.sh` and `xml.exe` stay in `@bazel_tools`, but Bazel doesn't run them anymore.
+- Name the flags to change if a path mapped spawn has no strategy. The error blamed the strategy
+  flags and didn't name `--experimental_output_paths=strip`. It now says which strategies can run
+  the spawn, and that running it without path mapping takes `--experimental_output_paths=off` and
+  the `local` strategy. The strategy flags needn't be at fault: with the default strategies, a
+  `no-sandbox` spawn also fails unless a worker or remote execution can run it.
+- Tell Starlark transitions apart by the order of the dicts they read, and by the package they are
+  defined in (devhusdk/bazel#149). Two transitions with equal dicts in another order, or with the
+  same function and setting strings in two modules, could get each other's cached result: flags in
+  the wrong order, or the setting of the other module.
+- Download the `MODULE.bazel` file of a module with patches once instead of three times. The patch
+  files were only requested after the download, and each of the two Skyframe restarts that followed
+  downloaded the file again. In rules_dx, which patches 36 modules, that was 72 of 543 downloads of a
+  cold module resolution.
+- Build the `default` output group with `bazel test --output_groups=x` only for the targets whose
+  tests run. Bazel added it for every target and aspect of the command, so one `bazel test` couldn't
+  both run the tests and build only group `x` of the other targets.
+- Limit glibc's malloc arenas of the server on Linux: the client sets `MALLOC_ARENA_MAX` for it
+  unless the user has set that or `glibc.malloc.arena_max` in `GLIBC_TUNABLES`. Without a limit
+  there are up to 8 arenas per CPU, and each keeps freed memory. Actions, repository rules and
+  `bazel run` don't see the variable, and batch mode doesn't set it.
+- Start the server with an AOT cache (JEP 483, 514 and 515) in the Linux binaries: the release job
+  trains one server on the CI build of a pinned rules_dx commit and packs the cache into the binary
+  (`//src:server_aot_cache`). The JVM only takes it with the JDK, the server jar and the mtime of
+  that jar it was trained with, so the client gives the jar a fixed mtime, and starts without the
+  cache when it doesn't fit. On a CPU with other features the JVM drops the machine code in the
+  cache and uses the rest. The client leaves the cache out for another `--server_javabase`, an
+  `--extra_classpath` and JVM options that can't be combined with it. A cache trained on Bazel's own
+  source tree gained almost nothing. In a warm rules_dx CI job on another runner (4 CPUs, 4
+  interleaved runs), the median of setup and build is 267 s without and 232 s with the cache on
+  x86_64, and 258 s and 222 s on arm64. The binary grows from 67 to 119 MB and from 65 to 116 MB
+  (rules_dx runs 51344488914 and 51312932150).
+- Delete what an interrupted garbage collection of the repo contents cache left in the trash
+  before looking at the entries. Without it, a server that is never idle for long enough to finish
+  a run moves entries to the trash without freeing disk space. Goes on top of
+  `--repo_contents_cache_gc_max_size`.
+- `--repo_contents_cache_gc_min_free_space`: when a command ends and the disk of the repo contents
+  cache has less free space, delete the least recently used entries that no running command uses,
+  without waiting for the idle delay. The other limits don't look at the disk: many busy servers
+  can fill it before one of them is idle for long enough, and a size limit doesn't know what else
+  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
+  use their files after the command ends. Goes on top of `--repo_contents_cache_gc_max_size` and
+  the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
+  name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
+  on file systems that free space late.
+- Run the idle tasks of a command that fails between the setup of the modules and its own start,
+  unless its options failed to parse. On a full disk, no command can write its lease in the repo
+  contents cache or fetch the repo of a Starlark flag, so without it the free space limit above
+  never runs. Needs none of the patches above.
+- Restart idle persistent workers when a repo links to another directory than before, because its
+  entry in the repo contents cache was deleted or `bazel fetch --force` added a new one. The key of
+  a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
+  directory, also after garbage collection deleted it. Needs none of the patches above.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
+  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
+  running command uses.
+- Repo contents cache GC: if only commands without analysis, such as queries, ever used an entry,
+  delete it after a day without use instead of after `--repo_contents_cache_gc_max_age`. One query
+  over `deps(//...)` fetches the toolchains of every host, and they stayed for two weeks. The day
+  starts again with every command of a server whose repos link the entry, also if the server answers
+  a query from memory. Goes on top of the free space limit above, which records that time. In
+  9.4.0-dx47 the day started when the entry was created, so a daily query fetched everything again.
+- Use the repo contents cache entry that another server added while this one fetched the same repo
+  (branch `dx10-reuse-concurrent-fetch`). Before, both servers kept their copy until garbage
+  collection deleted one: rules_dx had an entry of 3.8 GB twice, added 19 s apart.
+- Don't crash the server after a disk cache garbage collection when the deletion rate in its log
+  message overflows: at 2 to 4 GiB/s, or within less than a millisecond. The time left out full
+  minutes, so slow ones crashed too: 1 GiB in 60.4 s counted as 2.5 GiB/s, and exactly 60 s divided
+  by zero.
+- Run a test tagged `no-coverage` without coverage collection when coverage is enabled. Its action
+  gets no coverage inputs, outputs or environment and has the same key as without
+  `--collect_code_coverage`, so one `bazel test --collect_code_coverage` can run all tests and share
+  the results of tagged ones, unless they use binaries that are built differently for coverage.
+  Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
+  second command to run them. If no test and no baseline has coverage, the missing report is now a
+  warning instead of an error.
+
+Kept until the base has the upstream fix, which needs master code that the base lacks:
+
+- Fetch a repo again when the remote cache has lost its files: commands end with the exit code for
+  lost remote files, so the retry fetches the repo again. This covers reading a file and
+  materializing a repo for `ctx.path`. Upstream: #31452 (#30218), or #30451. Both conflict with
+  the base's remote repo contents cache overlay, which master has since rewritten. Replace this with
+  #31452 once the base has that rewrite.
+- Load all Starlark flags of a command together, so flags in different repos share one fetch
+  round (devhusdk/bazel#119, events fix devhusdk/bazel#121). bazelbuild/bazel#33354 from another
+  author parses them in one Skyframe evaluation, and #33661 keeps that rejecting flags from
+  packages with errors. #33354 doesn't apply cleanly to the base either; take it instead of this
+  once the base has it. On GitHub runners (devhusdk/bazel run 50688957536, 7
+  interleaved runs, 6 rule sets, `build --nobuild`), cold median wall time is 19.8 s on master,
+  16.0 s with this and 16.2 s with #33354 on Windows, and 8.55 s, 7.41 s and 7.39 s on Linux.
+  Warm: 18.2 s, 15.9 s and 15.2 s on Windows; 8.36 s, 7.06 s and 7.17 s on Linux. This and #33354
+  are within the noise of each other.
+
+Dropped in dx6, with what replaces them:
+
+- Resolve symlinks into in-memory repos when reading external repos: replaced by #31497 (above).
+  Its tests `testGlobThroughSymlinkFromUpToDateRepoIntoInMemoryRepo` and
+  `prefetchFiles_nativeRepoSymlinkIntoInMemoryRepo_materializesTarget` pass with #31497.
+- Keep interrupts as interrupts while building shared Merkle subtrees: covered by #30516
+  (TaskDeduplicator), which rc4 has.
+- Bound every remote repo contents cache call by `--remote_timeout`: covered by the gRPC deadline
+  of #29912, which rc4 has.
+- Key the caches on whether Windows symlinks are emulated with copies: dropped. Caches key inputs
+  by contents, not by how they are staged (sandboxed and local spawns on Linux share keys too),
+  cache hits recreate symlinks in the reader's own mode, and no failure was seen.
+- Hard links for all inputs of a Windows worker sandbox (TrapsterDK run 50638889985): peak disk
+  2140 MB to 277 MB, but no faster (55.0 s and 54.0 s clean, 40.9 s and 40.4 s incremental), and a
+  no-op build rose from 0.23-0.68 s to 0.57-1.09 s because 164 actions recheck inputs whose
+  ChangeTime the links change. It was also what let the JVM of a path mapped Javac worker start,
+  which this list missed; a hard link for `lib/modules` (above) replaces it. Back in dx12 for
+  Windows without symlinks only, with links to a copy of each input (above): a larger build copies
+  tens of GB.
+
+## Dropped on 10.0
+
+Carried on 9.4.0-dxN, not here:
+
+- Already in 10.0.0rc4: the Windows `sh_binary` launcher bash fix, the JSON worker output parse
+  fix, the idle server ping fix, and the earlier master cherry-picks that rc4 contains.
+- Closed upstream: treat remote repo contents cache hits with lost files as misses (#33001), skip
+  only the repository cache entries in use (#33323), Merkle subtree keying by exec path and
+  contents (#33408, #33409), MSVC params file quoting (#31570), lockfile write invalidation
+  (#33136).
+- Covered by a carried PR: removal of empty repo contents cache hash directories (#33310, part of
+  #33172 here); the old-layout and command-end size limit of the repo contents cache GC.
+- Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
+  `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
+  `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
+  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
+  `--experimental_strict_java_deps` (general version: #33253),
+  `--experimental_exclude_xcode_from_exec_config`, `--experimental_repo_contents_cache_read_only`
+  (#33316) and shared identical entries (#33528, which needs that flag; both are open upstream, but
+  nothing sets the flag any more), `--repo_contents_cache_gc_keep_recent`, holding entry locks only
+  during commands, the
+  low-local-priority queue and local resource reservation, the remote cache recheck after a long
+  wait, refusing cached downloads, the disk cache write limit, the remote repo contents cache
+  request and upload limits, in-memory reuse of remote repo contents cache hits across commands
+  and their storage in the local repo contents cache and disk cache, shared copies for Windows
+  worker sandbox hard links, hardlink-sandbox execroot reuse, download cache GC at command end,
+  concurrent `xcode_configure` queries (moved to apple_support#722), and the 8-way sharding of
+  `remote_repo_contents_cache_test`.
+
+Not carried yet:
+
+- Allocate cached repository inodes on first lookup (#33745): opened on 2026-12-21 and not reviewed
+  upstream. Look at it again once it is.
