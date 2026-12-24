@@ -2306,6 +2306,28 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(['build', '--notrack_incremental_state', '//:tools'])
     self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
 
+  def testFetchUsesTheEntriesOfAQuery(self):
+    self.scratchToolRepos()
+    # `fetch --all` would also fetch the many repos of the real bazel_tools.
+    self.ScratchFile('tools_mock/BUILD')
+    self.ScratchFile('tools_mock/MODULE.bazel', ['module(name="bazel_tools")'])
+    with open(self.Path('MODULE.bazel'), 'a') as f:
+      f.write(
+          'local_path_override(module_name="bazel_tools", path="tools_mock")\n'
+      )
+    with open(self.Path('.bazelrc'), 'a') as f:
+      f.write('common --override_repository=bazel_tools=tools_mock\n')
+
+    self.RunBazel(['query', '@host_tool//:f + @other_tool//:f'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['host_tool', 'other_tool'])
+
+    # The server already has both repos, so these commands don't fetch anything
+    # or look anything up in the cache. They still use the repos they ask for.
+    self.RunBazel(['fetch', '--repo=@host_tool'])
+    self.assertCountEqual(self.queryOnlyEntries(), ['other_tool'])
+    self.RunBazel(['fetch', '--all'])
+    self.assertCountEqual(self.queryOnlyEntries(), [])
+
 
 if __name__ == '__main__':
   absltest.main()
