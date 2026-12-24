@@ -38,7 +38,9 @@ jobs:
       - uses: bazelbuild/setup-bazelisk@v3
       - run: |
           set -o pipefail
-          python proof/proof/nested.py "$(cygpath -m "$(which bazel)")" C:/r restart | tee -a "$GITHUB_STEP_SUMMARY"
+          # A copy, because "which" leaves out the .exe that cmd.exe needs.
+          cp "$(which bazel)" "$RUNNER_TEMP/bazel-released.exe"
+          python proof/proof/nested.py "$(cygpath -m "$RUNNER_TEMP/bazel-released.exe")" C:/r restart | tee -a "$GITHUB_STEP_SUMMARY"
 
   master:
     runs-on: windows-2022
