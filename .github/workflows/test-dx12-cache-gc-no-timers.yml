@@ -1,5 +1,5 @@
 # Runs the tests of "Collect the repo contents cache without grace periods and intervals" and its
-# follow-up on Windows and macOS. This branch is these on dx12 plus this file. Never merged, not for
+# follow-ups on Windows and macOS. This branch is these on dx12 plus this file. Never merged, not for
 # a release.
 name: test cache gc without timers
 
@@ -68,11 +68,11 @@ jobs:
             //src/test/py/bazel:repo_contents_cache_test
           grep -a 'testGc_keepsEntriesUntilTheProgramOfBazelRunExits' \
             bazel-testlogs/src/test/py/bazel/repo_contents_cache_test/test.log
-      - name: A server does not inherit files
+      - name: A new server reads a file that its client inherited
         if: ${{ !cancelled() }}
         run: |
           bazel $ROOT test $FLAGS //src/test/py/bazel:bazel_server_mode_test
-          grep -a 'testServerDoesNotInheritFiles' \
+          grep -a 'testNewServerReadsFileItsClientInherited' \
             bazel-testlogs/src/test/py/bazel/bazel_server_mode_test/test.log
       - uses: actions/upload-artifact@v4
         if: failure()
