@@ -2347,6 +2347,101 @@ public final class LocalRepoContentsCacheTest {
     assertThat(newest.exists()).isTrue();
   }
 
+  private static Path addSizedOldLayoutEntry(
+      Path cachePath, String hashLabel, int size, long mtimeNanos) throws IOException {
+    var repo = addOldLayoutEntry(cachePath, hashOf(hashLabel), uuidOf(hashLabel), mtimeNanos);
+    FileSystemUtils.writeContent(repo.getRelative("data"), new byte[size]);
+    return repo;
+  }
+
+  @Test
+  public void gc_maxSizeDeletesTheLeastRecentlyUsedOfBothLayouts() throws Exception {
+    var cachePath = newCachePath();
+    var oldLayoutOldest = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
+    var second = addSizedRepo(cachePath, "b", 1000, 200);
+    var oldLayoutThird = addSizedOldLayoutEntry(cachePath, "c", 1000, 300);
+    var newest = addSizedRepo(cachePath, "d", 1000, 400);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+
+    assertThat(oldLayoutOldest.getParentDirectory().exists()).isFalse();
+    assertThat(second.exists()).isFalse();
+    assertThat(oldLayoutThird.exists()).isTrue();
+    assertThat(newest.exists()).isTrue();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void gc_maxSizeLeavesOutTheOldLayoutWhileAnOldServerRunsACommand() throws Exception {
+    var cachePath = newCachePath();
+    var oldLayout = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
+    var oldest = addSizedRepo(cachePath, "b", 1000, 200);
+    var oldLayoutRecent = addSizedOldLayoutEntry(cachePath, "c", 1000, 300);
+    var middle = addSizedRepo(cachePath, "d", 1000, 400);
+    var newest = addSizedRepo(cachePath, "e", 1000, 500);
+
+    try (var command =
+        ExternalFileSystemLock.getShared(cachePath.getRelative(LocalRepoContentsCache.LOCK_PATH))) {
+      newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+    }
+
+    assertThat(oldLayout.exists()).isTrue();
+    assertThat(oldLayoutRecent.exists()).isTrue();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(middle.exists()).isTrue();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void sizeLimit_doesNotWaitForTheServerToBeIdle() throws Exception {
+    var cachePath = newCachePath();
+    var oldLayout = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
+    var oldest = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    var task = newCache(cachePath).createSizeLimitIdleTask(1500);
+
+    assertThat(task.delay()).isEqualTo(Duration.ZERO);
+    task.run();
+
+    assertThat(oldLayout.exists()).isFalse();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void sizeLimit_runsOncePerIntervalForAllServers() throws Exception {
+    var cachePath = newCachePath();
+    newCache(cachePath).createSizeLimitIdleTask(1500).run();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var newest = addSizedRepo(cachePath, "b", 1000, 200);
+
+    newCache(cachePath).createSizeLimitIdleTask(1500).run();
+    assertThat(oldest.exists()).isTrue();
+
+    root(cachePath)
+        .getChild(LocalRepoContentsCache.SIZE_LIMIT_STAMP_PATH)
+        .setLastModifiedTimeNanos(1);
+    newCache(cachePath).createSizeLimitIdleTask(1500).run();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void sizeLimit_isDueAgainAfterAnInterruption() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    addSizedRepo(cachePath, "b", 1000, 200);
+    var cache = newCache(cachePath);
+
+    Thread.currentThread().interrupt();
+    assertThrows(InterruptedException.class, () -> cache.createSizeLimitIdleTask(1500).run());
+    assertThat(oldest.exists()).isTrue();
+
+    cache.createSizeLimitIdleTask(1500).run();
+    assertThat(oldest.exists()).isFalse();
+  }
+
   /** Runs the free space check with 500 bytes free, which don't change as entries are deleted. */
   private static void freeSpace(Path cachePath, long minFreeSpace) throws Exception {
     var cache = newCache(cachePath);

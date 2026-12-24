@@ -478,12 +478,16 @@ public class BazelRepositoryModule extends BlazeModule {
           env.addIdleTask(
               repositoryCache.getRepoContentsCache().createFreeSpaceIdleTask(minFreeSpace));
         }
+        long maxSize = repoOptions.getRepoContentsCacheGcMaxSize();
+        if (maxSize > 0) {
+          env.addIdleTask(repositoryCache.getRepoContentsCache().createSizeLimitIdleTask(maxSize));
+        }
         env.addIdleTask(
             repositoryCache
                 .getRepoContentsCache()
                 .createGcIdleTask(
                     repoOptions.getRepoContentsCacheGcMaxAge(),
-                    repoOptions.getRepoContentsCacheGcMaxSize(),
+                    maxSize,
                     repoOptions.getRepoContentsCacheGcIdleDelay()));
       }
       // Also if the cache is disabled, since repos may still link into it from earlier commands.
