@@ -426,6 +426,30 @@ public abstract class PackageFunction implements SkyFunction {
   @Override
   public SkyValue compute(SkyKey key, Environment env)
       throws PackageFunctionException, InterruptedException {
+    if (!(key.argument() instanceof PackageIdentifier packageId)) {
+      return computePackageoid(key, env);
+    }
+    SkyValue value;
+    try {
+      value = computePackageoid(key, env);
+    } catch (PackageFunctionException e) {
+      env.getListener().post(new PackageFailedEvent(packageId, e.getCause().getMessage()));
+      throw e;
+    }
+    if (value instanceof PackageValue packageValue && packageValue.getPackage().containsErrors()) {
+      FailureDetail failureDetail = packageValue.getPackage().getFailureDetail();
+      env.getListener()
+          .post(
+              new PackageFailedEvent(
+                  packageId,
+                  failureDetail != null ? failureDetail.getMessage() : "package contains errors"));
+    }
+    return value;
+  }
+
+  @Nullable
+  private SkyValue computePackageoid(SkyKey key, Environment env)
+      throws PackageFunctionException, InterruptedException {
     PackageIdentifier packageId;
     @Nullable PackagePieceIdentifier.ForBuildFile packagePieceId;
     if (key.argument() instanceof PackageIdentifier id) {
@@ -474,7 +498,7 @@ public abstract class PackageFunction implements SkyFunction {
                   packageLookupKey,
                   BadRepoFileException.class,
                   InvalidIgnorePathException.class,
-                  BuildFileNotFoundException.class,
+                  NoSuchPackageException.class,
                   InconsistentFilesystemException.class);
     } catch (InvalidIgnorePathException e) {
       throw PackageFunctionException.builder()
@@ -487,7 +511,8 @@ public abstract class PackageFunction implements SkyFunction {
           .build();
     } catch (BadRepoFileException e) {
       throw badRepoFileException(e, packageId);
-    } catch (BuildFileNotFoundException e) {
+    } catch (NoSuchPackageException e) {
+      // There is no BUILD file, or the repository couldn't be fetched.
       throw new PackageFunctionException(e, Transience.PERSISTENT);
     } catch (InconsistentFilesystemException e) {
       // This error is not transient from the perspective of the PackageFunction.
@@ -881,14 +906,18 @@ public abstract class PackageFunction implements SkyFunction {
   @Nullable
   private static List<BzlLoadValue> computeBzlLoadsNoInlining(
       Environment env, List<BzlLoadValue.Key> keys)
-      throws InterruptedException, BzlLoadFailedException {
+      throws InterruptedException, BzlLoadFailedException, NoSuchPackageException {
     List<BzlLoadValue> bzlLoads = Lists.newArrayListWithExpectedSize(keys.size());
     SkyframeLookupResult starlarkLookupResults = env.getValuesAndExceptions(keys);
     for (BzlLoadValue.Key key : keys) {
       // TODO(adonovan): if get fails, report the source location
       // in the corresponding programLoads[i] (see caller).
+      // BzlLoadFunction lets NoSuchPackageException through if the repository of a .bzl file
+      // couldn't be fetched.
       bzlLoads.add(
-          (BzlLoadValue) starlarkLookupResults.getOrThrow(key, BzlLoadFailedException.class));
+          (BzlLoadValue)
+              starlarkLookupResults.getOrThrow(
+                  key, BzlLoadFailedException.class, NoSuchPackageException.class));
     }
     return env.valuesMissing() ? null : bzlLoads;
   }

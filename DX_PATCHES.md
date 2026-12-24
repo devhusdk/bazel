@@ -599,6 +599,10 @@ Not filed yet:
   `FailureDetail`, for missing packages, targets and toolchains and for targets whose analysis fails.
   A toolchain error in a dependency now keeps its own code instead of a generic one. The command
   still exits with 1; on master, it exits with 36 if the cause is an I/O error.
+- Report packages that can't be loaded, or are loaded with errors, in the build event protocol: an
+  `Aborted` event with the new id `package`, for each such package with `--keep_going`, otherwise for
+  at least the first. `bazel query --keep_going` only named these packages in the text of its error
+  messages. Repos that can't be fetched already have such an event.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
