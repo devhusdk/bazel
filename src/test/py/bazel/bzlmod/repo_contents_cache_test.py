@@ -614,6 +614,45 @@ class RepoContentsCacheTest(test_base.TestBase):
         read_fetch_events(profile),
     )
 
+  def testProfileExplainsFetchAfterRecordedInputsDisappeared(self):
+    if self.IsWindows():
+      self.skipTest('Requires creating symlinks')
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.RunBazel(['build', '@my_repo//:haha'])
+    recorded_inputs = os.readlink(self.repoDir('my_repo')) + '.recorded_inputs'
+    self.RunBazel(['clean', '--expunge'])
+
+    # Like a file that is deleted after Bazel listed the cache, a dangling
+    # symlink is listed but doesn't exist.
+    os.remove(recorded_inputs)
+    os.symlink('missing', recorded_inputs)
+
+    profile = self.Path('profile.json')
+    self.RunBazel(['build', '@my_repo//:haha', '--profile=' + profile])
+    self.assertEqual(
+        [e for e in read_fetch_events(profile) if '@@+repo+my_repo' in e],
+        [
+            'Fetching @@+repo+my_repo: local repo contents cache: the recorded'
+            ' inputs of an entry are missing'
+        ],
+    )
+
   def testProfileExplainsWhyRepoIsNotCached(self):
     self.ScratchFile(
         'MODULE.bazel',

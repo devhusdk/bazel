@@ -366,7 +366,11 @@ public final class RepositoryFetchFunction implements SkyFunction {
           if (env.valuesMissing()) {
             return null;
           }
-          missReasons.add(candidateOutdatedReason.get());
+          // The recorded inputs file was listed, so it has only just been deleted if it is missing.
+          missReasons.add(
+              candidateOutdatedReason.get().equals(DigestWriter.NOT_FETCHED_YET)
+                  ? "the recorded inputs of an entry are missing"
+                  : candidateOutdatedReason.get());
         }
         if (missReasons.isEmpty()) {
           missReasons.add("no entry for the current " + digestWriter.predeclaredInputs);
