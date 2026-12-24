@@ -301,7 +301,7 @@ bazel_fragments["CppOptions"] = fragment(
         "//command_line_option:per_file_copt",
         "//command_line_option:linkopt",
         "//command_line_option:strip",
-        "//command_line_option:experimental_generate_llvm_lcov",
+        "//command_line_option:generate_llvm_lcov",
     ],
     func = lambda settings: {
         "//command_line_option:grte_top": settings["//command_line_option:host_grte_top"],
@@ -311,7 +311,7 @@ bazel_fragments["CppOptions"] = fragment(
         "//command_line_option:per_file_copt": settings["//command_line_option:host_per_file_copt"],
         "//command_line_option:linkopt": settings["//command_line_option:host_linkopt"],
         "//command_line_option:strip": "always",
-        "//command_line_option:experimental_generate_llvm_lcov": False,
+        "//command_line_option:generate_llvm_lcov": False,
     },
 )
 

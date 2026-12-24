@@ -341,6 +341,12 @@ Filed upstream:
   `-Xlint:path`, each missing file it names gave a warning, or an error with `-Werror`.
 - Reset `--experimental_use_llvm_covmap` in the exec transition (#33919, issue #33918), so tools of
   targets that set it share the regular exec configuration.
+- Rename `--experimental_generate_llvm_lcov` to `--generate_llvm_lcov` (#33253, issue #33252), so
+  that Starlark transitions can set it. The old name still works on the command line, in rc files
+  and in `config_setting`, but transitions, also those of analysis tests, have to use the new one.
+- Reset `--generate_llvm_lcov` in the exec transition (#33959), so tools of targets that set it
+  share the regular exec configuration. Rule sets read it only for coverage, which is off for
+  tools.
 - Document that `rdeps` loads the whole universe for every depth (#33904, issue #13190).
 - Fix a hang of `MerkleTreeComputerTest` (#33732). Its new check needs one line of master's 6fac96a2ba:
   a Merkle subtree without subtrees of its own is built on the thread that prepared it, so
@@ -392,10 +398,6 @@ Not filed yet:
   their other files. In a marker file, a `+` precedes each input requested together with the one
   before it; a Bazel without this patch fetches such a repo again. Keys of the remote repo contents
   cache leave out the `+`, so they don't change.
-- Reset `--experimental_generate_llvm_lcov` in the exec transition, so tools of targets that set it
-  share the regular exec configuration (devhusdk/bazel#122). Rule sets read it only for coverage,
-  which is off for tools. #33253 renames the flag to `--generate_llvm_lcov`; if it merges first,
-  reset the new name.
 - Deflake `ByteStreamUploaderTest`: its fake servers sent an error before they had updated the state
   that the client's reaction to it is checked against.
 - List the inputs of a path mapped action in its work request by their mapped paths, as its arguments
@@ -658,8 +660,7 @@ Carried on 9.4.0-dxN, not here:
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),
   `--experimental_static_exec_baseline` (#33184), `--shell_executable_target` (#33403), user
-  transitions on `--experimental_generate_llvm_lcov`, `--experimental_use_llvm_covmap` and
-  `--experimental_strict_java_deps` (general version for the first: #33253),
+  transitions on `--experimental_use_llvm_covmap` and `--experimental_strict_java_deps`,
   `--experimental_exclude_xcode_from_exec_config`, `--repo_contents_cache_gc_keep_recent` (the size
   limit here also deletes recently used entries), the low-local-priority queue, the remote cache
   recheck after a long wait, refusing cached downloads, the disk cache write limit, the remote repo

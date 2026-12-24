@@ -302,7 +302,6 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             // actually experimental.
             .filter(o -> !o.getKey().equals("experimental_deps_ok"))
             .filter(o -> !o.getKey().equals("allow_analysis_failures"))
-            .filter(o -> !o.getKey().equals("experimental_generate_llvm_lcov"))
             // This only chooses the format of coverage data, which the exec configuration never
             // collects.
             .filter(o -> !o.getKey().equals("experimental_use_llvm_covmap"))
@@ -383,8 +382,8 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
   }
 
   /**
-   * Tools are not instrumented, so analysis tests that set --experimental_generate_llvm_lcov on
-   * the target under test share the regular exec configuration.
+   * Tools are not instrumented, so analysis tests that set --generate_llvm_lcov on the target under
+   * test share the regular exec configuration.
    */
   @Test
   public void generateLlvmLcovResetInExec() throws Exception {
@@ -392,7 +391,7 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
     BuildOptions options =
         BuildOptions.of(
             targetConfig.getOptions().getFragmentClasses(),
-            "--experimental_generate_llvm_lcov",
+            "--generate_llvm_lcov",
             "--platforms=//platform:target");
     options
         .get(CoreOptions.class)
@@ -408,7 +407,7 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
   }
 
   @Test
-  @TestParameters({"{flag: '--experimental_use_llvm_covmap'}"})
+  @TestParameters({"{flag: '--generate_llvm_lcov'}", "{flag: '--experimental_use_llvm_covmap'}"})
   public void coverageFormat_sameExecConfiguration(String flag) throws Exception {
     useConfiguration("--collect_code_coverage");
     BuildOptions withoutFlag = execOptionsOfTarget();
