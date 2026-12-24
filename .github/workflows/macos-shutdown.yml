@@ -21,10 +21,10 @@ jobs:
         include:
           - base: dx12
             ref: c077eeecbf3dc9de4d06f9363dadff1aa9144426
-            fixes: a05e1abdf8336ff3f4f2b7a80fd9358459fa139e 4464f2ece6575c6c5cb7e051bf31bb891f1d3349
+            fixes: a05e1abdf8336ff3f4f2b7a80fd9358459fa139e 3f9d3b14ec8b06abab4b87252723a10503599ed6 4464f2ece6575c6c5cb7e051bf31bb891f1d3349
           - base: master
             ref: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
-            fixes: 8edae69111dd35acb00e73297ecb9d938a950156 379324a9d7c3d6368129eb022c5d205c8995d875
+            fixes: 43def84d5a7fc51094f156ffc73ce96dc8f010c5 379324a9d7c3d6368129eb022c5d205c8995d875
     name: ${{ matrix.base }}
     runs-on: macos-15
     timeout-minutes: 300
