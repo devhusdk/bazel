@@ -224,6 +224,18 @@ public final class LocalRepoContentsCache {
   @VisibleForTesting static final String FREE_SPACE_LOCK_PATH = "free_space_lock";
 
   /**
+   * The file, relative to {@link #LAYOUT_DIR}, whose mtime is the last time a server of any
+   * workspace finished limiting the size of the cache at the end of a command.
+   */
+  @VisibleForTesting static final String SIZE_LIMIT_STAMP_PATH = "size_limit_stamp";
+
+  /**
+   * How often servers limit the size of the cache at the end of a command. This looks at every
+   * entry, which is too much work for each command.
+   */
+  private static final Duration SIZE_LIMIT_INTERVAL = Duration.ofMinutes(10);
+
+  /**
    * The directory, relative to {@link #LAYOUT_DIR}, of the contents that entries share, each named
    * after the digest of what it contains, and the size and digest files of each.
    */
@@ -1264,6 +1276,37 @@ public final class LocalRepoContentsCache {
   }
 
   /**
+   * Creates an {@link IdleTask} that deletes the least recently used repos until the cache is at
+   * most {@code maxSize} bytes, unless a server did so in the last {@link #SIZE_LIMIT_INTERVAL}.
+   *
+   * <p>It has no idle delay: servers that run one command after the other or are shut down soon
+   * after a command are never idle for long enough to run {@link #createGcIdleTask}.
+   */
+  public IdleTask createSizeLimitIdleTask(long maxSize) {
+    Preconditions.checkState(path != null);
+    return new IdleTask() {
+      @Override
+      public String displayName() {
+        return "Repo contents cache size limit";
+      }
+
+      @Override
+      public Duration delay() {
+        return Duration.ZERO;
+      }
+
+      @Override
+      public void run() throws InterruptedException, IdleTaskException {
+        try {
+          limitSizeIfDue(maxSize);
+        } catch (IOException e) {
+          throw new IdleTaskException(e);
+        }
+      }
+    };
+  }
+
+  /**
    * Creates an {@link IdleTask} that deletes the least recently used repos while the file system of
    * the cache has less than {@code minFreeSpace} bytes left. Repos leased by running commands or
    * used within the last two hours are kept, so the space may stay below that.
@@ -1453,6 +1496,25 @@ public final class LocalRepoContentsCache {
   @VisibleForTesting
   static long missingSpace(long minFreeSpace, long usableAtStart, long usable, long deleted) {
     return usable >= minFreeSpace ? 0 : Math.max(0, minFreeSpace - usableAtStart - deleted);
+  }
+
+  private void limitSizeIfDue(long maxSize) throws InterruptedException, IOException {
+    root.createDirectoryAndParents();
+    Path stamp = root.getChild(SIZE_LIMIT_STAMP_PATH);
+    Instant now = fileSystemNow();
+    if (!isBefore(getLastModifiedTimeOrZero(stamp), now.minus(SIZE_LIMIT_INTERVAL))) {
+      return;
+    }
+    Path trashDir = ensureTrashDir();
+    if (!isOwnDirectory(trashDir) || !isOwnDirectory(sharedContentsDir())) {
+      return;
+    }
+    Instant stagedMarkerCutoff = now.minus(STAGED_MARKER_MAX_AGE);
+    deleteTrash(trashDir, stagedMarkerCutoff);
+    collectLeastRecentlyUsed(maxSize, new LeaseReader(root.getChild(LEASES_PATH)), trashDir);
+    deleteTrash(trashDir, stagedMarkerCutoff);
+    // Only now, so that a run that a new command interrupts is due again after that command.
+    FileSystemUtils.touchFile(stamp);
   }
 
   private void runGc(Duration maxAge, long maxSize) throws InterruptedException, IOException {
@@ -3072,7 +3134,7 @@ public final class LocalRepoContentsCache {
     }
   }
 
-  private record SizedContents(CachedContents contents, long size) {
+  private record SizedContents(CachedContents contents, long size, boolean oldLayout) {
     boolean isLeased(Set<String> leased) {
       return contents.entries().stream().anyMatch(entry -> leased.contains(entry.candidate().id()));
     }
@@ -3083,26 +3145,22 @@ public final class LocalRepoContentsCache {
    * bytes. Only commands that analyze count as a use. Entries leased by running commands are kept,
    * and so are entries used since they were measured and entries that can't be moved. Shared
    * contents count once, and are kept with all entries that link them if one of these is.
+   *
+   * <p>The entries that older Bazel versions keep next to {@link #LAYOUT_DIR} count too. As in
+   * {@link #collectOldLayout}, they are only deleted while no such version runs a command.
    */
   private void collectLeastRecentlyUsed(long maxSize, LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
     Instant countStart = linkCountStart();
     var sizedContents = new ArrayList<SizedContents>();
-    long total = 0;
-    for (CachedContents contents : contentsByLastUse(LocalRepoContentsCache::lastAnalyzedNanos)) {
-      if (Thread.interrupted()) {
-        throw new InterruptedException();
-      }
-      long size;
-      try {
-        size = getSize(contents, trashDir);
-      } catch (IOException e) {
-        // Deleted by another garbage collection while measuring it.
-        continue;
-      }
-      total += size;
-      sizedContents.add(new SizedContents(contents, size));
-    }
+    addSizedContents(
+        contentsByLastUse(LocalRepoContentsCache::lastAnalyzedNanos),
+        /* oldLayout= */ false,
+        sizedContents,
+        trashDir);
+    addSizedContents(oldLayoutContents(), /* oldLayout= */ true, sizedContents, trashDir);
+    sizedContents.sort(comparingLong(sized -> sized.contents().lastUseNanos()));
+    long total = sizedContents.stream().mapToLong(SizedContents::size).sum();
     // As in runGc, hold the lock only for as many entries as fit in gcLockHoldTime.
     Set<String> leased = ImmutableSet.of();
     int next = 0;
@@ -3130,14 +3188,31 @@ public final class LocalRepoContentsCache {
               throw new InterruptedException();
             }
             SizedContents candidate = sizedContents.get(next++);
-            if (deleteIfUnleasedAndUnused(
-                candidate.contents(),
-                LocalRepoContentsCache::lastAnalyzedNanos,
-                countStart,
-                leased,
-                leases,
-                trashDir)) {
-              total -= candidate.size();
+            try (var oldLock =
+                candidate.oldLayout()
+                    ? FileSystemLock.tryGet(path.getChild(LOCK_PATH), LockMode.EXCLUSIVE)
+                    : null) {
+              if (deleteIfUnleasedAndUnused(
+                  candidate.contents(),
+                  LocalRepoContentsCache::lastAnalyzedNanos,
+                  countStart,
+                  leased,
+                  leases,
+                  trashDir)) {
+                total -= candidate.size();
+              }
+            } catch (LockAlreadyHeldException e) {
+              // An older server is running a command, so its entries stay for now. Don't count
+              // them, or newer entries of the current layout would be deleted in their place.
+              List<SizedContents> remaining =
+                  sizedContents.subList(next - 1, sizedContents.size());
+              total -=
+                  remaining.stream()
+                      .filter(SizedContents::oldLayout)
+                      .mapToLong(SizedContents::size)
+                      .sum();
+              remaining.removeIf(SizedContents::oldLayout);
+              next--;
             }
             if (clock.nanoTime() - start >= gcLockHoldTime.toNanos()) {
               break;
@@ -3146,6 +3221,60 @@ public final class LocalRepoContentsCache {
         }
       }
     }
+  }
+
+  private void addSizedContents(
+      List<CachedContents> contents,
+      boolean oldLayout,
+      List<SizedContents> sizedContents,
+      Path trashDir)
+      throws InterruptedException {
+    for (CachedContents cached : contents) {
+      if (Thread.interrupted()) {
+        throw new InterruptedException();
+      }
+      try {
+        sizedContents.add(new SizedContents(cached, getSize(cached, trashDir), oldLayout));
+      } catch (IOException e) {
+        // Deleted by another garbage collection while measuring it.
+      }
+    }
+  }
+
+  /** Returns the contents of the entries that older Bazel versions keep next to {@link #root}. */
+  private List<CachedContents> oldLayoutContents() throws InterruptedException {
+    var contents = new ArrayList<CachedContents>();
+    try {
+      for (Dirent dirent : path.readdir(Symlinks.NOFOLLOW)) {
+        if (dirent.getType() != Dirent.Type.DIRECTORY
+            || !ENTRY_DIR_NAME.matcher(dirent.getName()).matches()) {
+          continue;
+        }
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+        try {
+          for (Path file : path.getChild(dirent.getName()).getDirectoryEntries()) {
+            if (file.getBaseName().endsWith(RECORDED_INPUTS_SUFFIX)) {
+              var candidate = CandidateRepo.fromRecordedInputsFile(file);
+              contents.add(
+                  new CachedContents(
+                      ImmutableList.of(new UsedEntry(candidate, lastAnalyzedNanos(candidate))),
+                      null));
+            }
+          }
+        } catch (IOException e) {
+          // For example, another user created it without read permission for others.
+          logger.atInfo().atMostEvery(1, HOURS).withCause(e).log(
+              "Not counting repo contents cache entries that can't be read");
+        }
+      }
+    } catch (IOException e) {
+      // The limit still holds for the entries of the current layout.
+      logger.atInfo().atMostEvery(1, HOURS).withCause(e).log(
+          "Could not list the old layout of the repo contents cache %s", path);
+    }
+    return contents;
   }
 
   /**

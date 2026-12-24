@@ -156,10 +156,12 @@ public abstract class RepositoryOptions extends OptionsBase {
           so the cache can stay larger. The size is the total apparent size of the files in the
           entries, so files hard-linked into an entry, for example with
           --experimental_repository_cache_hardlinks, count in full even though they take no extra
-          disk space. Entries left by Bazel versions that use the previous layout of the cache are
-          not counted. With --experimental_repo_contents_cache_read_only, entries with identical
-          contents count once, but only after garbage collection has made them share these, which
-          it does last. If set to zero, the size is not limited.
+          disk space. Entries of Bazel versions that use the previous layout of the cache count too,
+          except while such a version runs a command. The size is also limited when a command ends,
+          at most every 10 minutes and without waiting for --repo_contents_cache_gc_idle_delay, but
+          a new command interrupts it. With --experimental_repo_contents_cache_read_only, entries
+          with identical contents count once, but only after garbage collection has made them share
+          these, which it does last. If set to zero, the size is not limited.
           """)
   public abstract long getRepoContentsCacheGcMaxSize();
 
