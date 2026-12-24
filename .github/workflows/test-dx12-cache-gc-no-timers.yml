@@ -1,0 +1,75 @@
+# Runs the tests of "Collect the repo contents cache without grace periods and intervals" on Windows
+# and macOS. This branch is that change on dx12 plus this file. Never merged, not for a release.
+name: test cache gc without timers
+
+on:
+  push:
+    branches: [test-dx12-cache-gc-no-timers]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+      ROOT: ${{ matrix.os == 'windows-2022' && '--output_user_root=C:/b' || '' }}
+      FLAGS: >-
+        --verbose_failures --keep_going --test_output=errors
+        ${{ matrix.os == 'windows-2022' && '--copt=-w --host_copt=-w --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME' || '' }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          "BAZEL_VC=C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      # The lock that the client takes for the program of `bazel run`, and its exchange with the
+      # server.
+      - name: Client, server and cache tests
+        run: |
+          tests=//src/test/java/com/google/devtools/build/lib
+          bazel $ROOT test $FLAGS //src/test/cpp:blaze_util_test $tests/server:ServerTests \
+            $tests/bazel:BazelRepositoryModuleTest $tests/bazel/repository/cache:RepositoryCacheTests
+          grep -a 'HoldLockForRunRequestTest' bazel-testlogs/src/test/cpp/blaze_util_test/test.log
+      - name: Garbage collection while a program of bazel run uses an entry
+        if: ${{ !cancelled() }}
+        run: |
+          bazel $ROOT test $FLAGS --test_sharding_strategy=disabled --test_filter=testGc \
+            //src/test/py/bazel:repo_contents_cache_test
+          grep -a 'testGc_keepsEntriesUntilTheProgramOfBazelRunExits' \
+            bazel-testlogs/src/test/py/bazel/repo_contents_cache_test/test.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: testlogs-${{ matrix.os }}
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
