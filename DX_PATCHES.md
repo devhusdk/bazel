@@ -461,15 +461,6 @@ Not filed yet:
 - Name the combined coverage reports in the build event protocol only if they were built. If a test
   can't be built, the merged report is missing or left over from an earlier build. Until now, Bazel
   tried to upload it anyway, with a "No such file or directory" warning or an old report.
-- Extract archives of repo rules and module extensions on platform threads, at most one per CPU.
-  They ran on virtual threads, which aren't time-sliced, so as many extractions as CPUs stopped
-  every other fetch, downloads included.
-  Together with the spare threads for waiting fetches (#33285 above), the median time from the first
-  to the last fetch fell from 7.1 s to 6.5 s on a runner with 4 CPUs (devhusdk/bazel run
-  50983437881, 5 rounds, 8 archives of 300 MB and 200 small ones), with peak memory within 1%. The
-  longest pause of the small fetches varied too much between rounds to show a change.
-- Don't wait for a `TaskGroup` subtask whose thread didn't start. Extraction now starts native
-  threads through it, and with none left the fetch would hang and keep its place.
 - Don't use a closed handle when a process is terminated while Bazel cleans up after its exit
   (Windows). The next look at the exit code failed with `WaitableProcess::Terminate: The handle is
   invalid`, and for a worker that crashed the server (rules_dx run 51010981884).
