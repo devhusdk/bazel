@@ -588,6 +588,9 @@ Not filed yet:
   Before, the tag had no meaning to Bazel, and skipping such tests with `--test_tag_filters` took a
   second command to run them. If no test and no baseline has coverage, the missing report is now a
   warning instead of an error.
+- Keep the output of actions when `--ui_event_filters` hides the events that carry it, with
+  `--ui_keep_action_output` (off by default). `--ui_event_filters=-info` hides Bazel's own INFO
+  messages, but also compiler warnings and the test logs of `--test_output=errors` and `all`.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
