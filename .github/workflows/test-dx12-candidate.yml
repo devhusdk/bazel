@@ -1,5 +1,5 @@
-# Tests "Delete the old server_info.rawproto before starting a server" on Windows, for the fork and
-# for upstream master, each with and without the change. Only starts by hand. Not for a release.
+# Tests "Delete the old server_info.rawproto before starting a server" on Windows for
+# upstream master, with and without the change. Only starts by hand. Not for a release.
 # The file has this name because GitHub only dispatches workflows that it already knows.
 name: test server info
 
@@ -19,12 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - version: dx12
-            fixed: d4ffa04a47683f7e1bbb89eff27ad81bd777e7e0
-            before: c077eeecbf3dc9de4d06f9363dadff1aa9144426
           - version: master
-            fixed: 7871607b4aa6e6905c85a23dee37efe801fb4b38
+            fixed: 1950560f139f3c7a143684b2095be024f3afbe73
             before: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
+            flags: ""
     runs-on: windows-2022
     timeout-minutes: 300
     defaults:
@@ -36,7 +34,7 @@ jobs:
       MSYS2_ARG_CONV_EXCL: "//"
       FIXED: ${{ matrix.fixed }}
       BEFORE: ${{ matrix.before }}
-      FLAGS: --verbose_failures --copt=-w --host_copt=-w
+      FLAGS: --verbose_failures --copt=-w --host_copt=-w ${{ matrix.flags }}
       TEST_FLAGS: >-
         --test_output=errors --test_sharding_strategy=disabled
         --test_env=BAZEL_SH --test_env=BAZEL_VC
@@ -81,37 +79,16 @@ jobs:
             testServerStartsWhileServerInfoOfKilledServerIsOpen
           bazel --output_user_root=C:/b build $FLAGS //src:bazel.exe
           cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/out/before.exe"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: ${{ matrix.version }}
-          path: ${{ runner.temp }}/out/*.exe
-          if-no-files-found: error
-          retention-days: 3
-
-  prove:
-    name: prove ${{ matrix.version }} ${{ matrix.os }}
-    needs: build
-    if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        version: [dx12, master]
-        os: [windows-2022, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: ${{ matrix.version }}
-          path: exe
+      # In this job, as the binaries must not be uploaded.
       - name: Show the versions of Windows and the file system
+        if: ${{ !cancelled() }}
+        shell: pwsh
         run: |
           [Environment]::OSVersion.VersionString
           fsutil fsinfo volumeinfo C:
-      - name: With the change
-        run: python proof/open_server_info.py exe/fixed.exe fixed
-      - name: Without the change
+      - name: Binary with the change
         if: ${{ !cancelled() }}
-        run: python proof/open_server_info.py exe/before.exe before
+        run: python proof/proof/open_server_info.py "$RUNNER_TEMP/out/fixed.exe" fixed
+      - name: Binary without the change
+        if: ${{ !cancelled() }}
+        run: python proof/proof/open_server_info.py "$RUNNER_TEMP/out/before.exe" before
