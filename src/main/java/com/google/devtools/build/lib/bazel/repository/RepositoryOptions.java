@@ -157,8 +157,8 @@ public abstract class RepositoryOptions extends OptionsBase {
           entries, so files hard-linked into an entry, for example with
           --experimental_repository_cache_hardlinks, count in full even though they take no extra
           disk space. Entries of Bazel versions that use the previous layout of the cache count too,
-          except while such a version runs a command. The size is also limited when a command ends,
-          at most every 10 minutes and without waiting for --repo_contents_cache_gc_idle_delay, but
+          except while such a version runs a command. When a command that added an entry ends, the
+          size is limited right away, without waiting for --repo_contents_cache_gc_idle_delay, but
           a new command interrupts it. With --experimental_repo_contents_cache_read_only, entries
           with identical contents count once, but only after garbage collection has made them share
           these, which it does last. If set to zero, the size is not limited.
@@ -177,14 +177,13 @@ public abstract class RepositoryOptions extends OptionsBase {
           Whenever a command ends and the disk that holds the cache has less free space, the least
           recently used entries are garbage collected right away until that much is free, no matter
           how small the cache is. This doesn't wait for `--repo_contents_cache_gc_idle_delay`, but a
-          new command interrupts it. Entries a running command uses and entries used in the last two
-          hours are kept, so less space can stay free. Programs that keep running after their
-          command don't keep entries: a dev server started with `bazel run` or from `bazel-bin` can
-          lose its interpreter's repo two to three hours after the last command that used it.
-          Servers see which entries a running command of another server uses only if they see each
-          other's file locks. If they don't, for example because a container mounts the cache of its
-          host through a file system that doesn't pass locks on, a command that runs for more than
-          two hours can lose its entries. If other files take up the space, or while the file system
+          new command interrupts it. Entries that a running command or a program started by
+          `bazel run` uses are kept, so less space can stay free. A program keeps them until it and
+          the processes that inherited its file descriptors have exited. Programs started in another
+          way, such as from `bazel-bin` or by a script of `--script_path`, don't keep entries.
+          Servers see which entries others use only if they see each other's file locks. If they
+          don't, for example because a container mounts the cache of its host through a file system
+          that doesn't pass locks on, running commands can lose their entries. If other files take up the space, or while the file system
           hasn't freed the space of deleted files yet, each command can delete more entries until
           only those are left. Bazel prints a warning if the disk is smaller than this or stays too
           full after that. If set to zero, the free space is not checked.
@@ -220,8 +219,8 @@ public abstract class RepositoryOptions extends OptionsBase {
           can still write to them. Files with more than one hard link, such as those linked from the
           repository cache with `--experimental_repository_cache_hardlinks`, stay writable. Repos
           from the remote repo contents cache aren't made read-only. Garbage collection makes cached
-          repos with identical contents share one read-only copy, except those used in the last two
-          to three hours. It ignores extended attributes and ACLs, such as those of macOS, so repos
+          repos with identical contents share one read-only copy, except those that a running command
+          or a program started by `bazel run` uses. It ignores extended attributes and ACLs, such as those of macOS, so repos
           that differ only in these share the copy of one of them. Bazel versions without this flag
           neither use nor delete read-only entries. Has no effect if the cache is on a filesystem
           without Unix file permissions, as on Windows, where repos then use the same cache entries

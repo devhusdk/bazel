@@ -40,6 +40,16 @@ public interface GrpcCommandServer {
      * @throws IOException if an I/O error occurs
      */
     void onCompleted() throws IOException;
+
+    /**
+     * Sends the last message and waits until the client has cancelled the call or is gone, instead
+     * of completing the call with {@link #onCompleted}. This doesn't react to interrupts, but keeps
+     * the interrupt flag.
+     *
+     * @param response the message to send in wire format
+     * @throws IOException if an I/O error occurs
+     */
+    void onLastAndAwaitCancelled(byte[] response) throws IOException;
   }
 
   /** The callback interface for handling RPCs. */

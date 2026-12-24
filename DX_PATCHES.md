@@ -537,8 +537,8 @@ Not filed yet:
   before looking at the entries. Without it, a server that is never idle for long enough to finish
   a run moves entries to the trash without freeing disk space. Goes on top of
   `--repo_contents_cache_gc_max_size`.
-- Limit the size of the repo contents cache at the end of a command too, at most every 10 minutes,
-  and count the entries that older Bazel versions keep in the previous layout. Servers that run one
+- Limit the size of the repo contents cache at the end of a command that added an entry too, and
+  count the entries that older Bazel versions keep in the previous layout. Servers that run one
   command after the other or are shut down after each task never reach the idle delay, and an
   upstream release that shares the cache adds entries that only the age limit deleted. A command
   with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
@@ -547,11 +547,15 @@ Not filed yet:
   cache has less free space, delete the least recently used entries that no running command uses,
   without waiting for the idle delay. The other limits don't look at the disk: many busy servers
   can fill it before one of them is idle for long enough, and a size limit doesn't know what else
-  takes up space. Entries used in the last two hours stay, since `bazel run` and other processes
-  use their files after the command ends. Goes on top of `--repo_contents_cache_gc_max_size` and
-  the patch that only marks entries as used in commands that analyze. Replaces the flag of the same
-  name on 9.4.0-dxN, which read the free space again after each entry and so could empty the cache
-  on file systems that free space late.
+  takes up space. Goes on top of `--repo_contents_cache_gc_max_size` and the patch that only marks
+  entries as used in commands that analyze. Replaces the flag of the same name on 9.4.0-dxN, which
+  read the free space again after each entry and so could empty the cache on file systems that free
+  space late.
+- Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
+  client takes over the lock of the command's lease and the program inherits it, so garbage
+  collection no longer has to guess from the last use of an entry how long a program needs it. Not
+  covered: programs that close inherited files, and programs started by a `--script_path` script or
+  directly from `bazel-bin`. Goes on top of the leases of the repo contents cache.
 - Run the idle tasks of a command that fails between the setup of the modules and its own start,
   unless its options failed to parse. On a full disk, no command can write its lease in the repo
   contents cache or fetch the repo of a Starlark flag, so without it the free space limit above

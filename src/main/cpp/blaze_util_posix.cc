@@ -30,6 +30,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -774,6 +775,56 @@ std::pair<LockHandle, DurationMillis> AcquireLock(const std::string& name,
     close(fd);
     TrySleep(sleep_ms);
   }
+}
+
+#if defined(__linux__) && !defined(F_OFD_SETLK)
+// Bazel is built against a glibc whose headers are older than these locks. They
+// are the same on all architectures, and Linux has had them since 3.15.
+#define F_OFD_SETLK 37
+#endif
+
+// Like TryLock with LockMode::kShared, but only takes locks that belong to the
+// open file description, so that a process that inherits it holds them too.
+static bool TryLockInheritable(int fd) {
+#ifdef F_OFD_SETLK
+  struct flock lock = {};
+  lock.l_type = F_RDLCK;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = 0;
+  lock.l_len = 1;
+  if (fcntl(fd, F_OFD_SETLK, &lock) == 0) {
+    return true;
+  }
+  if (errno != EINVAL) {
+    return false;
+  }
+#endif
+#ifdef __linux__
+  // The JVM's fcntl() locks don't conflict with flock() on Linux.
+  return false;
+#else
+  return flock(fd, LOCK_SH | LOCK_NB) == 0;
+#endif
+}
+
+bool HoldLockForRunRequest(const blaze_util::Path& path) {
+  int fd = open(path.AsNativePath().c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  if (!TryLockInheritable(fd)) {
+    int lock_errno = errno;
+    close(fd);
+    errno = lock_errno;
+    return false;
+  }
+  // Shell scripts redirect the single-digit file descriptors as they like,
+  // which would close this one. The copy isn't closed on exec.
+  int inherited_fd = fcntl(fd, F_DUPFD, 10);
+  int dup_errno = errno;
+  close(fd);
+  errno = dup_errno;
+  return inherited_fd >= 0;
 }
 
 void ReleaseLock(LockHandle lock_handle) {

@@ -170,6 +170,23 @@ public class GrpcCommandServerImpl extends CommandServerGrpc.CommandServerImplBa
         throw new IOException(e.getMessage(), e);
       }
     }
+
+    @Override
+    public synchronized void onLastAndAwaitCancelled(byte[] response) throws IOException {
+      commandInterruptible = false; // the command is over, so the event only has to wake this up
+      onNext(response);
+      boolean interrupted = false;
+      while (!observer.isCancelled()) {
+        try {
+          wait();
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+      }
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
   }
 
   private final Executor callbackExecutorPool =
