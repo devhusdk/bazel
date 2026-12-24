@@ -95,10 +95,6 @@ One commit per PR, its head adapted to the base where needed.
   CPU came. With the flag, no later request passes it for the resource that it is missing, until it
   fits. The cost: resources can be idle until enough running actions have ended, which can make a
   build slower. Off by default.
-- Let only the request fail whose worker fails to start. Its resources and its place in the worker
-  pool stayed in use, so with `--keep_going` the other actions had to do without them. If the
-  request was waiting in the queue, the action that had just released its resources got the error,
-  and the others in the queue could wait forever.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
@@ -140,9 +136,10 @@ One commit per PR, its head adapted to the base where needed.
   doesn't wait for all servers to be idle.
 - Filter toolchain declarations by requested type (#31046), adapted to the base's
   `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
-  has both the requested type and the module that owns it. A fork addition follows aliases without
-  a `select()` to the declared type. Without it, #33336, which makes the C++, Java and Python types
-  in `@bazel_tools` aliases, brings every declaration of those types back into each configuration.
+  has both the requested type and the module that owns it. A fork addition follows aliases without a
+  `select()` to the declared type (#34000, stacked on #31046). Without it, #33336, which makes the
+  C++, Java and Python types in `@bazel_tools` aliases, brings every declaration of those types back
+  into each configuration.
 - Propagate analysis phase flags to the no-config configuration (#31309).
 - Path mapping support for `cc_common` (#30789).
 - Reset `--allow_analysis_failures` in the exec transition (#33254).
@@ -603,84 +600,90 @@ Filed upstream:
 - Say why an incompatible target was skipped (#33986): the description of its `SKIPPED` event in the
   build event protocol names the dependency chain and the constraint that the target platform lacks,
   as the error for an explicitly requested target does.
-- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache.
-  `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'` lists the
-  reasons. Changed environment variables are named without their values, also in the warnings about
-  outdated vendored and remotely cached repos.
+- Explain in the JSON profile why a repo is fetched and why it isn't added to a repo contents cache
+  (#33988). `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'`
+  lists the reasons. Changed environment variables are named without their values, also in the
+  warnings about outdated vendored and remotely cached repos.
+- Let the background process of `clean --async` delete the sandbox trash when the server shuts down
+  (#33999). The server waited until all of it was deleted, and the client killed the server after 60
+  seconds. The server still waits on Windows, or if that process can't be started.
+- Free the Skyframe thread while a repo rule or module extension runs a program with `execute`
+  (#33995, issue #33994, stacked on #33851 above). Each fetch held one of the
+  `--loading_phase_threads` until the program ended, so with as many programs as threads nothing
+  else could be loaded. The program now runs in the background and the thread does other work until
+  it is done. Each evaluation pool has as many permits as threads, not counting the spare threads of
+  #33285 above, and a program needs one, so no more programs run at once than before. The spare
+  threads stay for work that still holds its thread, such as extraction.
+- Restore inputs and directory permissions in a reused sandbox (#33997, issue #33996). Bazel only
+  looked for changes in the names of directory entries, so the next action could read a wrong input
+  if an earlier one replaced an input symlink, moved an input directory or wrote to an empty input,
+  and could fail if it changed the permissions of a directory. A test that deleted its runfiles
+  directory left the rest of its sandbox to the next test. Without in-memory contents
+  (`--noexperimental_inmemory_sandbox_stashes`), the runfiles directory was moved before the
+  cleanup, so a symlink of the earlier test could take it out of the sandbox. The modification times
+  and extended attributes of directories are still kept. Adapted: copies of inputs (Windows without
+  symlinks) are compared with the input, as before, not by change time, which other workers with the
+  same hard link update.
+- Don't empty a source file when reusing a sandbox (also #33997, issue #26615). Without in-memory
+  contents (`--noexperimental_inmemory_sandbox_stashes`, and most sandboxed workers), creating an
+  empty input such as an implicit `__init__.py` emptied the target of a symlink that an earlier
+  action had left in its place.
+- Collect garbage in the repository cache at the end of a command too if the server has stored an
+  entry since it last started to, and delete leftover trash after any other command (#33989).
+  Servers that run one command after the other never reach the idle delay, so the limits weren't
+  applied and what a killed server left in the trash stayed. The next command interrupts it, and it
+  is due again after that command. A busy server that stores nothing still doesn't collect what a
+  server without limits stored, or what a lowered limit no longer allows, before it is idle. Goes on
+  top of #33000 above. Unlike the patch on 9.4.0-dxN, `shutdown` doesn't wait for it, so
+  `build && shutdown` may end it before it deletes anything.
+- Read the responses of singleplex workers in a thread per worker that blocks, as for multiplex
+  workers, instead of checking every 10 ms (#33984), so that a response is no longer noticed up to
+  10 ms late. On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on
+  master) 2.63 and 0.14 s if each needs about 0.1 ms, 2.60 and 1.05 s for 1 to 8 ms, and 8.14 and
+  6.98 s for 12 to 50 ms. Each worker costs the server one more thread and two more file
+  descriptors. On Unix, the read also ends when the worker has exited but a child of it still has
+  its output open. A worker's process that can't be added to its cgroup is now killed instead of
+  left running.
+- Report targets that don't exist, but that another target refers to, in the build event protocol
+  (#33993): an `Aborted` event with the existing id `unconfigured_label`, the reason
+  `LOADING_FAILURE` and the error message. `query` had no event, and `cquery` and `build` had at
+  most one without a message. For `cquery` and `build`, this includes `select()` conditions,
+  aspects, toolchains, platforms and their `flags`, and the build settings of transitions. The event
+  names the missing target, not the one that refers to it. A query can also report labels outside
+  its result, and `labels()` has no event.
 
 Not filed yet:
 
-- Let the background process of `clean --async` delete the sandbox trash when the server shuts down.
-  The server waited until all of it was deleted, and the client killed the server after 60 seconds.
-  The server still waits on Windows, or if that process can't be started.
+- Let only the request fail whose worker fails to start. Its resources and its place in the worker
+  pool stayed in use, so with `--keep_going` the other actions had to do without them. If the
+  request was waiting in the queue, the action that had just released its resources got the error,
+  and the others in the queue could wait forever.
 - On macOS and the BSDs, check whether the server itself still runs, not its process group.
   Processes that the server started, such as a daemon of a workspace status command, stay in that
   group, so the client waited 60 seconds for a server that was gone. After a crash, the next client
   still kills them, but doesn't wait for them.
-- Free the Skyframe thread while a repo rule or module extension runs a program with `execute`. Each
-  fetch held one of the `--loading_phase_threads` until the program ended, so with as many programs
-  as threads nothing else could be loaded. The program now runs in the background and the thread
-  does other work until it is done. Each evaluation pool has as many permits as threads, not
-  counting the spare threads of #33285 above, and a program needs one, so no more programs run at
-  once than before. The spare threads stay for work that still holds its thread, such as extraction.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A
   Bazel server that the program starts doesn't inherit the lock: `BAZEL_RUN_LOCKS` tells its client
   which file descriptors to close, and a program that starts Bazel without it keeps the lock. Not
   covered: programs that close inherited files, and programs started by a `--script_path` script or
-  directly from `bazel-bin`. Goes on top of the leases of the repo contents cache.
+  directly from `bazel-bin`. Belongs to the leases of #33172, which doesn't have it yet.
 - Limit the size of the repo contents cache at the end of a command that added an entry too, and
   count the entries that older Bazel versions keep in the previous layout. If entries in use keep
   the cache over the limit, each later command of the server tries again. Servers that run one
   command after the other or are shut down after each task never reach the idle delay, and an
   upstream release that shares the cache adds entries that only the age limit deleted. A command
   with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
-  other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
-- Restore inputs and directory permissions in a reused sandbox. Bazel only looked for changes in the
-  names of directory entries, so the next action could read a wrong input if an earlier one replaced
-  an input symlink, moved an input directory or wrote to an empty input, and could fail if it
-  changed the permissions of a directory. A test that deleted its runfiles directory left the rest
-  of its sandbox to the next test. Without in-memory contents
-  (`--noexperimental_inmemory_sandbox_stashes`), the runfiles directory was moved before the
-  cleanup, so a symlink of the earlier test could take it out of the sandbox. The modification times
-  and extended attributes of directories are still kept. Adapted: copies of inputs (Windows without
-  symlinks) are compared with the input, as before, not by change time, which other workers with the
-  same hard link update.
-- Don't empty a source file when reusing a sandbox (issue #26615). Without in-memory contents
-  (`--noexperimental_inmemory_sandbox_stashes`, and most sandboxed workers), creating an empty input
-  such as an implicit `__init__.py` emptied the target of a symlink that an earlier action had left
-  in its place.
+  other server deletes it meanwhile. Belongs to `--repo_contents_cache_gc_max_size` (#33173), which
+  doesn't have it yet.
 - Shut down the channel to a remote cache or executor when a command ends before the server has sent
   its capabilities, and when they can't be fetched. Until then, each such command left a channel
   behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
 - Lease the entries that repos still link in the repo contents cache of an earlier
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
-  a read-only one, is used without a lease. Goes on top of the patch that keeps the entries a
-  running command uses.
-- Collect garbage in the repository cache at the end of a command too if the server has stored an
-  entry since it last started to, and delete leftover trash after any other command. Servers that
-  run one command after the other never reach the idle delay, so the limits weren't applied and what
-  a killed server left in the trash stayed. The next command interrupts it, and it is due again
-  after that command. A busy server that stores nothing still doesn't collect what a server without
-  limits stored, or what a lowered limit no longer allows, before it is idle. Goes on top of
-  #33000. Unlike the patch on 9.4.0-dxN, `shutdown` doesn't wait for it, so `build && shutdown` may
-  end it before it deletes anything.
-- Read the responses of singleplex workers in a thread per worker that blocks, as for multiplex
-  workers, instead of checking every 10 ms, so that a response is no longer noticed up to 10 ms
-  late. On Linux, 1,000 actions on 4 workers took (median of 7 runs, before and after, on master)
-  2.63 and 0.14 s if each needs about 0.1 ms, 2.60 and 1.05 s for 1 to 8 ms, and 8.14 and 6.98 s for
-  12 to 50 ms. Each worker costs the server one more thread and two more file descriptors. On Unix,
-  the read also ends when the worker has exited but a child of it still has its output open. A
-  worker's process that can't be added to its cgroup is now killed instead of left running.
-- Report targets that don't exist, but that another target refers to, in the build event protocol:
-  an `Aborted` event with the existing id `unconfigured_label`, the reason `LOADING_FAILURE` and the
-  error message. `query` had no event, and `cquery` and `build` had at most one without a message.
-  For `cquery` and `build`, this includes `select()` conditions, aspects, toolchains, platforms and
-  their `flags`, and the build settings of transitions. The event names the missing target, not the
-  one that refers to it. A query can also report labels outside its result, and `labels()` has no
-  event.
+  a read-only one, is used without a lease. Belongs to #33172.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
