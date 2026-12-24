@@ -1,5 +1,5 @@
 # Proves verify-server-pid and shutdown-leaves-sandbox-trash and their dx12 ports. Not for a release:
-# this branch only adds this file and proof/. A push to run-dx12-macos-shutdown starts it.
+# only this file and proof/ matter, each job checks out its own base. A push to run-dx12-macos-shutdown starts it.
 name: macos shutdown
 
 on:
@@ -21,10 +21,10 @@ jobs:
         include:
           - base: dx12
             ref: c077eeecbf3dc9de4d06f9363dadff1aa9144426
-            fixes: 1bd28c88112e7899484a0e6c563d89b848c24d0f 0e34f021ad3fd7860088303e9793e91f9a586cd4
+            fixes: a05e1abdf8336ff3f4f2b7a80fd9358459fa139e 4464f2ece6575c6c5cb7e051bf31bb891f1d3349
           - base: master
             ref: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
-            fixes: 3b8b3316109c60eba92f25ab8cd9b8432ef86259 0dc3330f789f74ac355f3709ebbcd7b3ec36d58f
+            fixes: 8edae69111dd35acb00e73297ecb9d938a950156 379324a9d7c3d6368129eb022c5d205c8995d875
     name: ${{ matrix.base }}
     runs-on: macos-15
     timeout-minutes: 300
@@ -47,37 +47,53 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           path: bazel
-      - name: Unit tests without the fixes, only the new tests must fail
+      # Each run undoes one part of the fixes, so exactly the test of that part must fail. The code
+      # still has to compile, so the tests can't run on the base itself.
+      - name: Unit tests with parts of the fixes undone
         working-directory: bazel
         run: |
           git fetch -q --depth=2 origin $FIXES
-          for fix in $FIXES; do git diff "$fix~1" "$fix" -- src/test | git apply; done
-          if [ '${{ matrix.base }}' = dx12 ]; then
-            # The new test needs this field. It is part of the fix.
-            sed -i '' 's/@Nullable private Path sandboxBase;/@Nullable Path sandboxBase;/' \
-              src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
-          fi
+          for fix in $FIXES; do git diff "$fix~1" "$fix" | git apply; done
           git diff --stat
-          if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all $BUILD_FLAGS $TESTS > "$HOME/log" 2>&1; then
-            echo "all tests passed"; exit 1
-          fi
-          grep -E -A3 'Failure$|FAILED|^[0-9]+\) ' "$HOME/log" || tail -50 "$HOME/log"
-          { grep -oE '^\[  FAILED  \] \w+\.\w+' "$HOME/log" | sed 's/.* //'
-            grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //'; } | sort -u |
-            diff <(printf '%s\n' VerifyServerProcessTest.IgnoresProcessesTheServerLeftBehind \
-              blazeShutdown_leavesPendingDeletionsToNextServer | sort) -
+          sandbox=src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
+          darwin=src/main/cpp/blaze_util_darwin.cc
+
+          expect_failures() {  # TARGETS TEST...
+            local targets="$1"; shift
+            git diff --stat
+            if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all $BUILD_FLAGS $targets > "$HOME/log" 2>&1; then
+              echo "all tests passed"; return 1
+            fi
+            grep -E -A3 'Failure$|FAILED|^[0-9]+\) ' "$HOME/log" || tail -50 "$HOME/log"
+            { grep -oE '^\[  FAILED  \] \w+\.\w+' "$HOME/log" | sed 's/.* //'
+              grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //'; } | sort -u |
+              diff <(printf '%s\n' "$@" | sort) -
+          }
+
+          echo "== kill(pid, 0) alone"
+          sed -i '' 's/return size > 0 && info.kp_proc.p_stat != SZOMB;/return true;/' $darwin
+          grep -c 'return true;$' $darwin
+          expect_failures //src/test/cpp:blaze_util_test VerifyServerProcessTest.IgnoresZombie
+
+          echo "== the old killpg(pid, 0), and a shutdown that waits for the deletions"
+          sed -i '' 's/if (kill(pid, 0) != 0) {/if (killpg(pid, 0) != 0) {/' $darwin
+          grep -c 'if (killpg(pid, 0) != 0) {' $darwin
+          sed -i '' 's/^        daemonize != null && treeDeleter instanceof/        false \&\& treeDeleter instanceof/' $sandbox
+          grep -c '^        false && treeDeleter instanceof' $sandbox
+          expect_failures "$TESTS" VerifyServerProcessTest.IgnoresProcessesTheServerLeftBehind \
+            blazeShutdown_handsPendingDeletionsToAnotherProcess
       - name: Bazel without the fixes
         if: ${{ !cancelled() }}
         working-directory: bazel
         run: |
+          git checkout -q -- src
           bazel --output_user_root="$HOME/b" build $BUILD_FLAGS //src:bazel-dev
           cp bazel-bin/src/bazel-dev "$HOME/bazel-before"
       - name: Unit tests and Bazel with the fixes
         if: ${{ !cancelled() }}
         working-directory: bazel
         run: |
-          git checkout -q -- src/main
-          for fix in $FIXES; do git diff "$fix~1" "$fix" -- src/main | git apply; done
+          for fix in $FIXES; do git diff "$fix~1" "$fix" | git apply; done
           bazel --output_user_root="$HOME/b" test --test_output=errors $BUILD_FLAGS $TESTS
           bazel --output_user_root="$HOME/b" build $BUILD_FLAGS //src:bazel-dev
           cp bazel-bin/src/bazel-dev "$HOME/bazel-after"

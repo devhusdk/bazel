@@ -2,7 +2,8 @@
 """shutdown_stress.py BEFORE AFTER WORK_DIR RESULTS_DIR ROUNDS
 
 left-behind: a workspace status command leaves a process behind; how long does `bazel shutdown` take?
-big-sandbox: the sandboxes of a finished build hold many files; how long does the shutdown take?
+big-sandbox: the sandboxes of a finished build hold many files; how long does the shutdown take, and
+             are the files deleted without another server?
 load:        ROUNDS times each, interrupts a build with busy workers and sandboxes, then shuts down.
 
 A shutdown that lasts more than 4 s is recorded every 5 s: whether the server itself still runs, the
@@ -153,14 +154,15 @@ def big_sandbox(label, bazel):
     subprocess.run(command(bazel, base, "build", "--curses=no", "--show_progress_rate_limit=60", "//:big"),
                    cwd=WS, check=True)
     shutdown(label, bazel, base)
-    # The first build of the next server deletes what is left.
-    subprocess.run(command(bazel, base, "build", "--curses=no", "//:stamped"), cwd=WS, check=True)
-    left = f"{base}/sandbox/_moved_trash_dir"
+    # No other server runs with this output base, so nothing else can delete the files.
+    trash = f"{base}/sandbox/_moved_trash_dir"
     start = time.monotonic()
-    while os.listdir(left) and time.monotonic() - start < 600:
+    while os.path.isdir(trash) and os.listdir(trash) and time.monotonic() - start < 900:
         time.sleep(1)
-    print(f"  trash after the next build and {time.monotonic() - start:.0f} s: {os.listdir(left)}", flush=True)
-    subprocess.run(command(bazel, base, "shutdown"), cwd=WS, check=True)
+    left = [os.path.join(d, name) for d, dirs, files in os.walk(f"{base}/sandbox") for name in dirs + files]
+    left = [path for path in left if path != trash]
+    print(f"  {time.monotonic() - start:.0f} s after the shutdown: {len(left)} files left", flush=True)
+    return not left
 
 
 def load(label, bazel, base):
@@ -199,7 +201,7 @@ os.chmod(f"{WS}/status.sh", 0o755)
 waited_before = left_behind("left-behind-before", BEFORE)
 waited_after = left_behind("left-behind-after", AFTER)
 big_sandbox("big-sandbox-before", BEFORE)
-big_sandbox("big-sandbox-after", AFTER)
+deleted_after = big_sandbox("big-sandbox-after", AFTER)
 for n in range(ROUNDS):
     for name, bazel in ("before", BEFORE), ("after", AFTER):
         load(f"load-{name}-{n}", bazel, f"{WORK}/load-{name}")
@@ -209,3 +211,5 @@ for label, seconds, gone, waited in rows:
     print(f"| {label} | {seconds:.1f} | {gone:.1f} | {waited} |")
 if sys.platform == "darwin" and (not waited_before or waited_after):
     sys.exit("the left-behind process must delay only the Bazel without the fix")
+if not deleted_after:
+    sys.exit("files of the sandboxes are left after the shutdown")
