@@ -169,6 +169,171 @@ EOF
   expect_not_log 'label.*@+failing+remote//file'
 }
 
+function expect_missing_targets_in_bep() {
+  # The labels of the events with the reason, which a generic event for an announced label wouldn't
+  # have.
+  assert_equals "$(printf '%s\n' "$@")" "$(awk '
+      /^id \{/ { getline; is_label = /unconfigured_label/; getline; label = $2 }
+      /^  reason: LOADING_FAILURE/ && is_label { gsub(/"/, "", label); print label }' \
+      bep.txt | LC_ALL=C sort)"
+  local label
+  for label in "$@"; do
+    # The text format escapes the quotes.
+    assert_contains "description: \"no such target \\\\'$label\\\\'" bep.txt
+  done
+}
+
+function expect_build_reports_missing_target() {
+  local -r label="$1"
+  shift
+  rm -f bep.txt
+  bazel build --build_event_text_file=bep.txt "$@" >& "$TEST_log" \
+      && fail "expected bazel build $* to fail"
+  expect_missing_targets_in_bep "$label"
+}
+
+function test_reports_missing_targets() {
+  mkdir -p callers hints lib macro resolve select starlark visibility
+  cat > lib/BUILD <<'EOF'
+filegroup(name = "lib")
+EOF
+  # Two references to the same label, but one event.
+  cat > callers/BUILD <<'EOF'
+filegroup(name = "one", srcs = ["//lib:missing"])
+filegroup(name = "two", srcs = ["//lib:missing"])
+alias(name = "alias", actual = "//lib:missing_actual")
+EOF
+  cat > hints/BUILD <<'EOF'
+filegroup(name = "hints", aspect_hints = ["//lib:missing_hint"])
+EOF
+  # A label in the same package. Outside of symbolic macros, it would be a source file.
+  cat > macro/macro.bzl <<'EOF'
+def _impl(name, visibility):
+    native.filegroup(name = name, srcs = [name + "_missing"])
+
+my_macro = macro(implementation = _impl)
+EOF
+  cat > macro/BUILD <<'EOF'
+load(":macro.bzl", "my_macro")
+
+my_macro(name = "macro")
+EOF
+  # This needs a toolchain, but doesn't refer to a missing target itself.
+  cat > resolve/defs.bzl <<'EOF'
+def _impl(ctx):
+    return []
+
+my_rule = rule(implementation = _impl, toolchains = ["//resolve:type"])
+EOF
+  cat > resolve/BUILD <<'EOF'
+load(":defs.bzl", "my_rule")
+
+toolchain_type(name = "type")
+my_rule(name = "resolve")
+EOF
+  cat > select/BUILD <<'EOF'
+filegroup(
+    name = "select",
+    srcs = select({
+        "//lib:missing_condition": [],
+        "//conditions:default": [],
+    }),
+)
+EOF
+  cat > starlark/defs.bzl <<'EOF'
+def _aspect_impl(target, ctx):
+    return []
+
+my_aspect = aspect(
+    implementation = _aspect_impl,
+    attrs = {"_tool": attr.label(default = "//lib:missing_aspect_tool")},
+)
+
+toolchain_aspect = aspect(
+    implementation = _aspect_impl,
+    toolchains = ["//lib:missing_aspect_type"],
+)
+
+def _rule_impl(ctx):
+    return []
+
+aspect_rule = rule(
+    implementation = _rule_impl,
+    attrs = {"deps": attr.label_list(aspects = [my_aspect])},
+)
+
+toolchain_rule = rule(
+    implementation = _rule_impl,
+    toolchains = ["//lib:missing_type"],
+)
+EOF
+  # The aspect is on a target in the package of the missing target, and on one in another package.
+  cat > starlark/BUILD <<'EOF'
+load(":defs.bzl", "aspect_rule", "toolchain_rule")
+
+filegroup(name = "dep")
+aspect_rule(name = "aspect_same_package", deps = ["//lib"])
+aspect_rule(name = "aspect_other_package", deps = [":dep"])
+toolchain_rule(name = "toolchain")
+EOF
+  cat > visibility/BUILD <<'EOF'
+filegroup(name = "visibility", visibility = ["//lib:missing_group"])
+EOF
+
+  local -r targets=(//callers:all //hints //lib //macro //select //starlark:all //visibility)
+  local command
+  for command in query cquery build; do
+    local one=(//callers:one)
+    local all=("${targets[@]}")
+    if [[ "$command" != build ]]; then
+      one=("deps(//callers:one)")
+      all=("deps(set(${targets[*]}))")
+    fi
+    bazel shutdown
+    # The second run gets the errors from the warm server.
+    for _ in 1 2; do
+      rm -f bep.txt
+      bazel "$command" --build_event_text_file=bep.txt "${one[@]}" \
+          >& "$TEST_log" && fail "expected bazel $command to fail"
+      expect_missing_targets_in_bep //lib:missing
+    done
+    for _ in 1 2; do
+      rm -f bep.txt
+      bazel "$command" --keep_going --build_event_text_file=bep.txt "${all[@]}" \
+          >& "$TEST_log" && fail "expected bazel $command to fail"
+      expect_missing_targets_in_bep //lib:missing //lib:missing_actual \
+          //lib:missing_aspect_tool //lib:missing_condition //lib:missing_group \
+          //lib:missing_hint //lib:missing_type //macro:macro_missing
+    done
+  done
+
+  # These stop at the first error.
+  expect_build_reports_missing_target //lib:missing_aspect_tool //starlark:aspect_same_package
+  expect_build_reports_missing_target //lib:missing_aspect_tool //starlark:aspect_other_package
+  expect_build_reports_missing_target //lib:missing_condition //select
+  expect_build_reports_missing_target //lib:missing_hint //hints
+  expect_build_reports_missing_target //lib:missing_type //starlark:toolchain
+
+  # These labels are only on the command line, or only an aspect on the command line refers to them.
+  expect_build_reports_missing_target //lib:missing_aspect_type \
+      --aspects=//starlark:defs.bzl%toolchain_aspect //lib
+  expect_build_reports_missing_target //lib:missing_platform \
+      --platforms=//lib:missing_platform //resolve
+  expect_build_reports_missing_target //lib:missing_exec_platform \
+      --extra_execution_platforms=//lib:missing_exec_platform //resolve
+  expect_build_reports_missing_target //lib:missing_toolchain \
+      --extra_toolchains=//lib:missing_toolchain //resolve
+
+  # These find the missing targets in other ways than the queries above.
+  local query
+  for query in 'deps(//callers:one, 1)' 'rdeps(//callers:one + //callers:two, //lib)'; do
+    rm -f bep.txt
+    bazel query --keep_going --build_event_text_file=bep.txt "$query" \
+        >& "$TEST_log" && fail "expected bazel query to fail"
+    expect_missing_targets_in_bep //lib:missing
+  done
+}
+
 function test_residue_in_run_bep(){
   add_rules_shell "MODULE.bazel"
   mkdir -p a
