@@ -285,8 +285,10 @@ bool VerifyServerProcess(int pid, const blaze_util::Path &output_base) {
 }
 
 void KillProcessesLeftByServer(int pid) {
-  // The kernel doesn't reuse a PID while there is a process group with that ID,
-  // so these can only be processes that the server left behind.
+  // These are normally processes that the server left behind. But if the PID got
+  // reused for the leader of another process group, and that leader has exited
+  // too, this kills what is left of that unrelated group. That needs the group
+  // of the server to be gone, for example because of a reboot.
   killpg(pid, SIGKILL);
 }
 
