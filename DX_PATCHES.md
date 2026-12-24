@@ -362,8 +362,9 @@ Not filed yet:
 - Let an interrupt end the wait for the remote cache's capabilities (#33822, issue #33856), also for
   the actions that wait for the request of another one. A cancelled build no longer prints "Remote
   Cache: java.lang.InterruptedException".
-- End a remote cache download whose blob has arrived in full and matches its digest, even if the
-  server doesn't end the call. Bazel gives it one second and then cancels the call. It waited for
+- Complete a remote cache download as soon as its blob has arrived in full and matches its digest,
+  without waiting for the server to end the call. In the background, a call that hasn't ended after
+  one second is cancelled. If the end didn't arrive, a download waited for
   `--remote_grpc_download_idle_timeout` (60 s): 30 downloads of a rules_dx server took that much
   longer.
 - Say why an incompatible target was skipped: the description of its `SKIPPED` event in the build
