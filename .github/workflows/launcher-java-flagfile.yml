@@ -2,8 +2,7 @@
 name: launcher java flagfile
 
 on:
-  push:
-    branches: [test-up-launcher-java-flagfile]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,9 +12,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 env:
-  FIX: 8350ca7165335e2723779f4572d4a7912f3ee873
+  FIX: 5720cab6d6bd0b18f0bc059de5f357f0865ccf45
   # The upstream master that the branch is on.
-  MASTER: ceccd7c3304b8b86ea4050b50a9ff344024e8129
+  MASTER: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
 
 jobs:
   windows:
