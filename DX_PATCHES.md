@@ -104,7 +104,8 @@ One commit per PR, its head adapted to the base where needed.
 - Propagate analysis failures of toolchains with `--allow_analysis_failures` (#33095, fixes #32421).
 - Use the actual target's key when an aspect follows an alias (#33171).
 - Remote downloader: check the blob digest before reading the blob (#33187).
-- Retry replacing `server_info.rawproto` when access is denied (#33445, fixes #33444).
+- Delete the `server_info.rawproto` of a killed or crashed server before the new one starts
+  (#33445, fixes #33444). On Windows, the new server exited if the client had the old file open.
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Garbage collection for the repository cache; lookups and stores no longer recreate or age
   entries (#33000). A command locks only the entry it reads or writes, so garbage collection
