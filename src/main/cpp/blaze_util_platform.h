@@ -248,6 +248,12 @@ void ReleaseLock(LockHandle lock_handle);
 // Verifies whether the server process still exists. Returns true if it does.
 bool VerifyServerProcess(int pid, const blaze_util::Path& output_base);
 
+// Kills processes that are still in the process group of a server that is gone,
+// for example commands that were running when the server crashed. Must only be
+// called after VerifyServerProcess returned false for `pid`. Only does
+// something on macOS and the BSDs.
+void KillProcessesLeftByServer(int pid);
+
 // Parses the content of /proc/[pid]/stat (passed as statline) to extract the
 // start time (field 22) and optionally the state of the main thread (field 3)
 // and the number of threads (field 20). Returns true on success and writes the
