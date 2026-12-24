@@ -163,6 +163,7 @@ final class WorkerExecRoot {
       if (sandboxContents != null) {
         SandboxHelpers.updateContentMap(
             workDir.getParentDirectory(),
+            execRoot,
             sandboxContentsTimestamp,
             sandboxContents,
             stagedFileChecker);
@@ -217,7 +218,8 @@ final class WorkerExecRoot {
     if (useInMemoryTracking) {
       sandboxContents = SandboxHelpers.createContentMap(workDir, execRoot, inputs, outputs);
       sandboxContentsTimestamp =
-          SandboxHelpers.takeContentMapTimestamp(workDir.getParentDirectory());
+          SandboxHelpers.takeContentMapTimestamp(
+              workDir.getParentDirectory().getParentDirectory());
     }
   }
 

@@ -599,6 +599,16 @@ Filed upstream:
 
 Not filed yet:
 
+- Restore inputs and directory permissions in a reused sandbox. Bazel only looked for changes in the
+  names of directory entries, so the next action could read a wrong input if an earlier one replaced
+  an input symlink, moved an input directory or wrote to an empty input, and could fail if it
+  changed the permissions of a directory. A test that deleted its runfiles directory left the rest
+  of its sandbox to the next test. Without in-memory contents
+  (`--noexperimental_inmemory_sandbox_stashes`), the runfiles directory was moved before the
+  cleanup, so a symlink of the earlier test could take it out of the sandbox. The modification times
+  and extended attributes of directories are still kept. Adapted: copies of inputs (Windows without
+  symlinks) are compared with the input, as before, not by change time, which other workers with the
+  same hard link update.
 - Don't empty a source file when reusing a sandbox (issue #26615). Without in-memory contents
   (`--noexperimental_inmemory_sandbox_stashes`, and most sandboxed workers), creating an empty input
   such as an implicit `__init__.py` emptied the target of a symlink that an earlier action had left
