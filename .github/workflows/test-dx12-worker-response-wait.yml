@@ -1,0 +1,116 @@
+# Proves "Read the responses of singleplex workers without polling" on Windows and macOS. This branch is
+# that change on dx12 plus this file and proof/. Never merged, not for a release.
+name: test worker response wait
+
+on:
+  push:
+    branches: [test-dx12-worker-response-wait-2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_SHA: c077eeecbf3dc9de4d06f9363dadff1aa9144426
+  CHANGED: src/main/java/com/google/devtools/build/lib/worker/SingleplexWorker.java
+  TESTS: //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
+  TEST_LOG: bazel-testlogs/src/test/java/com/google/devtools/build/lib/worker/WorkerTests/test.log
+  UNIX_TESTS: //src/test/java/com/google/devtools/build/lib/shell:JavaSubprocessFactoryTest
+  WINDOWS_TESTS: //src/test/java/com/google/devtools/build/lib/windows:windows-tests
+  EXPECTED_FAILURES: >-
+    testGetResponse_responseArrivesWhileWaiting_success
+    testGetResponse_interruptedInMidResponse_throws
+    testDestroy_idleWorker_endsReaderThread
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+      PYTHON: ${{ matrix.os == 'windows-2022' && 'python' || 'python3' }}
+      EXE: ${{ matrix.os == 'windows-2022' && '.exe' || '' }}
+      ROOT: ${{ matrix.os == 'windows-2022' && '--output_user_root=C:/b' || '' }}
+      FLAGS: -c opt --verbose_failures ${{ matrix.os == 'windows-2022' && '--copt=-w --host_copt=-w' || '' }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Prepare Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Set the paths for the timing
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            echo "PROOF_TEMP=$(cygpath -m "$RUNNER_TEMP")" >> "$GITHUB_ENV"
+            echo "PROOF_DIR=C:/t" >> "$GITHUB_ENV"
+          else
+            echo "PROOF_TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+            echo "PROOF_DIR=$RUNNER_TEMP/t" >> "$GITHUB_ENV"
+          fi
+      - name: WorkerTests with the change
+        run: |
+          bazel $ROOT test $FLAGS --test_output=errors "$TESTS"
+          grep -E '^OK \([0-9]+ tests?\)' "$TEST_LOG"
+      - name: Windows process tests with the change
+        if: runner.os == 'Windows'
+        run: bazel $ROOT test $FLAGS --test_output=errors "$WINDOWS_TESTS"
+      - name: Unix process tests with the change
+        if: runner.os != 'Windows'
+        run: |
+          bazel $ROOT test $FLAGS --test_output=errors "$UNIX_TESTS"
+          grep -E '^OK \([0-9]+ tests?\)' "${TEST_LOG%/worker/*}/shell/JavaSubprocessFactoryTest/test.log"
+      - name: Build Bazel with the change
+        run: |
+          bazel $ROOT build $FLAGS "//src:bazel$EXE"
+          cp "bazel-bin/src/bazel$EXE" "$RUNNER_TEMP/bazel-after$EXE"
+      - name: Workers that die, stall or write garbage
+        run: |
+          $PYTHON proof/worker_failures.py "$PROOF_DIR/f" "$PROOF_TEMP/bazel-after$EXE" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: WorkerTests without the change, where the tests for the reader must fail
+        run: |
+          git fetch --depth=1 origin "$BASE_SHA"
+          git restore --source="$BASE_SHA" -- "$CHANGED"
+          code=0
+          bazel $ROOT test $FLAGS "$TESTS" || code=$?
+          grep -E '^[0-9]+\) |^Tests run|but was' "$TEST_LOG"
+          test "$code" = 3
+          diff <(printf '%s\n' $EXPECTED_FAILURES | sort) \
+            <(sed -nE 's/^[0-9]+\) ([A-Za-z_]+)\(.*/\1/p' "$TEST_LOG" | sort)
+      - name: Build Bazel without the change
+        run: |
+          bazel $ROOT build $FLAGS "//src:bazel$EXE"
+          cp "bazel-bin/src/bazel$EXE" "$RUNNER_TEMP/bazel-before$EXE"
+          bazel $ROOT shutdown
+          if cmp -s "$RUNNER_TEMP/bazel-before$EXE" "$RUNNER_TEMP/bazel-after$EXE"; then exit 1; fi
+      - name: Time 1,000 worker actions, 7 runs each, in turns
+        run: |
+          $PYTHON proof/worker_timing.py "$PROOF_DIR/t" \
+            "$PROOF_TEMP/bazel-before$EXE" "$PROOF_TEMP/bazel-after$EXE" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: testlogs-${{ matrix.os }}
+          path: bazel-testlogs/**/test.log
+          if-no-files-found: ignore
