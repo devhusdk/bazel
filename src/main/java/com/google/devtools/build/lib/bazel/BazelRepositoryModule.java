@@ -104,6 +104,7 @@ import com.google.devtools.build.lib.runtime.RepositoryRemoteExecutor;
 import com.google.devtools.build.lib.runtime.RepositoryRemoteHelpersFactory;
 import com.google.devtools.build.lib.runtime.ServerBuilder;
 import com.google.devtools.build.lib.runtime.WorkspaceBuilder;
+import com.google.devtools.build.lib.server.ExecLock;
 import com.google.devtools.build.lib.server.FailureDetails.ExternalRepository;
 import com.google.devtools.build.lib.server.FailureDetails.ExternalRepository.Code;
 import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
@@ -893,6 +894,11 @@ public class BazelRepositoryModule extends BlazeModule {
   @Subscribe
   public void reposRequested(RequestedReposEvent event) {
     requestedRepos = event.repos();
+  }
+
+  @Override
+  public ImmutableList<ExecLock> getExecLocks() {
+    return repositoryCache.getRepoContentsCache().handOverLeases();
   }
 
   @Override

@@ -535,11 +535,10 @@ Filed upstream:
   of the repo contents cache has less free space, delete the least recently used entries that no
   running command uses, without waiting for the idle delay. The other limits don't look at the disk:
   many busy servers can fill it before one of them is idle for long enough, and a size limit doesn't
-  know what else takes up space. Entries used in the last two hours stay, since `bazel run` and
-  other processes use their files after the command ends. Goes on top of
-  `--repo_contents_cache_gc_max_size` and the patch that only marks entries as used in commands that
-  analyze. Replaces the flag of the same name on 9.4.0-dxN, which read the free space again after
-  each entry and so could empty the cache on file systems that free space late.
+  know what else takes up space. Goes on top of `--repo_contents_cache_gc_max_size` and the patch
+  that only marks entries as used in commands that analyze. Replaces the flag of the same name on
+  9.4.0-dxN, which read the free space again after each entry and so could empty the cache on file
+  systems that free space late.
 - Run the idle tasks of a command that fails between the setup of the modules and its own start,
   unless its options failed to parse (#33929, issue #33911). On a full disk, no command can write
   its lease in the repo contents cache or fetch the repo of a Starlark flag, so without it the free
@@ -599,6 +598,17 @@ Filed upstream:
 
 Not filed yet:
 
+- Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
+  client takes over the lock of the command's lease and the program inherits it, so garbage
+  collection no longer has to guess from the last use of an entry how long a program needs it. Not
+  covered: programs that close inherited files, and programs started by a `--script_path` script or
+  directly from `bazel-bin`. Goes on top of the leases of the repo contents cache.
+- Limit the size of the repo contents cache at the end of a command that added an entry too, and
+  count the entries that older Bazel versions keep in the previous layout. Servers that run one
+  command after the other or are shut down after each task never reach the idle delay, and an
+  upstream release that shares the cache adds entries that only the age limit deleted. A command
+  with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
+  other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
 - Restore inputs and directory permissions in a reused sandbox. Bazel only looked for changes in the
   names of directory entries, so the next action could read a wrong input if an earlier one replaced
   an input symlink, moved an input directory or wrote to an empty input, and could fail if it
@@ -616,12 +626,6 @@ Not filed yet:
 - Shut down the channel to a remote cache or executor when a command ends before the server has sent
   its capabilities, and when they can't be fetched. Until then, each such command left a channel
   behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
-- Limit the size of the repo contents cache at the end of a command too, at most every 10 minutes,
-  and count the entries that older Bazel versions keep in the previous layout. Servers that run one
-  command after the other or are shut down after each task never reach the idle delay, and an
-  upstream release that shares the cache adds entries that only the age limit deleted. A command
-  with `--nofetch` that uses such an entry now holds the lock of the previous layout, so that no
-  other server deletes it meanwhile. Goes on top of `--repo_contents_cache_gc_max_size`.
 - Lease the entries that repos still link in the repo contents cache of an earlier
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them. An entry in a cache that can't be locked, such as

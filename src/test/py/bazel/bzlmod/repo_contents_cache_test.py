@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -75,30 +76,14 @@ class RepoContentsCacheTest(test_base.TestBase):
       time.sleep(0.5)
     self.fail('repo contents cache still not empty after 5 seconds')
 
-  def waitUntil(self, condition, description):
-    """Waits for what a Bazel server does once the command has ended."""
-    deadline = time.monotonic() + 60
+  def waitUntil(self, condition):
+    """Waits for what a Bazel server does once the command has ended.
+
+    Only the timeout of the test limits this, since how long it takes depends on
+    the load of the machine.
+    """
     while not condition():
-      if time.monotonic() > deadline:
-        self.fail('still waiting after a minute until ' + description)
       time.sleep(0.1)
-
-  def isLocked(self, path):
-    """Returns whether a Bazel server holds a lock on a file."""
-    with open(path, 'r+b') as f:
-      try:
-        if self.IsWindows():
-          import msvcrt  # pylint: disable=g-import-not-at-top
-
-          msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-          msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-          import fcntl  # pylint: disable=g-import-not-at-top
-
-          fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-      except OSError:
-        return True
-    return False
 
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
@@ -946,10 +931,6 @@ class RepoContentsCacheTest(test_base.TestBase):
             'repo = repository_rule(_repo_impl)',
         ],
     )
-    # The check holds a lock from before it deletes the trash until it ends.
-    cache_root = os.path.join(self.repo_contents_cache, 'v3')
-    trash = os.path.join(cache_root, '_trash', 'gc-interrupted')
-    os.makedirs(trash)
 
     # No disk has this much free space. The check doesn't wait for the default
     # idle delay.
@@ -963,22 +944,8 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', stderr)
     self.assertRegex(stderr, 'its disk has only .* in total')
 
-    # Entries that were just used stay, for example for `bazel run`.
-    self.waitUntil(lambda: not os.path.exists(trash), 'the check has started')
-    self.waitUntil(
-        lambda: not self.isLocked(os.path.join(cache_root, 'free_space_lock')),
-        'the check has ended',
-    )
-    self.assertTrue(self.hasCacheEntry())
-    _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
-    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
-
-    for recorded_inputs in self.recordedInputsFiles():
-      os.utime(recorded_inputs, (1000000000, 1000000000))
-    self.RunBazel(args)
-
     # GC'd while server is alive: not cached, but also no crash
-    self.sleepUntilCacheEmpty()
+    self.waitUntil(lambda: not self.hasCacheEntry())
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
@@ -1026,7 +993,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertNotEqual(exit_code, 0)
     self.assertIn('No space left on device', '\n'.join(stderr))
-    self.sleepUntilCacheEmpty()
+    self.waitUntil(lambda: not self.hasCacheEntry())
 
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
@@ -1529,6 +1496,133 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertRepoCached(repo_dir_a)
     self.assertTrue(os.path.exists(os.path.join(repo_dir_a, 'BUILD')))
 
+  def testGc_keepsEntriesUntilTheProgramOfBazelRunExits(self):
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'data\'])")',
+            '  rctx.file("data")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'program.bzl',
+        [
+            'def _program_impl(ctx):',
+            '  exe = ctx.actions.declare_file(ctx.label.name + ".bat")',
+            '  ctx.actions.write(exe, ctx.attr.content, is_executable = True)',
+            '  return DefaultInfo(',
+            '      executable = exe,',
+            '      runfiles = ctx.runfiles(ctx.files.data),',
+            '  )',
+            'program = rule(',
+            '    _program_impl,',
+            '    attrs = {',
+            '        "content": attr.string(),',
+            '        "data": attr.label_list(allow_files = True),',
+            '    },',
+            '    executable = True,',
+            ')',
+        ],
+    )
+    program_py = self.ScratchFile(
+        'program.py',
+        [
+            'import os',
+            'import socket',
+            'import sys',
+            'port, data = sys.argv[1:]',
+            'with socket.create_connection(("127.0.0.1", int(port))) as s:',
+            '  s.sendall(b"started")',
+            '  s.recv(1)',  # Returns once the test closes the connection.
+            'sys.exit(0 if os.path.exists(data) else "the data file is gone")',
+        ],
+    )
+    if self.IsWindows():
+      content = '@"%s" "%s" %%*' % (sys.executable, program_py)
+    else:
+      content = '#!/bin/sh\nexec "%s" "%s" "$@"' % (sys.executable, program_py)
+    self.ScratchFile(
+        'BUILD.bazel',
+        [
+            'load(":program.bzl", "program")',
+            'program(',
+            '    name = "program",',
+            '    content = %s,' % json.dumps(content),
+            '    data = ["@my_repo//:data"],',
+            ')',
+        ],
+    )
+    self.RunBazel(['build', '//:program'])
+    entry = os.path.realpath(self.repoDir('my_repo'))
+    data = os.path.join(entry, 'data')
+    self.assertTrue(os.path.exists(data))
+
+    def CollectGarbage(digit):
+      # An entry that nobody uses shows how far the garbage collection is.
+      entries_dir = os.path.join(self.repo_contents_cache, 'v3')
+      unused = os.path.join(
+          entries_dir, digit * 64, '00000000-0000-0000-0000-000000000000'
+      )
+      os.makedirs(unused)
+      with open(unused + '.recorded_inputs', 'w'):
+        pass
+      self.RunBazel([
+          'info',
+          '--repo_contents_cache_gc_max_age=1ms',
+          '--repo_contents_cache_gc_idle_delay=0',
+          'release',
+      ])
+      # The trash is emptied after all entries were checked. There is no
+      # deadline: if this never happens, the test times out.
+      trash = os.path.join(entries_dir, '_trash')
+      while os.path.exists(unused) or any(
+          name.startswith('gc-') for name in os.listdir(trash)
+      ):
+        time.sleep(0.1)
+
+    result = {}
+    with socket.create_server(('127.0.0.1', 0)) as listener:
+      port = listener.getsockname()[1]
+
+      def Run():
+        try:
+          result['run'] = self.RunBazel(
+              ['run', '//:program', '--', str(port), data], allow_failure=True
+          )
+        finally:
+          # Wakes up the test if the program never connected.
+          try:
+            socket.create_connection(('127.0.0.1', port)).close()
+          except OSError:
+            pass
+
+      thread = threading.Thread(target=Run)
+      thread.start()
+      connection, _ = listener.accept()
+      try:
+        self.assertEqual(connection.recv(7), b'started', result)
+        CollectGarbage('a')
+      finally:
+        connection.close()
+        thread.join()
+
+    exit_code, _, stderr = result['run']
+    self.assertEqual(exit_code, 0, '\n'.join(stderr))
+
+    # Nobody uses the entry any more.
+    CollectGarbage('b')
+    self.assertFalse(os.path.exists(data))
+
   def testReverseDependencyDirection(self):
     # Set up two repos that retain their predeclared input hashes across two
     #  builds but still reverse their dependency direction. Depending on how
@@ -1729,10 +1823,6 @@ class RepoContentsCacheTest(test_base.TestBase):
     # makes share the contents with the first one.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
     self.RunBazel(['build', '@my_repo//:haha'])
-    # Garbage collection leaves the contents of recently used entries alone.
-    long_unused = time.time() - 4 * 60 * 60
-    for recorded_inputs in self.recordedInputsFiles():
-      os.utime(recorded_inputs, (long_unused, long_unused))
     self.RunBazel(
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )
@@ -1753,7 +1843,7 @@ class RepoContentsCacheTest(test_base.TestBase):
       ]
       return len(linked) == 2 and os.path.dirname(contents_dir) == shared_dir
 
-    self.waitUntil(SharesContents, 'the entries of my_repo share contents')
+    self.waitUntil(SharesContents)
     with open(os.path.join(repo_dir, 'sub/data')) as f:
       self.assertEqual(f.read(), 'data')
 
@@ -1808,8 +1898,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.waitUntil(
         lambda: not self.hasCacheEntry()
         and not os.path.exists(contents_dir)
-        and not os.listdir(trash_dir),
-        'the read-only cache entry %s is deleted' % contents_dir,
+        and not os.listdir(trash_dir)
     )
 
   def testReadOnlyAndWritableEntriesAreSeparate(self):

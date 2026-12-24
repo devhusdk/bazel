@@ -37,6 +37,7 @@ import com.google.devtools.build.lib.packages.Package.Builder.PackageSettings;
 import com.google.devtools.build.lib.packages.PackageLoadingListener;
 import com.google.devtools.build.lib.packages.PackageOverheadEstimator;
 import com.google.devtools.build.lib.packages.PackageValidator;
+import com.google.devtools.build.lib.server.ExecLock;
 import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.util.DetailedExitCode;
@@ -348,6 +349,14 @@ public abstract class BlazeModule implements OptionsSupplier {
   @Nullable
   public DetailedExitCode getTransientFailure() {
     return null;
+  }
+
+  /**
+   * Called before {@link #afterCommand} if the client will execute a program after the command, as
+   * for {@code bazel run}. Returns the locks to hold until that program has exited.
+   */
+  public ImmutableList<ExecLock> getExecLocks() {
+    return ImmutableList.of();
   }
 
   /**
