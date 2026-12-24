@@ -64,6 +64,9 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
 
   private boolean trashBaseCreated = false;
 
+  /** Whether trees only get moved to the trash, for something else to delete. */
+  private volatile boolean stopped = false;
+
   /** Constructs a new asynchronous tree deleter backed by just one thread. */
   public AsynchronousTreeDeleter(Path trashBase) {
     this(trashBase, MAX_PENDING_DELETIONS);
@@ -92,7 +95,11 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
             TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(maxPendingDeletions),
             threadFactory,
-            (deletion, executor) -> deletion.run());
+            (deletion, executor) -> {
+              if (!stopped) {
+                deletion.run();
+              }
+            });
 
     this.trashBase = trashBase;
   }
@@ -194,6 +201,17 @@ public class AsynchronousTreeDeleter implements TreeDeleter {
       logger.atWarning().withCause(e).log(
           "Failed to delete tree %s (originally %s) asynchronously", trashPath, path);
     }
+  }
+
+  /**
+   * Stops deleting trees, so that something else can delete the trash without waiting for the
+   * backlog. Trees that are still pending, and those passed to {@link #deleteTree} from now on,
+   * stay in the trash. A deletion that is already running goes on; {@link #shutdown} waits for it.
+   */
+  void stopDeleting() {
+    ThreadPoolExecutor pool = checkNotNull(service, "Cannot call stopDeleting after shutdown");
+    stopped = true;
+    logger.atInfo().log("Dropping %d pending async tree deletions", pool.shutdownNow().size());
   }
 
   @Override

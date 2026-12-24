@@ -592,6 +592,9 @@ Filed upstream:
 
 Not filed yet:
 
+- Let the background process of `clean --async` delete the sandbox trash when the server shuts down.
+  The server waited until all of it was deleted, and the client killed the server after 60 seconds.
+  The server still waits on Windows, or if that process can't be started.
 - On macOS and the BSDs, check whether the server itself still runs, not its process group.
   Processes that the server started, such as a daemon of a workspace status command, stay in that
   group, so the client waited 60 seconds for a server that was gone. After a crash, the next client
