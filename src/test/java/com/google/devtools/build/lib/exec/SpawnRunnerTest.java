@@ -29,8 +29,11 @@ import com.google.devtools.build.lib.actions.util.ActionsTestUtil;
 import com.google.devtools.build.lib.exec.SpawnRunner.SpawnExecutionContext;
 import com.google.devtools.build.lib.remote.common.BulkTransferException;
 import com.google.devtools.build.lib.remote.common.CacheNotFoundException;
+import com.google.devtools.build.lib.server.FailureDetails.Filesystem;
 import com.google.devtools.build.lib.util.ExitCode;
+import com.google.devtools.build.lib.vfs.DetailedIOException;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.skyframe.SkyFunctionException.Transience;
 import java.io.IOException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -46,6 +49,20 @@ public final class SpawnRunnerTest {
         prefetchWithFailure(
             new CacheNotFoundException(
                 Digest.getDefaultInstance(), PathFragment.create("unknown")));
+
+    assertThat(exitCode(e)).isEqualTo(ExitCode.REMOTE_CACHE_EVICTED);
+  }
+
+  @Test
+  public void prefetchInputsAndWait_missingBlobInSourceDirectory_retriesBuild() throws Exception {
+    var e =
+        prefetchWithFailure(
+            new DetailedIOException(
+                "a file below dir is no longer available in the remote cache",
+                new CacheNotFoundException(
+                    Digest.getDefaultInstance(), PathFragment.create("dir/file")),
+                Filesystem.Code.REMOTE_FILE_EVICTED,
+                Transience.TRANSIENT));
 
     assertThat(exitCode(e)).isEqualTo(ExitCode.REMOTE_CACHE_EVICTED);
   }

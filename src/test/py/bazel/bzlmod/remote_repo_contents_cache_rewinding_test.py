@@ -322,6 +322,61 @@ class RemoteRepoContentsCacheRewindingTest(
         stderr, r'Lost inputs no longer available remotely: data.txt \(.*/5\)'
     )
 
+  def testLostRemoteFile_sourceDirectory_retried(self):
+    # The files of a source directory aren't inputs of their own, so rewinding
+    # doesn't know them. The retried invocation fetches the repo again.
+    self.ScratchFile(
+        'MODULE.bazel',
+        [
+            'repo = use_repo_rule("//:repo.bzl", "repo")',
+            'repo(name = "my_repo")',
+        ],
+    )
+    self.ScratchFile('BUILD.bazel')
+    self.ScratchFile(
+        'repo.bzl',
+        [
+            'def _repo_impl(rctx):',
+            '  rctx.file("BUILD", "exports_files([\'dir\'])")',
+            '  rctx.file("dir/data.txt", "hello")',
+            '  print("JUST FETCHED")',
+            '  return rctx.repo_metadata(reproducible=True)',
+            'repo = repository_rule(_repo_impl)',
+        ],
+    )
+    self.ScratchFile(
+        'main/BUILD.bazel',
+        [
+            'genrule(',
+            '  name = "use_dir",',
+            '  srcs = ["@my_repo//:dir"],',
+            '  outs = ["out.txt"],',
+            '  cmd = "cat $</data.txt > $@",',
+            ')',
+        ],
+    )
+    args = [
+        'build',
+        '//main:use_dir',
+        '--experimental_remote_cache_eviction_retries=1',
+    ]
+    self.RunBazel(args + ['--nobuild'])
+    self.RunBazel(['clean', '--expunge'])
+    _, _, stderr = self.RunBazel(args + ['--nobuild'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+    # Analysis is warm, so the eviction is only noticed while preparing the
+    # inputs of the action.
+    self.DeleteCasEntry(b'hello')
+    _, _, stderr = self.RunBazel(args)
+    stderr = '\n'.join(stderr)
+    self.assertIn(
+        'Found transient remote cache error, retrying the build...', stderr
+    )
+    self.assertIn('JUST FETCHED', stderr)
+    with open(self.Path('bazel-bin/main/out.txt')) as f:
+      self.assertEqual(f.read(), 'hello')
+
 
 if __name__ == '__main__':
   absltest.main()
