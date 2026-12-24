@@ -695,7 +695,7 @@ public final class MerkleTreeComputer {
       @Nullable RemoteActionExecutionContext remoteActionExecutionContext,
       BlobPolicy blobPolicy) {
     var sourceArtifactMetadata = new SourceArtifactMetadata(sortedInputs.size());
-    return transform(
+    var subTreesFuture =
         precomputeSubTrees(
             sortedInputs,
             isToolInput,
@@ -703,7 +703,9 @@ public final class MerkleTreeComputer {
             sourceArtifactMetadata,
             artifactPathResolver,
             remoteActionExecutionContext,
-            blobPolicy),
+            blobPolicy);
+    return transform(
+        subTreesFuture,
         subTreeRoots -> {
           try {
             return buildWithPrecomputedSubTrees(
@@ -721,7 +723,9 @@ public final class MerkleTreeComputer {
             throw new WrappedException(e);
           }
         },
-        MERKLE_TREE_BUILD_POOL);
+        // A computation that is already running on the pool goes on there, so that canceling it
+        // interrupts it.
+        subTreesFuture.isDone() ? directExecutor() : MERKLE_TREE_BUILD_POOL);
   }
 
   private MerkleTree buildWithPrecomputedSubTrees(

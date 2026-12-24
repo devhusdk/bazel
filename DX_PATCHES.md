@@ -330,7 +330,9 @@ Filed upstream:
 - Reset `--experimental_use_llvm_covmap` in the exec transition (#33919, issue #33918), so tools of
   targets that set it share the regular exec configuration.
 - Document that `rdeps` loads the whole universe for every depth (#33904, issue #13190).
-- Fix a hang of `MerkleTreeComputerTest` (#33732). Only the test was wrong.
+- Fix a hang of `MerkleTreeComputerTest` (#33732). Its new check needs one line of master's 6fac96a2ba:
+  a Merkle subtree without subtrees of its own is built on the thread that prepared it, so
+  canceling it now interrupts it. Before, it ran to the end for nothing.
 
 Not filed yet:
 
