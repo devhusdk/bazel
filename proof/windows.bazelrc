@@ -1,0 +1,4 @@
+build --copt=-w --host_copt=-w
+build --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
+# Raised only here, so that a slow runner doesn't hide the results. The summary has the time each target took.
+test --test_timeout=1800

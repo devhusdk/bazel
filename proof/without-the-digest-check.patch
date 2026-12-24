@@ -1,0 +1,14 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java b/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
+index c7ede8c683..515fdd7bdb 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/AbstractActionInputPrefetcher.java
+@@ -315,9 +315,6 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
+     if (digest == null) {
+       digest = path.getDigest();
+     }
+-    if (!Arrays.equals(digest, metadata.getDigest())) {
+-      return true;
+-    }
+     // The file contents have been verified to be up to date. Record the contents proxy when
+     // supported, just like after a fresh download, to make future modification checks cheaper.
+     metadata.setContentsProxy(FileContentsProxy.create(stat));

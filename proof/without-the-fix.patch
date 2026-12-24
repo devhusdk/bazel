@@ -1,0 +1,16 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
+index 58a205dead..6f2b0b699f 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
+@@ -249,10 +249,7 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
+     // Keep them if they come from the same contents: each of them is verified before it is used
+     // again. The directory may have been replaced with a symlink, e.g. to a vendored repo, which
+     // must not be written through.
+-    if (!treeDigest.equals(downloadedTrees.get(repo.getName()))
+-        || !nativeFs.isDirectory(repoDir, /* followSymlinks= */ false)) {
+-      nativeFs.deleteTree(repoDir);
+-    }
++    nativeFs.deleteTree(repoDir);
+     externalFs.deleteTree(repoDir);
+     markerFileContents.remove(repo.getName());
+     // Set this before the first download, so that it also holds if the prefetch fails.

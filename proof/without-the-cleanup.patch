@@ -1,0 +1,12 @@
+diff --git a/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java b/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
+index 58a205dead..f730012ea0 100644
+--- a/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
++++ b/src/main/java/com/google/devtools/build/lib/remote/RemoteExternalOverlayFileSystem.java
+@@ -262,7 +262,6 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem implements
+     var filesToPrefetch = new LinkedHashSet<PathFragment>();
+     var symlinksToPrefetch = new ArrayList<PathFragment>();
+     injectRepoContents(repo, remoteContents, filesToPrefetch::add, symlinksToPrefetch::add);
+-    deleteAddedFiles(repoDir);
+     addSymlinkTargetsToPrefetch(symlinksToPrefetch, filesToPrefetch);
+     try {
+       // TODO: This prefetches a large number of small files. Investigate whether BatchReadBlobs
