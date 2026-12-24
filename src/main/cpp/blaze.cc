@@ -758,6 +758,22 @@ static blaze_util::Path GetServerJvmArgFilePath(
   return output_base.GetRelative("server_jvm.args");
 }
 
+// After connecting to the Blaze server, return its PID, or -1 if there was an
+// error.
+static int GetServerPid(const blaze_util::Path &server_dir) {
+  // Note: there is no race here on startup since the server creates
+  // the pid file strictly before it binds the socket.
+  blaze_util::Path pid_file = server_dir.GetRelative(kServerPidFile);
+  string bufstr;
+  int result;
+  if (!blaze_util::ReadFile(pid_file, &bufstr, 32) ||
+      !blaze_util::safe_strto32(bufstr, &result)) {
+    return -1;
+  }
+
+  return result;
+}
+
 // Replace this process with the blaze server. Does not exit.
 static void RunServerMode(
     const blaze_util::Path &server_exe, const vector<string> &server_exe_args,
@@ -775,6 +791,13 @@ static void RunServerMode(
     BAZEL_DIE(blaze_exit_code::LOCAL_ENVIRONMENTAL_ERROR)
         << "exec-server failed, please shut down existing server pid="
         << server->ProcessInfo().server_pid_ << " and retry.";
+  }
+
+  const int server_pid = GetServerPid(server_dir);
+  if (server_pid > 0 &&
+      !VerifyServerProcess(server_pid, startup_options.output_base)) {
+    // The server crashed: it deletes the PID file when it exits normally.
+    KillProcessesLeftByServer(server_pid);
   }
 
   EnsureServerDir(server_dir);
@@ -890,22 +913,6 @@ static void WriteFileToStderrOrDie(const blaze_util::Path &path) {
     fwrite(buffer, 1, num_read, stderr);
   }
   fclose(fp);
-}
-
-// After connecting to the Blaze server, return its PID, or -1 if there was an
-// error.
-static int GetServerPid(const blaze_util::Path &server_dir) {
-  // Note: there is no race here on startup since the server creates
-  // the pid file strictly before it binds the socket.
-  blaze_util::Path pid_file = server_dir.GetRelative(kServerPidFile);
-  string bufstr;
-  int result;
-  if (!blaze_util::ReadFile(pid_file, &bufstr, 32) ||
-      !blaze_util::safe_strto32(bufstr, &result)) {
-    return -1;
-  }
-
-  return result;
 }
 
 // Connect to the server process or exit if it doesn't work out.
