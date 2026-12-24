@@ -223,9 +223,8 @@ One commit per PR, its head adapted to the base where needed.
 - Make source directory metadata independent of its location (#33792, fixes #33773). A source
   directory and its only subdirectory had equal metadata, so two actions that were prepared at the
   same time could swap their subtrees and store results under the wrong remote and disk cache keys.
-  A fork addition names empty directories below the symlink they were reached through. With the PR
-  alone, a source directory with a symlink to a directory that has an empty subdirectory crashes
-  Bazel.
+  The kind of each entry is hashed too, so that a file isn't taken for a symlink to an empty
+  directory whose digest matches it.
 - Give a blocked local action its turn, with `--experimental_prevent_local_action_starvation`
   (#33858). A request that didn't fit was passed by every later one that did, so an action that
   needs 2 CPUs could wait until no more actions for 1 CPU came. In rules_dx run 51141426605, 6,905
