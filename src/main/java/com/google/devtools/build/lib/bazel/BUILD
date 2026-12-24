@@ -88,9 +88,6 @@ java_library(
         "//third_party/java/guava:collect",
         "//third_party/java/guava:eventbus",
         "//third_party/java/jsr305_annotations",
-        "//third_party:flogger",
-        "//third_party:guava",
-        "//third_party:jsr305",
     ],
 )
 

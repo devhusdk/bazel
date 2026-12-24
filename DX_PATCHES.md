@@ -102,7 +102,8 @@ One commit per PR, its head adapted to the base where needed.
 - Retry replacing `server_info.rawproto` when access is denied (#33445, fixes #33444).
 - Skip gcov in `collect_cc_coverage.sh` when there are no `.gcda` files (#33100).
 - Garbage collection for the repository cache; lookups and stores no longer recreate or age
-  entries (#33000).
+  entries (#33000). A command locks only the entry it reads or writes, so garbage collection
+  doesn't wait for all servers to be idle.
 - Filter toolchain declarations by requested type (#31046), adapted to the base's
   `--incompatible_restrict_non_root_registrations` (#33581): the key of the registered toolchains
   has both the requested type and the module that owns it. A fork addition follows aliases without
