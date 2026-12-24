@@ -939,9 +939,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.RunBazel(args)
 
     # GC'd while server is alive: not cached, but also no crash
-    self.waitUntil(
-        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
-    )
+    self.sleepUntilCacheEmpty()
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
     self.assertIn('JUST FETCHED', stderr)
@@ -989,9 +987,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertNotEqual(exit_code, 0)
     self.assertIn('No space left on device', '\n'.join(stderr))
-    self.waitUntil(
-        lambda: not self.hasCacheEntry(), 'the check has deleted the entry'
-    )
+    self.sleepUntilCacheEmpty()
 
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
