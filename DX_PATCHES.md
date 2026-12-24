@@ -89,6 +89,12 @@ waits for all Merkle subtrees before it reports a failed one (#32567, as #33541)
 
 One commit per PR, its head adapted to the base where needed.
 
+- Give local actions each resource in the order in which they asked for it, with
+  `--experimental_prevent_local_action_starvation` (#33858). A request that didn't fit was passed by
+  every later one that did, so an action that needs 2 CPUs could wait until no more actions for 1
+  CPU came. With the flag, no later request passes it for the resource that it is missing, until it
+  fits. The cost: resources can be idle until enough running actions have ended, which can make a
+  build slower. Off by default.
 - Keep no resources for a request whose worker fails to start. They stayed in use until the end of
   the build, so with `--keep_going` the other actions had to do without them.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
@@ -224,12 +230,6 @@ One commit per PR, its head adapted to the base where needed.
   same time could swap their subtrees and store results under the wrong remote and disk cache keys.
   The kind of each entry is hashed too, so that a file isn't taken for a symlink to an empty
   directory whose digest matches it.
-- Give a blocked local action its turn, with `--experimental_prevent_local_action_starvation`
-  (#33858). A request that didn't fit was passed by every later one that did, so an action that
-  needs 2 CPUs could wait until no more actions for 1 CPU came. In rules_dx run 51141426605, 6,905
-  requests passed one that waited 3,170 s. With the flag, after 100 later requests took what the
-  oldest blocked action misses first, this is kept free until it fits, so resources can be idle
-  meanwhile. Off by default.
 - Write the source directories of repos kept in memory to disk once per command instead of once per
   local action (#32153, fixes #32416). Ported without its symlink part, which the fork's own check
   in `plantSymlink` covers. The fork's follow-up commit makes the write hold the materialization

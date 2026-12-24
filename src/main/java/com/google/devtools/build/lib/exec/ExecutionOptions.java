@@ -586,14 +586,12 @@ public abstract class ExecutionOptions extends OptionsBase {
       effectTags = {OptionEffectTag.EXECUTION},
       metadataTags = {OptionMetadataTag.EXPERIMENTAL},
       help =
-          "If set, the oldest blocked local action gets its turn after 100 younger actions took"
-              + " resources it was waiting for. Bazel then keeps these resources free until the"
-              + " action fits, so some of them can be idle until running actions finish. This is"
-              + " done for one action at a time: until it starts, younger actions can still pass"
-              + " other blocked ones."
-              + " Resources that are allocated by the load of the machine, see"
-              + " --experimental_cpu_load_scheduling and --experimental_memory_load_scheduling,"
-              + " are never kept free.")
+          "If set, local actions get each resource in the order in which they asked for it. An"
+              + " action that needs several CPUs, for example, is no longer passed by actions that"
+              + " need only one, for as long as there are any. Actions that don't need the"
+              + " missing resource can still start. The cost: CPUs and other resources can be idle"
+              + " until enough running actions have ended for the action whose turn it is, even if"
+              + " other waiting actions could use them. This can make a build slower.")
   public abstract boolean getPreventLocalActionStarvation();
 
   /**
