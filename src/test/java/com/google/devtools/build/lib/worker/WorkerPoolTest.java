@@ -335,6 +335,50 @@ public class WorkerPoolTest {
   }
 
   @Test
+  public void testBorrow_failedCreationKeepsNoQuota() throws Exception {
+    WorkerKey workerKey = createWorkerKey(fileSystem, "mnem", false);
+    IOException failure = new IOException("disk full");
+    doThrow(failure).doThrow(failure).doCallRealMethod().when(factoryMock).create(any());
+
+    // As many as the pool has places.
+    assertThrows(IOException.class, () -> workerPool.borrowWorker(workerKey));
+    assertThrows(IOException.class, () -> workerPool.borrowWorker(workerKey));
+
+    assertThat(workerPool.getNumActive(workerKey)).isEqualTo(0);
+    assertThat(workerPool.hasAvailableQuota(workerKey)).isTrue();
+    assertThat(workerPool.borrowWorker(workerKey)).isNotNull();
+  }
+
+  @Test
+  public void testBorrow_failedCreationGivesQuotaToBlockedThread() throws Exception {
+    WorkerKey workerKey = createWorkerKey(fileSystem, "mnem", false);
+    Worker worker1 = workerPool.borrowWorker(workerKey);
+    Worker unused2 = workerPool.borrowWorker(workerKey);
+    TestThread failing =
+        new TestThread(
+            () -> assertThrows(IOException.class, () -> workerPool.borrowWorker(workerKey)));
+    failing.start();
+    waitUntilBlocked(failing);
+    TestThread blocked =
+        new TestThread(() -> assertThat(workerPool.borrowWorker(workerKey)).isNotNull());
+    blocked.start();
+    waitUntilBlocked(blocked);
+    doThrow(new IOException("disk full")).doCallRealMethod().when(factoryMock).create(any());
+
+    workerPool.invalidateWorker(worker1);
+
+    failing.joinAndAssertState(10000);
+    blocked.joinAndAssertState(10000);
+    assertThat(workerPool.getNumActive(workerKey)).isEqualTo(2);
+  }
+
+  private static void waitUntilBlocked(Thread thread) {
+    while (thread.getState() != Thread.State.WAITING) {
+      Thread.yield();
+    }
+  }
+
+  @Test
   public void testEvict_evictsIdleWorkers() throws Exception {
     WorkerKey workerKey = createWorkerKey(fileSystem, "mnem", false);
     Worker worker1 = workerPool.borrowWorker(workerKey);

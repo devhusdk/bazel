@@ -725,6 +725,42 @@ public final class ResourceManagerTest {
   }
 
   @Test
+  public void waitingRequest_workerFailsToStart_failsAloneAndLetsOthersGoOn() throws Exception {
+    WorkerPool workerPool = mock(WorkerPool.class);
+    when(workerPool.hasAvailableQuota(any())).thenReturn(true);
+    when(workerPool.borrowWorker(any())).thenThrow(new IOException("failed to start"));
+    manager.setWorkerPool(workerPool);
+    ResourceHandle running = acquire(/* ram= */ 0, /* cpu= */ 1, /* tests= */ 0);
+    TestThread failing =
+        new TestThread(
+            () -> {
+              IOException e =
+                  assertThrows(
+                      IOException.class,
+                      () -> acquire(/* ram= */ 0, /* cpu= */ 1, /* tests= */ 0, "dummy"));
+              assertThat(e).hasMessageThat().isEqualTo("failed to start");
+              assertThat(manager.threadHasResources()).isFalse();
+            });
+    failing.start();
+    while (manager.getWaitCount() < 1) {
+      Thread.yield();
+    }
+    TestThread next =
+        new TestThread(() -> release(acquire(/* ram= */ 0, /* cpu= */ 1, /* tests= */ 0)));
+    next.start();
+    while (manager.getWaitCount() < 2) {
+      Thread.yield();
+    }
+
+    // Doesn't throw: the worker is none of the business of this action.
+    release(running);
+
+    failing.joinAndAssertState(10000);
+    next.joinAndAssertState(10000);
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
   public void testInvalidateAndClose() throws IOException, InterruptedException, ExecException {
     ResourceHandle handle;
     verify(workerStatus, times(0)).maybeUpdateStatus(any());
@@ -1119,14 +1155,16 @@ public final class ResourceManagerTest {
       handle.close();
     }
 
-    ExecutionException interrupt() {
+    void interrupt() {
       thread.interrupt();
-      ExecutionException e =
-          assertThrows(
+      assertThat(failure()).isInstanceOf(InterruptedException.class);
+    }
+
+    Throwable failure() {
+      return assertThrows(
               ExecutionException.class,
-              () -> acquisition.get(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS));
-      assertThat(e).hasCauseThat().isInstanceOf(InterruptedException.class);
-      return e;
+              () -> acquisition.get(TestUtils.WAIT_TIMEOUT_MILLISECONDS, TimeUnit.MILLISECONDS))
+          .getCause();
     }
   }
 
@@ -1536,15 +1574,12 @@ public final class ResourceManagerTest {
   }
 
   @Test
-  public void preventStarvation_requestKeepsItsTurnIfItsWorkerFailsToStart() throws Exception {
+  public void preventStarvation_requestWhoseWorkerFailsToStartBlocksNobody() throws Exception {
     preventStarvationWithTwoCpus();
     WorkerKey key = createWorkerKey("dummy");
-    when(worker.getWorkerKey()).thenReturn(key);
     WorkerPool workerPool = mock(WorkerPool.class);
     when(workerPool.hasAvailableQuota(key)).thenReturn(true);
-    when(workerPool.borrowWorker(key))
-        .thenThrow(new IOException("failed to start"))
-        .thenReturn(worker);
+    when(workerPool.borrowWorker(key)).thenThrow(new IOException("failed to start"));
     manager.setWorkerPool(workerPool);
     AsyncRequest running = new AsyncRequest(0, 2);
     assertThat(running.isGranted(1)).isTrue();
@@ -1554,22 +1589,38 @@ public final class ResourceManagerTest {
     AsyncRequest waiting = new AsyncRequest(0, 1);
     assertThat(waiting.isGranted(2)).isFalse();
 
-    IOException e = assertThrows(IOException.class, running::release);
-    assertThat(e).hasMessageThat().isEqualTo("failed to start");
+    // The last running action. After it, nothing else would make the manager look at the queue.
+    running.release();
 
-    // All CPUs are free, but younger requests still don't pass.
-    assertThat(manager.getUsedCPU()).isEqualTo(0.0);
-    AsyncRequest newRequest = new AsyncRequest(0, 1);
-    assertThat(newRequest.isGranted(3)).isFalse();
-    // Makes the manager go through the waiting requests.
-    AsyncRequest memoryOnly = new AsyncRequest(100, 0);
-    memoryOnly.release();
-    assertThat(wide.isGranted(3)).isTrue();
-    assertThat(manager.getWaitCount()).isEqualTo(2);
-
-    wide.release();
+    assertThat(wide.failure()).hasMessageThat().isEqualTo("failed to start");
     waiting.release();
+    AsyncRequest newRequest = new AsyncRequest(0, 2);
     newRequest.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_newRequestsGoOnAfterWorkerFailedToStart() throws Exception {
+    preventStarvationWithTwoCpus();
+    WorkerKey key = createWorkerKey("dummy");
+    WorkerPool workerPool = mock(WorkerPool.class);
+    when(workerPool.hasAvailableQuota(key)).thenReturn(true);
+    when(workerPool.borrowWorker(key)).thenThrow(new IOException("failed to start"));
+    manager.setWorkerPool(workerPool);
+    AsyncRequest running = new AsyncRequest(0, 2);
+    assertThat(running.isGranted(1)).isTrue();
+    AsyncRequest wide =
+        new AsyncRequest(ResourceSet.create(cpus(2), /* localTestCount= */ 0, key));
+    assertThat(wide.isGranted(1)).isFalse();
+
+    running.release();
+
+    // Nothing runs or waits any more, so only the failed request could be in the way.
+    assertThat(wide.failure()).hasMessageThat().isEqualTo("failed to start");
+    AsyncRequest first = new AsyncRequest(0, 1);
+    AsyncRequest second = new AsyncRequest(0, 1);
+    first.release();
+    second.release();
     assertThat(manager.inUse()).isFalse();
   }
 
@@ -1577,28 +1628,24 @@ public final class ResourceManagerTest {
   public void preventStarvation_requestIsNotPassedByOneThatOnlyFitsOverallocated()
       throws Exception {
     preventStarvationWithTwoCpus();
-    WorkerKey key = createWorkerKey("dummy");
-    when(worker.getWorkerKey()).thenReturn(key);
-    WorkerPool workerPool = mock(WorkerPool.class);
-    when(workerPool.hasAvailableQuota(key)).thenReturn(true);
-    when(workerPool.borrowWorker(key))
-        .thenThrow(new IOException("failed to start"))
-        .thenReturn(worker);
-    manager.setWorkerPool(workerPool);
-    AsyncRequest running = new AsyncRequest(0, 2);
+    manager.initializeLoadFunctionality(
+        machineLoadProvider,
+        /* cpuLoadScheduling= */ true,
+        /* memoryLoadScheduling= */ false,
+        Duration.ofSeconds(5));
+    AsyncRequest running = new AsyncRequest(0, 0.1);
     assertThat(running.isGranted(1)).isTrue();
-    // Waits while it fits, because its worker fails to start.
-    AsyncRequest waiting =
-        new AsyncRequest(ResourceSet.create(cpus(1), /* localTestCount= */ 0, key));
+    when(machineLoadProvider.getCurrentCpuUsage()).thenReturn(2.0);
+    AsyncRequest waiting = new AsyncRequest(0, 1);
     assertThat(waiting.isGranted(1)).isFalse();
-    assertThrows(IOException.class, running::release);
+    // The waiting request fits from now on, but gets its CPU only when the queue is processed.
+    when(machineLoadProvider.getCurrentCpuUsage()).thenReturn(0.0);
 
     // Bazel would start it next to an action for one CPU, but not the other way round.
-    AsyncRequest younger = new AsyncRequest(0, 1.6);
+    AsyncRequest younger = new AsyncRequest(0, 1.4);
     assertThat(younger.isGranted(2)).isFalse();
 
-    AsyncRequest memoryOnly = new AsyncRequest(100, 0);
-    memoryOnly.release();
+    running.release();
     waiting.release();
     younger.release();
     assertThat(manager.inUse()).isFalse();
@@ -1640,10 +1687,9 @@ public final class ResourceManagerTest {
         new AsyncRequest(ResourceSet.create(cpus(1), /* localTestCount= */ 0, key));
     assertThat(workerRequest.isGranted(2)).isFalse();
 
-    ExecutionException e = wide.interrupt();
+    wide.interrupt();
 
-    assertThat(e.getCause().getSuppressed()).hasLength(1);
-    workerRequest.interrupt();
+    assertThat(workerRequest.failure()).hasMessageThat().isEqualTo("failed to start");
     running.release();
     assertThat(manager.inUse()).isFalse();
   }

@@ -442,19 +442,16 @@ public class ResourceManager implements ResourceEstimator {
         if (resourceLatch != null) {
           if (resourceLatch.getLatch() == null || resourceLatch.getLatch().getCount() == 0) {
             // Resources already acquired by other side. Release them, but not inside this
-            // synchronized block to avoid deadlock.
-            release(request, resourceLatch.getWorker());
+            // synchronized block to avoid deadlock. A request that failed has none.
+            if (resourceLatch.getFailure() == null) {
+              release(request, resourceLatch.getWorker());
+            }
           } else {
             // Inform other side that resources shouldn't be acquired.
             resourceLatch.getLatch().countDown();
             if (preventLocalStarvation) {
               // Others may be waiting only for what was reserved for this request.
-              try {
-                processAllWaitingRequests();
-              } catch (IOException | InterruptedException problem) {
-                // The worker of another request failed to start. This one was still interrupted.
-                e.addSuppressed(problem);
-              }
+              processAllWaitingRequests();
             }
           }
         }
@@ -462,14 +459,16 @@ public class ResourceManager implements ResourceEstimator {
       throw e;
     }
 
-    threadLocked.set(true);
-
     CountDownLatch latch;
     Worker worker;
     synchronized (this) {
+      if (resourceLatch.getFailure() != null) {
+        throw resourceLatch.getFailure();
+      }
       latch = resourceLatch.getLatch();
       worker = resourceLatch.getWorker();
     }
+    threadLocked.set(true);
 
     // Profile acquisition only if it waited for resource to become available.
     if (latch != null) {
@@ -642,7 +641,7 @@ public class ResourceManager implements ResourceEstimator {
     processAllWaitingRequests();
   }
 
-  private synchronized void processAllWaitingRequests() throws IOException, InterruptedException {
+  private synchronized void processAllWaitingRequests() throws InterruptedException {
     Map<Object, Double> reserved = new HashMap<>();
     processWaitingRequests(localRequests, reserved);
     processWaitingRequests(dynamicWorkerRequests, reserved);
@@ -651,7 +650,7 @@ public class ResourceManager implements ResourceEstimator {
 
   private synchronized void processWaitingRequests(
       Deque<WaitingRequest> requests, Map<Object, Double> reserved)
-      throws IOException, InterruptedException {
+      throws InterruptedException {
     if (requests.isEmpty()) {
       return;
     }
@@ -661,8 +660,13 @@ public class ResourceManager implements ResourceEstimator {
       WaitingRequest request = iterator.next();
       if (request.getResourceLatch().getLatch().getCount() != 0) {
         if (areResourcesAvailable(request.getResourceRequest().getResourceSet(), reserved)) {
-          Worker worker = incrementResources(request.getResourceRequest());
-          request.getResourceLatch().setWorker(worker);
+          try {
+            Worker worker = incrementResources(request.getResourceRequest());
+            request.getResourceLatch().setWorker(worker);
+          } catch (IOException e) {
+            // Only this request failed, not the action on whose thread the queue is processed.
+            request.getResourceLatch().setFailure(e);
+          }
           request.getResourceLatch().getLatch().countDown();
           iterator.remove();
         } else if (preventLocalStarvation) {
@@ -923,10 +927,11 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   // Latch which indicates the availability of resources. Also via this latch worker could be passed
-  // when it's ready.
+  // when it's ready, or the reason why it couldn't be started.
   private static class ResourceLatch {
     private final CountDownLatch latch;
     private Worker worker;
+    @Nullable private IOException failure;
 
     public ResourceLatch(CountDownLatch latch, Worker worker) {
       this.latch = latch;
@@ -943,6 +948,16 @@ public class ResourceManager implements ResourceEstimator {
 
     public void setWorker(Worker worker) {
       this.worker = worker;
+    }
+
+    /** Returns why the request got no resources, or null if it didn't fail. */
+    @Nullable
+    public IOException getFailure() {
+      return failure;
+    }
+
+    public void setFailure(IOException failure) {
+      this.failure = failure;
     }
   }
 }

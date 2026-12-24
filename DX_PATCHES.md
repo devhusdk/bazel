@@ -95,8 +95,10 @@ One commit per PR, its head adapted to the base where needed.
   CPU came. With the flag, no later request passes it for the resource that it is missing, until it
   fits. The cost: resources can be idle until enough running actions have ended, which can make a
   build slower. Off by default.
-- Keep no resources for a request whose worker fails to start. They stayed in use until the end of
-  the build, so with `--keep_going` the other actions had to do without them.
+- Let only the request fail whose worker fails to start. Its resources and its place in the worker
+  pool stayed in use, so with `--keep_going` the other actions had to do without them. If the
+  request was waiting in the queue, the action that had just released its resources got the error,
+  and the others in the queue could wait forever.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
