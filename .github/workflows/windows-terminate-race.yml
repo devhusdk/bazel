@@ -3,12 +3,18 @@ name: windows launcher manifest and process errors
 
 on:
   workflow_dispatch:
+    inputs:
+      job:
+        description: The branch to test
+        type: choice
+        options: [all, launcher-manifest-entries, windows-process-error-text]
+        default: all
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.job }}
 
 jobs:
   windows:
@@ -16,20 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: launcher-manifest-entries
-            head: 7f9f85bea1a6b444ce58b8e97b96fe69a359a14c
-            source: src/tools/launcher/launcher.cc
-            target: //src/tools/launcher:launcher_test
-            tests: LauncherManifestTest.ResolvesNonAsciiAndEscapedKeys
-          - name: windows-process-error-text
-            head: 519d6361c2db7be42f301fc1340ba1a235c9a1f4
-            source: src/main/native/windows/processes-jni.cc
-            target: //src/test/java/com/google/devtools/build/lib/windows:windows-tests
-            tests: >-
-              WindowsProcessesTest.testErrorOfWriteIsKeptWhileOtherThreadWaits
-              WindowsProcessesTest.testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes
-              WindowsProcessesTest.testGetExitCodeClearsErrorOfEarlierCall
+        name: ${{ fromJSON(inputs.job == 'all' && '["launcher-manifest-entries", "windows-process-error-text"]' || format('["{0}"]', inputs.job)) }}
     runs-on: windows-2022
     timeout-minutes: 240
     defaults:
@@ -40,9 +33,10 @@ jobs:
       BAZEL_SH: C:\msys64\usr\bin\bash.exe
       BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
       MSYS2_ARG_CONV_EXCL: "//"
-      TARGET: ${{ matrix.target }}
-      TESTS: ${{ matrix.tests }}
-      SOURCE: ${{ matrix.source }}
+      # The branch for upstream.
+      HEAD_SHA: ${{ matrix.name == 'launcher-manifest-entries' && '7f9f85bea1a6b444ce58b8e97b96fe69a359a14c' || '519d6361c2db7be42f301fc1340ba1a235c9a1f4' }}
+      # The upstream master that the launcher's branch is on.
+      MASTER: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
     steps:
       - run: git config --global core.autocrlf false
         working-directory: .
@@ -52,7 +46,7 @@ jobs:
           sparse-checkout: proof
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.head }}
+          ref: ${{ env.HEAD_SHA }}
           # The commit with the fix and the one before it.
           fetch-depth: 2
           path: bazel
@@ -70,13 +64,33 @@ jobs:
             'rewrite (repo1.maven.org)/maven2/(.*) https://maven-central.storage-download.googleapis.com/maven2/$2' \
             'rewrite (repo1.maven.org)/(.*) https://$1/$2' >> bazel_downloader.cfg
       - uses: bazelbuild/setup-bazelisk@v3
-      - name: With the fix, everything passes
+      - name: Launcher with the fix, everything passes
+        if: ${{ matrix.name == 'launcher-manifest-entries' }}
+        run: |
+          git diff --stat "$MASTER" HEAD
+          bazel --output_user_root=C:/b test //src/tools/launcher:launcher_test
+          python ../proof/proof/check.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" \
+            //src/tools/launcher:launcher_test passed LauncherManifestTest.ResolvesNonAsciiAndEscapedKeys
+      - name: Launcher of plain master, the older tests pass and the new one fails
+        if: ${{ matrix.name == 'launcher-manifest-entries' }}
+        run: python ../proof/proof/check_launcher.py "$HEAD_SHA" "$MASTER"
+      - name: Process errors with the fix, everything passes
+        if: ${{ matrix.name == 'windows-process-error-text' }}
+        env: &process
+          TARGET: //src/test/java/com/google/devtools/build/lib/windows:windows-tests
+          SOURCE: src/main/native/windows/processes-jni.cc
+          TESTS: >-
+            WindowsProcessesTest.testErrorOfWriteIsKeptWhileOtherThreadWaits
+            WindowsProcessesTest.testErrorOfReadIsKeptWhileOtherThreadAsksForAvailableBytes
+            WindowsProcessesTest.testGetExitCodeClearsErrorOfEarlierCall
         run: |
           git diff --stat HEAD~1 HEAD
           bazel --output_user_root=C:/b test "$TARGET"
           python ../proof/proof/check.py "$(bazel --output_user_root=C:/b info bazel-testlogs)" "$TARGET" passed $TESTS
       # The new tests stay, so that they run against the old code.
-      - name: Without the fix, exactly the new tests fail
+      - name: Process errors without the fix, exactly the new tests fail
+        if: ${{ matrix.name == 'windows-process-error-text' }}
+        env: *process
         run: |
           git checkout HEAD~1 -- "$SOURCE"
           git diff --stat HEAD
