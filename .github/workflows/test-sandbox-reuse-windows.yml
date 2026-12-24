@@ -1,0 +1,44 @@
+# Runs the sandbox tests of the changes below this commit on Windows. Never merged, not for a release.
+name: test sandbox reuse on Windows
+
+on:
+  push:
+    branches: [test-sandbox-reuse-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # sandboxing_test doesn't run on Windows, which has no sandbox by default.
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      ANDROID_HOME: ""
+      ANDROID_NDK_HOME: ""
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+      MSYS2_ARG_CONV_EXCL: "//"
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install MSYS2 tools
+        shell: pwsh
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Sandbox and worker tests
+        run: |
+          tests=src/test/java/com/google/devtools/build/lib
+          # Build with the Visual Studio of the runner, as scripts/bootstrap/bootstrap.sh does. The
+          # LLVM toolchain that .bazelrc sets needs license terms accepted.
+          bazel --output_user_root=C:/b test --extra_toolchains=//tools/res:all \
+            --extra_toolchains=@local_config_cc_toolchains//:all --copt=-w --host_copt=-w \
+            --keep_going --verbose_failures --test_output=errors \
+            "//$tests/sandbox:SmallTests" "//$tests/worker:WorkerTests"
+          logs=$(cygpath -u "$(bazel --output_user_root=C:/b info bazel-testlogs)")
+          grep -E '^OK \([0-9]+ tests?\)' "$logs/$tests/sandbox/SmallTests/test.log"
+          grep -E '^OK \([0-9]+ tests?\)' "$logs/$tests/worker/WorkerTests/test.log"
