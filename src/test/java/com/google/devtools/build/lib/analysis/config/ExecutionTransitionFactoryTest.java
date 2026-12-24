@@ -303,6 +303,9 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             .filter(o -> !o.getKey().equals("experimental_deps_ok"))
             .filter(o -> !o.getKey().equals("allow_analysis_failures"))
             .filter(o -> !o.getKey().equals("experimental_generate_llvm_lcov"))
+            // This only chooses the format of coverage data, which the exec configuration never
+            // collects.
+            .filter(o -> !o.getKey().equals("experimental_use_llvm_covmap"))
             .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
 
     // Verify all "--experimental_*" options also have the EXPERIMENTAL metadata tag.
@@ -402,6 +405,24 @@ public class ExecutionTransitionFactoryTest extends BuildViewTestCase {
             new StoredEventHandler());
 
     assertThat(result.get(CppOptions.class).getGenerateLlvmLcov()).isFalse();
+  }
+
+  @Test
+  @TestParameters({"{flag: '--experimental_use_llvm_covmap'}"})
+  public void coverageFormat_sameExecConfiguration(String flag) throws Exception {
+    useConfiguration("--collect_code_coverage");
+    BuildOptions withoutFlag = execOptionsOfTarget();
+
+    useConfiguration("--collect_code_coverage", flag);
+
+    assertThat(execOptionsOfTarget()).isEqualTo(withoutFlag);
+  }
+
+  private BuildOptions execOptionsOfTarget() throws Exception {
+    PatchTransition transition = getExecTransition(EXECUTION_PLATFORM);
+    return transition.patch(
+        new BuildOptionsView(targetConfig.getOptions(), transition.requiresOptionFragments()),
+        reporter);
   }
 
   @Test
