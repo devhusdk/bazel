@@ -152,7 +152,6 @@ One commit per PR, its head adapted to the base where needed.
 - Don't keep remote metadata of outputs if downloading a cache hit fails (#33611).
 - Download a worker's inputs before creating its tools' runfiles trees (#33619).
 - Windows launcher: use the manifest if the runfiles tree wasn't built (#33620).
-- Download outputs of replayed completion events with the running command's prefetcher (#33621).
 - Exclude ignored directories from GlobCache directory and subpackage results (#31832, fixes
   #31831).
 - Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
@@ -190,7 +189,7 @@ One commit per PR, its head adapted to the base where needed.
 - Keep no completion contexts in Skyframe: replayed target and aspect events rebuild theirs from
   the graph (#32757). Its author measured 14.97 GiB of live heap before and 10.90 GiB after, with
   72,138 top-level targets. A replayed event also gets its file system, and with it the prefetcher,
-  from the running build's output service, so #33621 above is redundant and can be dropped.
+  from the running build's output service, so our closed #33621 isn't needed; its test is kept.
   The test depends on `actions`, because the base has no `completion_context` target.
 - Store blobs that the remote cache inlined in an action result in the disk cache too, so its
   entries also work without the remote (#33676).
