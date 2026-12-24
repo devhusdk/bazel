@@ -248,6 +248,13 @@ One commit per PR, its head adapted to the base where needed.
 - Prefer IPv6 in the integration tests on macOS only if there is a route to IPv6 addresses (Python:
   #33836, shell and Java: #33923). macOS lists a default route for each tunnel interface, so tests
   that need the registry failed with "No route to host" on GitHub's macOS runners.
+- `bazel mod tidy --diff` (#31160, closed as stale, fixes #24263): print a diff of the module files
+  that `tidy` would change, included ones too, and say whether `MODULE.bazel.lock` would change,
+  without writing any of them. The exit code is 1 if something would change and 2 or more after an
+  error. The lockfile change is only reported on stderr, without a diff. Adapted: the base keeps the
+  hidden lockfile in a cache (#33334), which `BazelRepositoryModule` now gives to
+  `BazelLockFileModule`, as the commands couldn't depend on that module otherwise. A fork addition
+  tests that the diff can be applied and gives the files that `tidy` writes.
 
 ## Fork patches
 
