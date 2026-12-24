@@ -1,0 +1,107 @@
+# Proves "Use the same Bash path in a nested Bazel on Windows". This branch is that change on bazelbuild/bazel
+# master plus this file and proof/. Never merged.
+name: windows bash path
+
+on:
+  push:
+    branches: [proof-windows-bash-path]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  BASE_SHA: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
+  # Bazel labels aren't paths.
+  MSYS2_ARG_CONV_EXCL: "//"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  released:
+    name: reproduce with Bazel 9.4.0
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      USE_BAZEL_VERSION: 9.4.0
+    steps:
+      - &proof
+        uses: actions/checkout@v4
+        with:
+          path: proof
+          sparse-checkout: proof
+      - uses: bazelbuild/setup-bazelisk@v3
+      - run: |
+          set -o pipefail
+          python proof/proof/nested.py "$(cygpath -m "$(which bazel)")" C:/r restart | tee -a "$GITHUB_STEP_SUMMARY"
+
+  master:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    steps:
+      - run: git config --global core.autocrlf false
+      - *proof
+      - uses: actions/checkout@v4
+        with:
+          ref: 3f8465d1effd17665b8b028c0e553a612716f409
+          fetch-depth: 2
+          path: bazel
+      - name: Prepare Windows
+        shell: pwsh
+        working-directory: bazel
+        run: |
+          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+          "BAZEL_SH=C:\msys64\usr\bin\bash.exe" >> $env:GITHUB_ENV
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "no Visual C++ on this image" }
+          "BAZEL_VC=$vs\VC" >> $env:GITHUB_ENV
+          Get-Content ..\proof\proof\windows.bazelrc, ..\proof\proof\windows-upstream.bazelrc | Set-Content user.bazelrc
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Build master with the change
+        working-directory: bazel
+        run: |
+          bazel --output_user_root=C:/b build -c opt --stamp --embed_label=10.0.0-change //src:bazel.exe
+          cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/bazel-change.exe"
+      - name: Unit test with the change
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          code=0
+          bazel --output_user_root=C:/b test -c opt --verbose_failures --test_output=errors \
+            --build_event_json_file="$RUNNER_TEMP/change.json" //src/test/cpp:blaze_util_test || code=$?
+          python ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/change.json" "$code" //src/test/cpp:blaze_util_test
+      - name: Build master
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git restore --source="$BASE_SHA" -- src/main
+          bazel --output_user_root=C:/b build -c opt --stamp --embed_label=10.0.0-master //src:bazel.exe
+          cp bazel-bin/src/bazel.exe "$RUNNER_TEMP/bazel-master.exe"
+      - name: Unit test without the change, which must fail
+        if: ${{ !cancelled() }}
+        working-directory: bazel
+        run: |
+          git restore --source="$BASE_SHA" -- src/main
+          code=0
+          bazel --output_user_root=C:/b test -c opt --verbose_failures --test_output=errors \
+            --build_event_json_file="$RUNNER_TEMP/master.json" //src/test/cpp:blaze_util_test || code=$?
+          python ../proof/proof/bazel-verdict.py "$RUNNER_TEMP/master.json" "$code" //src/test/cpp:blaze_util_test \
+            --must-fail //src/test/cpp:blaze_util_test FindBashInPathTest#DetectedBashIsTheSameForNestedClient
+          bazel --output_user_root=C:/b shutdown
+      - name: Nested Bazel on master, which restarts the server
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python proof/proof/nested.py "$(cygpath -m "$RUNNER_TEMP/bazel-master.exe")" C:/m restart | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Nested Bazel with the change, which keeps the server
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python proof/proof/nested.py "$(cygpath -m "$RUNNER_TEMP/bazel-change.exe")" C:/c same | tee -a "$GITHUB_STEP_SUMMARY"
