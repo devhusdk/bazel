@@ -292,6 +292,9 @@ public final class LocalRepoContentsCache {
   private static final Pattern ENTRY_DIR_NAME =
       Pattern.compile("(" + READ_ONLY_PREFIX + ")?[0-9a-f]{64}");
 
+  /** Like {@link #ENTRY_DIR_NAME}, but for the layout of older Bazel versions. */
+  private static final Pattern OLD_LAYOUT_ENTRY_DIR_NAME = Pattern.compile("[0-9a-f]{64}");
+
   /**
    * How often a server updates the mtime of the recorded inputs file of an entry that its repos
    * keep linking to. Garbage collection by size deletes the entries with the oldest mtime first, so
@@ -346,6 +349,20 @@ public final class LocalRepoContentsCache {
    * link into the cache of an earlier path, and a command may set the path more than once.
    */
   private final Map<String, Path> entryOfRepo = new ConcurrentHashMap<>();
+
+  /**
+   * Like {@link #entryOfRepo}, but for repos that link to an entry in the layout of older Bazel
+   * versions, which has no leases.
+   */
+  private final Map<String, Path> oldLayoutEntryOfRepo = new ConcurrentHashMap<>();
+
+  /**
+   * The cache-wide locks of older Bazel versions that the running command holds shared, as commands
+   * of these versions do, by the path of the cache. Their garbage collection and that of this
+   * version only delete entries in the old layout while no command holds the lock.
+   */
+  @GuardedBy("this")
+  private final Map<Path, FileSystemLock> oldLayoutLocks = new HashMap<>();
 
   private boolean readOnlyRequested;
 
@@ -614,6 +631,9 @@ public final class LocalRepoContentsCache {
    * entries in the cache of an earlier path, also if the cache is disabled now. For entries that
    * only commands without analysis used, this only updates the {@link #LOADED_SUFFIX} file and
    * leaves the rest to {@link #refreshEntriesUsedBy}.
+   *
+   * <p>Entries in the layout of older Bazel versions are kept by the lock of these versions
+   * instead.
    */
   public synchronized void startCommand() throws IOException, InterruptedException {
     Preconditions.checkState(commandLeases == null, "a command is already running");
@@ -643,7 +663,28 @@ public final class LocalRepoContentsCache {
             "Could not lease the entries in use in the repo contents cache %s", entriesPath);
       }
     }
+    for (Path contentsDir : oldLayoutEntryOfRepo.values()) {
+      Path cachePath = entriesPathOf(contentsDir);
+      try {
+        if (cachePath.exists()) {
+          lockOldLayout(cachePath);
+        }
+      } catch (IOException e) {
+        logger.atWarning().withCause(e).log(
+            "Could not lock the old layout of the repo contents cache %s", cachePath);
+      }
+    }
     touchLinkedEntries();
+  }
+
+  /** Keeps the entries in the layout of older Bazel versions until the running command ends. */
+  @GuardedBy("this")
+  private void lockOldLayout(Path cachePath) throws IOException, InterruptedException {
+    // Locking it twice fails, and on POSIX this would release the lock this process holds.
+    if (commandLeases != null && !oldLayoutLocks.containsKey(cachePath)) {
+      oldLayoutLocks.put(
+          cachePath, FileSystemLock.get(cachePath.getChild(LOCK_PATH), LockMode.SHARED));
+    }
   }
 
   private static Lease startLease(Path entriesPath, Set<String> entries)
@@ -691,6 +732,16 @@ public final class LocalRepoContentsCache {
     Map<Path, Lease> ending = commandLeases;
     commandLeases = null;
     ending.forEach(LocalRepoContentsCache::endLease);
+    oldLayoutLocks.forEach(
+        (cachePath, lock) -> {
+          try {
+            lock.close();
+          } catch (IOException e) {
+            logger.atWarning().withCause(e).log(
+                "Could not unlock the old layout of the repo contents cache %s", cachePath);
+          }
+        });
+    oldLayoutLocks.clear();
   }
 
   private static void endLease(Path entriesPath, Lease ending) {
@@ -796,11 +847,13 @@ public final class LocalRepoContentsCache {
    */
   public void forgetLink(String repoName) {
     notRefreshedEntryOfRepo.remove(repoName);
-    Path contentsDir = entryOfRepo.remove(repoName);
-    if (contentsDir != null) {
-      lastTouchMillis.remove(contentsDir);
-      lastLoadedMillis.remove(contentsDir);
-      unrecordedUses.remove(contentsDir);
+    for (var entries : ImmutableList.of(entryOfRepo, oldLayoutEntryOfRepo)) {
+      Path contentsDir = entries.remove(repoName);
+      if (contentsDir != null) {
+        lastTouchMillis.remove(contentsDir);
+        lastLoadedMillis.remove(contentsDir);
+        unrecordedUses.remove(contentsDir);
+      }
     }
   }
 
@@ -829,6 +882,11 @@ public final class LocalRepoContentsCache {
       if (notRefreshedEntryOfRepo.containsKey(repoAndEntry.getKey())) {
         markLoadedAtMostHourly(contentsDir);
       } else {
+        touchAtMostHourly(entryOf(contentsDir));
+      }
+    }
+    for (Path contentsDir : oldLayoutEntryOfRepo.values()) {
+      if (oldLayoutLocks.containsKey(entriesPathOf(contentsDir))) {
         touchAtMostHourly(entryOf(contentsDir));
       }
     }
@@ -894,9 +952,9 @@ public final class LocalRepoContentsCache {
      */
     USABLE,
     /**
-     * The repo links to an entry in the layout of older Bazel versions. They protect those entries
-     * with a cache-wide lock that their commands hold shared, which this server doesn't, so it
-     * should set up the repo again.
+     * The repo links to an entry of the current cache in the layout of older Bazel versions. It
+     * isn't kept from garbage collection, so the repo should be set up again. If that isn't
+     * possible, see {@link #useLinkedEntryWithoutFetching}.
      */
     OLD_LAYOUT,
     /**
@@ -927,6 +985,10 @@ public final class LocalRepoContentsCache {
       if (contentsDir.relativeTo(root).segmentCount() != 2) {
         return LinkedEntry.UNUSABLE;
       }
+    } else if (isOldLayoutContentsDir(contentsDir)) {
+      return useOldLayoutEntry(repoName, contentsDir)
+          ? LinkedEntry.USABLE
+          : LinkedEntry.UNUSABLE;
     } else if (!isContentsDir(contentsDir)) {
       return LinkedEntry.USABLE;
     }
@@ -968,6 +1030,64 @@ public final class LocalRepoContentsCache {
       notRefreshedEntryOfRepo.put(repoName, candidate);
     }
     return LinkedEntry.USABLE;
+  }
+
+  /**
+   * Like {@link #useLinkedEntry}, but for a repo that can't be set up again because fetching is
+   * disabled, so that it also uses an entry in the layout of older Bazel versions.
+   *
+   * @return whether the repo can use what it links to
+   */
+  public boolean useLinkedEntryWithoutFetching(String repoName, Path repoRoot)
+      throws InterruptedException {
+    return switch (useLinkedEntry(repoName, repoRoot)) {
+      case USABLE -> true;
+      case UNUSABLE -> false;
+      case OLD_LAYOUT -> {
+        try {
+          yield useOldLayoutEntry(
+              repoName, repoRoot.getParentDirectory().getRelative(repoRoot.readSymbolicLink()));
+        } catch (IOException e) {
+          logger.atWarning().withCause(e).log("Could not read the link of repo %s", repoName);
+          yield false;
+        }
+      }
+    };
+  }
+
+  /**
+   * Keeps an entry in the layout of older Bazel versions until the running command ends, and for
+   * later commands of this server until {@link #forgetLink}.
+   *
+   * @return false if the entry is gone
+   */
+  private synchronized boolean useOldLayoutEntry(String repoName, Path contentsDir)
+      throws InterruptedException {
+    var candidate = entryOf(contentsDir);
+    try {
+      // Don't create a cache that was deleted.
+      if (!contentsDir.exists()) {
+        return false;
+      }
+      try {
+        lockOldLayout(entriesPathOf(contentsDir));
+      } catch (IOException e) {
+        // For example, the cache is read-only. The repo can't be set up again, so use it anyway.
+        logger.atWarning().withCause(e).log(
+            "Could not lock the old layout for repo contents cache entry %s", contentsDir);
+      }
+      // Garbage collection may have deleted the entry before the lock was taken.
+      if (!isComplete(candidate)) {
+        return false;
+      }
+    } catch (IOException e) {
+      logger.atWarning().withCause(e).log(
+          "Could not read repo contents cache entry %s", contentsDir);
+      return false;
+    }
+    oldLayoutEntryOfRepo.put(repoName, contentsDir);
+    touchAtMostHourly(candidate);
+    return true;
   }
 
   /**
@@ -1885,6 +2005,19 @@ public final class LocalRepoContentsCache {
         && isContentsDirName(path.getBaseName());
   }
 
+  /**
+   * Returns whether a path has the form of the contents directory of an entry in the layout of
+   * older Bazel versions in any cache.
+   */
+  private static boolean isOldLayoutContentsDir(Path dir) {
+    PathFragment path = dir.asFragment();
+    int hash = path.segmentCount() - 2;
+    return hash > 0
+        && !path.getSegment(hash - 1).equals(LAYOUT_DIR)
+        && OLD_LAYOUT_ENTRY_DIR_NAME.matcher(path.getSegment(hash)).matches()
+        && isContentsDirName(path.getBaseName());
+  }
+
   /** Returns whether {@code name} is a UUID in the form {@link #moveToCache} names entries. */
   private static boolean isContentsDirName(String name) {
     try {
@@ -2044,7 +2177,7 @@ public final class LocalRepoContentsCache {
           logger.atInfo().withCause(e).log("Could not collect repo contents in %s", entryDir);
         }
       } catch (LockAlreadyHeldException e) {
-        // An older server is running a command.
+        // An older server is running a command, or a newer one that uses an old entry.
         return;
       }
     }
@@ -3147,7 +3280,7 @@ public final class LocalRepoContentsCache {
    * contents count once, and are kept with all entries that link them if one of these is.
    *
    * <p>The entries that older Bazel versions keep next to {@link #LAYOUT_DIR} count too. As in
-   * {@link #collectOldLayout}, they are only deleted while no such version runs a command.
+   * {@link #collectOldLayout}, they are only deleted while no command holds the old lock.
    */
   private void collectLeastRecentlyUsed(long maxSize, LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
@@ -3187,11 +3320,32 @@ public final class LocalRepoContentsCache {
             if (Thread.interrupted()) {
               throw new InterruptedException();
             }
-            SizedContents candidate = sizedContents.get(next++);
-            try (var oldLock =
-                candidate.oldLayout()
-                    ? FileSystemLock.tryGet(path.getChild(LOCK_PATH), LockMode.EXCLUSIVE)
-                    : null) {
+            SizedContents candidate = sizedContents.get(next);
+            FileSystemLock oldLock = null;
+            if (candidate.oldLayout()) {
+              try {
+                oldLock = FileSystemLock.tryGet(path.getChild(LOCK_PATH), LockMode.EXCLUSIVE);
+              } catch (IOException e) {
+                // An older server is running a command, or the lock can't be used, for example
+                // since it belongs to another user. So these entries stay for now. Don't count
+                // them, or newer entries of the current layout would be deleted in their place.
+                if (!(e instanceof LockAlreadyHeldException)) {
+                  logger.atInfo().withCause(e).log(
+                      "Not limiting the size of the old layout of the repo contents cache %s",
+                      path);
+                }
+                List<SizedContents> remaining = sizedContents.subList(next, sizedContents.size());
+                total -=
+                    remaining.stream()
+                        .filter(SizedContents::oldLayout)
+                        .mapToLong(SizedContents::size)
+                        .sum();
+                remaining.removeIf(SizedContents::oldLayout);
+                continue;
+              }
+            }
+            next++;
+            try (var heldOldLock = oldLock) {
               if (deleteIfUnleasedAndUnused(
                   candidate.contents(),
                   LocalRepoContentsCache::lastAnalyzedNanos,
@@ -3201,18 +3355,6 @@ public final class LocalRepoContentsCache {
                   trashDir)) {
                 total -= candidate.size();
               }
-            } catch (LockAlreadyHeldException e) {
-              // An older server is running a command, so its entries stay for now. Don't count
-              // them, or newer entries of the current layout would be deleted in their place.
-              List<SizedContents> remaining =
-                  sizedContents.subList(next - 1, sizedContents.size());
-              total -=
-                  remaining.stream()
-                      .filter(SizedContents::oldLayout)
-                      .mapToLong(SizedContents::size)
-                      .sum();
-              remaining.removeIf(SizedContents::oldLayout);
-              next--;
             }
             if (clock.nanoTime() - start >= gcLockHoldTime.toNanos()) {
               break;

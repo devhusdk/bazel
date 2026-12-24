@@ -87,6 +87,7 @@ import com.google.devtools.build.lib.skyframe.PrecomputedValue;
 import com.google.devtools.build.lib.skyframe.RepositoryMappingFunction;
 import com.google.devtools.build.lib.skyframe.SkyFunctions;
 import com.google.devtools.build.lib.skyframe.StarlarkBuiltinsFunction;
+import com.google.devtools.build.lib.testutil.ExternalFileSystemLock;
 import com.google.devtools.build.lib.testutil.FoundationTestCase;
 import com.google.devtools.build.lib.testutil.TestConstants;
 import com.google.devtools.build.lib.testutil.TestUtils;
@@ -355,7 +356,10 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     Path cachePath = TestUtils.createUniqueTmpDir(fileSystem);
     // The entries are in memory, but servers always lock files on the real file system.
     Files.createDirectories(
-        java.nio.file.Path.of(cachePath.getPathString(), LocalRepoContentsCache.LAYOUT_DIR));
+        java.nio.file.Path.of(
+            cachePath.getPathString(),
+            LocalRepoContentsCache.LAYOUT_DIR,
+            LocalRepoContentsCache.LEASES_PATH));
     return cachePath;
   }
 
@@ -447,6 +451,39 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
         throw new InterruptedIOException(e.getMessage());
       }
     };
+  }
+
+  @Test
+  public void nofetch_keepsTheOldLayoutEntryItUsesFromGarbageCollection() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    var repoContentsCache = new LocalRepoContentsCache();
+    repoContentsCache.setPath(cachePath);
+    Server server =
+        setUpServerWithCachedRepo(
+            rootPath, repoContentsCache, /* remoteRepoContentsCache= */ null);
+    Path entry =
+        cachePath.getRelative("a".repeat(64) + "/123e4567-e89b-12d3-a456-426614174000");
+    scratch.file(entry.getRelative("BUILD").getPathString());
+    scratch.file(entry.getPathString() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+    Path repoRoot = fileSystem.getPath(repoDirectory(rootPath));
+    repoRoot.getParentDirectory().createDirectoryAndParents();
+    repoRoot.createSymbolicLink(entry);
+    RepositoryDirectoryValue.FETCH_DISABLED.set(server.differencer(), true);
+
+    repoContentsCache.startCommand();
+    try {
+      assertThat(fetchCachedRepo(server).resolveSymbolicLinks()).isEqualTo(entry);
+      // Garbage collection needs this lock exclusively to delete entries in the old layout.
+      assertThrows(
+          IOException.class,
+          () ->
+              ExternalFileSystemLock.getExclusive(
+                      cachePath.getChild(LocalRepoContentsCache.LOCK_PATH))
+                  .close());
+    } finally {
+      repoContentsCache.endCommand();
+    }
   }
 
   @Test

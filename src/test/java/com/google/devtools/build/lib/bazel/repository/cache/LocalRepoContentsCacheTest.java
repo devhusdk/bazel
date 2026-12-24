@@ -1287,8 +1287,8 @@ public final class LocalRepoContentsCacheTest {
     var cache = newCache(cachePath);
     cache.startCommand();
 
-    // An older Bazel's garbage collection only spares the entry while its own lock is held, which
-    // this server doesn't hold, so the repo must be fetched again.
+    // Garbage collection only spares the entry while the lock of older versions is held, which this
+    // server only does if fetching is disabled, so the repo must be fetched again.
     assertThat(cache.useLinkedEntry("old", oldLink)).isEqualTo(LinkedEntry.OLD_LAYOUT);
     assertThat(cache.useLinkedEntry("elsewhere", notInCache)).isEqualTo(LinkedEntry.USABLE);
     assertThat(cache.useLinkedEntry("fetched", fetched)).isEqualTo(LinkedEntry.USABLE);
@@ -1298,6 +1298,73 @@ public final class LocalRepoContentsCacheTest {
     // Nor does a later command lease it.
     cache.startCommand();
     assertThat(leasedEntries(cachePath)).isEmpty();
+    cache.endCommand();
+  }
+
+  /** Asserts that no server can collect the old layout, since a command holds its lock. */
+  private static void assertOldLayoutIsInUse(Path cachePath) {
+    var oldLock = cachePath.getChild(LocalRepoContentsCache.LOCK_PATH);
+    assertThrows(IOException.class, () -> ExternalFileSystemLock.getExclusive(oldLock).close());
+  }
+
+  private static void assertOldLayoutIsNotInUse(Path cachePath) throws Exception {
+    ExternalFileSystemLock.getExclusive(cachePath.getChild(LocalRepoContentsCache.LOCK_PATH))
+        .close();
+  }
+
+  @Test
+  public void useLinkedEntryWithoutFetching_keepsOldLayoutEntriesDuringCommands()
+      throws Exception {
+    var cachePath = newCachePath();
+    var old = addOldLayoutEntry(cachePath, hashOf("a"), uuidOf("a"), 1);
+    var collected = addOldLayoutEntry(cachePath, hashOf("b"), uuidOf("b"), 1);
+    recordedInputs(collected).delete();
+    var repoRoots = TestUtils.createUniqueTmpDir(cachePath.getFileSystem());
+    var oldLink = repoRoots.getChild("old");
+    oldLink.createSymbolicLink(old);
+    var collectedLink = repoRoots.getChild("collected");
+    collectedLink.createSymbolicLink(collected);
+
+    // The entry can also be in the cache of an earlier path.
+    for (Path currentPath : Arrays.asList(cachePath, newCachePath(), null)) {
+      recordedInputs(old).setLastModifiedTimeNanos(1);
+      var cache = newCache(currentPath);
+      cache.startCommand();
+      assertThat(cache.useLinkedEntryWithoutFetching("old", oldLink)).isTrue();
+      assertThat(cache.useLinkedEntryWithoutFetching("collected", collectedLink)).isFalse();
+      assertOldLayoutIsInUse(cachePath);
+      assertThat(recordedInputs(old).getLastModifiedTimeNanos()).isGreaterThan(1);
+      cache.endCommand();
+      assertOldLayoutIsNotInUse(cachePath);
+
+      // A later command can use the repo without looking at its link again.
+      cache.startCommand();
+      assertOldLayoutIsInUse(cachePath);
+      cache.endCommand();
+
+      cache.forgetLink("old");
+      cache.startCommand();
+      assertOldLayoutIsNotInUse(cachePath);
+      cache.endCommand();
+    }
+  }
+
+  @Test
+  public void useLinkedEntryWithoutFetching_usesAnOldLayoutEntryThatCannotBeLocked()
+      throws Exception {
+    var cachePath = newCachePath();
+    var old = addOldLayoutEntry(cachePath, hashOf("a"), uuidOf("a"), 1);
+    // As in a read-only cache, but this also fails for root and on Windows.
+    cachePath.getChild(LocalRepoContentsCache.LOCK_PATH).createDirectory();
+    var link = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("old");
+    link.createSymbolicLink(old);
+    var cache = newCache(cachePath);
+
+    cache.startCommand();
+    assertThat(cache.useLinkedEntryWithoutFetching("old", link)).isTrue();
+    cache.endCommand();
+    // Nor does the entry fail a later command.
+    cache.startCommand();
     cache.endCommand();
   }
 
@@ -2390,6 +2457,23 @@ public final class LocalRepoContentsCacheTest {
     assertThat(oldest.exists()).isFalse();
     assertThat(middle.exists()).isTrue();
     assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_maxSizeLimitsTheCurrentLayoutIfTheOldOneCannotBeLocked() throws Exception {
+    var cachePath = newCachePath();
+    var oldLayout = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
+    var oldest = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    // As if another user owns the lock, but this also fails for root and on Windows.
+    cachePath.getChild(LocalRepoContentsCache.LOCK_PATH).createDirectory();
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
+
+    assertThat(oldLayout.exists()).isTrue();
+    assertThat(oldest.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+    assertTrashIsEmpty(root(cachePath));
   }
 
   @Test
