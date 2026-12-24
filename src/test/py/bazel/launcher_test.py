@@ -822,12 +822,15 @@ class LauncherTest(test_base.TestBase):
     foo = os.path.join(stdout[0], 'foo', 'foo.exe')
     self.RunBazel(['build', '//foo'])
 
-    # The toolchain's java.exe uses the code page of the system. Bazel's own has
-    # a manifest that sets UTF-8.
+    # The toolchain's java.exe uses the code page of the system. Bazel's own
+    # uses UTF-8 if its manifest sets that. src/minimize_jdk.sh only patches the
+    # manifest when Bazel is built on Windows.
     _, stdout, _ = self.RunProgram([foo, '--print_javabin'])
     java = stdout[0]
     _, stdout, _ = self.RunBazel(['info', 'java-home'])
     utf8_java = stdout[0].replace('\\', '/') + '/bin/java.exe'
+    with open(utf8_java, 'rb') as f:
+      has_utf8_java = b'>UTF-8</activeCodePage>' in f.read()
     with open(foo + '.runfiles_manifest', encoding='utf-8') as f:
       manifest = f.read()
     self.assertIn(' %s\n' % java, manifest)
@@ -846,6 +849,8 @@ class LauncherTest(test_base.TestBase):
       ]
 
       with self.subTest(name=name, java='UTF-8'):
+        if not has_utf8_java:
+          self.skipTest("Bazel's java.exe has no manifest that sets UTF-8")
         _, stdout, stderr = self.RunProgram(
             args,
             env_add={'RUNFILES_MANIFEST_FILE': utf8_java_manifest},

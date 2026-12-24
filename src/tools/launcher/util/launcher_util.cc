@@ -312,6 +312,8 @@ bool RelativeTo(const wstring& path, const wstring& base, wstring* result) {
 }
 
 unsigned int GetAnsiCodePageOf(const wstring& executable) {
+  // Unless the system allows long paths (LongPathsEnabled), CreateActCtxW fails
+  // for paths of MAX_PATH or more characters.
   const wstring path = executable.size() < MAX_PATH
                            ? executable
                            : AsAbsoluteWindowsPath(executable.c_str());

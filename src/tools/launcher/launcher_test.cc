@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -181,37 +182,8 @@ TEST(LauncherManifestTest, ResolvesNonAsciiAndEscapedKeys) {
             L"C:/out dir/plain.jar");
 }
 
-// Copies this test, whose own manifest is in English and sets no code page, and
-// adds a manifest without a language if one is given.
-void CreateExecutable(const wstring& path, const string& manifest) {
-  ASSERT_TRUE(::CopyFileW(GetSelfExePath().c_str(), path.c_str(), FALSE))
-      << ::GetLastError();
-  // Bazel makes its outputs read-only, and CopyFileW keeps that.
-  ASSERT_TRUE(::SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL))
-      << ::GetLastError();
-  if (manifest.empty()) {
-    return;
-  }
-  HANDLE update = ::BeginUpdateResourceW(path.c_str(), FALSE);
-  ASSERT_NE(update, nullptr) << ::GetLastError();
-  ASSERT_TRUE(::UpdateResourceW(update, MAKEINTRESOURCEW(24) /* RT_MANIFEST */,
-                                MAKEINTRESOURCEW(1),
-                                MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL),
-                                const_cast<char*>(manifest.data()),
-                                static_cast<DWORD>(manifest.size())))
-      << ::GetLastError();
-  ASSERT_TRUE(::EndUpdateResourceW(update, FALSE)) << ::GetLastError();
-}
-
-TEST(LauncherCodePageTest, ReadsCodePageFromManifest) {
-  const char* tmp_env = std::getenv("TEST_TMPDIR");
-  ASSERT_NE(tmp_env, nullptr);
-  const wstring tmp = blaze_util::CstringToWstring(tmp_env);
-  const wstring system_exe = tmp + L"/system_code_page.exe";
-  const wstring utf8_exe = tmp + L"/utf8_code_page.exe";
-  ASSERT_NO_FATAL_FAILURE(CreateExecutable(system_exe, ""));
-  // Has the parts of the manifest of Bazel's java.exe that matter here.
-  const string manifest = R"(<?xml version="1.0" encoding="UTF-8"?>
+// A manifest that sets the code page, like that of Bazel's own java.exe.
+const char kUtf8Manifest[] = R"(<?xml version="1.0" encoding="UTF-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"
           xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity name="java.exe" version="21.0.1.0"
@@ -227,36 +199,120 @@ TEST(LauncherCodePageTest, ReadsCodePageFromManifest) {
   </asmv3:application>
 </assembly>
 )";
-  ASSERT_NO_FATAL_FAILURE(CreateExecutable(utf8_exe, manifest));
-  const string long_base = blaze_util::JoinPath(tmp_env, "launcher_code_page");
-  const string long_dir = MakeDeepDir(long_base, "bin");
-  ASSERT_GT(long_dir.size(), static_cast<size_t>(MAX_PATH));
-  ASSERT_TRUE(blaze_util::MakeDirectories(long_dir, 0777));
-  const wstring long_utf8_exe =
-      blaze_util::CstringToWstring(long_dir + "/java.exe");
-  ASSERT_TRUE(::CopyFileW(AsAbsoluteWindowsPath(utf8_exe.c_str()).c_str(),
-                          AsAbsoluteWindowsPath(long_utf8_exe.c_str()).c_str(),
-                          FALSE))
+
+class LauncherCodePageTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const char* tmp_env = std::getenv("TEST_TMPDIR");
+    ASSERT_NE(tmp_env, nullptr);
+    base_ = blaze_util::JoinPath(tmp_env, "launcher_code_page");
+    ASSERT_TRUE(blaze_util::MakeDirectories(base_, 0777));
+  }
+
+  void TearDown() override {
+    blaze_util::RemoveRecursively(blaze_util::Path(base_));
+  }
+
+  // Copies this test. Its own manifest is in English and sets no code page.
+  void CreateExecutable(const wstring& path) {
+    const wstring self_exe = GetSelfExePath();
+    const wstring copy = AsAbsoluteWindowsPath(path.c_str());
+    ASSERT_TRUE(::CopyFileW(AsAbsoluteWindowsPath(self_exe.c_str()).c_str(),
+                            copy.c_str(), FALSE))
+        << ::GetLastError();
+    // Bazel makes its outputs read-only, and CopyFileW keeps that.
+    ASSERT_TRUE(::SetFileAttributesW(copy.c_str(), FILE_ATTRIBUTE_NORMAL))
+        << ::GetLastError();
+  }
+
+  // Sets the manifest for a language, or removes it if `manifest` is null.
+  void SetManifest(const wstring& path, LANGID language, const char* manifest) {
+    HANDLE update = ::BeginUpdateResourceW(
+        AsAbsoluteWindowsPath(path.c_str()).c_str(), FALSE);
+    ASSERT_NE(update, nullptr) << ::GetLastError();
+    ASSERT_TRUE(::UpdateResourceW(
+        update, MAKEINTRESOURCEW(24) /* RT_MANIFEST */, MAKEINTRESOURCEW(1),
+        language, const_cast<char*>(manifest),
+        manifest == nullptr ? 0 : static_cast<DWORD>(strlen(manifest))))
+        << ::GetLastError();
+    ASSERT_TRUE(::EndUpdateResourceW(update, FALSE)) << ::GetLastError();
+  }
+
+  // Returns the code page that Windows gives to a process of the executable.
+  static unsigned int GetProcessCodePage(const wstring& path) {
+    wchar_t arg0[] = L"launcher.exe";
+    wchar_t* argv[] = {arg0};
+    TestLauncher launcher(DefaultLaunchInfo(), GetSelfExePath(), 1, argv);
+    return static_cast<unsigned int>(
+        launcher.LaunchProcess(path, {L"--launcher_test_ansi_code_page"}));
+  }
+
+  static constexpr LANGID kNeutral = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL);
+  static constexpr LANGID kEnglish =
+      MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+  static constexpr unsigned int kUtf8 = CP_UTF8;
+
+  string base_;
+};
+
+TEST_F(LauncherCodePageTest, UsesSystemCodePageByDefault) {
+  const wstring exe = blaze_util::CstringToWstring(base_ + "/system.exe");
+  ASSERT_NO_FATAL_FAILURE(CreateExecutable(exe));
+
+  EXPECT_EQ(GetProcessCodePage(exe), ::GetACP());
+  EXPECT_EQ(GetAnsiCodePageOf(exe), ::GetACP());
+  EXPECT_EQ(GetAnsiCodePageOf(exe + L".missing"), ::GetACP());
+}
+
+TEST_F(LauncherCodePageTest, PrefersManifestWithoutLanguage) {
+  const wstring exe = blaze_util::CstringToWstring(base_ + "/neutral.exe");
+  ASSERT_NO_FATAL_FAILURE(CreateExecutable(exe));
+  // The English manifest, which sets no code page, stays.
+  ASSERT_NO_FATAL_FAILURE(SetManifest(exe, kNeutral, kUtf8Manifest));
+
+  EXPECT_EQ(GetProcessCodePage(exe), kUtf8);
+  EXPECT_EQ(GetAnsiCodePageOf(exe), kUtf8);
+}
+
+TEST_F(LauncherCodePageTest, FindsManifestInEnglishOnly) {
+  const wstring exe = blaze_util::CstringToWstring(base_ + "/english.exe");
+  ASSERT_NO_FATAL_FAILURE(CreateExecutable(exe));
+  ASSERT_NO_FATAL_FAILURE(SetManifest(exe, kEnglish, kUtf8Manifest));
+
+  EXPECT_EQ(GetProcessCodePage(exe), kUtf8);
+  EXPECT_EQ(GetAnsiCodePageOf(exe), kUtf8);
+}
+
+TEST_F(LauncherCodePageTest, TreatsManifestInOtherLanguageLikeWindows) {
+  const wstring exe = blaze_util::CstringToWstring(base_ + "/other.exe");
+  ASSERT_NO_FATAL_FAILURE(CreateExecutable(exe));
+  ASSERT_NO_FATAL_FAILURE(SetManifest(exe, kEnglish, nullptr));
+  // Most likely not a language of the user or the system, which are the ones
+  // that CreateActCtxW is documented to try.
+  ASSERT_NO_FATAL_FAILURE(
+      SetManifest(exe, MAKELANGID(LANG_WELSH, SUBLANG_DEFAULT), kUtf8Manifest));
+
+  EXPECT_EQ(GetAnsiCodePageOf(exe), GetProcessCodePage(exe));
+}
+
+TEST_F(LauncherCodePageTest, ReadsManifestOfLongExePath) {
+  const string dir = MakeDeepDir(base_, "bin");
+  ASSERT_GT(dir.size(), static_cast<size_t>(MAX_PATH));
+  ASSERT_TRUE(blaze_util::MakeDirectories(dir, 0777));
+  // The paths in a runfiles manifest have forward slashes.
+  string path = blaze_util::JoinPath(dir, "java.exe");
+  std::replace(path.begin(), path.end(), '\\', '/');
+  const wstring exe = blaze_util::CstringToWstring(path);
+  // BeginUpdateResourceW isn't documented to support long paths.
+  const wstring short_exe = blaze_util::CstringToWstring(base_ + "/short.exe");
+  ASSERT_NO_FATAL_FAILURE(CreateExecutable(short_exe));
+  ASSERT_NO_FATAL_FAILURE(SetManifest(short_exe, kNeutral, kUtf8Manifest));
+  ASSERT_TRUE(::CopyFileW(AsAbsoluteWindowsPath(short_exe.c_str()).c_str(),
+                          AsAbsoluteWindowsPath(exe.c_str()).c_str(), FALSE))
       << ::GetLastError();
 
-  auto info = DefaultLaunchInfo();
-  wchar_t arg0[] = L"launcher.exe";
-  wchar_t* argv[] = {arg0};
-  TestLauncher launcher(info, GetSelfExePath(), 1, argv);
-  // The code page that Windows gives to a process of the executable.
-  const auto process_code_page = [&launcher](const wstring& executable) {
-    return static_cast<unsigned int>(launcher.LaunchProcess(
-        executable, {L"--launcher_test_ansi_code_page"}));
-  };
-  const unsigned int utf8 = CP_UTF8;
-  EXPECT_EQ(process_code_page(utf8_exe), utf8);
-  EXPECT_EQ(GetAnsiCodePageOf(utf8_exe), utf8);
-  EXPECT_EQ(GetAnsiCodePageOf(long_utf8_exe), utf8);
-  EXPECT_EQ(process_code_page(system_exe), ::GetACP());
-  EXPECT_EQ(GetAnsiCodePageOf(system_exe), ::GetACP());
-  EXPECT_EQ(GetAnsiCodePageOf(tmp + L"/missing.exe"), ::GetACP());
-
-  blaze_util::RemoveRecursively(blaze_util::Path(long_base));
+  EXPECT_EQ(GetProcessCodePage(exe), kUtf8);
+  EXPECT_EQ(GetAnsiCodePageOf(exe), kUtf8);
 }
 
 }  // namespace
