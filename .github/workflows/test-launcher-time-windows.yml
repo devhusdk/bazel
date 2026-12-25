@@ -1,0 +1,58 @@
+name: time of launcher_test on Windows
+
+on:
+  push:
+    branches: [test-launcher-time-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  time:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: "10 with repo contents cache", bazel: 10.0.0-dx13, tests: ""}
+          - {name: "10 without repo contents cache", bazel: 10.0.0-dx13, tests: "", nocache: "1"}
+          - {name: "9.4 with its own tests", bazel: 9.4.0-dx47, tests: 9.4.0-dx47}
+          - {name: "10 with the tests of 9.4", bazel: 10.0.0-dx13, tests: 9.4.0-dx47}
+    name: ${{ matrix.name }}
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+      NO_REPO_CONTENTS_CACHE: ${{ matrix.nocache }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install MSYS2 tools
+        run: /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      - name: Use the tests of another version
+        if: matrix.tests
+        run: |
+          git fetch -q --depth=1 origin "refs/tags/${{ matrix.tests }}"
+          rm -rf src/test/py src/test/tools/bzlmod
+          git archive FETCH_HEAD src/test/py src/test/tools/bzlmod | tar x
+      - name: Time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          mkdir -p /c/m
+          gh release download "${{ matrix.bazel }}" -R "$GITHUB_REPOSITORY" -O /c/m/bazel.exe \
+            -p "bazel-${{ matrix.bazel }}-windows-x86_64.exe"
+          python -m pip -q install absl-py bazel-runfiles
+          python proof/times.py . C:/m/bazel.exe src.test.py.bazel.launcher_test C:/m/o 2>&1 | tee time.log
+          { echo '```'; grep -a -E '^SUMMARY' time.log; echo '```'; } | tr -d '\r' >> "$GITHUB_STEP_SUMMARY"
