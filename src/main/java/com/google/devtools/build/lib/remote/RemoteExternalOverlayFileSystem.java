@@ -121,6 +121,11 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
   // repo rule or a user may have put other files there.
   private final ConcurrentHashMap<String, Digest> downloadedTrees = new ConcurrentHashMap<>();
   private final Set<String> reposWithLostFiles = ConcurrentHashMap.newKeySet();
+  // The digests of the Trees with files that couldn't be read from the remote cache. The cache may
+  // still serve the entries that refer to them, but a repo retrieved from such an entry would only
+  // lose its files again. In contrast to the other state, this has to outlive the command that
+  // noticed the loss, as the next one looks up the repo again.
+  private final Set<Digest> treesWithLostFiles = ConcurrentHashMap.newKeySet();
   // A materialization of a repo or of a subtree of it writes to the native directory of the repo
   // until its task ends, which may be after the future of the task has been cancelled. It holds the
   // read locks of both allReposMaterializationLock and the lock of its repo in
@@ -209,6 +214,12 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
     this.commandId = null;
     this.remoteCacheTtl = null;
     this.materializationExecutor = null;
+    for (var repoName : reposWithLostFiles) {
+      var tree = downloadedTrees.get(repoName);
+      if (tree != null) {
+        treesWithLostFiles.add(tree);
+      }
+    }
     // Clean up the in-memory contents of materialized repos to save memory, or those that need to
     // be refetched to recover files that the remote cache has lost. This wouldn't be safe to do
     // eagerly as ongoing repo rule evaluations may still refer to the in-memory content and
@@ -283,6 +294,16 @@ public final class RemoteExternalOverlayFileSystem extends FileSystem
                 FailureDetails.Filesystem.newBuilder()
                     .setCode(FailureDetails.Filesystem.Code.REMOTE_FILE_EVICTED))
             .build());
+  }
+
+  /** Whether a previous command couldn't read a file of the given Tree from the remote cache. */
+  boolean hasLostFiles(Digest treeDigest) {
+    return treesWithLostFiles.contains(treeDigest);
+  }
+
+  /** Records that all files of the given Tree have been uploaded to the remote cache. */
+  void recordUploadedTree(Digest treeDigest) {
+    treesWithLostFiles.remove(treeDigest);
   }
 
   /** Removes the contents of the given repo from the in-memory overlay file system. */
