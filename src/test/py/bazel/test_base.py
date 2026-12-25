@@ -188,6 +188,24 @@ class TestBase(absltest.TestCase):
         ],
         mode='a',
     )
+    if module == 'rules_python' and not path and TestBase.IsWindows():
+      # Without this patch, each Python target runs an action that takes 10 to
+      # 20 seconds on machines with many PowerShell modules.
+      # TODO: Remove together with the override in Bazel's own MODULE.bazel.
+      patch = 'rules_python_1.9.3_powershell.patch'
+      self.CopyFile(self.Rlocation('io_bazel/third_party/' + patch), patch)
+      self.ScratchFile('BUILD', mode='a')
+      self.ScratchFile(
+          'MODULE.bazel',
+          [
+              'single_version_override(',
+              '    module_name = "rules_python",',
+              '    patch_strip = 1,',
+              f'    patches = ["//:{patch}"],',
+              ')',
+          ],
+          mode='a',
+      )
 
   def tearDown(self):
     self.RunBazel(['shutdown'])

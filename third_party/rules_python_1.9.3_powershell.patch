@@ -1,0 +1,12 @@
+--- a/python/private/build_data_writer.ps1
++++ b/python/private/build_data_writer.ps1
+@@ -1,3 +1,9 @@
++# PowerShell looks for the module of a command it hasn't loaded yet by analyzing all
++# installed modules. It caches the result, but at a path from the environment that this
++# action doesn't get, so without these imports every action takes 10 to 20 seconds on a
++# machine with many modules.
++Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Security, Microsoft.PowerShell.Utility
++
+ $OutputPath = $env:OUTPUT
+ $Lines = @(
+     "TARGET $env:TARGET",

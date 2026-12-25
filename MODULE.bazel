@@ -99,6 +99,14 @@ single_version_override(
     version = "6.8",
 )
 
+single_version_override(
+    module_name = "rules_python",
+    patch_strip = 1,
+    # TODO: Remove once rules_python is updated to 2.6.0 or later, which doesn't run this script.
+    patches = ["//third_party:rules_python_1.9.3_powershell.patch"],
+    version = "1.9.3",
+)
+
 # TODO(pcloudy): Remove once the next version of rules_graalvm is available.
 single_version_override(
     module_name = "rules_graalvm",

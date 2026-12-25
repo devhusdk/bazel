@@ -28,6 +28,7 @@ py_library(
     data = [
         ":test-deps",
         "//src/test/tools/bzlmod:MODULE.bazel.lock",
+        "//third_party:rules_python_1.9.3_powershell.patch",
     ],
     visibility = [
         "//scripts/ctexplain:__pkg__",
