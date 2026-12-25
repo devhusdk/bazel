@@ -655,6 +655,10 @@ Filed upstream:
   its place in the worker pool stayed in use, so with `--keep_going` the other actions had to do
   without them. If the request was waiting in the queue, the action that had just released its
   resources got the error, and the others in the queue could wait forever.
+- On macOS and the BSDs, check whether the server itself still runs, not its process group (#34009,
+  issue #34008). Processes that the server started, such as a daemon of a workspace status command,
+  stay in that group, so the client waited 60 seconds for a server that was gone. After a crash, the
+  next client still kills them, but doesn't wait for them.
 - Keep the exit code of external dependency errors in `mod`, `fetch` and `vendor` (#34007, issue
   #34006). With `--lockfile_mode=error` and an outdated lockfile entry of a module extension, they
   exited with 2, not 48 as `build` does, and `mod` exited with 37 if the hash of a registry file was
@@ -662,10 +666,6 @@ Filed upstream:
 
 Not filed yet:
 
-- On macOS and the BSDs, check whether the server itself still runs, not its process group.
-  Processes that the server started, such as a daemon of a workspace status command, stay in that
-  group, so the client waited 60 seconds for a server that was gone. After a crash, the next client
-  still kills them, but doesn't wait for them.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A
