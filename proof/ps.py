@@ -15,12 +15,22 @@ V = {
   '+SYSTEMROOT, only the system modules': {**pick('SYSTEMROOT'), 'PSModulePath': r'C:\Windows\system32\WindowsPowerShell\v1.0\Modules'},
   'everything': dict(E),
 }
-print('PSModulePath', E.get('PSModulePath'))
 PS = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
-for r in (1, 2):
-  for n, v in V.items():
-    for s in ('orig', 'noacl', 'empty'):
-      t = time.time()
-      p = subprocess.run([PS, '-ExecutionPolicy', 'Bypass', '-File', 'proof/ps/%s.ps1' % s],
-                         env={**v, **act}, capture_output=True, text=True, errors='replace')
-      print('SUMMARY %d %6.1fs exit %d %-6s %s %s' % (r, time.time() - t, p.returncode, s, n, p.stderr.strip()[:160].replace('\n', ' ')), flush=True)
+def run(tag, s, v):
+  open(T + '/i.txt', 'w').write('A 1\nB 2\n')
+  t = time.time()
+  p = subprocess.run([PS, '-ExecutionPolicy', 'Bypass', '-File', 'proof/ps/%s.ps1' % s],
+                     env={**v, **act, 'INFO_FILE': T + '/i.txt'}, capture_output=True, text=True, errors='replace')
+  acl = subprocess.run(['icacls', T.replace('/', '\\') + '\\out.txt'], capture_output=True, text=True).stdout
+  print('SUMMARY %6.1fs exit %d %-6s %s | %r | everyone=%s | %s' % (time.time() - t, p.returncode, s, tag,
+        open(T + '/out.txt', 'rb').read(), 'Everyone' in acl, p.stderr.strip()[:160]), flush=True)
+root = pick('SYSTEMROOT')
+for k in E:
+  if k.upper().startswith('PS'): print('SUMMARY', k, E[k])
+for r in (1, 2, 3):
+  for s in ('orig', 'import', 'net'): run('action env', s, root)
+for k in sorted(E):
+  if k.upper().startswith(('PSM', 'PROGRAM', 'COMMONPROGRAM', 'PATHEXT', 'ALLUSERS', 'APPDATA', 'WINDIR', 'SYSTEMDRIVE')):
+    run('+' + k, 'orig', {**root, k: E[k]})
+for k in sorted(E):
+  if k.upper().startswith('PSM'): run('all but ' + k, 'orig', {a: b for a, b in E.items() if a != k})
