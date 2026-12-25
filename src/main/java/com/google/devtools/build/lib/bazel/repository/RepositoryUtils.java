@@ -289,7 +289,8 @@ public class RepositoryUtils {
     }
     Path symlink = symlinks.firstKey();
     String description =
-        "symlink %s -> %s %s".formatted(symlink.relativeTo(repoDir), symlinks.get(symlink), problem);
+        "symlink %s -> %s %s"
+            .formatted(symlink.relativeTo(repoDir), symlinks.get(symlink), problem);
     if (symlinks.size() > 1) {
       description += " (and %d more)".formatted(symlinks.size() - 1);
     }
