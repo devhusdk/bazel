@@ -257,9 +257,9 @@ One commit per PR, its head adapted to the base where needed.
 - Prefer IPv6 in the integration tests on macOS only if there is a route to IPv6 addresses (Python:
   #33836, shell and Java: #33923). macOS lists a default route for each tunnel interface, so tests
   that need the registry failed with "No route to host" on GitHub's macOS runners.
-- Share the fetched repos between the methods of launcher_test. Since the test harnesses disable the
-  repo contents cache (#31263), each Java method extracted the JDKs again, and the test took up to 893
-  of its 900 seconds on Windows.
+- Share the fetched repos between the methods of launcher_test and bazel_windows_symlinks_test. Since
+  the test harnesses disable the repo contents cache (#31263), each Java method extracted the JDKs
+  again, and the tests took up to 893 and 809 of their 900 seconds on Windows.
 - `bazel mod tidy --diff` (#31160, closed as stale, fixes #24263): print a diff of the module files
   that `tidy` would change, included ones too, and say whether `MODULE.bazel.lock` would change,
   without writing any of them. The exit code is 1 if something would change and 2 or more after an

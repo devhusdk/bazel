@@ -21,6 +21,10 @@ from src.test.py.bazel import test_base
 
 class BazelWindowsSymlinksTest(test_base.TestBase):
 
+  def setUp(self):
+    test_base.TestBase.setUp(self)
+    self.UsePrivateRepoContentsCache()
+
   def createProjectFiles(self):
     self.ScratchFile(
         'foo/BUILD',
