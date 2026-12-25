@@ -179,6 +179,9 @@ jobs:
           --build_tests_only --verbose_failures --copt=-w --host_copt=-w
           --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
           //src/test/py/bazel:launcher_test
+          //src/test/py/bazel:launcher_java_test
+          //src/test/py/bazel:launcher_python_test
+          //src/test/py/bazel:launcher_shell_test
           //src/tools/launcher:launcher_test
           //src/test/cpp:blaze_util_test
           //src/test/cpp/util:file_test

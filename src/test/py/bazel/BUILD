@@ -159,11 +159,39 @@ py_test(
     }),
 )
 
+py_library(
+    name = "launcher_test_base",
+    testonly = 1,
+    srcs = ["launcher_test_base.py"],
+    deps = [":test_base"],
+)
+
 py_test(
     name = "launcher_test",
     size = "large",
     srcs = ["launcher_test.py"],
-    deps = [":test_base"],
+    deps = [":launcher_test_base"],
+)
+
+py_test(
+    name = "launcher_java_test",
+    size = "large",
+    srcs = ["launcher_java_test.py"],
+    deps = [":launcher_test_base"],
+)
+
+py_test(
+    name = "launcher_python_test",
+    size = "large",
+    srcs = ["launcher_python_test.py"],
+    deps = [":launcher_test_base"],
+)
+
+py_test(
+    name = "launcher_shell_test",
+    size = "large",
+    srcs = ["launcher_shell_test.py"],
+    deps = [":launcher_test_base"],
 )
 
 py_test(
