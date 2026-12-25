@@ -1,4 +1,5 @@
-# Runs the sandbox tests of the changes below this commit on macOS and Windows. Never merged, not for a release.
+# Runs the sandbox tests of two changes on macOS, and the same tests without them. Never merged, not
+# for a release.
 name: test sandbox reuse
 
 on:
@@ -11,62 +12,80 @@ permissions:
 
 jobs:
   macos:
+    name: macos ${{ matrix.name }}
     runs-on: macos-15-intel
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Bazel's CI doesn't run shell tests on Intel Macs, so a failure here may not be ours.
+          - name: base
+            commit: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
+            new_tests: ""
+          # Restore inputs and directory permissions in a reused sandbox
+          - name: reuse
+            commit: 14527768f9f42065d148c7f180f97d7c948881e0
+            new_tests: >-
+              test_sandbox_reuse_does_not_empty_target_of_symlink
+              test_sandbox_reuse_does_not_move_runfiles_through_symlink
+              test_sandbox_reuse_restores_directory_permissions
+              test_sandbox_reuse_restores_empty_input
+              test_sandbox_reuse_restores_input_replaced_by_action
+              test_sandbox_reuse_restores_moved_directory
+          # Let another process delete the sandbox trash when the server shuts down
+          - name: trash
+            commit: 379324a9d7c3d6368129eb022c5d205c8995d875
+            new_tests: test_shared_sandbox_base_cleaned_after_shutdown
     env:
       ANDROID_HOME: ""
       ANDROID_NDK_HOME: ""
     steps:
       - uses: actions/checkout@v4
-      - uses: bazelbuild/setup-bazelisk@v3
-      - name: Sandbox and worker tests
-        run: |
-          tests=src/test/java/com/google/devtools/build/lib
-          bazel test --keep_going --verbose_failures --test_output=errors \
-            "//$tests/sandbox:SmallTests" "//$tests/worker:WorkerTests" \
-            //src/test/shell/integration:sandboxing_test
-          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/sandbox/SmallTests/test.log"
-          grep -E '^OK \([0-9]+ tests?\)' "bazel-testlogs/$tests/worker/WorkerTests/test.log"
-          # The tests that reuse a sandbox must have run, not been skipped.
-          for t in does_not_empty_target_of_symlink does_not_move_runfiles_through_symlink \
-              restores_directory_permissions restores_empty_input \
-              restores_input_replaced_by_action restores_moved_directory; do
-            grep -hE "PASSED.*: test_sandbox_reuse_$t\$" \
-              bazel-testlogs/src/test/shell/integration/sandboxing_test/shard_*/test.log
-          done
-      - uses: actions/upload-artifact@v4
-        if: failure()
         with:
-          name: testlogs-macos
+          ref: ${{ matrix.commit }}
+      # The runner has no IPv6, but netstat lists a default route for each tunnel interface. So
+      # testenv.sh makes the Bazel in the test prefer IPv6, and it fails with "No route to host".
+      # This commit, "Only prefer IPv6 in shell tests on macOS if there is a usable route", asks the
+      # kernel for a route instead. It only changes src/test/shell/testenv.sh.
+      - name: Only prefer IPv6 if there is a route
+        env:
+          FIX: 9a1fa921a31332401829885422c691ceef52e4bf
+        run: |
+          git fetch --depth=2 origin "$FIX"
+          git diff "$FIX^" "$FIX" | git apply
+          git diff --stat
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: sandboxing_test
+        env:
+          TESTS: "test_sandbox_reuse*:test_shared_sandbox_base*:test_runfiles_from_tests_get_reused*:test_sandbox_old_contents*:test_sandbox_base*"
+          NEW_TESTS: ${{ matrix.new_tests }}
+        run: |
+          # The flags of --config=ci-macos in .bazelrc that matter for this test, with paths of this
+          # runner, and the number of parallel tests from .bazelci/postsubmit.yml.
+          dir=$HOME/bazeltest
+          mkdir "$dir"
+          rc=0
+          bazel test --repository_cache="$dir/repo_cache" \
+            --test_env=REPOSITORY_CACHE="$dir/repo_cache" \
+            --test_env=TEST_INSTALL_BASE="$dir/install_base" \
+            --sandbox_writable_path="$dir" --sandbox_default_allow_network=true \
+            --local_test_jobs=2 --verbose_failures --test_output=errors \
+            --test_filter="$TESTS" //src/test/shell/integration:sandboxing_test || rc=$?
+          logs=(bazel-testlogs/src/test/shell/integration/sandboxing_test/shard_*/test.log)
+          sed $'s/\x1b\\[[0-9;]*m//g' "${logs[@]}" > all.log
+          grep -E '^(PASSED|FAILED): test_|^Skipping test|No route to host' all.log
+          if grep -q '^Add flags to prefer ipv6' all.log; then
+            echo "The test still prefers IPv6"
+            exit 1
+          fi
+          for t in $NEW_TESTS; do
+            grep -qx "PASSED: $t" all.log || { echo "Not passed: $t"; rc=1; }
+          done
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: testlogs-macos-${{ matrix.name }}
           path: bazel-testlogs/**/test.log
           if-no-files-found: ignore
-
-  # sandboxing_test doesn't run on Windows, which has no sandbox by default.
-  windows:
-    if: false
-    runs-on: windows-2022
-    timeout-minutes: 300
-    defaults:
-      run:
-        shell: bash
-    env:
-      ANDROID_HOME: ""
-      ANDROID_NDK_HOME: ""
-      BAZEL_SH: C:\msys64\usr\bin\bash.exe
-      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
-      MSYS2_ARG_CONV_EXCL: "//"
-    steps:
-      - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - name: Install MSYS2 tools
-        shell: pwsh
-        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
-      - uses: bazelbuild/setup-bazelisk@v3
-      - name: Sandbox and worker tests
-        run: |
-          tests=src/test/java/com/google/devtools/build/lib
-          bazel --output_user_root=C:/b test --keep_going --verbose_failures --test_output=errors \
-            "//$tests/sandbox:SmallTests" "//$tests/worker:WorkerTests"
-          logs=$(cygpath -u "$(bazel --output_user_root=C:/b info bazel-testlogs)")
-          grep -E '^OK \([0-9]+ tests?\)' "$logs/$tests/sandbox/SmallTests/test.log"
-          grep -E '^OK \([0-9]+ tests?\)' "$logs/$tests/worker/WorkerTests/test.log"
