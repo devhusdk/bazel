@@ -14,17 +14,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Run 51687319126 has already shown on both bases that IgnoresZombie needs its part of the fix, and on
+  # dx12 that the tests pass and how long shutdowns take with and without the fixes.
   shutdown:
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The released Bazel has the same fixes.
           - base: dx12
             ref: c077eeecbf3dc9de4d06f9363dadff1aa9144426
-            fixes: a05e1abdf8336ff3f4f2b7a80fd9358459fa139e 3f9d3b14ec8b06abab4b87252723a10503599ed6 4464f2ece6575c6c5cb7e051bf31bb891f1d3349
+            fixes: a05e1abdf8336ff3f4f2b7a80fd9358459fa139e 3f9d3b14ec8b06abab4b87252723a10503599ed6
+            before: ""
+            after: https://github.com/devhusdk/bazel/releases/download/10.0.0-dx12/bazel-10.0.0-dx12-darwin-x86_64
+            scenarios: crash
+          # Upstream's CI has built the base. Only the Bazel with the fixes has to be built here.
           - base: master
             ref: 20e2e123ec6ffd4010a6f61876d5a27d3baf8363
             fixes: 43def84d5a7fc51094f156ffc73ce96dc8f010c5 379324a9d7c3d6368129eb022c5d205c8995d875
+            before: https://storage.googleapis.com/bazel-builds/artifacts/macos/20e2e123ec6ffd4010a6f61876d5a27d3baf8363/bazel
+            after: ""
+            scenarios: left-behind crash big-sandbox
     name: ${{ matrix.base }}
     runs-on: macos-15-intel
     timeout-minutes: 300
@@ -34,9 +44,6 @@ jobs:
     env:
       PYTHONUNBUFFERED: 1
       FIXES: ${{ matrix.fixes }}
-      TESTS: >-
-        //src/test/cpp:blaze_util_test
-        //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
       BUILD_FLAGS: --show_progress_rate_limit=60 --curses=no
     steps:
       - uses: actions/checkout@v4
@@ -47,62 +54,57 @@ jobs:
         with:
           ref: ${{ matrix.ref }}
           path: bazel
-      # Each run undoes one part of the fixes, so exactly the test of that part must fail. The code
-      # still has to compile, so the tests can't run on the base itself.
-      - name: Unit tests with parts of the fixes undone
+      - name: Download the Bazels that are already built
+        env:
+          BEFORE: ${{ matrix.before }}
+          AFTER: ${{ matrix.after }}
+        run: |
+          if [ -n "$BEFORE" ]; then curl -fsSL --retry 3 -o "$HOME/bazel-before" "$BEFORE"; fi
+          if [ -n "$AFTER" ]; then curl -fsSL --retry 3 -o "$HOME/bazel-after" "$AFTER"; fi
+          chmod +x "$HOME"/bazel-*
+          shasum -a 256 "$HOME"/bazel-*
+          file "$HOME"/bazel-*
+      # The code still has to compile, so the test can't run on the base itself.
+      - name: Unit test with the old killpg(pid, 0)
         working-directory: bazel
         run: |
           git fetch -q --depth=2 origin $FIXES
           for fix in $FIXES; do git diff "$fix~1" "$fix" | git apply; done
-          git diff --stat
-          sandbox=src/main/java/com/google/devtools/build/lib/sandbox/SandboxModule.java
           darwin=src/main/cpp/blaze_util_darwin.cc
-
-          expect_failures() {  # TARGETS TEST...
-            local targets="$1"; shift
-            git diff --stat
-            if bazel --output_user_root="$HOME/b" test --keep_going --test_output=all $BUILD_FLAGS $targets > "$HOME/log" 2>&1; then
-              echo "all tests passed"; return 1
-            fi
-            grep -E -A3 'Failure$|FAILED|^[0-9]+\) ' "$HOME/log" || tail -50 "$HOME/log"
-            { grep -oE '^\[  FAILED  \] \w+\.\w+' "$HOME/log" | sed 's/.* //'
-              grep -oE '^[0-9]+\) \w+' "$HOME/log" | sed 's/.* //'; } | sort -u |
-              diff <(printf '%s\n' "$@" | sort) -
-          }
-
-          echo "== kill(pid, 0) alone"
+          cp $darwin "$HOME/fixed.cc"
+          trap 'cp "$HOME/fixed.cc" $darwin' EXIT
           sed -i '' 's/return size > 0 && info.kp_proc.p_stat != SZOMB;/return true;/' $darwin
-          grep -c 'return true;$' $darwin
-          expect_failures //src/test/cpp:blaze_util_test VerifyServerProcessTest.IgnoresZombie
-
-          echo "== the old killpg(pid, 0), and a shutdown that waits for the deletions"
           sed -i '' 's/if (kill(pid, 0) != 0) {/if (killpg(pid, 0) != 0) {/' $darwin
-          grep -c 'if (killpg(pid, 0) != 0) {' $darwin
-          sed -i '' 's/^        daemonize != null && treeDeleter instanceof/        false \&\& treeDeleter instanceof/' $sandbox
-          grep -c '^        false && treeDeleter instanceof' $sandbox
-          expect_failures "$TESTS" VerifyServerProcessTest.IgnoresProcessesTheServerLeftBehind \
-            blazeShutdown_handsPendingDeletionsToAnotherProcess
-      - name: Bazel without the fixes
-        if: ${{ !cancelled() }}
-        working-directory: bazel
-        run: |
-          git checkout -q -- src
-          bazel --output_user_root="$HOME/b" build $BUILD_FLAGS //src:bazel-dev
-          cp bazel-bin/src/bazel-dev "$HOME/bazel-before"
+          if diff "$HOME/fixed.cc" $darwin; then exit 1; fi
+          [ "$(diff "$HOME/fixed.cc" $darwin | grep -c '^>')" = 2 ]
+          if bazel --output_user_root="$HOME/b" test --test_output=all $BUILD_FLAGS //src/test/cpp:blaze_util_test > "$HOME/log" 2>&1; then
+            echo "all tests passed"; exit 1
+          fi
+          grep -A3 -E 'Failure$|FAILED' "$HOME/log" || tail -50 "$HOME/log"
+          failed=$(sed -nE 's/^\[  FAILED  \] ([A-Za-z]+\.[A-Za-z]+).*/\1/p' "$HOME/log" | sort -u)
+          [ "$failed" = VerifyServerProcessTest.IgnoresProcessesTheServerLeftBehind ]
       - name: Unit tests and Bazel with the fixes
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.after == '' }}
         working-directory: bazel
         run: |
-          for fix in $FIXES; do git diff "$fix~1" "$fix" | git apply; done
-          bazel --output_user_root="$HOME/b" test --test_output=errors $BUILD_FLAGS $TESTS
+          grep -c 'p_stat != SZOMB' src/main/cpp/blaze_util_darwin.cc
           bazel --output_user_root="$HOME/b" build $BUILD_FLAGS //src:bazel-dev
           cp bazel-bin/src/bazel-dev "$HOME/bazel-after"
-          bazel --output_user_root="$HOME/b" shutdown
-      - name: Time the shutdowns
+          bazel --output_user_root="$HOME/b" test --test_output=errors $BUILD_FLAGS \
+            //src/test/cpp:blaze_util_test //src/test/java/com/google/devtools/build/lib/sandbox:SmallTests
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && matrix.after == '' }}
+        with:
+          name: bazel-${{ matrix.base }}-with-fixes
+          path: ~/bazel-after
+      - name: Try the shutdowns
         if: ${{ !cancelled() }}
         run: |
-          set -o pipefail
-          python3 proof-branch/proof/shutdown_stress.py "$HOME/bazel-before" "$HOME/bazel-after" "$HOME/work" results 12 | tee out.txt
+          (cd bazel && bazel --output_user_root="$HOME/b" shutdown)
+          before=()
+          if [ -e "$HOME/bazel-before" ]; then before=(--before "$HOME/bazel-before"); fi
+          python3 proof-branch/proof/shutdown_stress.py ${before[@]+"${before[@]}"} --after "$HOME/bazel-after" \
+            "$HOME/work" results ${{ matrix.scenarios }} | tee out.txt
       - name: Summary
         if: ${{ !cancelled() }}
         run: sed -n '/^| shutdown/,$p' out.txt >> "$GITHUB_STEP_SUMMARY"

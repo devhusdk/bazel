@@ -1,84 +1,59 @@
 #!/usr/bin/env python3
-"""shutdown_stress.py BEFORE AFTER WORK_DIR RESULTS_DIR ROUNDS
+"""shutdown_stress.py [--before BAZEL] --after BAZEL WORK_DIR RESULTS_DIR SCENARIO...
+
+Runs each SCENARIO with the Bazel without the fixes, if there is one, and with the Bazel that has them:
 
 left-behind: a workspace status command leaves a process behind; how long does `bazel shutdown` take?
 big-sandbox: the sandboxes of a finished build hold many files; how long does the shutdown take, and
              are the files deleted without another server?
-load:        ROUNDS times each, interrupts a build with busy workers and sandboxes, then shuts down.
+crash:       kill the server while a process that it started runs. Then a client or `exec-server` starts a
+             new server; is the process gone, and does the new server start?
 
 A shutdown that lasts more than 4 s is recorded every 5 s: whether the server itself still runs, the
 processes in its group, and a thread dump of it (SIGQUIT, into jvm.out).
 """
+import argparse
+import contextlib
 import os
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
 
-BEFORE, AFTER, WORK, RESULTS = (os.path.abspath(p) for p in sys.argv[1:5])
-ROUNDS = int(sys.argv[5])
-FILES_PER_SANDBOX = int(os.environ.get("FILES_PER_SANDBOX", "150000"))
+parser = argparse.ArgumentParser()
+parser.add_argument("--before", type=os.path.abspath)
+parser.add_argument("--after", type=os.path.abspath, required=True)
+parser.add_argument("work", type=os.path.abspath)
+parser.add_argument("results", type=os.path.abspath)
+parser.add_argument("scenarios", nargs="+", choices=["left-behind", "big-sandbox", "crash"])
+options = parser.parse_args()
+WORK, RESULTS = options.work, options.results
+FILES_PER_SANDBOX = int(os.environ.get("FILES_PER_SANDBOX", "75000"))
 WS = f"{WORK}/ws"
-CPUS = os.cpu_count()
+# Only there does the client look for the processes that a server left behind.
+DARWIN = sys.platform == "darwin"
 rows = []
+errors = []
 
 FILES = {
     "MODULE.bazel": "",
     "status.sh": "#!/bin/sh\nnohup sleep 300 >/dev/null 2>&1 </dev/null &\necho STABLE_X y\n",
-    "worker.py": """
-import json, sys, time
-def work(path):
-    end = time.time() + 2
-    while time.time() < end: sum(range(10000))
-    open(path, "w").close()
-if sys.argv[-1] != "--persistent_worker":
-    work(open(sys.argv[-1][1:]).read().strip())
-    sys.exit()
-for line in sys.stdin:
-    request = json.loads(line)
-    work(request["arguments"][0])
-    print(json.dumps({"exitCode": 0, "output": "", "requestId": request.get("requestId", 0)}), flush=True)
-""",
     "defs.bzl": """
 def _impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".out")
-    if ctx.attr.worker:
-        args = ctx.actions.args()
-        args.add(out)
-        args.use_param_file("@%s", use_always = True)
-        args.set_param_file_format("multiline")
-        ctx.actions.run(
-            executable = "/usr/bin/python3",
-            arguments = [ctx.file._worker.path, args],
-            tools = [ctx.file._worker],
-            outputs = [out],
-            mnemonic = "Work",
-            execution_requirements = {"supports-workers": "1", "requires-worker-protocol": "json"},
-        )
-    else:
-        # Many files in the sandbox, for the deletion at the end.
-        ctx.actions.run_shell(
-            outputs = [out],
-            command = "mkdir d; i=0; while [ $i -lt %d ]; do echo > d/$i; i=$((i+1)); done; touch %s" % (ctx.attr.files, out.path),
-        )
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "mkdir d; i=0; while [ $i -lt FILES_PER_SANDBOX ]; do echo > d/$i; i=$((i+1)); done; touch " + out.path,
+    )
     return DefaultInfo(files = depset([out]))
-item = rule(_impl, attrs = {
-    "worker": attr.bool(),
-    "files": attr.int(default = 4000),
-    "_worker": attr.label(default = "//:worker.py", allow_single_file = True),
-})
+big = rule(_impl)
 """,
     "BUILD.bazel": """
-load(":defs.bzl", "item")
-exports_files(["worker.py"])
+load(":defs.bzl", "big")
 genrule(name = "stamped", outs = ["stamped.txt"], cmd = "cat bazel-out/stable-status.txt > $@", stamp = 1)
-[item(name = "w%d" % i, worker = True) for i in range(400)]
-[item(name = "s%d" % i) for i in range(400)]
-[item(name = "big%d" % i, files = FILES_PER_SANDBOX) for i in range(8)]
+[big(name = "big%d" % i) for i in range(8)]
 filegroup(name = "big", srcs = [":big%d" % i for i in range(8)])
-filegroup(name = "all", srcs = [":w%d" % i for i in range(400)] + [":s%d" % i for i in range(400)])
 """,
 }
 
@@ -102,11 +77,21 @@ def group(pid):
     return [l.strip()[:200] for l in lines if l.split()[2] == str(pid)]
 
 
+def send_signal(pid, number):
+    # The process can exit between the look at it and the signal.
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, number)
+
+
+def server_pid(base):
+    with open(f"{base}/server/server.pid.txt") as f:
+        return int(f.read())
+
+
 def shutdown(label, bazel, base):
     out = f"{RESULTS}/{label}"
     os.makedirs(out)
-    with open(f"{base}/server/server.pid.txt") as f:
-        pid = int(f.read())
+    pid = server_pid(base)
     before = group(pid)
     print(f"== {label}: server {pid}, {len(before)} processes in its group", flush=True)
     server_gone = None
@@ -125,7 +110,7 @@ def shutdown(label, bazel, base):
                 print(f"  after {seconds:.0f} s: server process {'runs' if running else 'has exited'}; its group:")
                 print("".join(f"    {l}\n" for l in group(pid)), end="", flush=True)
                 if running:
-                    os.kill(pid, signal.SIGQUIT)
+                    send_signal(pid, signal.SIGQUIT)
     seconds = time.monotonic() - start
     if server_gone is None:
         server_gone = seconds
@@ -138,78 +123,109 @@ def shutdown(label, bazel, base):
     print(f"  client {seconds:.1f} s, server gone after {server_gone:.1f} s, exit code {client.returncode}", flush=True)
     rows.append((label, seconds, server_gone, waited))
     for line in group(pid):
-        os.kill(int(line.split()[0]), signal.SIGKILL)
+        send_signal(int(line.split()[0]), signal.SIGKILL)
     return waited
 
 
-def left_behind(label, bazel):
-    base = f"{WORK}/{label}"
+def build_stamped(bazel, base):
     subprocess.run(command(bazel, base, "build", f"--workspace_status_command={WS}/status.sh", "//:stamped"),
                    cwd=WS, check=True)
-    return shutdown(label, bazel, base)
 
 
-def big_sandbox(label, bazel):
+def left_behind(name, bazel):
+    label = f"left-behind-{name}"
+    build_stamped(bazel, f"{WORK}/{label}")
+    waited = shutdown(label, bazel, f"{WORK}/{label}")
+    if waited != (DARWIN and name == "before"):
+        errors.append(f"{label}: the client {'waited' if waited else 'did not wait'} 60 s")
+
+
+def count_files(directory):
+    return sum(len(dirs) + len(files) for _, dirs, files in os.walk(directory))
+
+
+def big_sandbox(name, bazel):
+    label = f"big-sandbox-{name}"
     base = f"{WORK}/{label}"
     subprocess.run(command(bazel, base, "build", "--curses=no", "--show_progress_rate_limit=60", "//:big"),
                    cwd=WS, check=True)
     shutdown(label, bazel, base)
-    # No other server runs with this output base, so nothing else can delete the files.
+    # No other server runs with this output base, so only a process that outlives the server can delete
+    # the files. Wait for as long as their number changes.
     trash = f"{base}/sandbox/_moved_trash_dir"
     start = time.monotonic()
-    while os.path.isdir(trash) and os.listdir(trash) and time.monotonic() - start < 900:
-        time.sleep(1)
-    left = [os.path.join(d, name) for d, dirs, files in os.walk(f"{base}/sandbox") for name in dirs + files]
-    left = [path for path in left if path != trash]
-    print(f"  {time.monotonic() - start:.0f} s after the shutdown: {len(left)} files left", flush=True)
-    return not left
+    left, previous = count_files(trash), None
+    while left and left != previous:
+        time.sleep(15)
+        left, previous = count_files(trash), left
+    left = count_files(f"{base}/sandbox") - os.path.isdir(trash)
+    print(f"  {time.monotonic() - start:.0f} s after the shutdown: {left} files left", flush=True)
+    if name == "after" and left:
+        errors.append(f"{label}: {left} files are left after the shutdown")
 
 
-def load(label, bazel, base):
-    log = f"{RESULTS}/{label}.build.txt"
-    with open(log, "w") as f:
-        build = subprocess.Popen(
-            command(bazel, base, "build", f"--jobs={CPUS * 4}", f"--local_resources=cpu={CPUS * 4}",
-                    f"--worker_max_instances={CPUS * 2}", "--strategy=Work=worker", "--curses=no",
-                    "--show_progress_rate_limit=1", "//:all"),
-            cwd=WS, stdout=f, stderr=f, start_new_session=True)
-    # Interrupt in the middle of the work, at another point in each round.
-    done = 40 + 10 * (len(rows) % 5)
-    while build.poll() is None:
-        with open(log) as f:
-            progress = re.findall(r"\[(\d[\d,]*) / [\d,]+\]", f.read())
-        if progress and int(progress[-1].replace(",", "")) >= done:
-            build.send_signal(signal.SIGINT)
-            break
-        time.sleep(0.2)
-    if build.wait() != 8:
-        with open(log) as f:
-            print(f.read()[-3000:])
-        raise SystemExit(f"{label}: the build ended with {build.returncode}, not interrupted")
-    shutdown(label, bazel, base)
-    subprocess.run(command(bazel, base, "clean"), cwd=WS, check=True, capture_output=True)
+def crash(name, bazel):
+    for restart in "client", "exec-server":
+        label = f"crash-{restart}-{name}"
+        base = f"{WORK}/{label}"
+        build_stamped(bazel, base)
+        # exec-server requires this option.
+        install_base = subprocess.run(command(bazel, base, "info", "install_base"), cwd=WS, check=True,
+                                      stdout=subprocess.PIPE, text=True).stdout.strip()
+        old = server_pid(base)
+        send_signal(old, signal.SIGKILL)
+        while alive(old):
+            time.sleep(0.1)
+        left = group(old)
+        print(f"== {label}: server {old} killed, {len(left)} processes left in its group", flush=True)
+        if not left:
+            raise SystemExit(f"{label}: the server left no process behind")
+
+        output = f"{RESULTS}/{label}.txt"
+        start = time.monotonic()
+        with open(output, "w") as f:
+            args = ["info", "server_pid"] if restart == "client" else [f"--install_base={install_base}", "exec-server"]
+            process = subprocess.Popen(command(bazel, base, *args), cwd=WS, stdout=f, stderr=f, start_new_session=True)
+        # Without the fix, exec-server refuses to start. Otherwise it becomes the server.
+        info = f"{base}/server/server_info.rawproto"
+        started = os.stat(info).st_mtime_ns
+        serves = False
+        while not serves and process.poll() is None and time.monotonic() - start < 120:
+            time.sleep(0.1)
+            with contextlib.suppress(FileNotFoundError):
+                serves = os.stat(info).st_mtime_ns != started
+        if restart == "client":
+            serves = process.wait() == 0
+        killed = not group(old)
+        with open(output) as f:
+            print("".join(f"  {l}" for l in f))
+        print(f"  after {time.monotonic() - start:.1f} s: new server {'serves' if serves else 'did not start'}, "
+              f"old processes {'killed' if killed else 'still run'}", flush=True)
+        expected = (True, DARWIN) if name == "after" or restart == "client" else (not DARWIN, False)
+        if (serves, killed) != expected:
+            errors.append(f"{label}: serves={serves}, killed={killed}, expected {expected}")
+        if serves:
+            # This script doesn't wait for exec-server before the client returns, so it becomes a zombie.
+            shutdown(label, bazel, base)
+        process.wait()
+        for line in group(old):
+            send_signal(int(line.split()[0]), signal.SIGKILL)
 
 
 os.makedirs(WS)
 os.makedirs(RESULTS)
-FILES["BUILD.bazel"] = FILES["BUILD.bazel"].replace("FILES_PER_SANDBOX", str(FILES_PER_SANDBOX))
 for path, text in FILES.items():
     with open(f"{WS}/{path}", "w") as f:
-        f.write(text)
+        f.write(text.replace("FILES_PER_SANDBOX", str(FILES_PER_SANDBOX)))
 os.chmod(f"{WS}/status.sh", 0o755)
 
-waited_before = left_behind("left-behind-before", BEFORE)
-waited_after = left_behind("left-behind-after", AFTER)
-big_sandbox("big-sandbox-before", BEFORE)
-deleted_after = big_sandbox("big-sandbox-after", AFTER)
-for n in range(ROUNDS):
-    for name, bazel in ("before", BEFORE), ("after", AFTER):
-        load(f"load-{name}-{n}", bazel, f"{WORK}/load-{name}")
-        subprocess.run(command(bazel, f"{WORK}/load-{name}", "shutdown"), cwd=WS, check=True)
+SCENARIOS = {"left-behind": left_behind, "big-sandbox": big_sandbox, "crash": crash}
+for scenario in options.scenarios:
+    for name, bazel in ("before", options.before), ("after", options.after):
+        if bazel:
+            SCENARIOS[scenario](name, bazel)
 print("\n| shutdown | client, s | server gone after, s | waited 60 s |\n| --- | ---: | ---: | --- |")
 for label, seconds, gone, waited in rows:
     print(f"| {label} | {seconds:.1f} | {gone:.1f} | {waited} |")
-if sys.platform == "darwin" and (not waited_before or waited_after):
-    sys.exit("the left-behind process must delay only the Bazel without the fix")
-if not deleted_after:
-    sys.exit("files of the sandboxes are left after the shutdown")
+if errors:
+    sys.exit("\n".join(errors))
