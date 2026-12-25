@@ -655,6 +655,10 @@ Filed upstream:
   its place in the worker pool stayed in use, so with `--keep_going` the other actions had to do
   without them. If the request was waiting in the queue, the action that had just released its
   resources got the error, and the others in the queue could wait forever.
+- Keep the exit code of external dependency errors in `mod`, `fetch` and `vendor` (#34007, issue
+  #34006). With `--lockfile_mode=error` and an outdated lockfile entry of a module extension, they
+  exited with 2, not 48 as `build` does, and `mod` exited with 37 if the hash of a registry file was
+  missing or a registry couldn't be reached. Adapted: the tests also run `mod tidy --diff`.
 
 Not filed yet:
 

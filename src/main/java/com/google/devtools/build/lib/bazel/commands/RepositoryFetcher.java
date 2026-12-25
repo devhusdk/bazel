@@ -33,6 +33,7 @@ import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import java.util.List;
+import javax.annotation.Nullable;
 import net.starlark.java.eval.EvalException;
 
 /** Fetches repositories for commands. */
@@ -92,7 +93,7 @@ final class RepositoryFetcher {
           e != null && e.getMessage() != null
               ? e.getMessage()
               : "Unexpected error during repository fetching.";
-      throw new RepositoryFetcherException(errorMessage);
+      throw new RepositoryFetcherException(errorMessage, e);
     }
     return evaluationResult;
   }
@@ -138,6 +139,10 @@ final class RepositoryFetcher {
   static class RepositoryFetcherException extends Exception {
     public RepositoryFetcherException(String message) {
       super(message);
+    }
+
+    public RepositoryFetcherException(String message, @Nullable Exception cause) {
+      super(message, cause);
     }
   }
 }
