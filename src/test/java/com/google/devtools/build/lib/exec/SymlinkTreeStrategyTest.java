@@ -69,7 +69,11 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
     StoredEventHandler eventHandler = new StoredEventHandler();
 
     when(context.getContext(SymlinkTreeActionContext.class))
-        .thenReturn(new SymlinkTreeStrategy(outputService, TestConstants.WORKSPACE_NAME));
+        .thenReturn(
+            new SymlinkTreeStrategy(
+                outputService,
+                TestConstants.WORKSPACE_NAME,
+                new SharedRunfilesCopies(getExecRoot().getChild("copies"))));
     when(context.getInputPath(any())).thenAnswer((i) -> ((Artifact) i.getArgument(0)).getPath());
     when(context.getPathResolver()).thenReturn(ArtifactPathResolver.IDENTITY);
     when(context.getEventHandler()).thenReturn(eventHandler);
@@ -138,7 +142,11 @@ public final class SymlinkTreeStrategyTest extends BuildViewTestCase {
     StoredEventHandler eventHandler = new StoredEventHandler();
 
     when(context.getContext(SymlinkTreeActionContext.class))
-        .thenReturn(new SymlinkTreeStrategy(outputService, TestConstants.WORKSPACE_NAME));
+        .thenReturn(
+            new SymlinkTreeStrategy(
+                outputService,
+                TestConstants.WORKSPACE_NAME,
+                new SharedRunfilesCopies(getExecRoot().getChild("copies"))));
     when(context.getInputPath(any())).thenAnswer((i) -> ((Artifact) i.getArgument(0)).getPath());
     when(context.getEventHandler()).thenReturn(eventHandler);
     // Only used on Windows, where the runfiles are inputs of the action.

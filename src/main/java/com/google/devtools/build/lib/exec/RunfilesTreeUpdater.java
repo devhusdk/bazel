@@ -42,6 +42,7 @@ import javax.annotation.concurrent.ThreadSafe;
 public class RunfilesTreeUpdater {
   private final Path execRoot;
   private final ExtendedEventHandler eventHandler;
+  private final SharedRunfilesCopies sharedCopies;
 
   /**
    * Deduplicates multiple attempts to update the same runfiles tree.
@@ -56,9 +57,11 @@ public class RunfilesTreeUpdater {
   private final ConcurrentHashMap<PathFragment, CompletableFuture<Boolean>> updatedTrees =
       new ConcurrentHashMap<>();
 
-  public RunfilesTreeUpdater(Path execRoot, ExtendedEventHandler eventHandler) {
+  public RunfilesTreeUpdater(
+      Path execRoot, ExtendedEventHandler eventHandler, SharedRunfilesCopies sharedCopies) {
     this.execRoot = execRoot;
     this.eventHandler = eventHandler;
+    this.sharedCopies = sharedCopies;
   }
 
   /**
@@ -145,7 +148,8 @@ public class RunfilesTreeUpdater {
         execRoot.getRelative(RunfilesSupport.outputManifestExecPath(tree.getExecPath()));
 
     SymlinkTreeHelper helper =
-        new SymlinkTreeHelper(inputManifest, outputManifest, runfilesDir, tree.getWorkspaceName());
+        new SymlinkTreeHelper(
+            inputManifest, outputManifest, runfilesDir, tree.getWorkspaceName(), sharedCopies);
 
     if (!runfilesDir.exists()) {
       runfilesDir.createDirectoryAndParents();

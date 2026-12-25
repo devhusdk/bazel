@@ -53,6 +53,7 @@ public final class SymlinkTreeHelper {
   private final Path outputManifest;
   private final Path symlinkTreeRoot;
   private final String workspaceName;
+  private final SharedRunfilesCopies sharedCopies;
 
   /**
    * Creates SymlinkTreeHelper instance. Can be used independently of SymlinkTreeAction.
@@ -61,9 +62,15 @@ public final class SymlinkTreeHelper {
    * @param outputManifest path to the output runfiles manifest
    * @param symlinkTreeRoot the root of the symlink tree to be created
    * @param workspaceName the name of the workspace, used to create the workspace subdirectory
+   * @param sharedCopies the copies of files in other runfiles trees, used if the file system
+   *     emulates symlinks to files with copies
    */
   public SymlinkTreeHelper(
-      Path inputManifest, Path outputManifest, Path symlinkTreeRoot, String workspaceName) {
+      Path inputManifest,
+      Path outputManifest,
+      Path symlinkTreeRoot,
+      String workspaceName,
+      SharedRunfilesCopies sharedCopies) {
     // Do not indirect paths through overlay filesystems (such as the action filesystem or a
     // snapshotting filesystem), for a few reasons:
     // (1) we always want to create the symlinks on disk, even if the overlay filesystem creates
@@ -79,6 +86,7 @@ public final class SymlinkTreeHelper {
     this.outputManifest = outputManifest.forHostFileSystem();
     this.symlinkTreeRoot = symlinkTreeRoot.forHostFileSystem();
     this.workspaceName = workspaceName;
+    this.sharedCopies = sharedCopies;
   }
 
   /** The target of a symlink in the tree. */
@@ -110,6 +118,7 @@ public final class SymlinkTreeHelper {
         symlinkMap,
         (path) -> new SymlinkTarget(path, SymlinkTargetType.UNSPECIFIED),
         (path) -> path,
+        (path) -> false,
         (path) -> false);
   }
 
@@ -134,7 +143,21 @@ public final class SymlinkTreeHelper {
         (artifact) -> getRunfilesTarget(artifact, inputMetadataProvider),
         Artifact::getExecPath,
         // Junctions to tree artifacts can be created in advance, unresolved symlinks may dangle.
-        (artifact) -> !artifact.isDirectory() && !artifact.isSymlink());
+        (artifact) -> !artifact.isDirectory() && !artifact.isSymlink(),
+        SymlinkTreeHelper::canShareCopy);
+  }
+
+  /**
+   * Returns whether the runfiles trees can share one read-only copy of the file.
+   *
+   * <p>Source files of the main repository are excluded, since tests may edit their test data or a
+   * copy of it that has the same attributes. They are usually small. Action outputs are read-only
+   * anyway, and nothing should edit an external repository.
+   */
+  private static boolean canShareCopy(Artifact artifact) {
+    return !artifact.isSymlink()
+        && !artifact.isDirectory()
+        && (!artifact.isSourceArtifact() || artifact.getRoot().isExternal());
   }
 
   private static SymlinkTarget getRunfilesTarget(
@@ -174,13 +197,15 @@ public final class SymlinkTreeHelper {
    *     the file at the target path, if the key identifies that path
    * @param mustExistFn returns whether the tree is incomplete if the target doesn't exist, unless
    *     its type is {@link SymlinkTargetType#DIRECTORY}
+   * @param canShareCopyFn returns whether a copy of the target can be shared with other trees
    * @return whether the tree is complete, see {@link #createRunfilesSymlinks}
    */
   private <T> boolean createSymlinks(
       Map<PathFragment, T> symlinkMap,
       TargetFunction<T> targetFn,
       Function<T, PathFragment> digestCacheKeyFn,
-      Predicate<T> mustExistFn)
+      Predicate<T> mustExistFn,
+      Predicate<T> canShareCopyFn)
       throws ExecException {
     // Our strategy is to minimize mutating file system operations as much as possible. Ideally, if
     // there is an existing symlink tree with the expected contents, we don't make any changes. Our
@@ -231,7 +256,7 @@ public final class SymlinkTreeHelper {
       }
       CopiedTreeChecker<T> copiedTreeChecker =
           requiresExistingFileTargets()
-              ? new CopiedTreeChecker<>(targetFn, digestCacheKeyFn, mustExistFn)
+              ? new CopiedTreeChecker<>(targetFn, digestCacheKeyFn, mustExistFn, canShareCopyFn)
               : null;
       root.syncTreeRecursively(symlinkTreeRoot, targetFn, copiedTreeChecker);
       createWorkspaceSubdirectory();
@@ -323,22 +348,32 @@ public final class SymlinkTreeHelper {
     }
     FileStatus targetStat = target.statIfFound();
     // Fast digests aren't used as they come from extended attributes, which Windows doesn't have.
-    return targetStat != null
-        && targetStat.isFile()
-        && copyStat.getSize() == targetStat.getSize()
-        && Arrays.equals(
-            DigestUtils.manuallyComputeDigest(copy, copyStat),
-            DigestUtils.manuallyComputeDigest(targetDigestCacheKey, target, targetStat));
+    if (targetStat == null
+        || !targetStat.isFile()
+        || copyStat.getSize() != targetStat.getSize()) {
+      return false;
+    }
+    byte[] targetDigest =
+        DigestUtils.manuallyComputeDigest(targetDigestCacheKey, target, targetStat);
+    byte[] copyDigest;
+    try {
+      copyDigest = DigestUtils.manuallyComputeDigest(copy, copyStat);
+    } catch (IOException e) {
+      // It is unknown what the copy contains, so it has to be replaced.
+      return false;
+    }
+    return Arrays.equals(copyDigest, targetDigest);
   }
 
   /**
-   * Determines which entries of an existing tree can be kept on a file system that emulates
-   * symlinks to regular files with copies (see {@link #requiresExistingFileTargets}).
+   * Creates the entries of a tree, and determines which existing ones can be kept, on a file system
+   * that emulates symlinks to regular files with copies (see {@link #requiresExistingFileTargets}).
    */
   private final class CopiedTreeChecker<T> {
     private final TargetFunction<T> targetFn;
     private final Function<T, PathFragment> digestCacheKeyFn;
     private final Predicate<T> mustExistFn;
+    private final Predicate<T> canShareCopyFn;
 
     /**
      * Whether the links in the tree are known to be junctions. The output manifest is linked in the
@@ -354,11 +389,13 @@ public final class SymlinkTreeHelper {
     CopiedTreeChecker(
         TargetFunction<T> targetFn,
         Function<T, PathFragment> digestCacheKeyFn,
-        Predicate<T> mustExistFn)
+        Predicate<T> mustExistFn,
+        Predicate<T> canShareCopyFn)
         throws IOException {
       this.targetFn = targetFn;
       this.digestCacheKeyFn = digestCacheKeyFn;
       this.mustExistFn = mustExistFn;
+      this.canShareCopyFn = canShareCopyFn;
       this.linksAreJunctions = outputManifest.isFile(Symlinks.NOFOLLOW);
     }
 
@@ -374,10 +411,9 @@ public final class SymlinkTreeHelper {
       SymlinkTarget symlinkTarget = targetFn.get(value);
       Path target = entry.getParentDirectory().getRelative(symlinkTarget.path());
       if (type == Dirent.Type.FILE) {
-        PathFragment key = digestCacheKeyFn.apply(value);
-        // The exec path of an unresolved symlink doesn't identify the file it points to.
-        return isUpToDateCopy(
-            entry, target, target.asFragment().endsWith(key) ? key : target.asFragment());
+        PathFragment key = getDigestCacheKey(value, target.asFragment());
+        return (canShareCopyFn.test(value) && sharedCopies.isLinkToCopy(entry, target, key))
+            || isUpToDateCopy(entry, target, key);
       }
       // A junction to a file was created while the file didn't exist yet and can't be used to
       // access it.
@@ -386,6 +422,27 @@ public final class SymlinkTreeHelper {
       }
       checkLinked(entry, value, symlinkTarget);
       return true;
+    }
+
+    /** Returns the key under which the digest of the file at the target path is cached. */
+    private PathFragment getDigestCacheKey(T value, PathFragment targetPath) {
+      PathFragment execPath = digestCacheKeyFn.apply(value);
+      // The exec path of an unresolved symlink doesn't identify the file it points to, and that of
+      // a file in an external repository isn't part of its path with
+      // --experimental_sibling_repository_layout.
+      return targetPath.endsWith(execPath) ? execPath : targetPath;
+    }
+
+    /** Creates the entry for the given value. */
+    void create(Path entry, T value) throws IOException {
+      SymlinkTarget target = targetFn.get(value);
+      if (canShareCopyFn.test(value)) {
+        sharedCopies.create(
+            entry, target.path(), target.type(), getDigestCacheKey(value, target.path()));
+      } else {
+        entry.createSymbolicLink(target.path(), target.type());
+      }
+      checkLinked(entry, value, target);
     }
 
     /** Checks whether an entry that was created or kept can be used to access its target. */
@@ -429,8 +486,8 @@ public final class SymlinkTreeHelper {
      * Makes the directory at the given path match this node.
      *
      * @param targetFn computes the target of a symlink from its value
-     * @param copiedTreeChecker checks the entries if the file system emulates symlinks to regular
-     *     files with copies, null if it supports symlinks
+     * @param copiedTreeChecker checks and creates the entries if the file system emulates
+     *     symlinks to regular files with copies, null if it supports symlinks
      */
     void syncTreeRecursively(
         Path at, TargetFunction<T> targetFn, @Nullable CopiedTreeChecker<T> copiedTreeChecker)
@@ -495,12 +552,11 @@ public final class SymlinkTreeHelper {
         T value = entry.getValue();
         if (value == null) {
           FileSystemUtils.createEmptyFile(next);
+        } else if (copiedTreeChecker != null) {
+          copiedTreeChecker.create(next, value);
         } else {
           SymlinkTarget target = targetFn.get(value);
           next.createSymbolicLink(target.path(), target.type());
-          if (copiedTreeChecker != null) {
-            copiedTreeChecker.checkLinked(next, value, target);
-          }
         }
       }
       for (Map.Entry<String, Directory<T>> entry : directories.entrySet()) {

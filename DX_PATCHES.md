@@ -385,6 +385,18 @@ Filed upstream:
   A stamp file, which is deleted by such an update, makes the action behind `--build_runfile_links`
   run again after it. #33718 instead evaluates that action for every tree in every build, on all
   platforms.
+- Share the copies of files between runfiles trees (Windows without `--windows_enable_symlinks`).
+  Each tree had its own copy of each file. From the log of a Linux build with about 2,300 trees that
+  is 170 GB, or 34 GB if each file were copied once (calculated). Now there is one copy per digest
+  and modification time in `bazel-out/_tmp/runfiles`, and the trees get hard links to it, never to
+  the original, so a program that writes to a runfile can't change a source file or an output. The
+  digest of a copy is checked before each use, and copies without links are deleted when the server
+  is idle. A copy that can't be read or replaced because a program has it open is skipped. The
+  copies are read-only, also those of files from external repositories, which were writable before;
+  source files of the main repository are still copied to each tree. Needs #33883 (deleting hard
+  links). Differs from the branch for master (devhusdk/bazel branch `link-copied-runfiles`, no
+  upstream PR yet) because of #33942 above, which keeps copies that are up to date: a link is
+  recognized by being the same file as the shared copy, so it isn't read again for each tree.
 - Rewinding an action waits for path mapped spawns that are copying its outputs and keeps later ones
   from reusing them (#33652). Before, such a copy could miss files that rewinding deleted meanwhile.
   With the patch for #33652 above, which keeps executions for reuse until the end of the build if

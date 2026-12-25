@@ -55,10 +55,13 @@ public final class SymlinkTreeStrategy implements SymlinkTreeActionContext {
 
   private final OutputService outputService;
   private final String workspaceName;
+  private final SharedRunfilesCopies sharedCopies;
 
-  public SymlinkTreeStrategy(OutputService outputService, String workspaceName) {
+  public SymlinkTreeStrategy(
+      OutputService outputService, String workspaceName, SharedRunfilesCopies sharedCopies) {
     this.outputService = outputService;
     this.workspaceName = workspaceName;
+    this.sharedCopies = sharedCopies;
   }
 
   @Override
@@ -217,6 +220,7 @@ public final class SymlinkTreeStrategy implements SymlinkTreeActionContext {
         actionExecutionContext.getInputPath(action.getInputManifest()),
         actionExecutionContext.getInputPath(action.getOutputManifest()),
         actionExecutionContext.getInputPath(action.getOutputManifest()).getParentDirectory(),
-        workspaceName);
+        workspaceName,
+        sharedCopies);
   }
 }
