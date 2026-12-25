@@ -22,7 +22,9 @@ import com.google.devtools.build.lib.vfs.FileSystem;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
+import com.google.devtools.build.lib.vfs.SymlinkTargetType;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
+import java.io.IOException;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -89,6 +91,52 @@ public final class RepositoryUtilsTest {
 
     assertThat(result.safeForLocalCache()).isTrue();
     assertThat(result.safeForRemoteCache()).isFalse();
+  }
+
+  @Test
+  public void replantSymlinks_symlinkReplacedWithCopy_describesSymlink() throws Exception {
+    var fs =
+        new InMemoryFileSystem(DigestHashFunction.SHA256) {
+          // Like the Windows file system does by default.
+          @Override
+          public void createSymbolicLink(
+              PathFragment linkPath, PathFragment targetFragment, SymlinkTargetType type)
+              throws IOException {
+            Path link = getPath(linkPath);
+            Path target = link.getParentDirectory().getRelative(targetFragment);
+            if (target.isFile()) {
+              FileSystemUtils.copyFile(target, link);
+            } else {
+              super.createSymbolicLink(linkPath, targetFragment, type);
+            }
+          }
+        };
+    Path workspace = fs.getPath("/workspace");
+    workspace.createDirectoryAndParents();
+    Path externalRoot = fs.getPath("/output_base/external");
+    Path repoDir = externalRoot.getChild("repo");
+    repoDir.createDirectoryAndParents();
+    Path target = externalRoot.getRelative("other/file");
+    target.getParentDirectory().createDirectoryAndParents();
+    // The target doesn't exist yet, so this creates a symlink. Replanting it creates a copy.
+    Path link = repoDir.getChild("link");
+    link.createSymbolicLink(target.asFragment());
+    FileSystemUtils.writeContent(target, UTF_8, "contents");
+    assertThat(link.isSymbolicLink()).isTrue();
+
+    var result =
+        RepositoryUtils.replantSymlinks(
+            repoDir,
+            workspace,
+            externalRoot,
+            PathFragment.EMPTY_FRAGMENT,
+            /* replantSymlinksIntoMainRepo= */ false);
+
+    assertThat(FileSystemUtils.readContent(link, UTF_8)).isEqualTo("contents");
+    assertThat(result.localCacheObstacle().get())
+        .matches("symlink link -> .*other/file isn't portable");
+    assertThat(result.remoteCacheObstacle().get())
+        .matches("symlink link -> .*other/file doesn't resolve within the repo");
   }
 
   @Test
