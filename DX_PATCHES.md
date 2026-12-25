@@ -696,6 +696,12 @@ Kept until the base has the upstream fix, which needs master code that the base 
   materializing a repo for `ctx.path`. Upstream: #31452 (#30218), or #30451. Both conflict with
   the base's remote repo contents cache overlay, which master has since rewritten. Replace this with
   #31452 once the base has that rewrite.
+- When that retry looks up the repo again, don't use an entry whose files the remote cache has lost.
+  A cache that doesn't check action results still serves it, so every retry failed with exit code 39
+  and the repo was never fetched. The server remembers the digest of the repo's `Tree` until a fetch
+  has uploaded the files again; without uploads, it fetches the repo until it exits. #30451 has the
+  same check, by repo name. Unlike #33001, this adds no request to a cache hit. Drop it together with
+  the patch above.
 - Load all Starlark flags of a command together, so flags in different repos share one fetch
   round (devhusdk/bazel#119, events fix devhusdk/bazel#121). bazelbuild/bazel#33354 from another
   author parses them in one Skyframe evaluation, and #33661 keeps that rejecting flags from
