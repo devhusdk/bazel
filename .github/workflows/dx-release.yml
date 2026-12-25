@@ -184,6 +184,7 @@ jobs:
           //src/test/cpp/util:file_test
           //src/test/native/windows:file_test
           //src/test/java/com/google/devtools/build/lib/vfs:VfsWindowsTests
+          //src/test/java/com/google/devtools/build/lib/bazel/repository:RepositoryTests
           //src/test/java/com/google/devtools/build/lib/bazel/repository/decompressor:DecompressorTests
           //src/test/java/com/google/devtools/build/lib/sandbox:HardlinkSandboxedSpawnRunnerTest
           //src/test/java/com/google/devtools/build/lib/bazel/rules:BazelStrategyModuleTest
@@ -192,6 +193,7 @@ jobs:
           //src/test/java/com/google/devtools/build/lib/worker:WorkerTests
           //src/test/java/com/google/devtools/build/lib/windows:windows-tests
           //src/test/py/bazel:bazel_windows_symlinks_test
+          //src/test/py/bazel:remote_repo_contents_cache_rewinding_test
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
