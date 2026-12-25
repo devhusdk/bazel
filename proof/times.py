@@ -14,7 +14,7 @@ tree, binary, module, out = sys.argv[1:5]
 tree, binary, out = map(os.path.abspath, (tree, binary, out))
 os.makedirs(os.path.join(out, 't'), exist_ok=True)
 manifest = os.path.join(out, 'MANIFEST')
-with open(manifest, 'w', encoding='utf-8') as f:
+with open(manifest, 'w', encoding='utf-8', newline='\n') as f:
   for k, v in [
       ('io_bazel/src/bazel', binary),
       (
@@ -122,6 +122,7 @@ test = importlib.import_module(module)
 for n, v in list(vars(test).items()):
   if isinstance(v, type) and issubclass(v, test_base.TestBase):
     globals()[n] = v
+del n, v
 sys.argv = [sys.argv[0]] + sys.argv[5:]
 try:
   test_base.absltest.main()
