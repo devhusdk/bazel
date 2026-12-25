@@ -261,6 +261,11 @@ One commit per PR, its head adapted to the base where needed.
 - Share the fetched repos between the methods of launcher_test and bazel_windows_symlinks_test. Since
   the test harnesses disable the repo contents cache (#31263), each Java method extracted the JDKs
   again, and the tests took up to 893 and 809 of their 900 seconds on Windows.
+- Split launcher_test by the language of the launcher: launcher_java_test, launcher_python_test and
+  launcher_shell_test run beside it. Its 17 methods each have their own server and ran in a row.
+- Patch rules_python 1.9.3 for Bazel's own build and the Python integration tests: on Windows its
+  build_data_writer.ps1 took 12 to 19 seconds for each Python target, as PowerShell analyzed all
+  installed modules to find the first command. Drop it with rules_python 2.6.0.
 - `bazel mod tidy --diff` (#31160, closed as stale, fixes #24263): print a diff of the module files
   that `tidy` would change, included ones too, and say whether `MODULE.bazel.lock` would change,
   without writing any of them. The exit code is 1 if something would change and 2 or more after an
