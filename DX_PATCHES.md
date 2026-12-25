@@ -604,6 +604,8 @@ Filed upstream:
   (#33988). `jq -r '.traceEvents[] | select(.cat == "Fetching repository" and .ph == "i") | .name'`
   lists the reasons. Changed environment variables are named without their values, also in the
   warnings about outdated vendored and remotely cached repos.
+  The symlink that makes a repo uncacheable is named with the target it had before replanting, since
+  replanting can replace it with a copy of its target on Windows. Up to dx13, the fetch failed then.
 - Let the background process of `clean --async` delete the sandbox trash when the server shuts down
   (#33999). The server waited until all of it was deleted, and the client killed the server after 60
   seconds. The server still waits on Windows, or if that process can't be started.
@@ -688,10 +690,6 @@ Not filed yet:
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
   a read-only one, is used without a lease. Belongs to #33172.
-- Report a symlink that makes a repo uncacheable by the target it had, instead of reading it again
-  after replanting. Without support for symlinks to files, as on Windows by default, replanting can
-  replace it with a copy of its target, and the fetch failed with "Failed to rewrite symlinks under
-  ...: ... is not a symlink". Belongs to #33988, which has the same error.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
