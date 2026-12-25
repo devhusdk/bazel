@@ -33,7 +33,8 @@ Cherry-picked as they are; drop each once a release carries it.
   cache (#31473), so that `bazel run` finds them. 9.4.0 has it.
 - Deflake the upload cancellation tests of RemoteTests (#31283, 932dc25974).
 - Use unique in-process server names in each RemoteModuleTest test case (adc5f21176).
-- Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb).
+- Run remote_repo_contents_cache_test in 8 shards (cfcfebb5eb), and the tests for lost repo files,
+  which were split off from it, in 4.
 - Bound the backlog of asynchronous sandbox deletions to 256 trees (#31886); past that, an action
   deletes its own tree.
 - Store targets in in-memory sandbox stash contents relative to the exec root (#32392).
