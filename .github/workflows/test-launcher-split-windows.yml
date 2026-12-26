@@ -1,0 +1,42 @@
+name: launcher tests on Windows
+
+on:
+  push:
+    branches: [test-launcher-split-windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  test-windows:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      BAZEL_SH: C:\msys64\usr\bin\bash.exe
+      BAZEL_VC: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install MSYS2 tools
+        run: C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed zip unzip patch diffutils
+      # The image's default JAVA_HOME is JDK 8, and launcher_test's inner builds run java_binary
+      # with @local_jdk from it, which can't load the Java 11 class files they compile.
+      - name: Use JDK 21 for local_jdk
+        run: |
+          if (-not $env:JAVA_HOME_21_X64) { throw "JAVA_HOME_21_X64 is not set on this image" }
+          "JAVA_HOME=$env:JAVA_HOME_21_X64" >> $env:GITHUB_ENV
+      - uses: bazelbuild/setup-bazelisk@v3
+      - name: Test
+        shell: bash
+        run: >-
+          bazel --output_user_root=C:/b test --test_output=all --keep_going
+          --build_tests_only --verbose_failures --copt=-w --host_copt=-w
+          --test_env=BAZEL_SH --test_env=BAZEL_VC --test_env=JAVA_HOME
+          //src/test/py/bazel:launcher_test
+          //src/test/py/bazel:launcher_java_test
+          //src/test/py/bazel:launcher_python_test
+          //src/test/py/bazel:launcher_shell_test

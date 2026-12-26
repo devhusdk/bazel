@@ -748,3 +748,25 @@ class TestBase(absltest.TestCase):
       os.remove(path)
       os.makedirs(path)
     return path
+
+
+def _Timed(name):
+  real = getattr(TestBase, name)
+
+  def Run(self, *args, **kwargs):
+    start = time.monotonic()
+    try:
+      return real(self, *args, **kwargs)
+    finally:
+      what = ' '.join(args[0])[:90] if args else ''
+      print(
+          'TIME %6.1fs %s %s %s'
+          % (time.monotonic() - start, self._testMethodName, name, what),
+          flush=True,
+      )
+
+  setattr(TestBase, name, Run)
+
+
+for _name in ('setUp', 'RunBazel', 'tearDown'):
+  _Timed(_name)
