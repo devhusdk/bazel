@@ -189,14 +189,19 @@ java_library(
 java_library(
     name = "hardlink_sandbox",
     srcs = [
+        "HardlinkSandboxStash.java",
         "HardlinkSandboxedSpawnRunner.java",
         "HardlinkSandboxedStrategy.java",
+        "StashingHardlinkedSandboxedSpawn.java",
     ],
     deps = [
         ":abstract_sandbox_spawn_runner",
         ":sandbox_helpers",
         ":sandboxed_spawns",
         "//src/main/java/com/google/devtools/build/lib/actions",
+        "//src/main/java/com/google/devtools/build/lib/actions:action_input",
+        "//src/main/java/com/google/devtools/build/lib/actions:file_metadata",
+        "//src/main/java/com/google/devtools/build/lib/actions:virtual_action_input",
         "//src/main/java/com/google/devtools/build/lib/exec:abstract_spawn_strategy",
         "//src/main/java/com/google/devtools/build/lib/exec:execution_options",
         "//src/main/java/com/google/devtools/build/lib/exec:spawn_runner",
@@ -205,7 +210,9 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/runtime:blaze_command_cluster",
         "//src/main/java/com/google/devtools/build/lib/vfs",
         "//src/main/java/com/google/devtools/build/lib/vfs:pathfragment",
+        "//third_party/java/guava:base",
         "//third_party/java/guava:collect",
+        "//third_party/java/jsr305_annotations",
     ],
 )
 

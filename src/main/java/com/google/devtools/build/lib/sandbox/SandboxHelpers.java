@@ -681,7 +681,7 @@ public final class SandboxHelpers {
    * Returns the permissions that Bazel creates sandbox directories with. They are taken from the
    * parent directory of {@code root}, as an action may have changed those of {@code root}.
    */
-  private static int getSandboxDirPermissions(Path root) throws IOException {
+  static int getSandboxDirPermissions(Path root) throws IOException {
     return root.getParentDirectory().stat().getPermissions();
   }
 
@@ -689,7 +689,7 @@ public final class SandboxHelpers {
    * Undoes any change an action made to the permissions of a sandbox directory. This has to happen
    * before accessing its entries, which the changed permissions may not allow.
    */
-  private static void restorePermissions(Path dir, FileStatus stat, int dirPermissions)
+  static void restorePermissions(Path dir, FileStatus stat, int dirPermissions)
       throws IOException {
     if (stat.getPermissions() != dirPermissions) {
       dir.chmod(dirPermissions);

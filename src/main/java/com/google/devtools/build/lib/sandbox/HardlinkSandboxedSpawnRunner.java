@@ -16,8 +16,11 @@ package com.google.devtools.build.lib.sandbox;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.devtools.build.lib.actions.ActionInput;
+import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.Spawn;
 import com.google.devtools.build.lib.actions.Spawns;
+import com.google.devtools.build.lib.actions.VirtualActionInput;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.exec.local.LocalEnvProvider;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
@@ -26,6 +29,8 @@ import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import java.io.IOException;
+import java.util.SortedMap;
+import javax.annotation.Nullable;
 
 /**
  * Runs a spawn in its own execution root that links to the files in the main execution root. On
@@ -38,13 +43,24 @@ import java.io.IOException;
  * paths are rewritten by a {@link com.google.devtools.build.lib.actions.PathMapper}, which can't
  * run in the main execution root, can still run locally. As the inputs resolve to hard links in
  * the sandbox, tools that resolve symlinks stay inside it, and Windows needs no symlink privilege.
+ *
+ * <p>Creating thousands of hard links can take longer than the spawn itself on Windows, so the
+ * execution roots are reused during a command; see {@link HardlinkSandboxStash}.
  */
 final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
+
+  /**
+   * Spawns of one mnemonic come in a few kinds with different inputs, such as the libraries of one
+   * rule set and the tests of another. Keeping more trees than can run at once lets a spawn find
+   * one that was last used by its own kind.
+   */
+  private static final int STASHED_TREES_PER_CPU = 4;
 
   private final Path execRoot;
   private final Path sandboxBase;
   private final LocalEnvProvider localEnvProvider;
   private final TreeDeleter treeDeleter;
+  @Nullable private final HardlinkSandboxStash stash;
 
   HardlinkSandboxedSpawnRunner(
       CommandEnvironment cmdEnv, Path sandboxBase, TreeDeleter treeDeleter) {
@@ -53,6 +69,11 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
     this.localEnvProvider = LocalEnvProvider.forCurrentOs(cmdEnv.getClientEnv());
     this.sandboxBase = sandboxBase;
     this.treeDeleter = treeDeleter;
+    this.stash =
+        getSandboxOptions().getReuseSandboxDirectories()
+            ? new HardlinkSandboxStash(
+                STASHED_TREES_PER_CPU * Runtime.getRuntime().availableProcessors(), treeDeleter)
+            : null;
   }
 
   @Override
@@ -73,12 +94,21 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
         localEnvProvider.rewriteLocalEnv(
             spawn.getEnvironment(), binTools, sandboxTmp.getPathString());
 
+    SortedMap<PathFragment, ActionInput> inputMapping =
+        context.getInputMapping(/* willAccessRepeatedly= */ true);
+    InputMetadataProvider inputMetadataProvider = context.getInputMetadataProvider();
     SandboxInputs inputs =
-        SandboxHelpers.processInputFiles(
-            context.getInputMapping(/* willAccessRepeatedly= */ true), execRoot);
+        SandboxHelpers.processInputFiles(inputMapping, execRoot)
+            .withInputMetadata(
+                path -> {
+                  ActionInput input = inputMapping.get(path);
+                  return input == null || input instanceof VirtualActionInput
+                      ? null
+                      : inputMetadataProvider.getInputMetadata(input);
+                });
     SandboxOutputs outputs = SandboxHelpers.getOutputs(spawn);
 
-    return new HardlinkedSandboxedSpawn(
+    return new StashingHardlinkedSandboxedSpawn(
         sandboxPath,
         sandboxExecRoot,
         absoluteArgv0(spawn.getArguments(), sandboxExecRoot),
@@ -87,16 +117,9 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
         outputs,
         getWritableDirs(sandboxExecRoot, environment),
         treeDeleter,
-        /* sandboxDebugPath= */ null,
-        /* statisticsPath= */ null,
         getSandboxOptions().getSandboxDebug(),
-        /* interactiveDebugArguments= */ null,
-        spawn.getMnemonic()) {
-      @Override
-      public boolean useSubprocessTimeout() {
-        return true;
-      }
-    };
+        spawn.getMnemonic(),
+        stash);
   }
 
   /**

@@ -1910,4 +1910,48 @@ EOF
 }
 
 
+function test_path_stripping_hardlink_sandbox_reuses_tree() {
+  mkdir -p pkg
+  cat > pkg/defs.bzl <<'EOF'
+def _lister_impl(ctx):
+    shared_files = []
+    for i in range(5):
+        shared = ctx.actions.declare_file("{}_shared_{}.txt".format(ctx.label.name, i))
+        ctx.actions.write(shared, str(i))
+        shared_files.append(shared)
+    first = ctx.actions.declare_file(ctx.label.name + "_first.txt")
+    second = ctx.actions.declare_file(ctx.label.name + "_second.txt")
+    for output, inputs, command in [
+        (first, shared_files, "touch $1 $(dirname $1)/stray.txt"),
+        # The output of the first action is an input, so this one runs later.
+        (second, shared_files + [first], "ls $(dirname $1) > $1"),
+    ]:
+        ctx.actions.run_shell(
+            outputs = [output],
+            inputs = inputs,
+            command = command,
+            arguments = [ctx.actions.args().add(output)],
+            mnemonic = "Lister",
+            execution_requirements = {"supports-path-mapping": ""},
+        )
+    return [DefaultInfo(files = depset([second]))]
+
+lister = rule(implementation = _lister_impl)
+EOF
+  cat > pkg/BUILD <<'EOF'
+load(":defs.bzl", "lister")
+
+lister(name = "lister")
+EOF
+
+  bazel build \
+    --experimental_output_paths=strip \
+    --strategy=Lister=hardlink-sandbox \
+    //pkg:lister &> $TEST_log || fail "build failed unexpectedly"
+  expect_log '2 hardlink-sandbox'
+  assert_contains 'lister_first.txt' bazel-bin/pkg/lister_second.txt
+  assert_contains 'lister_shared_4.txt' bazel-bin/pkg/lister_second.txt
+  assert_not_contains 'stray.txt' bazel-bin/pkg/lister_second.txt
+}
+
 run_suite "path mapping tests"
