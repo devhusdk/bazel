@@ -24,9 +24,12 @@ import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -67,6 +70,9 @@ final class HardlinkSandboxStash {
   record Reused(Set<PathFragment> files, Set<PathFragment> directories) {}
 
   private record Tree(String mnemonic, Path root, Contents contents) {}
+
+  /** A tree that takes {@code changes} removed or staged files to reuse. */
+  private record Candidate(Tree tree, int changes) {}
 
   private final int maxTrees;
   private final TreeDeleter treeDeleter;
@@ -150,20 +156,33 @@ final class HardlinkSandboxStash {
   }
 
   @Nullable
-  private synchronized Tree takeBestMatch(String mnemonic, Map<PathFragment, byte[]> wantedFiles) {
-    Tree best = null;
-    int fewestChanges = wantedFiles.size();
-    for (Tree tree : trees.values()) {
+  private Tree takeBestMatch(String mnemonic, Map<PathFragment, byte[]> wantedFiles) {
+    ImmutableList<Tree> idleTrees;
+    synchronized (this) {
+      idleTrees = ImmutableList.copyOf(trees.values());
+    }
+    // There can be hundreds of trees with thousands of files each, so compare them without keeping
+    // other spawns from the stash.
+    List<Candidate> candidates = new ArrayList<>();
+    for (Tree tree : idleTrees) {
       if (!tree.mnemonic().equals(mnemonic)) {
         continue;
       }
       int changes = countChanges(tree.contents(), wantedFiles);
-      if (changes < fewestChanges) {
-        best = tree;
-        fewestChanges = changes;
+      if (changes < wantedFiles.size()) {
+        candidates.add(new Candidate(tree, changes));
       }
     }
-    return best == null ? null : trees.remove(best.root());
+    candidates.sort(Comparator.comparingInt(Candidate::changes));
+    for (Candidate candidate : candidates) {
+      synchronized (this) {
+        // Another spawn may have taken the tree in the meantime, or it was evicted.
+        if (trees.remove(candidate.tree().root()) != null) {
+          return candidate.tree();
+        }
+      }
+    }
+    return null;
   }
 
   /** Returns how many files have to be removed or staged to reuse a tree. */

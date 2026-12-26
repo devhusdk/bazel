@@ -16,9 +16,11 @@ package com.google.devtools.build.lib.sandbox;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.sandbox.HardlinkSandboxStash.Contents;
 import com.google.devtools.build.lib.sandbox.HardlinkSandboxStash.Reused;
 import com.google.devtools.build.lib.testutil.ManualClock;
@@ -33,6 +35,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -131,6 +137,40 @@ public final class HardlinkSandboxStashTest {
         .containsExactly(PathFragment.create("pkg/a"), PathFragment.create("pkg/b"));
     assertThat(root("new").getRelative("pkg").getDirectoryEntries())
         .containsExactly(root("new").getRelative("pkg/a"), root("new").getRelative("pkg/b"));
+  }
+
+  @Test
+  public void take_bestTreeTakenWhileComparing_usesNextBest() throws Exception {
+    Path best = add("best", THREE_FILES);
+    Path nextBest = add("nextBest", ImmutableMap.of("pkg/a", "1", "pkg/b", "2", "pkg/c", "other"));
+    CountDownLatch comparing = new CountDownLatch(1);
+    CountDownLatch bestIsTaken = new CountDownLatch(1);
+    Map<PathFragment, byte[]> slowFiles =
+        new HashMap<>(digests(THREE_FILES)) {
+          @Override
+          public Set<Map.Entry<PathFragment, byte[]>> entrySet() {
+            comparing.countDown();
+            // Without the bound, a stash that compares under its lock would hang the test.
+            assertThat(Uninterruptibles.awaitUninterruptibly(bestIsTaken, 10, SECONDS)).isTrue();
+            return super.entrySet();
+          }
+        };
+    root("slow").getParentDirectory().createDirectoryAndParents();
+
+    try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+      Future<Reused> slow =
+          executor.submit(
+              () -> stash.take(MNEMONIC, root("slow"), slowFiles, directories(THREE_FILES)));
+      comparing.await();
+      Reused fast = take("fast", THREE_FILES);
+      bestIsTaken.countDown();
+
+      assertThat(fast.files()).hasSize(3);
+      assertThat(slow.get().files())
+          .containsExactly(PathFragment.create("pkg/a"), PathFragment.create("pkg/b"));
+    }
+    assertThat(best.exists()).isFalse();
+    assertThat(nextBest.exists()).isFalse();
   }
 
   @Test
