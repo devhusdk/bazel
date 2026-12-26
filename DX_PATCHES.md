@@ -151,6 +151,9 @@ One commit per PR, its head adapted to the base where needed.
   reimplemented in one commit; the faster hex encoding and the benchmark of #32679 aren't carried.
 - Run path mapped spawns on Windows in a hard link execroot, the `hardlink-sandbox` strategy
   (#33406, fixes #33405).
+- Reuse the hard link tree of an earlier spawn with the same mnemonic in the `hardlink-sandbox`
+  strategy, so that only the inputs that differ are linked again. Part of
+  `--reuse_sandbox_directories`. Goes on top of #33406; `HardlinkSandboxStash.java`.
 - Resolve each external parent directory once per prefetcher (#33493).
 - Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the
   entry leases of #33172.
@@ -770,5 +773,5 @@ Carried on 9.4.0-dxN, not here:
   recheck after a long wait, refusing cached downloads, the disk cache write limit, the remote repo
   contents cache request and upload limits, reuse of remote repo contents cache hits in memory
   without another lookup once Skyframe dropped its state, and their storage in the local repo
-  contents cache and disk cache, hardlink-sandbox execroot reuse, and concurrent `xcode_configure`
-  queries (moved to apple_support#722).
+  contents cache and disk cache, and concurrent `xcode_configure` queries (moved to
+  apple_support#722).
