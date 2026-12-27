@@ -55,6 +55,20 @@ public abstract class AnalysisOptions extends OptionsBase {
   public abstract boolean getAllowAnalysisCacheDiscards();
 
   @Option(
+      name = "experimental_retain_analysis_cache_max_heap_percent",
+      defaultValue = "0",
+      documentationCategory = OptionDocumentationCategory.UNCATEGORIZED,
+      effectTags = {OptionEffectTag.LOADING_AND_ANALYSIS},
+      help =
+          """
+          When build options change, keep the analysis cache of the previous options if the live
+          heap after a garbage collection is at most this percentage of the maximum heap, so that
+          switching back to them analyzes nothing again. Action results are still dropped. 0 always
+          discards the analysis cache.
+          """)
+  public abstract int getRetainAnalysisCacheMaxHeapPercent();
+
+  @Option(
       name = "max_config_changes_to_show",
       defaultValue = "3",
       documentationCategory = OptionDocumentationCategory.LOGGING,

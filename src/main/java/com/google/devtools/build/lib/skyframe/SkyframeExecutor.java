@@ -1298,6 +1298,9 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
     skyframeBuildView.clearLegacyData();
   }
 
+  /** Drops what build options that share output paths cannot reuse, keeping configured targets. */
+  public void handleRetainedConfigurationChange() {}
+
   /**
    * Computes statistics on heap-resident rules and aspects and SkyKey/Values. Returns null if
    * unsupported.
@@ -1639,10 +1642,22 @@ public abstract class SkyframeExecutor implements WalkableGraphFactory {
   public BaselineConfigurations setBaselineConfiguration(
       BuildOptions buildOptions, ExtendedEventHandler eventHandler)
       throws InvalidConfigurationException, InterruptedException {
-    BuildOptions execBaseline = adjustForExec(buildOptions, eventHandler);
-    BaselineOptionsFunction.BASELINE_CONFIGURATION.set(injectable(), buildOptions);
+    BuildOptions baseline = adjustForCoverage(buildOptions);
+    BuildOptions execBaseline = adjustForExec(baseline, eventHandler);
+    BaselineOptionsFunction.BASELINE_CONFIGURATION.set(injectable(), baseline);
     BaselineOptionsFunction.BASELINE_EXEC_CONFIGURATION.set(injectable(), execBaseline);
-    return new BaselineConfigurations(buildOptions, execBaseline);
+    return new BaselineConfigurations(baseline, execBaseline);
+  }
+
+  private static BuildOptions adjustForCoverage(BuildOptions buildOptions) {
+    if (!buildOptions.contains(CoreOptions.class)
+        || !buildOptions.get(CoreOptions.class).getCoverageIndependentOutputPaths()) {
+      return buildOptions;
+    }
+    BuildOptions baseline = buildOptions.clone();
+    baseline.get(CoreOptions.class).setCollectCodeCoverage(false);
+    baseline.get(CoreOptions.class).setInstrumentTestTargets(false);
+    return baseline;
   }
 
   private BuildOptions adjustForExec(BuildOptions buildOptions, ExtendedEventHandler eventHandler)

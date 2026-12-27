@@ -84,6 +84,7 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
    * builds are not possible, and all evaluations will be at {@link Version#constant}.
    */
   protected final boolean keepEdges;
+  private boolean keepDirtyNodes;
 
   private final Version minimalVersion;
 
@@ -232,7 +233,8 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
       getInMemoryGraph()
           .parallelForEach(
               e -> {
-                if (e.isDirty() || deletePredicate.test(e.getKey(), e.getValue())) {
+                boolean sweep = e.isDirty() && !keepDirtyNodes;
+                if (sweep || deletePredicate.test(e.getKey(), e.isDirty() ? null : e.getValue())) {
                   toDelete.add(e.getKey());
                 }
               });
@@ -243,6 +245,11 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   private void setAndCheckEvaluateState(boolean newValue, Iterable<? extends SkyKey> roots) {
     checkState(
         evaluating.getAndSet(newValue) != newValue, "Re-entrant evaluation for request: %s", roots);
+  }
+
+  @Override
+  public void setKeepDirtyNodes(boolean keepDirtyNodes) {
+    this.keepDirtyNodes = keepDirtyNodes;
   }
 
   @Override
@@ -258,6 +265,9 @@ public abstract class AbstractInMemoryMemoizingEvaluator implements MemoizingEva
   @Override
   public final void deleteDirty(long versionAgeLimit, boolean keepChangePrunableNodes) {
     checkArgument(versionAgeLimit >= 0, versionAgeLimit);
+    if (keepDirtyNodes) {
+      return;
+    }
     Version threshold = IntVersion.of(lastGraphVersion.getVal() - versionAgeLimit);
 
     // An unenqueued dirty node was last changed in an earlier evaluation or in

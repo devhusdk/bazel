@@ -20,6 +20,7 @@ import static org.junit.Assert.assertThrows;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ObjectArrays;
+import com.google.devtools.build.lib.analysis.FileProvider;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.analysis.config.BuildOptions;
 import com.google.devtools.build.lib.analysis.config.BuildOptionsView;
@@ -2003,5 +2004,103 @@ public class AnalysisCachingTest extends AnalysisCachingTestBase {
     // Now check if removing --noallow_analysis_cache_discard in fact allows discarding the cache.
     useConfiguration("--//test_flags:my_flag");
     update("//test:top");
+  }
+
+  @Test
+  public void changedOptionsKeepEarlierAnalysisWhenHeapHasRoom() throws Exception {
+    setupDiffResetTesting();
+    scratch.file("test/BUILD", "load('//test:lib.bzl', 'normal_lib')", "normal_lib(name='top')");
+    String retain = "--experimental_retain_analysis_cache_max_heap_percent=100";
+    useConfiguration(retain, "--probably_irrelevant=old");
+    update("//test:top");
+    skyframeExecutor.deleteOldNodes(0, false);
+
+    useConfiguration(retain, "--probably_irrelevant=new", "--definitely_relevant=new");
+    update("//test:top");
+    skyframeExecutor.deleteOldNodes(0, false);
+    assertContainsEvent("keeping the analysis cache");
+    assertDoesNotContainEvent(CACHE_DISCARD_WARNING);
+
+    useConfiguration(retain, "--probably_irrelevant=old");
+    update("//test:top");
+    skyframeExecutor.deleteOldNodes(0, false);
+    assertNumberOfAnalyzedConfigurationsOfTargets(ImmutableMap.of("//test:top", 0));
+    assertDoesNotContainEvent(CACHE_DISCARD_WARNING);
+  }
+
+  @Test
+  public void changedOptionsDiscardAnalysisWhenHeapHasNoRoom() throws Exception {
+    setupDiffResetTesting();
+    scratch.file("test/BUILD", "load('//test:lib.bzl', 'normal_lib')", "normal_lib(name='top')");
+    String retain = "--experimental_retain_analysis_cache_max_heap_percent=1";
+    useConfiguration(retain, "--definitely_relevant=old");
+    update("//test:top");
+    useConfiguration(retain, "--definitely_relevant=new");
+    update("//test:top");
+
+    assertContainsEvent(CACHE_DISCARD_WARNING);
+    assertNumberOfAnalyzedConfigurationsOfTargets(ImmutableMap.of("//test:top", 1));
+  }
+
+  @Test
+  public void coverageKeepsOutputPathsOfTargetsBuiltWithoutCoverage() throws Exception {
+    scratch.file(
+        "test/lib.bzl",
+        """
+        def _uncovered(settings, attr):
+            return {"//command_line_option:collect_code_coverage": False}
+
+        uncovered = transition(
+            implementation = _uncovered,
+            inputs = [],
+            outputs = ["//command_line_option:collect_code_coverage"],
+        )
+
+        def _write(ctx):
+            out = ctx.actions.declare_file(ctx.label.name)
+            ctx.actions.write(out, "")
+            return [DefaultInfo(files = depset([out]))]
+
+        write = rule(implementation = _write)
+
+        def _forward(ctx):
+            return [DefaultInfo(files = ctx.attr.dep[0][DefaultInfo].files)]
+
+        forward = rule(
+            implementation = _forward,
+            attrs = {"dep": attr.label(cfg = uncovered)},
+        )
+        """);
+    scratch.file(
+        "test/BUILD",
+        """
+        load(":lib.bzl", "forward", "write")
+
+        write(name = "leaf")
+
+        forward(
+            name = "top",
+            dep = ":leaf",
+        )
+        """);
+    String flag = "--experimental_coverage_independent_output_paths";
+
+    useConfiguration(flag);
+    update("//test:top", "//test:leaf");
+    String forwarded = outputPathOf("//test:top");
+    String direct = outputPathOf("//test:leaf");
+
+    useConfiguration(flag, "--collect_code_coverage", "--instrumentation_filter=^//");
+    update("//test:top", "//test:leaf");
+    assertThat(outputPathOf("//test:top")).isEqualTo(forwarded);
+    assertThat(outputPathOf("//test:leaf")).isNotEqualTo(direct);
+  }
+
+  private String outputPathOf(String label) throws Exception {
+    return getConfiguredTarget(label)
+        .getProvider(FileProvider.class)
+        .getFilesToBuild()
+        .getSingleton()
+        .getExecPathString();
   }
 }

@@ -377,6 +377,8 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
           """)
   public abstract boolean getInstrumentTestTargets();
 
+  public abstract void setInstrumentTestTargets(boolean value);
+
   @Option(
       name = "host_cpu",
       defaultValue = "",
@@ -502,6 +504,23 @@ public abstract class CoreOptions extends FragmentOptions implements Cloneable {
           not be specified directly - `bazel coverage` command should be used instead.
           """)
   public abstract boolean getCollectCodeCoverage();
+
+  public abstract void setCollectCodeCoverage(boolean value);
+
+  @Option(
+      name = "experimental_coverage_independent_output_paths",
+      defaultValue = "false",
+      documentationCategory = OptionDocumentationCategory.OUTPUT_PARAMETERS,
+      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
+      effectTags = {OptionEffectTag.AFFECTS_OUTPUTS, OptionEffectTag.LOSES_INCREMENTAL_STATE},
+      help =
+          """
+          If enabled, `--collect_code_coverage` and `--instrument_test_targets` do not change the
+          output directory of configurations that have coverage turned off, so `bazel build` and
+          `bazel coverage` share their analysis and outputs. Configurations with coverage turned on
+          get an output directory of their own.
+          """)
+  public abstract boolean getCoverageIndependentOutputPaths();
 
   @Option(
       name = "experimental_collect_code_coverage_for_generated_files",

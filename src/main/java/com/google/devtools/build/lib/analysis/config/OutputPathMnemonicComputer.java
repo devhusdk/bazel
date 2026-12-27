@@ -210,6 +210,10 @@ public final class OutputPathMnemonicComputer {
       ctx.consume(entry.getValue());
     }
 
+    if (coreOptions.getCoverageIndependentOutputPaths() && !coreOptions.getCollectCodeCoverage()) {
+      ctx.markAsExplicitInOutputPathFor("instrumentation_filter");
+    }
+
     ImmutableSet<String> explicitInOutputPathOptions = ctx.getExplicitInOutputPathOptions();
 
     // Sanity check that every listed option in explicitInOutputPathOptions actually exists.

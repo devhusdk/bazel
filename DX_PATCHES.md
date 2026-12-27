@@ -692,6 +692,14 @@ Filed upstream:
 
 Not filed yet:
 
+- `--experimental_retain_analysis_cache_max_heap_percent`: when build options change, keep the
+  analysis of the earlier options while the heap in use stays below this percentage, instead of
+  discarding it. Returning to the earlier options then reuses it. 0, the default, discards.
+- `--experimental_coverage_independent_output_paths`: coverage options don't change the output
+  directory of configurations that have coverage off, so `build` and `coverage` share their analysis
+  and outputs. Instrumented targets get an output directory of their own. With both this and the flag
+  above, and the same `--instrumentation_filter` for both commands, switching between `build` and
+  `coverage` configures no target again.
 - With a local repo contents cache, add each repo that the remote repo contents cache injected, and
   whose files a command read from disk, to the local cache when the command precompletes. The repo
   is completed in place and hard linked into the new entry, so other output bases use it instead of

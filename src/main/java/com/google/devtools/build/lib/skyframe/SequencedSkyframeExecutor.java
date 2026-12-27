@@ -734,7 +734,15 @@ public class SequencedSkyframeExecutor extends SkyframeExecutor {
   @Override
   public void handleAnalysisInvalidatingChange() {
     super.handleAnalysisInvalidatingChange();
+    memoizingEvaluator.setKeepDirtyNodes(false);
     memoizingEvaluator.delete(this::shouldDeleteOnAnalysisInvalidatingChange);
+  }
+
+  @Override
+  public void handleRetainedConfigurationChange() {
+    memoizingEvaluator.setKeepDirtyNodes(true);
+    memoizingEvaluator.delete(
+        k -> k instanceof ArtifactNestedSetKey || k instanceof ActionLookupData);
   }
 
   @ForOverride

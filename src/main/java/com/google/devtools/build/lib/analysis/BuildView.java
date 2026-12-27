@@ -285,6 +285,7 @@ public class BuildView {
               targetOptions,
               viewOptions.getMaxConfigChangesToShow(),
               viewOptions.getAllowAnalysisCacheDiscards(),
+              viewOptions.getRetainAnalysisCacheMaxHeapPercent(),
               additionalConfigurationChangeEvent);
       BaselineConfigurations baselines =
           skyframeExecutor.setBaselineConfiguration(targetOptions, eventHandler);

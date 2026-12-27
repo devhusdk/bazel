@@ -119,6 +119,9 @@ import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.WalkableGraph;
 import com.google.devtools.common.options.OptionDefinition;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryMXBean;
+import java.lang.management.MemoryUsage;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -180,6 +183,7 @@ public final class SkyframeBuildView {
    * running Skyframe full, we should clear the legacy data since it is out-of-sync.
    */
   private boolean skyframeAnalysisWasDiscarded;
+  private boolean retainAnalysisCache;
 
   private ImmutableSet<ActionLookupKey> largestTopLevelKeySetCheckedForConflicts =
       ImmutableSet.of();
@@ -413,8 +417,10 @@ public final class SkyframeBuildView {
       BuildOptions newOptions,
       int maxDifferencesToShow,
       boolean allowAnalysisCacheDiscards,
+      int retainAnalysisCacheMaxHeapPercent,
       Optional<AdditionalConfigurationChangeEvent> additionalConfigurationChangeEvent)
       throws InvalidConfigurationException {
+    retainAnalysisCache = false;
     if (this.configuration == null) {
       return false;
     }
@@ -436,6 +442,13 @@ public final class SkyframeBuildView {
     ConfigurationDifference difference =
         describeConfigurationDifference(
             originalConfigurationOptions, newOptions, maxDifferencesToShow);
+    if (difference != null
+        && additionalConfigurationChangeEvent.isEmpty()
+        && heapHasRoomForAnotherAnalysis(retainAnalysisCacheMaxHeapPercent)) {
+      eventHandler.handle(Event.info(difference.description() + ", keeping the analysis cache."));
+      retainAnalysisCache = true;
+      return false;
+    }
     if (difference != null) {
       diff = difference.description();
       discardedEvent =
@@ -468,6 +481,19 @@ public final class SkyframeBuildView {
     return false;
   }
 
+  private static boolean heapHasRoomForAnotherAnalysis(int maxLivePercent) {
+    if (maxLivePercent <= 0) {
+      return false;
+    }
+    if (maxLivePercent >= 100) {
+      return true;
+    }
+    MemoryMXBean memory = ManagementFactory.getMemoryMXBean();
+    memory.gc();
+    MemoryUsage heap = memory.getHeapMemoryUsage();
+    return heap.getUsed() <= heap.getMax() / 100 * maxLivePercent;
+  }
+
   /** Sets the configuration. Not thread-safe. */
   @VisibleForTesting
   public void setConfiguration(
@@ -484,6 +510,11 @@ public final class SkyframeBuildView {
       this.configuration = configuration;
       this.originalConfigurationOptions = originalOptions;
       skyframeExecutor.handleAnalysisInvalidatingChange();
+    } else if (retainAnalysisCache) {
+      this.configuration = configuration;
+      this.originalConfigurationOptions = originalOptions;
+      forgetConflictFreeTopLevelKeySets();
+      skyframeExecutor.handleRetainedConfigurationChange();
     } else if (this.configuration == null) {
       this.configuration = configuration;
       this.originalConfigurationOptions = originalOptions;
