@@ -317,6 +317,11 @@ One commit per PR, its head adapted to the base where needed.
   more than there is. The default is now what the heap leaves, between 33% and 67% of the RAM.
   `--local_resources=memory=` still overrides it, and `--experimental_memory_load_scheduling` keeps
   the 67%. Adapted: the base doesn't have `BuildRequestOptionsTest`, which the PR changes too.
+- Don't read all earlier deps of a repo fetch again at each of its Skyframe restarts (#34085, issue
+  #34084). A repo rule that reads or lists many files one after the other did a quadratic number of
+  reads: in a unit test with 8,000 files, 32 million before and 24,191 after, with 4.6 s instead of
+  5.9 s of CPU time. Only helps when a repo is really fetched. Adapted: only the imports of the test
+  differ.
 
 ## Fork patches
 

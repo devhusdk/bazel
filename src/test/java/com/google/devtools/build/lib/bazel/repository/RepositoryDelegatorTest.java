@@ -18,16 +18,20 @@ package com.google.devtools.build.lib.bazel.repository;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.devtools.build.lib.bazel.bzlmod.BzlmodTestUtil.createModuleKey;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.Assert.assertThrows;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.base.Suppliers;
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Range;
 import com.google.common.hash.HashFunction;
+import com.google.devtools.build.lib.actions.FileStateValue;
+import com.google.devtools.build.lib.actions.FileValue;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ConfiguredRuleClassProvider;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
@@ -104,6 +108,7 @@ import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.RootedPath;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import com.google.devtools.build.skyframe.EvaluationContext;
@@ -112,6 +117,9 @@ import com.google.devtools.build.skyframe.EvaluationContext.UnnecessaryTemporary
 import com.google.devtools.build.skyframe.EvaluationResult;
 import com.google.devtools.build.skyframe.InMemoryMemoizingEvaluator;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
+import com.google.devtools.build.skyframe.NotifyingHelper;
+import com.google.devtools.build.skyframe.NotifyingHelper.EventType;
+import com.google.devtools.build.skyframe.QueryableGraph.Reason;
 import com.google.devtools.build.skyframe.RecordingDifferencer;
 import com.google.devtools.build.skyframe.SequencedRecordingDifferencer;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -142,6 +150,9 @@ import org.junit.runners.JUnit4;
 /** Tests for {@link RepositoryFetchFunction} */
 @RunWith(JUnit4.class)
 public class RepositoryDelegatorTest extends FoundationTestCase {
+  private static final SkyKey READING_REPO_KEY =
+      RepositoryDirectoryValue.key(RepositoryName.createUnvalidated("+reading_repo+reading"));
+
   private Path overrideDirectory;
   private MemoizingEvaluator evaluator;
   private RecordingDifferencer differencer;
@@ -1368,6 +1379,96 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     assertThat(result.hasError()).isFalse();
     assertThat(started.get()).isEqualTo(2);
     assertThat(maxRunning.get()).isEqualTo(1);
+  }
+
+  @Test
+  public void testFetchReadingManyFiles_previousDepsNotPrefetchedAtEveryRestart()
+      throws Exception {
+    ImmutableList<SkyKey> fileKeys = setUpRepoReadingFiles(20);
+    var prefetchedDeps = ConcurrentHashMultiset.<SkyKey>create();
+    evaluator.injectGraphTransformerForTesting(
+        NotifyingHelper.makeNotifyingTransformer(
+            (key, type, order, context) -> {
+              if (type == EventType.GET_BATCH
+                  && context == Reason.PREFETCH
+                  && fileKeys.contains(key)) {
+                prefetchedDeps.add(key);
+              }
+            }));
+
+    assertThat(fetchRepoReadingFiles()).isEqualTo("0".repeat(20));
+
+    // They are read once more when the fetch is done.
+    assertThat(prefetchedDeps).containsNoDuplicates();
+  }
+
+  @Test
+  public void testFetchReadingManyFiles_refetchedIfAnyFileChanges() throws Exception {
+    ImmutableList<SkyKey> fileKeys = setUpRepoReadingFiles(5);
+    assertThat(fetchRepoReadingFiles()).isEqualTo("00000");
+    assertThat(
+            evaluator
+                .getExistingEntryAtCurrentlyEvaluatingVersion(READING_REPO_KEY)
+                .getDirectDeps())
+        .containsAtLeastElementsIn(fileKeys)
+        .inOrder();
+
+    var contents = new StringBuilder("00000");
+    for (int i = 0; i < fileKeys.size(); i++) {
+      var file = (RootedPath) fileKeys.get(i).argument();
+      scratch.overwriteFile(file.asPath().getPathString(), "1");
+      differencer.invalidate(ImmutableList.of(FileStateValue.key(file)));
+      contents.setCharAt(i, '1');
+      assertThat(fetchRepoReadingFiles()).isEqualTo(contents.toString());
+    }
+  }
+
+  /**
+   * Sets up a repo that reads the given number of files, one after the other, and returns the keys
+   * of these files in that order.
+   */
+  private ImmutableList<SkyKey> setUpRepoReadingFiles(int count) throws Exception {
+    scratch.file(rootPath.getRelative("BUILD").getPathString());
+    scratch.file(
+        rootPath.getRelative("repo_rule.bzl").getPathString(),
+        "def _impl(repo_ctx):",
+        "    contents = ''",
+        "    for i in range(repo_ctx.attr.count):",
+        "        file = repo_ctx.workspace_root.get_child('file%d' % i)",
+        "        contents += repo_ctx.read(file).strip()",
+        "    repo_ctx.file('BUILD')",
+        "    repo_ctx.file('contents', contents)",
+        "reading_repo = repository_rule(",
+        "    implementation = _impl,",
+        "    attrs = {'count': attr.int()},",
+        ")");
+    scratch.overwriteFile(
+        rootPath.getRelative("MODULE.bazel").getPathString(),
+        "reading_repo = use_repo_rule('//:repo_rule.bzl', 'reading_repo')",
+        "reading_repo(name = 'reading', count = %d)".formatted(count));
+    var fileKeys = ImmutableList.<SkyKey>builder();
+    for (int i = 0; i < count; i++) {
+      Path file = scratch.file(rootPath.getRelative("file" + i).getPathString(), "0");
+      fileKeys.add(
+          FileValue.key(
+              RootedPath.toRootedPath(Root.fromPath(rootPath), file.relativeTo(rootPath))));
+    }
+    return fileKeys.build();
+  }
+
+  /** Fetches the repo of {@link #setUpRepoReadingFiles} and returns what it read. */
+  private String fetchRepoReadingFiles() throws Exception {
+    EvaluationContext evaluationContext =
+        EvaluationContext.newBuilder()
+            .setKeepGoing(false)
+            .setParallelism(8)
+            .setEventHandler(new StoredEventHandler())
+            .build();
+    EvaluationResult<SkyValue> result =
+        evaluator.evaluate(ImmutableList.of(READING_REPO_KEY), evaluationContext);
+    assertThat(result.hasError()).isFalse();
+    Path repoRoot = ((Success) result.get(READING_REPO_KEY)).root().asPath();
+    return FileSystemUtils.readContent(repoRoot.getRelative("contents"), ISO_8859_1);
   }
 
   @Test
