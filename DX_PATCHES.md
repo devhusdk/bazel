@@ -152,7 +152,7 @@ One commit per PR, its head adapted to the base where needed.
 - Run path mapped spawns on Windows in a hard link execroot, the `hardlink-sandbox` strategy
   (#33406, fixes #33405).
 - Reuse the hard link tree of an earlier spawn with the same mnemonic in the `hardlink-sandbox`
-  strategy, so that only the inputs that differ are linked again. Part of
+  strategy on Windows, so that only the inputs that differ are linked again. Part of
   `--reuse_sandbox_directories`. Goes on top of #33406; `HardlinkSandboxStash.java`.
 - Resolve each external parent directory once per prefetcher (#33493).
 - Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the

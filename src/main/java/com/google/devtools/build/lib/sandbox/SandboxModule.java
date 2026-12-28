@@ -364,7 +364,8 @@ public final class SandboxModule extends BlazeModule {
     // strategy gives them a separate execroot on hosts without another sandbox, such as Windows.
     // It doesn't isolate spawns, so it is never registered as "sandboxed".
     SpawnRunner hardlinkSpawnRunner =
-        new HardlinkSandboxedSpawnRunner(cmdEnv, sandboxBase, treeDeleter);
+        new HardlinkSandboxedSpawnRunner(
+            cmdEnv, sandboxBase, treeDeleter, /* canReuseTrees= */ OS.getCurrent() == OS.WINDOWS);
     spawnRunners.add(hardlinkSpawnRunner);
     builder.registerStrategy(
         new HardlinkSandboxedStrategy(hardlinkSpawnRunner, executionOptions), "hardlink-sandbox");

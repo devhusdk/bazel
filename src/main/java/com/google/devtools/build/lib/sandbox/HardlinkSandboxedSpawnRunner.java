@@ -45,7 +45,9 @@ import javax.annotation.Nullable;
  * the sandbox, tools that resolve symlinks stay inside it, and Windows needs no symlink privilege.
  *
  * <p>Creating thousands of hard links can take longer than the spawn itself on Windows, so the
- * execution roots are reused during a command; see {@link HardlinkSandboxStash}.
+ * execution roots are reused during a command there; see {@link HardlinkSandboxStash}. Windows ends
+ * every process of a spawn with its job object. Elsewhere a process that outlives its spawn could
+ * write into the tree of a later one, so every spawn gets a new tree.
  */
 final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
 
@@ -63,14 +65,14 @@ final class HardlinkSandboxedSpawnRunner extends AbstractSandboxSpawnRunner {
   @Nullable private final HardlinkSandboxStash stash;
 
   HardlinkSandboxedSpawnRunner(
-      CommandEnvironment cmdEnv, Path sandboxBase, TreeDeleter treeDeleter) {
+      CommandEnvironment cmdEnv, Path sandboxBase, TreeDeleter treeDeleter, boolean canReuseTrees) {
     super(cmdEnv);
     this.execRoot = cmdEnv.getExecRoot();
     this.localEnvProvider = LocalEnvProvider.forCurrentOs(cmdEnv.getClientEnv());
     this.sandboxBase = sandboxBase;
     this.treeDeleter = treeDeleter;
     this.stash =
-        getSandboxOptions().getReuseSandboxDirectories()
+        canReuseTrees && getSandboxOptions().getReuseSandboxDirectories()
             ? new HardlinkSandboxStash(
                 STASHED_TREES_PER_CPU * Runtime.getRuntime().availableProcessors(), treeDeleter)
             : null;

@@ -112,7 +112,10 @@ public final class HardlinkSandboxedSpawnRunnerTest extends SandboxedSpawnRunner
     sandboxBase.createDirectory();
     runner =
         new HardlinkSandboxedSpawnRunner(
-            commandEnvironment, sandboxBase, new SynchronousTreeDeleter());
+            commandEnvironment,
+            sandboxBase,
+            new SynchronousTreeDeleter(),
+            /* canReuseTrees= */ true);
   }
 
   private static String[] copyCommand(String from, String to) {
