@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.actions;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atMost;
@@ -24,6 +25,7 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
@@ -35,6 +37,7 @@ import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourceHandle;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourcePriority;
+import com.google.devtools.build.lib.actions.ResourceManager.ResourceRequest;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
 import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
@@ -61,7 +64,11 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Random;
+import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
@@ -2245,6 +2252,273 @@ public final class ResourceManagerTest {
       request.release();
     }
     assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_requestsWithoutRoomBesideOldest_areNotChecked() throws Exception {
+    AtomicInteger visited = new AtomicInteger();
+    ResourceManager manager =
+        new ResourceManager() {
+          @Override
+          synchronized boolean isExhausted(Object resource, Map<Object, Double> reserved) {
+            visited.incrementAndGet();
+            return super.isExhausted(resource, reserved);
+          }
+        };
+    manager.setPreventLocalStarvation(true);
+    manager.setAvailableResources(ResourceSet.createWithRamCpu(/* memoryMb= */ 1, /* cpu= */ 1));
+    // The small ones use all the room next to a waiting large one. By the rounding errors, a tiny
+    // bit seems to be left.
+    assertThat(1 - 0.7 - 0.1 - 0.1 - 0.1).isGreaterThan(0.0);
+    int id = 0;
+    for (double memory : new double[] {0.7, 0.1, 0.1, 0.1}) {
+      assertThat(manager.acquire(memoryRequest(memory, id++)).getLatch()).isNull();
+    }
+    for (int i = 0; i < 50; i++) {
+      assertThat(manager.acquire(memoryRequest(0.7, id++)).getLatch()).isNotNull();
+    }
+    visited.set(0);
+
+    ResourceRequest other =
+        new ResourceRequest(
+            resourceOwner,
+            ResourceSet.create(cpus(1)),
+            ResourcePriority.LOCAL,
+            /* getId= */ id);
+    assertThat(manager.acquire(other).getLatch()).isNull();
+
+    assertThat(visited.get()).isEqualTo(1);
+  }
+
+  private ResourceRequest memoryRequest(double memoryMb, int id) {
+    return new ResourceRequest(
+        resourceOwner,
+        ResourceSet.create(ImmutableMap.of(ResourceSet.MEMORY, memoryMb)),
+        ResourcePriority.LOCAL,
+        id);
+  }
+
+  /**
+   * Records what is granted. Can also keep all waiting requests of a queue in one plain list, in
+   * the order in which they get their turn, and visit every one of them.
+   */
+  private static final class RecordingManager extends ResourceManager {
+    private final boolean skipsRequests;
+    // The ids of the requests that got their resources, in this order, and the failures.
+    private final List<String> events = new ArrayList<>();
+    private final Map<Integer, ResourceRequest> requests = new TreeMap<>();
+    private final Map<Integer, Worker> workers = new TreeMap<>();
+    private final List<Integer> running = new ArrayList<>();
+    private int exhaustedGroups = 0;
+
+    RecordingManager(boolean skipsRequests) {
+      this.skipsRequests = skipsRequests;
+    }
+
+    @Override
+    Object firstCollected(ResourceSet resources) {
+      // Nothing is ever reserved under this name, so the only group is never exhausted.
+      return skipsRequests ? super.firstCollected(resources) : "all requests";
+    }
+
+    @Override
+    synchronized boolean isExhausted(Object resource, Map<Object, Double> reserved) {
+      boolean exhausted = super.isExhausted(resource, reserved);
+      if (exhausted) {
+        exhaustedGroups++;
+      }
+      return exhausted;
+    }
+
+    @Nullable
+    @Override
+    synchronized Worker incrementResources(ResourceRequest request)
+        throws IOException, InterruptedException {
+      int id = request.getId();
+      try {
+        Worker granted = super.incrementResources(request);
+        events.add("granted " + id);
+        running.add(id);
+        if (granted != null) {
+          workers.put(id, granted);
+        }
+        return granted;
+      } catch (IOException e) {
+        events.add("no worker for " + id);
+        throw e;
+      }
+    }
+
+    void request(ResourceRequest request) throws Exception {
+      requests.put(request.getId(), request);
+      try {
+        acquire(request);
+      } catch (IOException | UserExecException e) {
+        events.add("failed " + request.getId());
+      }
+    }
+
+    void release(int id) throws Exception {
+      running.remove((Integer) id);
+      acquireResourceOwnership();
+      releaseResources(requests.get(id), workers.get(id));
+    }
+  }
+
+  /** Has one worker for the first key and two for the others. Every tenth fails to start. */
+  private static WorkerPool createLimitedPool(ImmutableList<WorkerKey> keys) throws Exception {
+    WorkerPool pool = mock(WorkerPool.class, withSettings().stubOnly());
+    AtomicInteger borrowed = new AtomicInteger();
+    for (WorkerKey key : keys) {
+      int max = key.equals(keys.get(0)) ? 1 : 2;
+      AtomicInteger active = new AtomicInteger();
+      Worker worker = mock(Worker.class, withSettings().stubOnly());
+      when(worker.getWorkerKey()).thenReturn(key);
+      when(pool.getMaxTotalPerKey(key)).thenReturn(max);
+      when(pool.getNumActive(key)).thenAnswer(invocation -> active.get());
+      when(pool.hasAvailableQuota(key)).thenAnswer(invocation -> active.get() < max);
+      when(pool.borrowWorker(key))
+          .thenAnswer(
+              invocation -> {
+                if (borrowed.incrementAndGet() % 10 == 0) {
+                  throw new IOException("worker failed to start");
+                }
+                active.incrementAndGet();
+                return worker;
+              });
+      doAnswer(
+              invocation -> {
+                active.decrementAndGet();
+                return null;
+              })
+          .when(pool)
+          .returnWorker(key, worker);
+    }
+    return pool;
+  }
+
+  private static double pick(Random random, double... values) {
+    return values[random.nextInt(values.length)];
+  }
+
+  private static ResourceSet randomResources(Random random, ImmutableList<WorkerKey> keys) {
+    ImmutableMap.Builder<String, Double> amounts = ImmutableMap.builder();
+    if (random.nextInt(5) != 0) {
+      // More than there is, too, and amounts of which several fit next to a large one. Many can't
+      // be represented exactly.
+      amounts.put(
+          ResourceSet.MEMORY, pick(random, 0, 50, 100, 100, 250.1, 250.2, 599.7, 900, 1200));
+    }
+    if (random.nextInt(5) != 0) {
+      amounts.put(ResourceSet.CPU, pick(random, 0, 0.1, 0.3, 0.7, 1, 1, 1, 2, 3, 6));
+    }
+    if (random.nextInt(4) == 0) {
+      amounts.put("gpu", pick(random, 0.1, 0.4, 0.9, 1, 2, 3, 3.6, 5));
+    }
+    if (random.nextInt(6) == 0) {
+      amounts.put("fancyresource", pick(random, 0.1, 0.2, 0.7, 0.8, 1.5));
+    }
+    return ResourceSet.create(
+        amounts.buildOrThrow(),
+        /* localTestCount= */ random.nextInt(4) == 0 ? 1 + random.nextInt(2) : 0,
+        random.nextInt(4) == 0 ? keys.get(random.nextInt(keys.size())) : null);
+  }
+
+  /**
+   * Runs the same random requests and releases with the waiting requests in groups, of which some
+   * are skipped, and in a plain list. Compares every grant and the order of the grants.
+   */
+  private void checkSkippingRequestsChangesNoGrant(boolean preventStarvation, long seed)
+      throws Exception {
+    Random random = new Random(seed);
+    ImmutableList<WorkerKey> keys =
+        ImmutableList.of(createWorkerKey("a"), createWorkerKey("b"), createWorkerKey("c"));
+    int exhaustedGroups = 0;
+    int grantsAfterWaiting = 0;
+    for (int round = 0; round < 200; round++) {
+      ResourceSet available =
+          ResourceSet.create(
+              ImmutableMap.of(
+                  ResourceSet.MEMORY,
+                  1000.0,
+                  ResourceSet.CPU,
+                  pick(random, 2, 4, 8),
+                  "gpu",
+                  4.0,
+                  "fancyresource",
+                  1.5),
+              /* localTestCount= */ (int) pick(random, 1, 3, Integer.MAX_VALUE));
+      boolean allowOneAction = random.nextInt(4) != 0;
+      boolean cpuLoadScheduling = random.nextInt(5) == 0;
+      boolean memoryLoadScheduling = random.nextInt(5) == 0;
+      double[] load = new double[2];
+      MachineLoadProvider loadProvider =
+          mock(MachineLoadProvider.class, withSettings().stubOnly());
+      when(loadProvider.getCurrentCpuUsage()).thenAnswer(invocation -> load[0]);
+      when(loadProvider.getCurrentMemoryUsageMb()).thenAnswer(invocation -> load[1]);
+      RecordingManager skipping = new RecordingManager(/* skipsRequests= */ true);
+      RecordingManager visitingAll = new RecordingManager(/* skipsRequests= */ false);
+      ImmutableList<RecordingManager> managers = ImmutableList.of(skipping, visitingAll);
+      for (RecordingManager each : managers) {
+        each.setAvailableResources(available);
+        each.setAllowOneActionOnResourceUnavailable(allowOneAction);
+        each.setPreventLocalStarvation(preventStarvation);
+        each.initializeLoadFunctionality(
+            loadProvider, cpuLoadScheduling, memoryLoadScheduling, Duration.ofSeconds(5));
+        each.setWorkerPool(createLimitedPool(keys));
+      }
+
+      for (int step = 0; step < 200; step++) {
+        String where = String.format("seed %d, round %d, step %d", seed, round, step);
+        int grantsBefore = visitingAll.running.size();
+        // The queue grows in the first half and shrinks in the second one.
+        if (!visitingAll.running.isEmpty() && random.nextInt(10) < (step < 100 ? 3 : 7)) {
+          int id = visitingAll.running.get(random.nextInt(visitingAll.running.size()));
+          for (RecordingManager each : managers) {
+            each.release(id);
+          }
+          grantsAfterWaiting += visitingAll.running.size() - grantsBefore + 1;
+        } else if (random.nextInt(20) == 0) {
+          load[0] = pick(random, 0, 1, 3);
+          load[1] = pick(random, 0, 300, 900);
+          for (RecordingManager each : managers) {
+            each.windowUpdate();
+          }
+        } else {
+          ResourceRequest request =
+              new ResourceRequest(
+                  resourceOwner,
+                  randomResources(random, keys),
+                  random.nextInt(5) == 0
+                      ? ResourcePriority.values()[
+                          random.nextInt(ResourcePriority.values().length)]
+                      : ResourcePriority.LOCAL,
+                  /* getId= */ step);
+          for (RecordingManager each : managers) {
+            each.request(request);
+          }
+        }
+        assertWithMessage(where).that(skipping.events).isEqualTo(visitingAll.events);
+        assertWithMessage(where)
+            .that(skipping.getWaitCount())
+            .isEqualTo(visitingAll.getWaitCount());
+      }
+      exhaustedGroups += skipping.exhaustedGroups;
+      assertThat(visitingAll.exhaustedGroups).isEqualTo(0);
+    }
+    // Otherwise, the comparison would show nothing.
+    assertThat(exhaustedGroups).isGreaterThan(1000);
+    assertThat(grantsAfterWaiting).isGreaterThan(1000);
+  }
+
+  @Test
+  public void preventStarvation_skippingRequestsChangesNoGrant() throws Exception {
+    checkSkippingRequestsChangesNoGrant(/* preventStarvation= */ true, /* seed= */ 33858);
+  }
+
+  @Test
+  public void skippingRequestsChangesNoGrant() throws Exception {
+    checkSkippingRequestsChangesNoGrant(/* preventStarvation= */ false, /* seed= */ 33858);
   }
 
   @Test
