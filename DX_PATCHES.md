@@ -692,9 +692,16 @@ Filed upstream:
   symlinks) are compared with the input, as before, not by change time, which other workers with the
   same hard link update.
 - Don't empty a source file when reusing a sandbox (also #33997, issue #26615). Without in-memory
-  contents (`--noexperimental_inmemory_sandbox_stashes`, and most sandboxed workers), creating an
-  empty input such as an implicit `__init__.py` emptied the target of a symlink that an earlier
+  contents (`--noexperimental_inmemory_sandbox_stashes`, and sandboxed multiplex workers), creating
+  an empty input such as an implicit `__init__.py` emptied the target of a symlink that an earlier
   action had left in its place.
+- Only read the directories of a worker's sandbox that changed since its last request (on top of
+  #33997 above). Every request read each input symlink again. The in-memory contents are now used
+  by all sandboxed singleplex workers. `--experimental_worker_sandbox_inmemory_tracking` now takes
+  `[mnemonic=]value`, so `=false` turns them off, and a mnemonic alone is an error. Changes that the
+  worker process makes while its sandbox is prepared, or after the clock was set back, are now found
+  at the next request, copies of the targets of input symlinks are made again, and a directory that
+  two inputs spell differently on a case-insensitive file system is read in full.
 - Collect garbage in the repository cache at the end of a command too if the server has stored an
   entry since it last started to, and delete leftover trash after any other command (#33989).
   Servers that run one command after the other never reach the idle delay, so the limits weren't

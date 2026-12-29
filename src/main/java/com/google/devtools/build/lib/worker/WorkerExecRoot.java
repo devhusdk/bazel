@@ -79,7 +79,7 @@ final class WorkerExecRoot {
   private final boolean stageForWindows;
   private boolean stagedByThisWorker = false;
   @Nullable private SandboxContents sandboxContents;
-  private long sandboxContentsTimestamp;
+  private boolean lastRequestPrepared = false;
 
   /**
    * Creates a new WorkerExecRoot.
@@ -161,12 +161,28 @@ final class WorkerExecRoot {
       // below.
       // TODO(tjgq): Consider doing this asynchronously in between worker invocations.
       if (sandboxContents != null) {
+        if (!lastRequestPrepared) {
+          // It may have recorded a directory's change time without cleaning everything below it.
+          sandboxContents.takeChangeTimes(null);
+        }
+        lastRequestPrepared = false;
+        // Taken before the first read, so that a late write of the worker is found at the next
+        // request if it is missed now.
+        long timestamp = takeTimestamp();
+        Set<PathFragment> neededDirs = new HashSet<>();
+        for (PathFragment dir : dirsToCreate) {
+          for (var parent = dir; parent != null && neededDirs.add(parent); ) {
+            parent = parent.getParentDirectory();
+          }
+        }
         SandboxHelpers.updateContentMap(
             workDir.getParentDirectory(),
             execRoot,
-            sandboxContentsTimestamp,
+            timestamp,
             sandboxContents,
-            stagedFileChecker);
+            stagedFileChecker,
+            /* isNeededDir= */ dir ->
+                dir.startsWith(workDir) && neededDirs.contains(dir.relativeTo(workDir)));
       }
 
       // Then do a full traversal of the parent directory of `workDir`. This will use what we
@@ -216,11 +232,22 @@ final class WorkerExecRoot {
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
     if (useInMemoryTracking) {
-      sandboxContents = SandboxHelpers.createContentMap(workDir, execRoot, inputs, outputs);
-      sandboxContentsTimestamp =
-          SandboxHelpers.takeContentMapTimestamp(
-              workDir.getParentDirectory().getParentDirectory());
+      SandboxContents contents =
+          SandboxHelpers.createContentMap(workDir, execRoot, inputs, outputs);
+      if (sandboxContents == null) {
+        // The worker process hasn't been started yet.
+        SandboxHelpers.recordChangeTimes(workDir.getParentDirectory(), contents, takeTimestamp());
+      } else {
+        contents.takeChangeTimes(sandboxContents);
+      }
+      sandboxContents = contents;
+      lastRequestPrepared = true;
     }
+  }
+
+  private long takeTimestamp() throws IOException {
+    return SandboxHelpers.takeContentMapTimestamp(
+        workDir.getParentDirectory().getParentDirectory());
   }
 
   /** Creates and removes those of {@code inputsToCreate} that {@link #inputStore} can link. */
