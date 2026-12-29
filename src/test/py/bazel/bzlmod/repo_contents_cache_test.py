@@ -1115,13 +1115,12 @@ class RepoContentsCacheTest(test_base.TestBase):
     )
     self.assertFalse(os.path.exists(entry))
 
-  def testGc_minFreeSpace_afterTheRepoOfAStarlarkFlagWasNotFetched(self):
+  def testGc_minFreeSpace_afterOptionParsingFailed(self):
     self.ScratchFile(
         'MODULE.bazel',
         [
             'repo = use_repo_rule("//:repo.bzl", "repo")',
             'repo(name = "my_repo")',
-            'repo(name = "flags", error = "No space left on device")',
         ],
     )
     self.ScratchFile('BUILD.bazel')
@@ -1129,38 +1128,35 @@ class RepoContentsCacheTest(test_base.TestBase):
         'repo.bzl',
         [
             'def _repo_impl(rctx):',
-            '  if rctx.attr.error:',
-            '    fail(rctx.attr.error)',
             '  rctx.file("BUILD", "filegroup(name=\'haha\')")',
             '  return rctx.repo_metadata(reproducible=True)',
-            'repo = repository_rule(',
-            '  _repo_impl,',
-            '  attrs = {"error": attr.string()},',
-            ')',
+            'repo = repository_rule(_repo_impl)',
         ],
     )
     self.RunBazel(['build', '@my_repo//:haha'])
-    self.assertTrue(self.hasCacheEntry())
+    entry = os.readlink(self.repoDir('my_repo'))
+    self.assertTrue(os.path.exists(entry))
     for recorded_inputs in self.recordedInputsFiles():
       os.utime(recorded_inputs, (1000000000, 1000000000))
     # The server that fetched the repo would keep it.
     self.RunBazel(['shutdown'])
 
-    # The command fails while it parses its options. If the check didn't run
-    # then, the disk would stay full and every other attempt fail as well.
+    # The command fails while it parses its options, before it fetches a repo,
+    # which would check the free space too. If nothing checked it, a full disk
+    # that makes option parsing fail would stay full.
     exit_code, _, stderr = self.RunBazel(
         [
             'build',
             self.privateRepositoryCache(),
             '--repo_contents_cache_gc_min_free_space=1000000T',
-            '--@flags//:flag=1',
+            '--//:undefined=1',
             '@my_repo//:haha',
         ],
         allow_failure=True,
     )
     self.assertNotEqual(exit_code, 0)
-    self.assertIn('No space left on device', '\n'.join(stderr))
-    self.waitUntil(lambda: not self.hasCacheEntry())
+    self.assertIn('Error loading option //:undefined', '\n'.join(stderr))
+    self.waitUntil(lambda: not os.path.exists(entry))
 
   def setUpRepoUsedByAction(self):
     self.ScratchFile(
