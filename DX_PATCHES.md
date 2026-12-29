@@ -305,6 +305,11 @@ One commit per PR, its head adapted to the base where needed.
 - Allocate the inodes of cached repos in memory on first lookup (#33745). Goes on top of the two
   master commits that drop the `.` and `..` entries. Adapted: injecting a repo again only replaces
   its tree in memory and keeps the files it has downloaded if its contents are the same.
+- Leave room for the server's heap in the default memory for local actions (#34116, issue #34115).
+  They got 67% of the RAM whatever `-Xmx` was, so with a heap of half the RAM the two added up to
+  more than there is. The default is now what the heap leaves, between 33% and 67% of the RAM.
+  `--local_resources=memory=` still overrides it, and `--experimental_memory_load_scheduling` keeps
+  the 67%. Adapted: the base doesn't have `BuildRequestOptionsTest`, which the PR changes too.
 
 ## Fork patches
 
