@@ -96,9 +96,9 @@ One commit per PR, its head adapted to the base where needed.
 - Give local actions each resource in the order in which they asked for it, with
   `--experimental_prevent_local_action_starvation` (#33858). A request that didn't fit was passed by
   every later one that did, so an action that needs 2 CPUs could wait until no more actions for 1
-  CPU came. With the flag, no later request passes it for the resource that it is missing, until it
-  fits. The cost: resources can be idle until enough running actions have ended, which can make a
-  build slower. Off by default.
+  CPU came. With the flag, later requests only get what doesn't make it wait longer for the resource
+  that it is missing. The cost: resources can be idle until enough running actions have ended, which
+  can make a build slower. Off by default.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
@@ -788,6 +788,12 @@ Not filed yet:
   allocated bytes instead of 5.6 to 7.8 GB. The CPU and wall time of the whole build didn't change
   measurably. All waiting tests are still visited if the number of test slots isn't limited. Belongs
   to #33858, which doesn't have it yet.
+- Let actions use the memory, CPUs and extra resources that fit next to one that waits for them with
+  `--experimental_prevent_local_action_starvation`. All that was left was reserved for the waiting
+  action, so while one large action ran and another one waited, nothing else could start. The
+  oldest waiting action that is missing the resource doesn't wait longer for it than before,
+  whatever the order in which the running ones end. Nothing is reserved for one that has to wait for
+  it in any case. Belongs to #33858, which doesn't have it yet.
 - Kill a worker process that hasn't ended 10 seconds after SIGTERM. Bazel waited for it without a
   limit while it held the lock of the local resources, so no local action could start, and an
   interrupt didn't end the build. This may be the cause of a CI build that hung for an hour with

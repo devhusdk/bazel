@@ -25,10 +25,12 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedMap;
+import com.google.common.collect.Maps;
 import com.google.common.hash.HashCode;
 import com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat;
 import com.google.devtools.build.lib.actions.ResourceManager.ResourceHandle;
@@ -56,6 +58,8 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CountDownLatch;
@@ -1270,14 +1274,15 @@ public final class ResourceManagerTest {
   public void preventStarvation_wideRequestsForDifferentResourcesAreBothNotPassed()
       throws Exception {
     preventStarvationWithTwoCpus();
-    AsyncRequest running = new AsyncRequest(600, 1);
+    AsyncRequest running = new AsyncRequest(300, 1);
     assertThat(running.isGranted(1)).isTrue();
-    AsyncRequest wideMemory = new AsyncRequest(500, 0);
+    AsyncRequest wideMemory = new AsyncRequest(800, 0);
     assertThat(wideMemory.isGranted(1)).isFalse();
     AsyncRequest wideCpu = new AsyncRequest(0, 2);
     assertThat(wideCpu.isGranted(2)).isFalse();
 
-    AsyncRequest memory = new AsyncRequest(100, 0);
+    // Fits now, but not next to the wide request.
+    AsyncRequest memory = new AsyncRequest(250, 0);
     assertThat(memory.isGranted(3)).isFalse();
     AsyncRequest cpu = new AsyncRequest(0, 1);
     assertThat(cpu.isGranted(4)).isFalse();
@@ -1431,6 +1436,28 @@ public final class ResourceManagerTest {
   }
 
   @Test
+  public void preventStarvation_requestThatIsOnlyMissingReservedMemoryIsNotPassed()
+      throws Exception {
+    preventStarvationWithTwoCpus();
+    AsyncRequest running = new AsyncRequest(0, 1);
+    assertThat(running.isGranted(1)).isTrue();
+    // Keeps 600 MB while it waits for CPUs. No running action uses memory.
+    AsyncRequest wide = new AsyncRequest(600, 2);
+    assertThat(wide.isGranted(1)).isFalse();
+    AsyncRequest large = new AsyncRequest(500, 0);
+    assertThat(large.isGranted(2)).isFalse();
+
+    AsyncRequest small = new AsyncRequest(100, 0);
+    assertThat(small.isGranted(3)).isFalse();
+
+    running.release();
+    wide.release();
+    large.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
   public void preventStarvation_dynamicRequestsDoNotPassLocalOnes() throws Exception {
     preventStarvationWithTwoCpus();
     AsyncRequest running = new AsyncRequest(0, 1);
@@ -1557,6 +1584,472 @@ public final class ResourceManagerTest {
         ResourceSet.createWithRamCpu(100, 0),
         ResourceSet.createWithRamCpu(500, 0),
         () -> when(machineLoadProvider.getCurrentMemoryUsageMb()).thenReturn(0.0));
+  }
+
+  /** Checks that a request is passed by one that fits next to it, but not by more than that. */
+  private void checkRoomBesideWaitingRequestIsUsed(String resource) throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 10.0, ResourceSet.CPU, 10.0, "gpu", 10.0),
+            /* localTestCount= */ 1));
+    manager.setPreventLocalStarvation(true);
+    AsyncRequest running = new AsyncRequest(ResourceSet.create(ImmutableMap.of(resource, 7.0)));
+    assertThat(running.isGranted(1)).isTrue();
+    // Leaves 2 to others. For CPUs, 60% of the amount is enough to start.
+    double wideAmount = resource.equals(ResourceSet.CPU) ? 8 / 0.6 : 8;
+    AsyncRequest wide = new AsyncRequest(ResourceSet.create(ImmutableMap.of(resource, wideAmount)));
+    assertThat(wide.isGranted(1)).isFalse();
+
+    AsyncRequest fits = new AsyncRequest(ResourceSet.create(ImmutableMap.of(resource, 1.5)));
+    assertThat(fits.isGranted(2)).isTrue();
+    // 1.5 is free, but the wide request would have to wait for more than 0.5 of it.
+    AsyncRequest delays = new AsyncRequest(ResourceSet.create(ImmutableMap.of(resource, 1.0)));
+    assertThat(delays.isGranted(2)).isFalse();
+
+    // The wide request doesn't have to wait for the one that passed it.
+    running.release();
+    assertThat(wide.isGranted(2)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+
+    wide.release();
+    fits.release();
+    delays.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_roomBesideWaitingRequestIsUsed_memory() throws Exception {
+    checkRoomBesideWaitingRequestIsUsed(ResourceSet.MEMORY);
+  }
+
+  @Test
+  public void preventStarvation_roomBesideWaitingRequestIsUsed_cpu() throws Exception {
+    checkRoomBesideWaitingRequestIsUsed(ResourceSet.CPU);
+  }
+
+  @Test
+  public void preventStarvation_roomBesideWaitingRequestIsUsed_extraResource() throws Exception {
+    checkRoomBesideWaitingRequestIsUsed("gpu");
+  }
+
+  @Test
+  public void preventStarvation_largeRequestIsNotDelayedByStreamOfSmallOnes() throws Exception {
+    preventStarvationWithTwoCpus();
+    AsyncRequest running = new AsyncRequest(600, 0);
+    assertThat(running.isGranted(1)).isTrue();
+    AsyncRequest large = new AsyncRequest(700, 0);
+    assertThat(large.isGranted(1)).isFalse();
+
+    // There is always a small one running, and another one starts before it ends.
+    AsyncRequest small = new AsyncRequest(150, 0);
+    assertThat(small.isGranted(2)).isTrue();
+    for (int i = 0; i < 10; i++) {
+      AsyncRequest next = new AsyncRequest(150, 0);
+      assertThat(next.isGranted(2)).isTrue();
+      small.release();
+      small = next;
+    }
+
+    running.release();
+    assertThat(large.isGranted(1)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(0);
+    large.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_runningRequestsThatFitBesideWaitingOneUseTheRoom()
+      throws Exception {
+    preventStarvationWithTwoCpus();
+    // Any of them can be the last one that runs, so another one could delay the large request.
+    AsyncRequest first = new AsyncRequest(250, 0);
+    assertThat(first.isGranted(1)).isTrue();
+    AsyncRequest second = new AsyncRequest(250, 0);
+    assertThat(second.isGranted(1)).isTrue();
+    AsyncRequest large = new AsyncRequest(700, 0);
+    assertThat(large.isGranted(1)).isFalse();
+    AsyncRequest small = new AsyncRequest(100, 0);
+    assertThat(small.isGranted(2)).isFalse();
+
+    first.release();
+    assertThat(large.isGranted(2)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+    second.release();
+    large.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_severalLargeRequestsLeaveRoomAndGetTheirTurnInOrder()
+      throws Exception {
+    preventStarvationWithTwoCpus();
+    AsyncRequest first = new AsyncRequest(700, 0);
+    assertThat(first.isGranted(1)).isTrue();
+    AsyncRequest second = new AsyncRequest(700, 0);
+    assertThat(second.isGranted(1)).isFalse();
+    AsyncRequest third = new AsyncRequest(700, 0);
+    assertThat(third.isGranted(2)).isFalse();
+
+    AsyncRequest small = new AsyncRequest(300, 0);
+    assertThat(small.isGranted(3)).isTrue();
+    first.release();
+    assertThat(second.isGranted(2)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+
+    small.release();
+    AsyncRequest otherSmall = new AsyncRequest(300, 0);
+    assertThat(otherSmall.isGranted(2)).isTrue();
+    second.release();
+    assertThat(third.isGranted(1)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(0);
+
+    third.release();
+    otherSmall.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_requestThatFindsTooLittleRoomIsNotPassedBySmallerOnes()
+      throws Exception {
+    preventStarvationWithTwoCpus();
+    AsyncRequest running = new AsyncRequest(600, 0);
+    assertThat(running.isGranted(1)).isTrue();
+    // Leaves 300 MB to others.
+    AsyncRequest large = new AsyncRequest(700, 0);
+    assertThat(large.isGranted(1)).isFalse();
+    AsyncRequest first = new AsyncRequest(200, 0);
+    assertThat(first.isGranted(2)).isTrue();
+    AsyncRequest second = new AsyncRequest(200, 0);
+    assertThat(second.isGranted(2)).isFalse();
+    AsyncRequest smaller = new AsyncRequest(100, 0);
+    assertThat(smaller.isGranted(3)).isFalse();
+
+    first.release();
+    assertThat(second.isGranted(3)).isTrue();
+    assertThat(smaller.isGranted(2)).isTrue();
+
+    running.release();
+    large.release();
+    second.release();
+    smaller.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_requestForMoreMemoryThanThereIsLeavesNoRoom() throws Exception {
+    preventStarvationWithTwoCpus();
+    manager.setAllowOneActionOnResourceUnavailable(true);
+    AsyncRequest running = new AsyncRequest(100, 0);
+    assertThat(running.isGranted(1)).isTrue();
+    AsyncRequest oversized = new AsyncRequest(5000, 0);
+    assertThat(oversized.isGranted(1)).isFalse();
+    AsyncRequest small = new AsyncRequest(100, 0);
+    assertThat(small.isGranted(2)).isFalse();
+
+    running.release();
+    assertThat(oversized.isGranted(2)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+    oversized.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  /**
+   * Checks that small requests don't starve a large one, if one of them and the large one need
+   * exactly what there is.
+   */
+  private void checkStreamOfFractionsDoesNotStarveLargeRequest(double small, double large)
+      throws Exception {
+    manager.setAvailableResources(
+        ResourceSet.create(ImmutableMap.of("gpu", 1.0), /* localTestCount= */ 1));
+    manager.setPreventLocalStarvation(true);
+    ResourceSet smallAmount = ResourceSet.create(ImmutableMap.of("gpu", small));
+    List<AsyncRequest> requests = new ArrayList<>();
+    int running = (int) Math.round(1 / small) - 1;
+    for (int i = 0; i < running; i++) {
+      AsyncRequest request = new AsyncRequest(smallAmount);
+      assertThat(request.isGranted(1)).isTrue();
+      requests.add(request);
+    }
+    AsyncRequest largeRequest = new AsyncRequest(ResourceSet.create(ImmutableMap.of("gpu", large)));
+    assertThat(largeRequest.isGranted(1)).isFalse();
+
+    for (int i = 0; i < running - 1; i++) {
+      AsyncRequest younger = new AsyncRequest(smallAmount);
+      assertThat(younger.isGranted(i + 2)).isFalse();
+      requests.add(younger);
+      requests.get(i).release();
+    }
+    assertThat(largeRequest.isGranted(running)).isTrue();
+
+    largeRequest.release();
+    for (AsyncRequest request : requests.subList(running - 1, requests.size())) {
+      request.release();
+    }
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_streamOfFifthsDoesNotStarveLargeRequest() throws Exception {
+    checkStreamOfFractionsDoesNotStarveLargeRequest(0.2, 0.8);
+  }
+
+  @Test
+  public void preventStarvation_streamOfTenthsDoesNotStarveLargeRequest() throws Exception {
+    checkStreamOfFractionsDoesNotStarveLargeRequest(0.1, 0.9);
+  }
+
+  /**
+   * Returns the first resource, in the order in which requests collect them, that {@code waiting}
+   * is missing next to {@code running}. Amounts are whole numbers of parts.
+   */
+  private static String firstMissing(
+      ImmutableMap<String, Integer> available,
+      ImmutableMap<String, Integer> waiting,
+      Collection<ImmutableMap<String, Integer>> running) {
+    for (String resource : available.keySet()) {
+      int needed = waiting.get(resource);
+      int used = running.stream().mapToInt(amounts -> amounts.get(resource)).sum();
+      // A request can start with 3/5 of its CPUs, and one that needs more than there is runs alone.
+      double necessary = resource.equals(ResourceSet.CPU) ? needed * 3 / 5.0 : needed;
+      if (needed > 0 && used > 0 && used + necessary > available.get(resource) + 0.01) {
+        return resource;
+      }
+    }
+    throw new AssertionError("waits although it is missing nothing");
+  }
+
+  /**
+   * Runs random requests for several resources, with fractions that a double can't represent
+   * exactly. The test calculates with whole numbers of tenths or sevenths.
+   */
+  @Test
+  public void preventStarvation_oldestRequestNeverWaitsForOneThatPassedIt() throws Exception {
+    long seed = 33858;
+    Random random = new Random(seed);
+    // In the order in which requests collect them.
+    ImmutableList<String> resources =
+        ImmutableList.of("fancyresource", "gpu", ResourceSet.MEMORY, ResourceSet.CPU);
+    Map<String, Integer> passed = new HashMap<>();
+    manager.setAllowOneActionOnResourceUnavailable(true);
+    manager.setPreventLocalStarvation(true);
+    for (int round = 0; round < 3000; round++) {
+      int parts = random.nextBoolean() ? 10 : 7;
+      ImmutableMap<String, Integer> available =
+          Maps.toMap(resources, unused -> parts + random.nextInt(parts + 1));
+      manager.setAvailableResources(toResourceSet(available, parts));
+      Map<Integer, ResourceRequest> requests = new HashMap<>();
+      Map<Integer, ImmutableMap<String, Integer>> amounts = new HashMap<>();
+      Map<Integer, ResourceManager.ResourceLatch> waiting = new LinkedHashMap<>();
+      List<Integer> running = new ArrayList<>();
+      int oldest = -1;
+      String missing = null;
+      Set<Integer> startedBefore = ImmutableSet.of();
+
+      for (int step = 0; step < 60; step++) {
+        if (!running.isEmpty() && random.nextInt(5) < 2) {
+          int ended = running.remove(random.nextInt(running.size()));
+          manager.acquireResourceOwnership();
+          manager.releaseResources(requests.get(ended), /* worker= */ null);
+        } else {
+          ImmutableMap<String, Integer> requested =
+              Maps.toMap(
+                  resources,
+                  resource ->
+                      switch (random.nextInt(6)) {
+                        case 0, 1 -> 0;
+                        // Up to one more than there is.
+                        case 2 -> 1 + random.nextInt(available.get(resource) + 1);
+                        default -> 1 + random.nextInt(2);
+                      });
+          amounts.put(step, requested);
+          requests.put(
+              step,
+              new ResourceRequest(
+                  resourceOwner,
+                  toResourceSet(requested, parts),
+                  ResourcePriority.LOCAL,
+                  /* getId= */ step));
+          ResourceManager.ResourceLatch latch = manager.acquire(requests.get(step));
+          if (latch.getLatch() != null) {
+            waiting.put(step, latch);
+          } else {
+            running.add(step);
+          }
+        }
+        for (int id : ImmutableList.copyOf(waiting.keySet())) {
+          if (waiting.get(id).getLatch().getCount() == 0) {
+            waiting.remove(id);
+            running.add(id);
+          }
+        }
+        if (waiting.isEmpty()) {
+          oldest = -1;
+          continue;
+        }
+
+        int nowOldest = waiting.keySet().iterator().next();
+        ImmutableMap<String, Integer> needed = amounts.get(nowOldest);
+        String nowMissing =
+            firstMissing(available, needed, Collections2.transform(running, amounts::get));
+        String where = String.format("seed %d, round %d, step %d", seed, round, step);
+        if (nowOldest == oldest) {
+          assertWithMessage("%s: keeps what it has collected", where)
+              .that(resources.indexOf(nowMissing))
+              .isAtLeast(resources.indexOf(missing));
+        }
+        if (nowOldest != oldest || !nowMissing.equals(missing)) {
+          oldest = nowOldest;
+          missing = nowMissing;
+          startedBefore = ImmutableSet.copyOf(running);
+        }
+        List<ImmutableMap<String, Integer>> inTheWay = new ArrayList<>();
+        for (int id : running) {
+          if (startedBefore.contains(id)) {
+            inTheWay.add(amounts.get(id));
+          } else if (amounts.get(id).get(missing) > 0) {
+            passed.merge(missing, 1, Integer::sum);
+          }
+        }
+        assertWithMessage("%s: is missing the resource without those that passed it", where)
+            .that(firstMissing(available, needed, inTheWay))
+            .isEqualTo(missing);
+      }
+      manager.resetResourceUsage();
+    }
+    // Otherwise, the test would show nothing.
+    for (String resource : resources) {
+      assertWithMessage(resource).that(passed.get(resource)).isGreaterThan(1000);
+    }
+  }
+
+  private static ResourceSet toResourceSet(ImmutableMap<String, Integer> amounts, int parts) {
+    return ResourceSet.create(
+        ImmutableMap.copyOf(Maps.transformValues(amounts, amount -> (double) amount / parts)));
+  }
+
+  @Test
+  public void preventStarvation_amountOfZeroDoesNotCountAsTooLargeForRoom() throws Exception {
+    preventStarvationWithTwoCpus();
+    manager.setAllowOneActionOnResourceUnavailable(true);
+    AsyncRequest running = new AsyncRequest(100, 1);
+    assertThat(running.isGranted(1)).isTrue();
+    // Needs more memory than there is, so there is no room next to it.
+    AsyncRequest oversized = new AsyncRequest(5000, 0);
+    assertThat(oversized.isGranted(1)).isFalse();
+    AsyncRequest wide = new AsyncRequest(0, 2);
+    assertThat(wide.isGranted(2)).isFalse();
+
+    AsyncRequest small = new AsyncRequest(0, 1);
+    assertThat(small.isGranted(3)).isFalse();
+
+    running.release();
+    assertThat(oversized.isGranted(3)).isTrue();
+    assertThat(wide.isGranted(1)).isTrue();
+    assertThat(manager.getWaitCount()).isEqualTo(1);
+    oversized.release();
+    wide.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  /**
+   * Checks that requests can use the room next to one that waits for CPUs, although others wait
+   * that need too many CPUs for it.
+   */
+  private void checkRoomIsUsedWhileOthersWait(ResourceSet... others) throws Exception {
+    manager.setAvailableResources(ResourceSet.createWithRamCpu(16000, 8));
+    manager.setPreventLocalStarvation(true);
+    AsyncRequest running = new AsyncRequest(250, 5);
+    assertThat(running.isGranted(1)).isTrue();
+    List<AsyncRequest> large = new ArrayList<>();
+    large.add(new AsyncRequest(4000, 6));
+    assertThat(large.get(0).isGranted(1)).isFalse();
+    for (ResourceSet other : others) {
+      large.add(new AsyncRequest(other));
+      assertThat(large.getLast().isGranted(large.size())).isFalse();
+    }
+
+    AsyncRequest small = new AsyncRequest(250, 1);
+    assertThat(small.isGranted(large.size() + 1)).isTrue();
+
+    // The others get their turn one after the other, also if small ones keep coming.
+    int waiting = large.size();
+    for (AsyncRequest next : large) {
+      running.release();
+      assertThat(next.isGranted(waiting)).isTrue();
+      waiting--;
+      assertThat(manager.getWaitCount()).isEqualTo(waiting);
+      AsyncRequest nextSmall = new AsyncRequest(250, 1);
+      assertThat(nextSmall.isGranted(waiting + 1)).isTrue();
+      small.release();
+      small = nextSmall;
+      running = next;
+    }
+    running.release();
+    small.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_requestsTooLargeForRoomDoNotKeepAllMemory() throws Exception {
+    ResourceSet large = ResourceSet.createWithRamCpu(4000, 6);
+    checkRoomIsUsedWhileOthersWait(large, large, large);
+  }
+
+  @Test
+  public void preventStarvation_requestTooLargeForRoomDoesNotBlockMemory() throws Exception {
+    checkRoomIsUsedWhileOthersWait(ResourceSet.createWithRamCpu(13000, 6));
+  }
+
+  @Test
+  public void preventStarvation_nobodyPassesRequestThatWaitsForLoadToFall() throws Exception {
+    preventStarvationWithTwoCpus();
+    manager.initializeLoadFunctionality(
+        machineLoadProvider,
+        /* cpuLoadScheduling= */ true,
+        /* memoryLoadScheduling= */ false,
+        Duration.ofSeconds(5));
+    AsyncRequest running = new AsyncRequest(0, 1.9);
+    assertThat(running.isGranted(1)).isTrue();
+    when(machineLoadProvider.getCurrentCpuUsage()).thenReturn(1.5);
+    manager.windowUpdate();
+    AsyncRequest waiting = new AsyncRequest(0, 1);
+    assertThat(waiting.isGranted(1)).isFalse();
+
+    // It fits next to the waiting request, but would add to the load that is in the way.
+    AsyncRequest younger = new AsyncRequest(0, 0.4);
+    assertThat(younger.isGranted(2)).isFalse();
+
+    when(machineLoadProvider.getCurrentCpuUsage()).thenReturn(1.0);
+    manager.windowUpdate();
+    assertThat(waiting.isGranted(2)).isTrue();
+    running.release();
+    waiting.release();
+    younger.release();
+    assertThat(manager.inUse()).isFalse();
+  }
+
+  @Test
+  public void preventStarvation_allTestSlotsAreKeptForWaitingTest() throws Exception {
+    preventStarvationWithTwoCpus();
+    manager.setAvailableResources(
+        ResourceSet.create(
+            ImmutableMap.of(ResourceSet.MEMORY, 1000.0, ResourceSet.CPU, 2.0),
+            /* localTestCount= */ 10));
+    AsyncRequest running = new AsyncRequest(ResourceSet.createWithLocalTestCount(7));
+    assertThat(running.isGranted(1)).isTrue();
+    AsyncRequest wide = new AsyncRequest(ResourceSet.createWithLocalTestCount(8));
+    assertThat(wide.isGranted(1)).isFalse();
+    AsyncRequest narrow = new AsyncRequest(ResourceSet.createWithLocalTestCount(1));
+    assertThat(narrow.isGranted(2)).isFalse();
+
+    running.release();
+    wide.release();
+    narrow.release();
+    assertThat(manager.inUse()).isFalse();
   }
 
   @Test
