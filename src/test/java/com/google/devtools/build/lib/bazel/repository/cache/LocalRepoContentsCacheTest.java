@@ -543,7 +543,8 @@ public final class LocalRepoContentsCacheTest {
     newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
     assertThat(stuck.exists()).isTrue();
-    assertThat(stuckInputs.exists()).isFalse();
+    // The entry can still be used.
+    assertThat(stuckInputs.exists()).isTrue();
     assertThat(stuck2.exists()).isTrue();
     assertThat(orphan.exists()).isFalse();
     assertThat(old.exists()).isFalse();
@@ -605,9 +606,9 @@ public final class LocalRepoContentsCacheTest {
   }
 
   /**
-   * Checks that an entry whose contents can't be moved is retried by the orphan pass of the same
-   * run and logged as a warning only once, with the entries in the directory {@code entriesDir}
-   * returns for the cache directory.
+   * Checks that an entry whose contents can't be moved is kept, retried by the next run and logged
+   * as a warning only once, with the entries in the directory {@code entriesDir} returns for the
+   * cache directory.
    */
   private static void checkRetriesADirectoryItCannotMoveAndWarnsOnce(
       Function<Path, Path> entriesDir) throws Exception {
@@ -635,13 +636,12 @@ public final class LocalRepoContentsCacheTest {
       var cache = newCache(cachePath);
       cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
-      // The orphan pass retried the directory in the same run.
-      assertThat(stuckInputs.exists()).isFalse();
-      assertThat(renames.get()).isEqualTo(2);
+      assertThat(stuckInputs.exists()).isTrue();
+      assertThat(renames.get()).isEqualTo(1);
 
       cache.createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
-      assertThat(renames.get()).isEqualTo(3);
+      assertThat(renames.get()).isEqualTo(2);
       assertThat(
               log.records.stream()
                   .filter(record -> record.getLevel().intValue() >= Level.WARNING.intValue()))
@@ -3092,11 +3092,16 @@ public final class LocalRepoContentsCacheTest {
 
   /** Returns a file system on which the contents directory of {@link #addSizedRepo} is stuck. */
   private static JavaIoFileSystem fileSystemWithStuckRepo(String hashLabel) {
+    return fileSystemWithStuckRepo(hashLabel, new AtomicBoolean(true));
+  }
+
+  /** As above, but only while {@code isStuck}. */
+  private static JavaIoFileSystem fileSystemWithStuckRepo(String hashLabel, AtomicBoolean isStuck) {
     return new JavaIoFileSystem(DigestHashFunction.SHA256) {
       @Override
       public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
         // As on Windows while a process has a file in the directory open.
-        if (sourcePath.endsWith(PathFragment.create(id(hashLabel, "repo")))) {
+        if (isStuck.get() && sourcePath.endsWith(PathFragment.create(id(hashLabel, "repo")))) {
           throw new IOException(sourcePath + " (Permission denied)");
         }
         super.renameTo(sourcePath, targetPath);
@@ -3133,11 +3138,61 @@ public final class LocalRepoContentsCacheTest {
     var middle = addSizedRepo(cachePath, "b", 1000, 200);
     var newest = addSizedRepo(cachePath, "c", 1000, 300);
 
-    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+    // The stuck entry doesn't count.
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
 
     assertThat(middle.exists()).isFalse();
     assertThat(newest.exists()).isTrue();
     assertUsable(cachePath, "a", stuck);
+  }
+
+  @Test
+  public void sizeLimit_keepsNewerEntriesThanOneItCannotMove() throws Exception {
+    var isStuck = new AtomicBoolean(true);
+    var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithStuckRepo("a", isStuck));
+    // Larger than the limit, so deleting all others wouldn't be enough either.
+    var stuck = addSizedRepo(cachePath, "a", 5000, 100);
+    var middle = addSizedRepo(cachePath, "b", 1000, 200);
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+    var cache = newCache(cachePath);
+    var unused = addFetchedRepo(cache, cachePath, "d");
+
+    cache.createSizeLimitIdleTask(2500).run();
+
+    assertThat(stuck.exists()).isTrue();
+    assertThat(middle.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+
+    // The cache isn't within the limit yet, so this runs although no command added an entry.
+    isStuck.set(false);
+    cache.createSizeLimitIdleTask(2500).run();
+
+    assertThat(stuck.exists()).isFalse();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void gc_keepsAnEntryIfTheTrashWasDeleted() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                if (targetPath
+                    .getParentDirectory()
+                    .getBaseName()
+                    .equals(LocalRepoContentsCache.TRASH_PATH)) {
+                  throw new FileNotFoundException(targetPath + " (No such file or directory)");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    var repo = addSizedRepo(cachePath, "a", 1000, 1);
+
+    runGc(newCache(cachePath));
+
+    assertUsable(cachePath, "a", repo);
   }
 
   @Test

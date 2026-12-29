@@ -1999,8 +1999,7 @@ public final class LocalRepoContentsCache {
       } catch (FileNotFoundException e) {
         // Deleted by another garbage collection meanwhile.
       } catch (IOException e) {
-        // For example, the directory belongs to another user, or a process has the file open on
-        // Windows. The entry is still whole, since its recorded inputs are deleted first.
+        // For example, the file belongs to another user.
         logger.atWarning().atMostEvery(1, HOURS).withCause(e).log(
             "Could not collect the repo contents cache entry %s", candidate.contentsDir());
       }
@@ -2011,21 +2010,14 @@ public final class LocalRepoContentsCache {
     return Instant.ofEpochSecond(0, epochNanos).isBefore(cutoff);
   }
 
-  /**
-   * Deletes an entry, even if its contents stay behind. The caller must hold the cache-wide lock
-   * exclusively.
-   */
-  private void deleteEntry(CandidateRepo candidate, Path trashDir) throws IOException {
-    candidate.recordedInputsFile().delete();
-    deleteSideFiles(candidate.contentsDir());
-    try {
-      moveToTrash(candidate.contentsDir(), trashDir);
-    } catch (FileNotFoundException e) {
-      // Already deleted.
-    } catch (IOException e) {
-      // Don't stop the garbage collection. The orphan pass collects the contents later.
-      logMoveFailure(candidate.contentsDir(), e);
-    }
+  /** The result of trying to delete entries. */
+  private enum Deletion {
+    /** Their contents are in the trash, or another garbage collection had deleted them. */
+    DELETED,
+    /** Kept, since a command leases an entry, or used or shared one since they were listed. */
+    IN_USE,
+    /** Kept, since they can't be moved. */
+    UNMOVABLE,
   }
 
   /**
@@ -2035,15 +2027,16 @@ public final class LocalRepoContentsCache {
    *
    * @return whether the entry was deleted
    */
-  private boolean deleteEntryIfMovable(CandidateRepo candidate, Path trashDir) {
+  private boolean deleteEntry(CandidateRepo candidate, Path trashDir) {
     // Move the contents first, and leave the recorded inputs in place until that has worked. They
     // can't wait in the trash: other servers delete it without a lock, and with it old files such
     // as these. If this server dies in between, the recorded inputs without contents are a miss,
     // and are collected once they are too old.
     try {
-      moveToTrash(candidate.contentsDir(), trashDir);
-    } catch (FileNotFoundException e) {
-      // Already deleted.
+      // Moving contents that are gone fails in the same way as moving them if the trash is gone.
+      if (candidate.contentsDir().exists(Symlinks.NOFOLLOW)) {
+        moveToTrash(candidate.contentsDir(), trashDir);
+      }
     } catch (IOException e) {
       logMoveFailure(candidate.contentsDir(), e);
       return false;
@@ -2075,8 +2068,8 @@ public final class LocalRepoContentsCache {
    * Moves the contents of one predeclared inputs hash that have no recorded inputs file to the
    * trash and deletes staged files and {@link #SIDE_FILE_SUFFIXES} files without an entry, except
    * those of the entries in {@code leased}. They are left behind by a move into the cache that
-   * failed or whose server died, or by a garbage collection that couldn't move the contents to the
-   * trash: {@link #moveToCache} leases an entry before it creates anything. So is the own contents
+   * failed or whose server died: {@link #moveToCache} leases an entry before it creates anything.
+   * An older Bazel also leaves the contents that it can't move to the trash. So is the own contents
    * directory of an entry that {@link #linkSharedContents} set aside, if the server died before it
    * moved that to the trash. Only files and directories named like those {@link #moveToCache} and
    * garbage collection create are considered. The caller must hold the cache-wide lock exclusively.
@@ -3429,12 +3422,13 @@ public final class LocalRepoContentsCache {
           return 0;
         }
         return deleteIfUnleasedAndUnused(
-                contents,
-                LocalRepoContentsCache::lastUseNanos,
-                countStart,
-                leases.read(),
-                leases,
-                trashDir)
+                    contents,
+                    LocalRepoContentsCache::lastUseNanos,
+                    countStart,
+                    leases.read(),
+                    leases,
+                    trashDir)
+                == Deletion.DELETED
             ? size
             : 0;
       }
@@ -3451,11 +3445,15 @@ public final class LocalRepoContentsCache {
    * entries used since they were measured and entries that can't be moved. Shared contents count
    * once, and are kept with all entries that link them if one of these is.
    *
+   * <p>Contents that can't be moved are left out of the total, so the cache may stay larger by
+   * their size. Otherwise, those that alone exceed the limit would make every run delete all other
+   * entries, without the cache ever being within the limit.
+   *
    * <p>The entries that older Bazel versions keep next to {@link #LAYOUT_DIR} count too. As in
    * {@link #collectOldLayout}, they are only deleted while no command holds the old lock.
    *
-   * @return whether the cache is within the limit now. If not, entries were in use, and running
-   *     this again after that may delete them.
+   * @return whether the cache is within the limit now. If not, entries were in use or couldn't be
+   *     moved, and running this again after that may delete them.
    */
   private boolean collectLeastRecentlyUsed(long maxSize, LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
@@ -3475,6 +3473,7 @@ public final class LocalRepoContentsCache {
             .mapToLong(SizedContents::size)
             .sum();
     boolean oldLayoutInUse = false;
+    boolean unmovable = false;
     Set<String> leased = ImmutableSet.of();
     for (SizedContents candidate : sizedContents) {
       if (total <= maxSize) {
@@ -3512,17 +3511,21 @@ public final class LocalRepoContentsCache {
             }
           }
           try (var heldOldLock = oldLock) {
-            if (deleteIfUnleasedAndUnused(
-                candidate.contents(),
-                LocalRepoContentsCache::lastUseForSizeLimitNanos,
-                countStart,
-                leased,
-                leases,
-                trashDir)) {
-              total -= candidate.size();
-              if (candidate.oldLayout()) {
-                oldLayoutTotal -= candidate.size();
-              }
+            Deletion deletion =
+                deleteIfUnleasedAndUnused(
+                    candidate.contents(),
+                    LocalRepoContentsCache::lastUseForSizeLimitNanos,
+                    countStart,
+                    leased,
+                    leases,
+                    trashDir);
+            if (deletion == Deletion.IN_USE) {
+              continue;
+            }
+            unmovable |= deletion == Deletion.UNMOVABLE;
+            total -= candidate.size();
+            if (candidate.oldLayout()) {
+              oldLayoutTotal -= candidate.size();
             }
           }
         } catch (UnreadableLeaseException e) {
@@ -3539,7 +3542,7 @@ public final class LocalRepoContentsCache {
     if (!keptLinked) {
       lastSizeWarning = null;
     }
-    return total <= maxSize && !oldLayoutInUse;
+    return total <= maxSize && !oldLayoutInUse && !unmovable;
   }
 
   /**
@@ -3627,10 +3630,8 @@ public final class LocalRepoContentsCache {
    * Deletes contents with all entries that have them, if no lease lists any of these, none was used
    * according to {@code lastUse} or shared its contents since they were listed, and they can be
    * moved to the trash. The caller must hold the cache-wide lock exclusively.
-   *
-   * @return whether the contents are gone, so that their size no longer counts
    */
-  private boolean deleteIfUnleasedAndUnused(
+  private Deletion deleteIfUnleasedAndUnused(
       CachedContents contents,
       ToLongFunction<CandidateRepo> lastUse,
       Instant countStart,
@@ -3642,7 +3643,7 @@ public final class LocalRepoContentsCache {
     for (UsedEntry entry : contents.entries()) {
       var candidate = entry.candidate();
       if (leased.contains(candidate.id())) {
-        return false;
+        return Deletion.IN_USE;
       }
       if (candidate.recordedInputsFile().statIfFound() == null) {
         // Another garbage collection deleted it.
@@ -3651,21 +3652,23 @@ public final class LocalRepoContentsCache {
       if (lastUse.applyAsLong(candidate) != entry.lastUseNanos()
           || !Objects.equals(
               sharedContentsName(candidate.contentsDir()), contents.sharedContents())) {
-        return false;
+        return Deletion.IN_USE;
       }
       existing.add(candidate);
     }
     if (contents.sharedContents() != null && isLinkedSince(contents.sharedContents(), countStart)) {
-      return false;
+      return Deletion.IN_USE;
     }
     for (CandidateRepo candidate : existing) {
-      if (!deleteEntryIfMovable(candidate, trashDir)) {
-        return false;
+      if (!deleteEntry(candidate, trashDir)) {
+        return Deletion.UNMOVABLE;
       }
       deleteIfUnused(candidate.contentsDir().getParentDirectory(), leases.leasedHashes());
     }
     return contents.sharedContents() == null
-        || deleteSharedContents(contents.sharedContents(), countStart, trashDir);
+            || deleteSharedContents(contents.sharedContents(), countStart, trashDir)
+        ? Deletion.DELETED
+        : Deletion.UNMOVABLE;
   }
 
   private static Path sizeFile(CandidateRepo candidate) {
