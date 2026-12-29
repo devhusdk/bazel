@@ -63,12 +63,14 @@ import com.google.devtools.build.lib.util.ExitCode;
 import com.google.devtools.build.lib.util.io.OutErr;
 import com.google.devtools.build.lib.util.io.RecordingOutErr;
 import com.google.devtools.build.lib.vfs.ModifiedFileSet;
+import com.google.devtools.common.options.Converter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParser;
+import com.google.devtools.common.options.OptionsParsingException;
 import com.google.devtools.common.options.OptionsParsingResult;
 import com.google.devtools.common.options.OptionsProvider;
 import java.io.IOException;
@@ -1034,9 +1036,43 @@ public final class BlazeCommandDispatcherTest {
     assertThat(result.getIdleTasks()).containsExactly(IDLE_TASK);
   }
 
+  /** Rejects a value once the options are parsed with the main repo mapping. */
+  public static class InvalidWithMappingConverter implements Converter<String> {
+    @Override
+    public String convert(String input, @Nullable Object conversionContext)
+        throws OptionsParsingException {
+      if (input.equals("invalid") && conversionContext != null) {
+        throw new OptionsParsingException("invalid with the main repo mapping");
+      }
+      return input;
+    }
+
+    @Override
+    public String getTypeDescription() {
+      return "a string";
+    }
+  }
+
+  /** The option of {@link MainRepoMappingCommand}. */
+  @OptionsClass
+  public abstract static class MainRepoMappingOptions extends OptionsBase {
+    @Option(
+        name = "value",
+        converter = InvalidWithMappingConverter.class,
+        documentationCategory = OptionDocumentationCategory.UNCATEGORIZED,
+        effectTags = {OptionEffectTag.NO_OP},
+        defaultValue = "")
+    public abstract String getValue();
+  }
+
   @Command(
       name = "mapping",
-      options = {BuildLanguageOptions.class, CoreOptions.class, PackageOptions.class},
+      options = {
+        BuildLanguageOptions.class,
+        CoreOptions.class,
+        MainRepoMappingOptions.class,
+        PackageOptions.class
+      },
       shortDescription = "",
       help = "")
   private static class MainRepoMappingCommand implements BlazeCommand {
@@ -1047,7 +1083,17 @@ public final class BlazeCommandDispatcherTest {
 
     @Override
     public BlazeCommandResult exec(CommandEnvironment env, OptionsParsingResult options) {
-      throw new AssertionError("should have been interrupted");
+      throw new AssertionError("should have failed earlier");
+    }
+  }
+
+  /** An {@link IdleTaskModule} for {@link MainRepoMappingCommand}. */
+  private static class MainRepoMappingModule extends IdleTaskModule {
+    @Override
+    public ImmutableList<PrecomputedValue.Injected> getPrecomputedValues() {
+      // Package loading needs it.
+      return ImmutableList.of(
+          PrecomputedValue.injected(RepositoryDirectoryValue.VENDOR_DIRECTORY, Optional.empty()));
     }
   }
 
@@ -1079,7 +1125,7 @@ public final class BlazeCommandDispatcherTest {
   private void assertInterruptedCommandKeepsItsIdleTasks(
       boolean interruptPackageLoading, String message) throws Exception {
     initializeRuntimeInternal(
-        new IdleTaskModule() {
+        new MainRepoMappingModule() {
           @Override
           public void workspaceInit(
               BlazeRuntime runtime, BlazeDirectories directories, WorkspaceBuilder builder) {
@@ -1100,14 +1146,6 @@ public final class BlazeCommandDispatcherTest {
                         Thread.currentThread().interrupt();
                       }
                     });
-          }
-
-          @Override
-          public ImmutableList<PrecomputedValue.Injected> getPrecomputedValues() {
-            // Package loading needs it.
-            return ImmutableList.of(
-                PrecomputedValue.injected(
-                    RepositoryDirectoryValue.VENDOR_DIRECTORY, Optional.empty()));
           }
         });
     runtime.overrideCommands(ImmutableList.of(new MainRepoMappingCommand()));
@@ -1130,6 +1168,18 @@ public final class BlazeCommandDispatcherTest {
     assertInterruptedCommandKeepsItsIdleTasks(
         /* interruptPackageLoading= */ false,
         "command interrupted while computing main repo mapping");
+  }
+
+  @Test
+  public void idleTasks_keptIfTheOptionsAreInvalidWithTheMainRepoMapping() throws Exception {
+    initializeRuntimeInternal(new MainRepoMappingModule());
+    runtime.overrideCommands(ImmutableList.of(new MainRepoMappingCommand()));
+    BlazeCommandDispatcher dispatch = new BlazeCommandDispatcher(runtime);
+    BlazeCommandResult result =
+        dispatch.exec(ImmutableList.of("mapping", "--value=invalid"), "test", outErr);
+    assertThat(result.getExitCode()).isEqualTo(ExitCode.COMMAND_LINE_ERROR);
+    assertThat(outErr.errAsLatin1()).contains("invalid with the main repo mapping");
+    assertThat(result.getIdleTasks()).contains(IDLE_TASK);
   }
 
   @Test
