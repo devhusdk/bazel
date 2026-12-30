@@ -97,8 +97,10 @@ One commit per PR, its head adapted to the base where needed.
   `--experimental_prevent_local_action_starvation` (#33858). A request that didn't fit was passed by
   every later one that did, so an action that needs 2 CPUs could wait until no more actions for 1
   CPU came. With the flag, later requests only get what doesn't make it wait longer for the resource
-  that it is missing. The cost: resources can be idle until enough running actions have ended, which
-  can make a build slower. Off by default.
+  that it is missing. Until it starts, others can use the memory, CPUs and extra resources that fit
+  next to it. Nothing is reserved for one that has to wait for the resource in any case. The cost:
+  resources can be idle until enough running actions have ended, which can make a build slower. Off
+  by default.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
@@ -774,6 +776,38 @@ Filed upstream:
   unless another of its errors differs only in the message. The detail of a package with errors also
   has the location now. Goes on top of bazelbuild/bazel#33958, bazelbuild/bazel#33966 and
   bazelbuild/bazel#33993.
+- Shut down the channel to a remote cache or executor (#34074, issue #34073) when a command ends
+  before the server has sent its capabilities, and when they can't be fetched. Until then, each such
+  command left a channel behind, and gRPC logged "Previous channel ... was garbage collected without
+  being shut down".
+- Let waiting build actions go before waiting tests (#34076, issue #34075): local tests that wait
+  for resources only get what the waiting build actions leave. In CI builds, two or three long tests
+  held the CPUs while 223 to 901 other actions waited. Independent of #33858.
+- Kill a worker process that hasn't ended 10 seconds after SIGTERM (#34078, issue #34077). Bazel
+  waited for it without a limit while it held the lock of the local resources, so no local action
+  could start, and an interrupt didn't end the build. This may be the cause of a CI build that hung
+  for an hour with 48 actions scheduled and none running, but that build left no thread dump.
+- Avoid "Text file busy" errors (ETXTBSY) when a file that Bazel has just written is executed while
+  Bazel starts another process. A worker request waits for a process start that may still hold the
+  file open (#34068, issue #34067), `ps` for the worker metrics starts through the same factory as
+  all other processes (#34070, issue #34069), and a download completes only after its file has been
+  closed (#34072, issue #34071).
+- Match the alternatives in regex options such as `--remote_download_regex` without the regex engine
+  (#34081, issue #34080). Each output is matched against that flag, which took 2.3% to 2.6% of the
+  server's CPU time in a build with 22,973 remote cache hits. Now it takes 0.09%.
+- Don't run the coverage post-processing spawn of a test that has neither a merger nor an LLVM
+  collector (#34114, issue #34113). It only created an empty `coverage.dat`, which Bazel now does
+  itself. In one coverage run of rules_dx, that was 4,423 of 129,293 spawns.
+- Rerun a test with coverage when `--experimental_split_coverage_postprocessing` changes (#34119).
+  The flag was missing from the action key, so results from before the change were reused.
+- Put the failure detail on every `finished` event of the build event protocol (#34137, issue
+  #34136). Only `build` had it: `test`, `run`, `query` and `fetch` only sent the exit code, and a
+  command that failed before it started, for example on a bad option or an unknown module, sent no
+  `finished` event. Adapted: an early exit still runs the idle tasks (#33929), and its `started`
+  event still says why the server was started (#33964).
+- Report a missing module with the failure code `MODULE_NOT_FOUND` instead of `BAD_MODULE` (#34135,
+  issue #34134). The error that shows the dependency chain replaced the code. The exit code stays
+  48.
 
 Not filed yet:
 
@@ -789,28 +823,22 @@ Not filed yet:
 - Keep `--repo_contents_cache_gc_min_free_space` while a command runs, and on the disk of the
   download cache too, which can be another one and is also checked if the repo contents cache is
   disabled. The check runs before each fetch, before and after each download and when a command adds
-  a repo to the repo contents cache. It deletes the least recently used files of `--repository_cache`
-  before any repo, and doesn't count those that are hard linked elsewhere as freed. Space that a check
-  freed and the file system doesn't report yet counts for the later checks of the command, unless
-  the free space grew during the check. Only one server at a time frees space, and a download cache
-  whose check fails is tried once per command. With `--repository_disable_download` the download
-  cache is not checked. Fetching large repos could fill a disk within one command. Belongs to
-  #33899; the part for the download cache needs the garbage collection of #33000.
+  a repo to the repo contents cache. It deletes the least recently used files of
+  `--repository_cache` before any repo, and doesn't count those that are hard linked elsewhere as
+  freed. Space that a check freed and the file system doesn't report yet counts for the later checks
+  of the command, unless the free space grew during the check. Only one server at a time frees
+  space, and a download cache whose check fails is tried once per command. With
+  `--repository_disable_download` the download cache is not checked. Fetching large repos could fill
+  a disk within one command. The check of the repo contents cache during commands is in #33899. The
+  part for the download cache isn't filed; it needs the garbage collection of #33000.
 - Write strings to the build event protocol as Unicode: labels (also of alias targets, aspects and
   test suites), target patterns, packages, tags, output groups, primary outputs, output URIs and
   command lines. Non-ASCII names were encoded twice. The open #32111 covers the same fields; drop
   this patch when the base has it, or strings are converted twice.
-- Shut down the channel to a remote cache or executor when a command ends before the server has sent
-  its capabilities, and when they can't be fetched. Until then, each such command left a channel
-  behind, and gRPC logged "Previous channel ... was garbage collected without being shut down".
-  Filed as #34073, PR #34074.
 - Lease the entries that repos still link in the repo contents cache of an earlier
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
-  a read-only one, is used without a lease. Belongs to #33172.
-- Let waiting build actions go before waiting tests: local tests that wait for resources only get
-  what the waiting build actions leave. In CI builds, two or three long tests held the CPUs
-  while 223 to 901 other actions waited. Independent of #33858. Filed as #34075, PR #34076.
+  a read-only one, is used without a lease. Belongs to #33172, which doesn't have it yet.
 - Skip the waiting requests for local resources behind one for which the rest of its first resource,
   such as its worker or the memory, is reserved. With
   `--experimental_prevent_local_action_starvation`, each request and each release looked at all of
@@ -818,40 +846,8 @@ Not filed yet:
   flag and waiting tests a bit slower. With that version, `ResourceManager` took 0.8 s of the
   server's CPU time instead of 5.1 s in a build with 39,077 processes, 6,215 of them local. The CPU
   and wall time of the whole build didn't change measurably. This version was only measured in a
-  benchmark. All waiting tests are still visited if the number of test slots isn't limited. Belongs
-  to #33858, which doesn't have it yet.
-- Let actions use the memory, CPUs and extra resources that fit next to one that waits for them with
-  `--experimental_prevent_local_action_starvation`. All that was left was reserved for the waiting
-  action, so while one large action ran and another one waited, nothing else could start. The
-  oldest waiting action that is missing the resource doesn't wait longer for it than before,
-  whatever the order in which the running ones end. Nothing is reserved for one that has to wait for
-  it in any case. Belongs to #33858, which doesn't have it yet.
-- Kill a worker process that hasn't ended 10 seconds after SIGTERM. Bazel waited for it without a
-  limit while it held the lock of the local resources, so no local action could start, and an
-  interrupt didn't end the build. This may be the cause of a CI build that hung for an hour with
-  48 actions scheduled and none running, but that build left no thread dump. Filed as #34077, PR
-  #34078.
-- Avoid "Text file busy" errors (ETXTBSY) when a file that Bazel has just written is executed while
-  Bazel starts another process. A worker request waits for a process start that may still hold the
-  file open (#34067, PR #34068), `ps` for the worker metrics starts through the same factory as all
-  other processes (#34069, PR #34070), and a download completes only after its file has been closed
-  (#34071, PR #34072).
-- Match the alternatives in regex options such as `--remote_download_regex` without the regex engine.
-  Each output is matched against that flag, which took 2.3% to 2.6% of the server's CPU time in a
-  build with 22,973 remote cache hits. Now it takes 0.09%. Filed as #34080, PR #34081.
-- Don't run the coverage post-processing spawn of a test that has neither a merger nor an LLVM
-  collector (branch `dx-skip-empty-coverage-merge`). It only created an empty `coverage.dat`, which
-  Bazel now does itself. In one coverage run of rules_dx, that was 4,423 of 129,293 spawns.
-- Rerun a test with coverage when `--experimental_split_coverage_postprocessing` changes (same
-  branch). The flag was missing from the action key, so results from before the change were reused.
-- Put the failure detail on every `finished` event of the build event protocol (branch
-  `dx-finished-event-failure-detail`). Only `build` had it: `test`, `run`, `query` and `fetch` only
-  sent the exit code, and a command that failed before it started, for example on a bad option or an
-  unknown module, sent no `finished` event. Adapted: an early exit still runs the idle tasks
-  (#33929), and its `started` event still says why the server was started (#33964).
-- Report a missing module with the failure code `MODULE_NOT_FOUND` instead of `BAD_MODULE` (branch
-  `dx-keep-module-not-found-code`). The error that shows the dependency chain replaced the code. The
-  exit code stays 48.
+  benchmark. All waiting tests are still visited if the number of test slots isn't limited. To be
+  filed on its own once #33858 has merged.
 - Look for tasks to steal in the thread pool of `--experimental_async_execution` only if it has
   queued tasks (branch `idle-workers-skip-scan-up`). Each of its 5,000 workers looked at all other
   queues before it went idle. The scan was 1.5% of the samples in a CPU profile of a warm CI build.
