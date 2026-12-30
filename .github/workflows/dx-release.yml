@@ -283,7 +283,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: devhusdk/rules_dx
-          ref: 7958ff3d65924cc09de65930c10a9685fca1856b
+          ref: 27311d31f5e6e60e82b87792f750ec8d25826e40
           persist-credentials: false
       - uses: bazelbuild/setup-bazelisk@v3
       - name: Build
