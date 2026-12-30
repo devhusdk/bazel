@@ -1169,7 +1169,8 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
    */
   private boolean isSymlinkTo(Path linkPath, PathFragment targetPath) throws IOException {
     if (!linkPath.isSymbolicLink()) {
-      return false;
+      return !linkPath.getFileSystem().supportsSymbolicLinksNatively(linkPath.asFragment())
+          && isCopyOf(linkPath, targetPath);
     }
     if (!linkPath.getFileSystem().supportsSymbolicLinksNatively(linkPath.asFragment())) {
       // Without native support for symlinks, as on Windows by default, a symlink to a file is a
@@ -1195,6 +1196,22 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     // targets resolve to instead.
     PathFragment parent = checkNotNull(linkPath.getParentDirectory()).asFragment();
     return parent.getRelative(actualTargetPath).equals(parent.getRelative(targetPath));
+  }
+
+  /**
+   * Returns whether the given path is a file with the same contents as the given target. Such a copy
+   * may be a running executable, which some file systems refuse to delete.
+   */
+  private static boolean isCopyOf(Path linkPath, PathFragment targetPath) throws IOException {
+    Path target = checkNotNull(linkPath.getParentDirectory()).getRelative(targetPath);
+    FileStatus linkStat = linkPath.statIfFound(Symlinks.NOFOLLOW);
+    FileStatus targetStat = target.statIfFound();
+    return linkStat != null
+        && linkStat.isFile()
+        && targetStat != null
+        && targetStat.isFile()
+        && linkStat.getSize() == targetStat.getSize()
+        && Arrays.equals(linkPath.getDigest(), target.getDigest());
   }
 
   /**

@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -565,6 +566,50 @@ public abstract class ActionInputPrefetcherTestBase {
     assertThat(a.getPath().isSymbolicLink()).isFalse();
     assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
     assertThat(FileSystemUtils.readContent(target, UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void prefetchFiles_copyInPlaceOfSymlink_notReplacedWithoutNativeSymlinks()
+      throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    PathFragment resolvedPath = artifactRoot.getRoot().asPath().getChild("target").asFragment();
+    Artifact a = createRemoteArtifact("file", "hello world", resolvedPath, metadata, cas);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    emulateFileSystemWithoutNativeSymlinks();
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+    assertThat(a.getPath().isSymbolicLink()).isFalse();
+
+    // A running executable can be neither deleted nor overwritten on Windows.
+    doThrow(new IOException("Permission denied")).when(fs).delete(a.getPath().asFragment());
+    prefetcher.invalidateDownloads(ImmutableList.of(a.getExecPath()));
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
+  }
+
+  @Test
+  public void prefetchFiles_staleCopyInPlaceOfSymlink_replacedWithoutNativeSymlinks()
+      throws Exception {
+    Map<ActionInput, FileArtifactValue> metadata = new HashMap<>();
+    Map<HashCode, byte[]> cas = new HashMap<>();
+    PathFragment resolvedPath = artifactRoot.getRoot().asPath().getChild("target").asFragment();
+    Artifact a = createRemoteArtifact("file", "hello world", resolvedPath, metadata, cas);
+    AbstractActionInputPrefetcher prefetcher = createPrefetcher(cas);
+    emulateFileSystemWithoutNativeSymlinks();
+    a.getPath().getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContent(a.getPath(), UTF_8, "stale bytes");
+
+    wait(
+        prefetcher.prefetchFilesInterruptibly(
+            action, metadata.keySet(), metadata::get, Priority.MEDIUM, Reason.INPUTS));
+
+    assertThat(FileSystemUtils.readContent(a.getPath(), UTF_8)).isEqualTo("hello world");
   }
 
   @Test
