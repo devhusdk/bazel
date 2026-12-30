@@ -1198,6 +1198,29 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void endCommand_endsALeaseInACacheWhoseOldLayoutTheCommandLocked() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var link = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("used");
+    link.createSymbolicLink(used);
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("used", link)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+
+    // The entries of the earlier cache are now in the place of this one's old layout.
+    cache.setPath(root(cachePath));
+    cache.startCommand();
+    assertThat(cache.useLinkedEntryWithoutFetching("used", link)).isTrue();
+    assertThat(leasedEntries(cachePath)).containsExactly(id("first", "used"));
+    assertOldLayoutIsInUse(root(cachePath));
+    cache.endCommand();
+
+    assertThat(leases(cachePath).getDirectoryEntries()).isEmpty();
+    assertOldLayoutIsNotInUse(root(cachePath));
+  }
+
+  @Test
   public void gc_keepsTheLeaseInAnEarlierCacheThatIsThisOneUnderAnotherName() throws Exception {
     var cachePath = newCachePath();
     var used = addRepo(cachePath, "first", "used");

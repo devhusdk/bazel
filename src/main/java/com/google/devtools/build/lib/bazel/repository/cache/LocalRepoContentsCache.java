@@ -831,14 +831,7 @@ public final class LocalRepoContentsCache {
     // While the leases are live, so that garbage collection always finds the entries either leased
     // or recently used.
     touchLinkedEntries();
-    Map<Path, Lease> ending = commandLeases;
-    commandLeases = null;
-    ending.forEach(
-        (entriesPath, lease) -> {
-          if (!handedOverLeases.containsKey(lease.id())) {
-            endLease(entriesPath, lease);
-          }
-        });
+    // Before the leases end: that can lock the same file, and the JVM throws for a second lock.
     oldLayoutLocks.forEach(
         (key, lock) -> {
           try {
@@ -850,6 +843,14 @@ public final class LocalRepoContentsCache {
         });
     oldLayoutLocks.clear();
     lockedOldLayouts.clear();
+    Map<Path, Lease> ending = commandLeases;
+    commandLeases = null;
+    ending.forEach(
+        (entriesPath, lease) -> {
+          if (!handedOverLeases.containsKey(lease.id())) {
+            endLease(entriesPath, lease);
+          }
+        });
   }
 
   private static void endLease(Path entriesPath, Lease ending) {
