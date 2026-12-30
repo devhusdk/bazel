@@ -322,6 +322,10 @@ One commit per PR, its head adapted to the base where needed.
   reads: in a unit test with 8,000 files, 32 million before and 24,191 after, with 4.6 s instead of
   5.9 s of CPU time. Only helps when a repo is really fetched. Adapted: only the imports of the test
   differ.
+- Don't delete the stdout and stderr files of an action that were never created (#34146, issue
+  #34143). A remote cache hit without output deleted two such files: in a build with 40,000 hits,
+  119,931 deletions before and 39,934 after. It made no clear difference to the server's CPU time. A
+  file that a killed server left at such a path is no longer read either.
 
 ## Fork patches
 
