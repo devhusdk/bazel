@@ -857,6 +857,11 @@ Not filed yet:
   queues before it went idle. The scan was 1.5% of the samples in a CPU profile of a warm CI build.
   That is a share of the profile, not a measured saving. #33687 fixes the order of the same scan and
   will conflict in a small way.
+- With Skymeld, plant the symlinks for lazily loaded packages once per external repository (branch
+  `skymeld-noop-targets`). Every build submitted a task for each package to a pool of up to 200
+  threads and waited for it, though most tasks had nothing to do. Threads now only start if a target
+  needs symlinks to several new repositories. Adapted: the base has no reserved directories in the
+  execroot, so the message for a conflicting symlink stays in `IncrementalPackageRoots`.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
