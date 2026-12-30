@@ -781,12 +781,14 @@ Not filed yet:
 - Let waiting build actions go before waiting tests: local tests that wait for resources only get
   what the waiting build actions leave. In CI builds, two or three long tests held the CPUs
   while 223 to 901 other actions waited. Independent of #33858. Filed as #34075, PR #34076.
-- Skip the waiting requests for local resources behind one whose first resource, such as its worker
-  or the memory, is used up. With `--experimental_prevent_local_action_starvation`, each request and
-  each release looked at all of them. In a build with 39,077 processes, 6,215 of them local,
-  `ResourceManager` now takes 0.8 s of the server's CPU time instead of 5.1 s, and 0.6 GB of the
-  allocated bytes instead of 5.6 to 7.8 GB. The CPU and wall time of the whole build didn't change
-  measurably. All waiting tests are still visited if the number of test slots isn't limited. Belongs
+- Skip the waiting requests for local resources behind one for which the rest of its first resource,
+  such as its worker or the memory, is reserved. With
+  `--experimental_prevent_local_action_starvation`, each request and each release looked at all of
+  them. `10.0.0-dx16` grouped the requests by that resource instead, which made builds without the
+  flag and waiting tests a bit slower. With that version, `ResourceManager` took 0.8 s of the
+  server's CPU time instead of 5.1 s in a build with 39,077 processes, 6,215 of them local. The CPU
+  and wall time of the whole build didn't change measurably. This version was only measured in a
+  benchmark. All waiting tests are still visited if the number of test slots isn't limited. Belongs
   to #33858, which doesn't have it yet.
 - Let actions use the memory, CPUs and extra resources that fit next to one that waits for them with
   `--experimental_prevent_local_action_starvation`. All that was left was reserved for the waiting
