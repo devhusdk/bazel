@@ -624,6 +624,9 @@ Filed upstream:
   `bazel info`, deleted these entries and all their repos were fetched again. A kept entry doesn't
   count as used, so the age limit still deletes it. With `--batch`, links of repos that are no
   longer defined keep their entries too. Part of #33899.
+- Release the repo contents cache entry of a repo that no longer exists also when a command requests
+  that repo, such as `@@+ext+foo-1.0`. The server took the failed lookup for a repo that is set up
+  and kept the entry until it exited. Part of #33899.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A

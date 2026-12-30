@@ -1061,6 +1061,26 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
+  def testGc_minFreeSpace_deletesTheEntryOfARequestedRepoThatNoLongerExists(
+      self,
+  ):
+    self.setUpVersionedRepo()
+    self.useVersion('1.0')
+    self.RunBazel(['build', '@foo//:haha'])
+    old_foo_dir = self.repoDir('foo')
+    old_foo = os.readlink(old_foo_dir)
+
+    self.useVersion('1.1')
+    exit_code, _, stderr = self.RunBazel(
+        ['build', '@@%s//:haha' % os.path.basename(old_foo_dir)],
+        allow_failure=True,
+    )
+    self.assertNotEqual(exit_code, 0)
+    self.assertIn('is not defined', '\n'.join(stderr))
+    self.deleteUnusedEntries()
+
+    self.assertFalse(os.path.exists(old_foo))
+
   def testGc_minFreeSpace_keepsTheEntryOfARepoThatCameBack(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')

@@ -1057,7 +1057,9 @@ public class BazelRepositoryModule extends BlazeModule {
     var undefinedRepos = ImmutableSet.<RepositoryName>builder();
     for (String repoName : repoContentsCache.getReposWithLinks()) {
       var repo = RepositoryName.createUnvalidated(repoName);
-      if (evaluator.getExistingValue(RepositoryDirectoryValue.key(repo)) == null
+      // Requesting a repo that isn't defined leaves a Failure.
+      if (!(evaluator.getExistingValue(RepositoryDirectoryValue.key(repo))
+              instanceof RepositoryDirectoryValue.Success)
           && isUndefined(repo, depGraph, evaluator)) {
         undefinedRepos.add(repo);
       }
