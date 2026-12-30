@@ -55,6 +55,7 @@ public class SandboxedWorkerTest {
             sandboxOptions,
             /* treeDeleter= */ null,
             false,
+            new WorkerInputStore(fs.getPath("/inputs")),
             /* cgroupFactory= */ null);
 
     ImmutableSet<Path> writableDirs = worker.getWritableDirs(workDir);
@@ -85,6 +86,7 @@ public class SandboxedWorkerTest {
             sandboxOptions,
             /* treeDeleter= */ null,
             false,
+            new WorkerInputStore(fs.getPath("/inputs")),
             /* cgroupFactory= */ null);
 
     ImmutableSet<Path> writableDirs = worker.getWritableDirs(workDir);
@@ -110,6 +112,7 @@ public class SandboxedWorkerTest {
             createSandboxOptions(fs),
             /* treeDeleter= */ null,
             false,
+            new WorkerInputStore(fs.getPath("/inputs")),
             /* cgroupFactory= */ null);
 
     worker.destroy();

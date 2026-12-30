@@ -21,12 +21,16 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.eventbus.EventBus;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.devtools.build.lib.actions.Action;
 import com.google.devtools.build.lib.actions.ActionOutputsInUseEvent;
+import com.google.devtools.build.lib.actions.ExecutionRequirements.WorkerProtocolFormat;
+import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.RunfilesTreeInUseEvent;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.analysis.ServerDirectories;
@@ -46,6 +50,8 @@ import com.google.devtools.build.lib.runtime.BlazeRuntime;
 import com.google.devtools.build.lib.runtime.BlazeWorkspace;
 import com.google.devtools.build.lib.runtime.CommandEnvironment;
 import com.google.devtools.build.lib.sandbox.AsynchronousTreeDeleter;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.util.AbruptExitException;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
@@ -492,6 +498,77 @@ public class WorkerModuleTest {
     assertThat(module.workerPool.getIdleWorkers()).isEmpty();
   }
 
+  @Test
+  public void afterCommand_deletesCopiesOfInputsThatNoWorkerUses() throws Exception {
+    fs.supportsSymlinks = false;
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    Path copies = fs.getPath("/outputRoot/outputBase/bazel-workers/_inputs");
+    Worker worker = borrowWorkerWithInput(module);
+    assertThat(copies.getDirectoryEntries()).hasSize(1);
+
+    module.afterCommand();
+    assertThat(copies.getDirectoryEntries()).hasSize(1);
+
+    module.workerPool.invalidateWorker(worker);
+    module.afterCommand();
+    assertThat(copies.getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
+  public void buildStarting_deletesCopiesOfInputsOfReplacedFactory() throws Exception {
+    fs.supportsSymlinks = false;
+    WorkerModule module = new WorkerModule();
+    when(request.getOptions(WorkerOptions.class)).thenReturn(WorkerOptions.DEFAULTS);
+    setupEnvironment("/outputRoot");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+    Path copies = fs.getPath("/outputRoot/outputBase/bazel-workers/_inputs");
+    Worker worker = borrowWorkerWithInput(module);
+    module.workerPool.returnWorker(worker.workerKey, worker);
+    module.afterCommand();
+    assertThat(copies.getDirectoryEntries()).hasSize(1);
+
+    setupEnvironment("/otherRootDir");
+    module.beforeCommand(env);
+    module.buildStarting(buildStartingEvent(request));
+
+    assertThat(copies.getDirectoryEntries()).isEmpty();
+  }
+
+  private Worker borrowWorkerWithInput(WorkerModule module) throws Exception {
+    Path input = fs.getPath("/workspace/input");
+    input.getParentDirectory().createDirectoryAndParents();
+    FileSystemUtils.writeContentAsLatin1(input, "contents");
+    PathFragment name = PathFragment.create("input");
+    FileArtifactValue metadata = FileArtifactValue.createForTesting(input);
+    Worker worker =
+        module.workerPool.borrowWorker(
+            WorkerTestUtils.createWorkerKey(
+                WorkerProtocolFormat.PROTO,
+                fs,
+                "Dummy",
+                /* multiplex= */ false,
+                /* sandboxed= */ true,
+                /* dynamic= */ false,
+                "tool"));
+    // The process can't start in a directory of this file system, but its inputs are there.
+    assertThrows(
+        IOException.class,
+        () ->
+            worker.prepareExecution(
+                new SandboxInputs(
+                        ImmutableMap.of(name, input), ImmutableMap.of(), ImmutableMap.of())
+                    .withInputMetadata(unused -> metadata),
+                SandboxOutputs.create(ImmutableSet.of(), ImmutableSet.of()),
+                ImmutableSet.of(),
+                ImmutableMap.of()));
+    return worker;
+  }
+
   private void setupEnvironment(String rootDir) throws IOException, AbruptExitException {
     storedEventHandler = new StoredEventHandler();
     Path root = fs.getPath(rootDir);
@@ -543,6 +620,7 @@ public class WorkerModuleTest {
    */
   private static final class LockableFileSystem extends InMemoryFileSystem {
     @Nullable private volatile String lockedFile;
+    private boolean supportsSymlinks = true;
 
     /** If set, other threads delete trees only after {@link #backgroundDeletionsMayStart}. */
     @Nullable private volatile Thread foregroundThread;
@@ -552,6 +630,11 @@ public class WorkerModuleTest {
 
     LockableFileSystem() {
       super(BlazeClock.instance(), DigestHashFunction.SHA256);
+    }
+
+    @Override
+    public boolean supportsSymbolicLinksNatively(PathFragment path) {
+      return supportsSymlinks;
     }
 
     @Override
