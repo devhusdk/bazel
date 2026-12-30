@@ -1221,6 +1221,27 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void startCommand_leasesEntriesThatWereInTheOldLayoutOfTheEarlierPath() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var link = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("used");
+    link.createSymbolicLink(used);
+    var cache = newCache(root(cachePath));
+    cache.startCommand();
+    assertThat(cache.useLinkedEntryWithoutFetching("used", link)).isTrue();
+    cache.endCommand();
+
+    cache.setPath(cachePath);
+    cache.startCommand();
+
+    assertThat(leasedEntries(cachePath)).containsExactly(id("first", "used"));
+    assertOldLayoutIsNotInUse(root(cachePath));
+    assertThat(cache.useLinkedEntry("used", link)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+    assertThat(leases(cachePath).getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
   public void gc_keepsTheLeaseInAnEarlierCacheThatIsThisOneUnderAnotherName() throws Exception {
     var cachePath = newCachePath();
     var used = addRepo(cachePath, "first", "used");

@@ -681,6 +681,7 @@ public final class LocalRepoContentsCache {
       // Garbage collection tries this again and deletes nothing if it fails.
       logger.atWarning().withCause(e).log("Could not read the links of the repos on disk");
     }
+    leaseOldLayoutEntriesOfOtherCaches();
     var linkedEntries = new HashMap<Path, Set<String>>();
     for (Path contentsDir : entryOfRepo.values()) {
       linkedEntries
@@ -718,6 +719,26 @@ public final class LocalRepoContentsCache {
             "Could not lock the old layout of the repo contents cache %s", cachePath);
       }
     }
+  }
+
+  /**
+   * Has commands lease the entries that were in the old layout only because the path of the cache
+   * ended in {@link #LAYOUT_DIR}. {@link #useLinkedEntry} leases them too once the path is another
+   * one, and can't while this server holds the same lock for the old layout.
+   */
+  private void leaseOldLayoutEntriesOfOtherCaches() {
+    var isRoot = new HashMap<Path, Boolean>();
+    oldLayoutEntryOfRepo
+        .entrySet()
+        .removeIf(
+            repoAndEntry -> {
+              Path contentsDir = inRootIfLinked(repoAndEntry.getValue(), isRoot);
+              if (!isLeasable(contentsDir)) {
+                return false;
+              }
+              entryOfRepo.put(repoAndEntry.getKey(), contentsDir);
+              return true;
+            });
   }
 
   /** Keeps the entries in the layout of older Bazel versions until the running command ends. */
@@ -1099,13 +1120,8 @@ public final class LocalRepoContentsCache {
       // Not a symlink, so not a cache entry.
       return LinkedEntry.USABLE;
     }
-    String id = root == null ? null : idOfLinkedEntry(contentsDir, new HashMap<>());
-    if (id != null) {
-      contentsDir = root.getRelative(id);
-    }
-    // Another cache can be in a subdirectory of this one. If the path of this cache ends in dx1,
-    // its old layout looks like the current one.
-    if (!isContentsDir(contentsDir) || entriesPathOf(contentsDir).equals(path)) {
+    contentsDir = inRootIfLinked(contentsDir, new HashMap<>());
+    if (!isLeasable(contentsDir)) {
       if (path != null && contentsDir.startsWith(path)) {
         return contentsDir.startsWith(root) ? LinkedEntry.UNUSABLE : LinkedEntry.OLD_LAYOUT;
       }
@@ -1892,6 +1908,19 @@ public final class LocalRepoContentsCache {
     return isContentsDir(target) && isRoot.computeIfAbsent(entriesPathOf(target), this::isRoot)
         ? entryOf(target).id()
         : null;
+  }
+
+  /** Returns the path below {@link #root} of an entry in this cache, or else the given path. */
+  private Path inRootIfLinked(Path contentsDir, Map<Path, Boolean> isRoot) {
+    String id = root == null ? null : idOfLinkedEntry(contentsDir, isRoot);
+    return id == null ? contentsDir : root.getRelative(id);
+  }
+
+  /** Returns whether a path has the form of an entry in the current layout of any cache. */
+  private boolean isLeasable(Path contentsDir) {
+    // Another cache can be in a subdirectory of this one. If the path of this cache ends in dx1,
+    // its old layout looks like the current one.
+    return isContentsDir(contentsDir) && !entriesPathOf(contentsDir).equals(path);
   }
 
   /** Returns whether a directory is {@link #root}, even if its path has other symlinks. */
