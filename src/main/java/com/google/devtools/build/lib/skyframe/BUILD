@@ -1712,6 +1712,8 @@ java_library(
     deps = [
         "//src/main/java/com/google/devtools/build/lib/buildeventstream",
         "//src/main/java/com/google/devtools/build/lib/buildeventstream/proto:build_event_stream_java_proto",
+        "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/protobuf:failure_details_java_proto",
         "//third_party/java/guava:collect",
     ],
 )
@@ -3372,7 +3374,9 @@ java_library(
         "//src/main/java/com/google/devtools/build/lib/buildeventstream",
         "//src/main/java/com/google/devtools/build/lib/buildeventstream/proto:build_event_stream_java_proto",
         "//src/main/java/com/google/devtools/build/lib/cmdline",
+        "//src/main/protobuf:failure_details_java_proto",
         "//third_party/java/guava:collect",
+        "//third_party/java/jsr305_annotations",
     ],
 )
 
@@ -3388,6 +3392,7 @@ java_library(
         ":bzl_load_failed_exception",
         ":bzl_load_function",
         ":bzl_load_value",
+        ":detailed_exceptions",
         ":eval_macro_function",
         ":glob_descriptor",
         ":glob_value",
@@ -3691,6 +3696,7 @@ java_library(
         "//src/main/java/com/google/devtools/common/options",
         "//src/main/java/net/starlark/java/eval",
         "//src/main/java/net/starlark/java/syntax",
+        "//src/main/protobuf:failure_details_java_proto",
         "//third_party/java/flogger",
         "//third_party/java/guava:annotations",
         "//third_party/java/guava:base",

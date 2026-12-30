@@ -302,7 +302,7 @@ final class TargetPatternPhaseFunction implements SkyFunction {
         failedPatterns.add(pattern);
         // We post a PatternExpandingError here - the pattern could not be parsed, so we don't even
         // get to run TargetPatternFunction.
-        env.getListener().post(PatternExpandingError.failed(pattern, e.getMessage()));
+        env.getListener().post(PatternExpandingError.failed(pattern, e));
         // We generally skip patterns that don't parse. We report a parsing failed exception to the
         // event bus here, but not in determineTests below, which goes through the same list. Note
         // that the TargetPatternFunction otherwise reports these events (but only if the target
@@ -331,7 +331,7 @@ final class TargetPatternPhaseFunction implements SkyFunction {
         String rawPattern = pattern.getPattern();
         String errorMessage = e.getMessage();
         failedPatterns.add(rawPattern);
-        env.getListener().post(PatternExpandingError.failed(rawPattern, errorMessage));
+        env.getListener().post(PatternExpandingError.failed(rawPattern, e));
         String message =
             options.isKeepGoing() ? "Skipping '" + rawPattern + "': " + errorMessage : errorMessage;
         env.getListener().handle(Event.error(message));

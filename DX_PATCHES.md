@@ -744,6 +744,14 @@ Filed upstream:
   with "being used by another process" if the target was just being moved into place or copied. Goes
   on top of #33664. On a windows-2022 runner (TrapsterDK run 52597903769, upstream version), a build
   made for this failed 10 of 10 times without the patch and 0 of 10 with it.
+- Put the failure detail on the `aborted` events of packages, missing targets, target patterns and
+  targets that couldn't be analyzed (bazelbuild/bazel#34154, bazelbuild/bazel#34161 and
+  bazelbuild/bazel#34162). With `--keep_going`, each failure now has its own code, subject and
+  location; before, only `finished` had one, for the whole build. Each root cause also has an event
+  with its own detail. A target doesn't repeat the message if the event of the root cause has it,
+  unless another of its errors differs only in the message. The detail of a package with errors also
+  has the location now. Goes on top of bazelbuild/bazel#33958, bazelbuild/bazel#33966 and
+  bazelbuild/bazel#33993.
 
 Not filed yet:
 

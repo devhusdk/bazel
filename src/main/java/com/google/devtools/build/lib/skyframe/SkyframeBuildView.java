@@ -699,11 +699,14 @@ public final class SkyframeBuildView {
             eventBus.post(
                 AnalysisFailureEvent.whileAnalyzingTarget(
                     (ConfiguredTargetKey) actionLookupKey,
-                    NestedSetBuilder.create(Order.STABLE_ORDER, failedCause)));
+                    NestedSetBuilder.create(Order.STABLE_ORDER, failedCause),
+                    failedCause.getDetailedExitCode().getFailureDetail()));
           } else {
             eventBus.post(
                 AnalysisFailureEvent.actionConflict(
-                    actionLookupKey, NestedSetBuilder.create(Order.STABLE_ORDER, failedCause)));
+                    actionLookupKey,
+                    NestedSetBuilder.create(Order.STABLE_ORDER, failedCause),
+                    failedCause.getDetailedExitCode().getFailureDetail()));
           }
 
           if (!keepGoing) {
@@ -1323,11 +1326,14 @@ public final class SkyframeBuildView {
         eventBus.post(
             AnalysisFailureEvent.whileAnalyzingTarget(
                 (ConfiguredTargetKey) actionLookupKey,
-                NestedSetBuilder.create(Order.STABLE_ORDER, failedCause)));
+                NestedSetBuilder.create(Order.STABLE_ORDER, failedCause),
+                failedCause.getDetailedExitCode().getFailureDetail()));
       } else {
         eventBus.post(
             AnalysisFailureEvent.actionConflict(
-                actionLookupKey, NestedSetBuilder.create(Order.STABLE_ORDER, failedCause)));
+                actionLookupKey,
+                NestedSetBuilder.create(Order.STABLE_ORDER, failedCause),
+                failedCause.getDetailedExitCode().getFailureDetail()));
       }
 
       if (!keepGoing) {

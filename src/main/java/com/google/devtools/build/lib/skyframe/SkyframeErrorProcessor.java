@@ -243,6 +243,23 @@ public final class SkyframeErrorProcessor {
     }
 
     @Nullable
+    FailureDetail analysisFailureDetail() {
+      DetailedExitCode detailedExitCode;
+      if (isCycle()) {
+        detailedExitCode =
+            DetailedExitCode.of(createFailureDetail("Dependency cycle", Code.CYCLE));
+        if (!analysisRootCauses.isEmpty()) {
+          detailedExitCode =
+              detailedExitCode.withSubjectIfAbsent(
+                  analysisRootCauses.getSingleton().getLabel().toString());
+        }
+      } else {
+        detailedExitCode = DetailedException.getDetailedExitCode(cause);
+      }
+      return detailedExitCode != null ? detailedExitCode.getFailureDetail() : null;
+    }
+
+    @Nullable
     Label label() {
       return normalizedKey instanceof ActionLookupKey actionLookupKey
           ? actionLookupKey.getLabel()
@@ -577,7 +594,8 @@ public final class SkyframeErrorProcessor {
 
     if (error.isAnalysisError()) {
       eventBus.post(
-          AnalysisFailureEvent.whileAnalyzingTarget(attributedTo, error.analysisRootCauses()));
+          AnalysisFailureEvent.whileAnalyzingTarget(
+              attributedTo, error.analysisRootCauses(), error.analysisFailureDetail()));
     }
   }
 

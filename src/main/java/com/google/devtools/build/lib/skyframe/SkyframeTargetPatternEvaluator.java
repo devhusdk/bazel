@@ -109,7 +109,7 @@ public final class SkyframeTargetPatternEvaluator implements TargetPatternPreloa
             throw e;
           }
           eventHandler.handle(createPatternParsingError(e, patternLookup.pattern));
-          eventHandler.post(PatternExpandingError.skipped(patternLookup.pattern, e.getMessage()));
+          eventHandler.post(PatternExpandingError.skipped(patternLookup.pattern, e));
           resultBuilder.put(patternLookup.pattern, ImmutableSet.of());
         }
       } else {
@@ -123,14 +123,12 @@ public final class SkyframeTargetPatternEvaluator implements TargetPatternPreloa
           }
           continue;
         }
-        String errorMessage;
         TargetParsingException targetParsingException;
         if (error.getException() != null) {
           // This exception could be a TargetParsingException for a target pattern, a
           // NoSuchPackageException for a label (or package wildcard), or potentially a lower-level
           // exception if there is a bug in error handling.
           Exception exception = error.getException();
-          errorMessage = exception.getMessage();
           if (exception instanceof TargetParsingException tpe) {
             targetParsingException = tpe;
           } else {
@@ -143,18 +141,19 @@ public final class SkyframeTargetPatternEvaluator implements TargetPatternPreloa
               key,
               error,
               result);
-          errorMessage = "cycles detected during target parsing";
           targetParsingException =
-              new TargetParsingException(errorMessage, TargetPatterns.Code.CYCLE);
+              new TargetParsingException(
+                  "cycles detected during target parsing", TargetPatterns.Code.CYCLE);
           skyframeExecutor
               .getCyclesReporter()
               .reportCycles(error.getCycleInfo(), key, eventHandler);
         }
         if (keepGoing) {
           eventHandler.handle(createPatternParsingError(targetParsingException, rawPattern));
-          eventHandler.post(PatternExpandingError.skipped(rawPattern, errorMessage));
+          eventHandler.post(PatternExpandingError.skipped(rawPattern, targetParsingException));
         } else {
-          eventHandler.post(PatternExpandingError.failed(patternLookup.pattern, errorMessage));
+          eventHandler.post(
+              PatternExpandingError.failed(patternLookup.pattern, targetParsingException));
           throw targetParsingException;
         }
         resultBuilder.put(patternLookup.pattern, ImmutableSet.of());
