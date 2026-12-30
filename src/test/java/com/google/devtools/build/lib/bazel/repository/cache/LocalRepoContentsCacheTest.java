@@ -19,6 +19,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Comparator.comparingLong;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeFalse;
 import static org.mockito.ArgumentMatchers.any;
@@ -29,6 +30,7 @@ import static org.mockito.Mockito.spy;
 import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Range;
 import com.google.common.hash.Hashing;
 import com.google.devtools.build.lib.bazel.repository.cache.LocalRepoContentsCache.CandidateRepo;
@@ -45,6 +47,7 @@ import com.google.devtools.build.lib.util.FileSystemLock.LockMode;
 import com.google.devtools.build.lib.util.OS;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
 import com.google.devtools.build.lib.vfs.Dirent;
+import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
 import com.google.devtools.build.lib.vfs.Path;
@@ -77,6 +80,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -543,7 +547,6 @@ public final class LocalRepoContentsCacheTest {
     newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 0, Duration.ZERO).run();
 
     assertThat(stuck.exists()).isTrue();
-    // The entry can still be used.
     assertThat(stuckInputs.exists()).isTrue();
     assertThat(stuck2.exists()).isTrue();
     assertThat(orphan.exists()).isFalse();
@@ -823,6 +826,69 @@ public final class LocalRepoContentsCacheTest {
 
     assertThat(unused.exists()).isTrue();
     entriesFile.setReadable(true);
+  }
+
+  /** Returns a cache in which {@code name} can't be opened or listed, as on Windows. */
+  private static Path newCachePathWithInaccessible(String name) throws IOException {
+    return TestUtils.createUniqueTmpDir(
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public InputStream getInputStream(PathFragment path) throws IOException {
+            checkAccess(path);
+            return super.getInputStream(path);
+          }
+
+          @Override
+          public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+            checkAccess(path);
+            return super.getDirectoryEntries(path);
+          }
+
+          private void checkAccess(PathFragment path) throws IOException {
+            if (path.getBaseName().equals(name)) {
+              throw new FileNotFoundException(path + " (Access is denied)");
+            }
+          }
+        });
+  }
+
+  @Test
+  public void allLimits_keepTheEntriesOfALeaseThatCannotBeOpened() throws Exception {
+    for (String inaccessible : ImmutableList.of("x.entries", LocalRepoContentsCache.LEASES_PATH)) {
+      var cachePath = newCachePathWithInaccessible(inaccessible);
+      var used = addSizedRepo(cachePath, "a", 1000, 100);
+      leases(cachePath).createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(
+          leases(cachePath).getChild("x.entries"), id("a", "repo") + "\n");
+
+      try (var lease = ExternalFileSystemLock.getExclusive(leases(cachePath).getChild("x.lock"))) {
+        for (var task :
+            ImmutableList.of(
+                newCache(cachePath).createFreeSpaceIdleTask(Long.MAX_VALUE),
+                newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 500, Duration.ZERO))) {
+          try {
+            task.run();
+          } catch (IdleTaskException e) {
+            assertThat(inaccessible).isEqualTo(LocalRepoContentsCache.LEASES_PATH);
+          }
+        }
+      }
+
+      assertThat(used.exists()).isTrue();
+    }
+  }
+
+  @Test
+  public void gc_collectsEntriesWhileACommandThatDeletedItsEntriesFileEnds() throws Exception {
+    var cachePath = newCachePath();
+    var unused = addRepo(cachePath, "first", "unused");
+    leases(cachePath).createDirectoryAndParents();
+
+    try (var lease = ExternalFileSystemLock.getExclusive(leases(cachePath).getChild("x.lock"))) {
+      runGc(newCache(cachePath));
+    }
+
+    assertThat(unused.exists()).isFalse();
   }
 
   @Test
@@ -2278,6 +2344,22 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_maxSizeKeepsOlderEntriesIfTheOneThatDoesNotFitIsGone() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 1000, 100);
+    var gone = addSizedRepo(cachePath, "b", 0, 200);
+    FileSystemUtils.writeContentAsLatin1(sizeFile(gone), "5000");
+    gone.deleteTree();
+    var newest = addSizedRepo(cachePath, "c", 1000, 300);
+
+    newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+
+    assertThat(sizeFile(gone).exists()).isFalse();
+    assertThat(oldest.exists()).isTrue();
+    assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
   public void gc_maxSizeCountsAnEntryAnotherGcDeletedAsGone() throws Exception {
     var oldest = new AtomicReference<Path>();
     var cachePath =
@@ -2382,6 +2464,23 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void gc_maxSizeDeletesNoEntryBecauseOfNewerOnesInTheOldLayoutInUse() throws Exception {
+    var cachePath = newCachePath();
+    var older = addSizedRepo(cachePath, "a", 1000, 100);
+    var oldLayout = addSizedOldLayoutEntry(cachePath, "b", 5000, 200);
+    var smallOldLayout = addSizedOldLayoutEntry(cachePath, "c", 2000, 300);
+
+    try (var command =
+        ExternalFileSystemLock.getShared(cachePath.getChild(LocalRepoContentsCache.LOCK_PATH))) {
+      newCache(cachePath).createGcIdleTask(Duration.ZERO, 2500, Duration.ZERO).run();
+    }
+
+    assertThat(older.exists()).isTrue();
+    assertThat(oldLayout.exists()).isTrue();
+    assertThat(smallOldLayout.exists()).isTrue();
+  }
+
+  @Test
   public void gc_maxSizeLimitsTheCurrentLayoutIfTheOldOneCannotBeLocked() throws Exception {
     var cachePath = newCachePath();
     var oldLayout = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
@@ -2472,7 +2571,15 @@ public final class LocalRepoContentsCacheTest {
 
   @Test
   public void sizeLimit_runsAgainAfterTheEntriesItKeptAreNoLongerUsed() throws Exception {
-    var cachePath = newCachePath();
+    checkRunsAgainAfterTheLeaseEnds(newCachePath());
+  }
+
+  @Test
+  public void sizeLimit_runsAgainAfterALeaseItCouldNotReadIsGone() throws Exception {
+    checkRunsAgainAfterTheLeaseEnds(newCachePathWithInaccessible("x.entries"));
+  }
+
+  private static void checkRunsAgainAfterTheLeaseEnds(Path cachePath) throws Exception {
     var used = addSizedRepo(cachePath, "a", 1000, 100);
     var cache = newCache(cachePath);
     leases(cachePath).createDirectoryAndParents();
@@ -3095,7 +3202,6 @@ public final class LocalRepoContentsCacheTest {
     return fileSystemWithStuckRepo(hashLabel, new AtomicBoolean(true));
   }
 
-  /** As above, but only while {@code isStuck}. */
   private static JavaIoFileSystem fileSystemWithStuckRepo(String hashLabel, AtomicBoolean isStuck) {
     return new JavaIoFileSystem(DigestHashFunction.SHA256) {
       @Override
@@ -3138,7 +3244,6 @@ public final class LocalRepoContentsCacheTest {
     var middle = addSizedRepo(cachePath, "b", 1000, 200);
     var newest = addSizedRepo(cachePath, "c", 1000, 300);
 
-    // The stuck entry doesn't count.
     newCache(cachePath).createGcIdleTask(Duration.ZERO, 1500, Duration.ZERO).run();
 
     assertThat(middle.exists()).isFalse();
@@ -3147,11 +3252,82 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void sizeLimit_leavesWhatItCouldNotDeleteToTheNextAddedEntry() throws Exception {
+    var fileIsOpen = new AtomicBoolean(true);
+    var accesses = new AtomicInteger();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+                accesses.incrementAndGet();
+                return super.getDirectoryEntries(path);
+              }
+
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                if (fileIsOpen.get() && isUnused(sourcePath)) {
+                  throw new IOException("in use");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+
+              private boolean isUnused(PathFragment path) {
+                return path.getBaseName().equals(uuidOf("orphan"))
+                    || path.getBaseName().equals(hashOf("shared"));
+              }
+
+              @Override
+              public void deleteTree(PathFragment path) throws IOException {
+                if (fileIsOpen.get() && path.getBaseName().equals("leftover")) {
+                  throw new IOException("in use");
+                }
+                super.deleteTree(path);
+              }
+            });
+    var orphan =
+        addContents(root(cachePath).getRelative(id("a", "orphan")), /* readOnly= */ false);
+    var shared =
+        addContents(
+            root(cachePath)
+                .getRelative(LocalRepoContentsCache.SHARED_CONTENTS_DIR + "/" + hashOf("shared")),
+            /* readOnly= */ false);
+    // Linked longer ago than the resolution of file times.
+    shared.setLastModifiedTimeNanos(1);
+    var trash = root(cachePath).getChild(LocalRepoContentsCache.TRASH_PATH);
+    trash.getChild("leftover").createDirectoryAndParents();
+    var cache = newCache(cachePath);
+    addFetchedRepo(cache, cachePath, "b");
+    cache.createSizeLimitIdleTask(5000).run();
+    assertThat(orphan.exists()).isTrue();
+    assertThat(shared.exists()).isTrue();
+    assertThat(trash.getDirectoryEntries()).hasSize(1);
+
+    // Otherwise each command would cause a full pass for as long as they are there.
+    accesses.set(0);
+    cache.createSizeLimitIdleTask(5000).run();
+
+    assertThat(accesses.get()).isEqualTo(0);
+
+    fileIsOpen.set(false);
+    addFetchedRepo(cache, cachePath, "c");
+    cache.createSizeLimitIdleTask(5000).run();
+
+    assertThat(orphan.exists()).isFalse();
+    assertThat(shared.exists()).isFalse();
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
   public void sizeLimit_keepsNewerEntriesThanOneItCannotMove() throws Exception {
     var isStuck = new AtomicBoolean(true);
     var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithStuckRepo("a", isStuck));
-    // Larger than the limit, so deleting all others wouldn't be enough either.
     var stuck = addSizedRepo(cachePath, "a", 5000, 100);
+    if (OS.getCurrent() != OS.WINDOWS) {
+      stuck.setWritable(false);
+    }
+    boolean writable = stuck.isWritable();
     var middle = addSizedRepo(cachePath, "b", 1000, 200);
     var newest = addSizedRepo(cachePath, "c", 1000, 300);
     var cache = newCache(cachePath);
@@ -3160,15 +3336,442 @@ public final class LocalRepoContentsCacheTest {
     cache.createSizeLimitIdleTask(2500).run();
 
     assertThat(stuck.exists()).isTrue();
+    assertThat(stuck.isWritable()).isEqualTo(writable);
     assertThat(middle.exists()).isFalse();
     assertThat(newest.exists()).isTrue();
 
-    // The cache isn't within the limit yet, so this runs although no command added an entry.
     isStuck.set(false);
     cache.createSizeLimitIdleTask(2500).run();
 
     assertThat(stuck.exists()).isFalse();
     assertThat(newest.exists()).isTrue();
+  }
+
+  @Test
+  public void sizeLimit_deletesNoEntryBecauseOfOneItCannotMove() throws Exception {
+    for (long mtimeNanos : new long[] {100, 300, 500}) {
+      var cachePath = TestUtils.createUniqueTmpDir(fileSystemWithStuckRepo("a"));
+      var inUse = addSizedRepo(cachePath, "a", 5000, mtimeNanos);
+      var older = addSizedRepo(cachePath, "b", 1000, 200);
+      var newer = addSizedRepo(cachePath, "c", 1000, 400);
+      var cache = newCache(cachePath);
+      var added = addFetchedRepo(cache, cachePath, "d");
+
+      cache.createSizeLimitIdleTask(3500).run();
+
+      assertThat(older.exists()).isTrue();
+
+      for (int i = 0; i < 2; i++) {
+        cache.createSizeLimitIdleTask(2500).run();
+
+        assertThat(inUse.exists()).isTrue();
+        assertThat(older.exists()).isFalse();
+        assertThat(newer.exists()).isTrue();
+        assertThat(added.exists()).isTrue();
+      }
+    }
+  }
+
+  @Test
+  public void sizeLimit_deletesAllEntriesOlderThanTheFirstOneThatDoesNotFit() throws Exception {
+    var cachePath = newCachePath();
+    var oldest = addSizedRepo(cachePath, "a", 500, 100);
+    var large = addSizedRepo(cachePath, "b", 2000, 200);
+    var cache = newCache(cachePath);
+    var added = addFetchedRepo(cache, cachePath, "c");
+
+    cache.createSizeLimitIdleTask(2500).run();
+
+    assertThat(oldest.exists()).isFalse();
+    assertThat(large.exists()).isFalse();
+    assertThat(added.exists()).isTrue();
+  }
+
+  @Test
+  public void sizeLimit_doesNotCountContentsThatADeadServerDeleted() throws Exception {
+    var cachePath = newCachePath();
+    var older = addSizedRepo(cachePath, "a", 1000, 100);
+    var deleted = addSizedRepo(cachePath, "b", 1000, 200);
+    var cache = newCache(cachePath);
+    var added = addFetchedRepo(cache, cachePath, "c");
+    FileSystemUtils.writeContentAsLatin1(sizeFile(deleted), "1000");
+    deleted.deleteTree();
+
+    cache.createSizeLimitIdleTask(2500).run();
+
+    assertThat(older.exists()).isTrue();
+    assertThat(added.exists()).isTrue();
+  }
+
+  /** Adds two entries that share contents of the given size, and returns their links to them. */
+  private static ImmutableList<Path> addSharedContents(
+      Path cachePath, String label, int size, long mtimeNanos) throws IOException {
+    var shared =
+        root(cachePath)
+            .getRelative(LocalRepoContentsCache.SHARED_CONTENTS_DIR)
+            .getChild(hashOf(label));
+    shared.createDirectoryAndParents();
+    FileSystemUtils.writeContent(shared.getChild("data"), new byte[size]);
+    shared.setLastModifiedTimeNanos(1);
+    var links =
+        ImmutableList.of(
+            addSizedRepo(cachePath, label + "x", 0, mtimeNanos),
+            addSizedRepo(cachePath, label + "y", 0, 1));
+    for (Path link : links) {
+      link.deleteTree();
+      link.createSymbolicLink(
+          PathFragment.create("../" + LocalRepoContentsCache.SHARED_CONTENTS_DIR)
+              .getRelative(shared.getBaseName()));
+    }
+    return links;
+  }
+
+  @Test
+  public void sizeLimit_finishesAfterAnInterruptionAtEachDeletion() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                super.renameTo(sourcePath, targetPath);
+                if (sourcePath.getBaseName().equals(uuidOf("repo"))) {
+                  // As a new command does.
+                  Thread.currentThread().interrupt();
+                }
+              }
+            });
+    var repos = new ArrayList<Path>();
+    for (int i = 1; i <= 3; i++) {
+      repos.add(addSizedRepo(cachePath, "" + i, 1000, 100 * i));
+    }
+    var cache = newCache(cachePath);
+    addFetchedRepo(cache, cachePath, "added");
+
+    // Each run deletes the newest of these, which doesn't fit.
+    for (var repo : Lists.reverse(repos)) {
+      assertThat(repo.exists()).isTrue();
+      assertThrows(InterruptedException.class, () -> cache.createSizeLimitIdleTask(1500).run());
+      assertThat(repo.exists()).isFalse();
+    }
+    cache.createSizeLimitIdleTask(1500).run();
+
+    assertTrashIsEmpty(root(cachePath));
+  }
+
+  @Test
+  public void sizeLimit_deletesTheFirstThatDoesNotFitAndThenAllOlderOnes() throws Exception {
+    for (int seed = 0; seed < 300; seed++) {
+      var test = new RandomSizeLimitTest(seed);
+      try {
+        test.run();
+      } catch (Exception | AssertionError e) {
+        throw new AssertionError("seed " + seed + ", " + test, e);
+      }
+    }
+  }
+
+  private static final class RandomSizeLimitTest extends JavaIoFileSystem {
+    private static final class Entry {
+      Path contentsDir;
+      List<Path> links;
+      int size;
+      long lastUse;
+
+      boolean open;
+      boolean deleted;
+
+      // These only hold for the current run.
+      long lastUseAtStart;
+      boolean foundOpen;
+      boolean inUse;
+      boolean deletedByThisRun;
+
+      static Path recordedInputsFile(Path link) {
+        return link.replaceName(link.getBaseName() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+      }
+
+      @Override
+      public String toString() {
+        return "%d@%d%s%s%s"
+            .formatted(
+                size,
+                lastUse,
+                open ? " open" : "",
+                inUse ? " in use" : "",
+                deleted ? " deleted" : "");
+      }
+    }
+
+    private final Random random;
+    private final int limit;
+    private final ArrayList<Entry> entries = new ArrayList<>();
+    private Path cachePath;
+    private long now;
+    private boolean running;
+
+    RandomSizeLimitTest(int seed) {
+      super(DigestHashFunction.SHA256);
+      random = new Random(seed);
+      limit = 1000 + 100 * random.nextInt(50);
+    }
+
+    void run() throws Exception {
+      cachePath = TestUtils.createUniqueTmpDir(this);
+      int count = 2 + random.nextInt(6);
+      for (int i = 0; i < count; i++) {
+        var entry = new Entry();
+        entry.size = 100 * (1 + random.nextInt(25));
+        entry.lastUse = now += 100;
+        entry.open = random.nextInt(4) == 0;
+        if (OS.getCurrent() != OS.WINDOWS && random.nextInt(4) == 0) {
+          entry.links = addSharedContents(cachePath, "" + i, entry.size, entry.lastUse);
+          entry.contentsDir =
+              root(cachePath)
+                  .getRelative(LocalRepoContentsCache.SHARED_CONTENTS_DIR)
+                  .getChild(hashOf("" + i));
+        } else {
+          entry.contentsDir =
+              random.nextInt(4) == 0
+                  ? addSizedOldLayoutEntry(cachePath, "" + i, entry.size, entry.lastUse)
+                  : addSizedRepo(cachePath, "" + i, entry.size, entry.lastUse);
+          entry.links = ImmutableList.of(entry.contentsDir);
+        }
+        entries.add(entry);
+      }
+      var cache = newCache(cachePath);
+      var linked = new Entry();
+      linked.contentsDir = addFetchedRepo(cache, cachePath, "linked");
+      linked.links = ImmutableList.of(linked.contentsDir);
+      linked.size = 1000;
+      linked.lastUse = Long.MAX_VALUE;
+      entries.add(linked);
+
+      boolean interrupted;
+      do {
+        for (Entry entry : entries) {
+          entry.lastUseAtStart = entry.lastUse;
+          entry.foundOpen = false;
+          entry.inUse = entry == linked;
+          entry.deletedByThisRun = false;
+        }
+        running = true;
+        try {
+          cache.createSizeLimitIdleTask(limit).run();
+          interrupted = false;
+        } catch (InterruptedException e) {
+          interrupted = true;
+        }
+        // The run doesn't notice an interruption after its last deletion.
+        Thread.interrupted();
+        running = false;
+        for (Entry entry : entries) {
+          assertThat(entry.contentsDir.exists()).isEqualTo(!entry.deleted);
+          for (Path link : entry.links) {
+            assertThat(link.exists()).isEqualTo(!entry.deleted);
+            assertThat(Entry.recordedInputsFile(link).exists()).isEqualTo(!entry.deleted);
+            if (!entry.deleted) {
+              // The contents, the recorded inputs and maybe the size.
+              assertThat(link.getParentDirectory().getDirectoryEntries().size()).isAtMost(3);
+            }
+          }
+        }
+      } while (interrupted);
+      assertThat(entries.stream().filter(entry -> !entry.foundOpen && isOlderThanADeleted(entry)))
+          .isEmpty();
+      if (countedSize() > limit) {
+        assertThat(entries.stream().filter(entry -> !entry.foundOpen && canGo(entry))).isEmpty();
+      }
+    }
+
+    private static boolean canGo(Entry entry) {
+      return !entry.deleted && !entry.inUse;
+    }
+
+    private boolean isOlderThanADeleted(Entry entry) {
+      return canGo(entry)
+          && entries.stream()
+              .anyMatch(
+                  other ->
+                      other.deletedByThisRun && other.lastUseAtStart > entry.lastUseAtStart);
+    }
+
+    private long countedSize() {
+      return countedSize(entry -> true);
+    }
+
+    private long countedSize(Predicate<Entry> filter) {
+      return entries.stream()
+          .filter(entry -> !entry.deleted && !entry.foundOpen)
+          .filter(filter)
+          .mapToLong(entry -> entry.size)
+          .sum();
+    }
+
+    private void checkIsNextToDelete(Entry entry) {
+      if (isOlderThanADeleted(entry)) {
+        for (Entry other : entries) {
+          if (other.lastUseAtStart < entry.lastUseAtStart && canGo(other)) {
+            assertThat(other.foundOpen).isTrue();
+          }
+        }
+        return;
+      }
+      assertThat(
+              countedSize(
+                  other -> other.inUse || other.lastUseAtStart >= entry.lastUseAtStart))
+          .isGreaterThan(limit);
+      for (Entry newer : entries) {
+        if (newer.lastUseAtStart > entry.lastUseAtStart && canGo(newer) && !newer.foundOpen) {
+          assertThat(countedSize(other -> other.lastUseAtStart >= newer.lastUseAtStart))
+              .isAtMost(limit);
+        }
+      }
+    }
+
+    @Override
+    public void renameTo(PathFragment sourcePath, PathFragment targetPath) throws IOException {
+      for (Entry entry : entries) {
+        if (!running || !entry.contentsDir.asFragment().equals(sourcePath)) {
+          continue;
+        }
+        assertThat(canGo(entry)).isTrue();
+        if (entry.open) {
+          entry.foundOpen = true;
+          throw new IOException("in use");
+        }
+        checkIsNextToDelete(entry);
+        entry.deleted = true;
+        entry.deletedByThisRun = true;
+        if (random.nextInt(4) == 0) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      super.renameTo(sourcePath, targetPath);
+    }
+
+    @Override
+    public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+      // Garbage collection reads the leases before it decides about an entry.
+      if (running && path.getBaseName().equals(LocalRepoContentsCache.LEASES_PATH)) {
+        actAsAnotherServer();
+      }
+      return super.getDirectoryEntries(path);
+    }
+
+    private void actAsAnotherServer() throws IOException {
+      Entry entry = entries.get(random.nextInt(entries.size()));
+      if (!canGo(entry)) {
+        return;
+      }
+      switch (random.nextInt(8)) {
+        case 0 -> {
+          // Another server uses it in a command that ended.
+          Path recordedInputsFile =
+              Entry.recordedInputsFile(entry.links.get(random.nextInt(entry.links.size())));
+          entry.lastUse = now += 100;
+          recordedInputsFile.setLastModifiedTimeNanos(entry.lastUse);
+          entry.inUse = true;
+        }
+        case 1 -> {
+          // The size limit of another server deletes the oldest entry.
+          Entry oldest =
+              entries.stream()
+                  .filter(other -> canGo(other) && !other.open)
+                  .min(comparingLong(other -> other.lastUse))
+                  .orElse(null);
+          if (oldest != null && countedSize() > limit) {
+            for (Path link : oldest.links) {
+              Entry.recordedInputsFile(link).delete();
+              link.deleteTree();
+            }
+            oldest.contentsDir.deleteTree();
+            oldest.deleted = true;
+          }
+        }
+        default -> {}
+      }
+    }
+
+    @Override
+    public String toString() {
+      return "limit " + limit + ": " + entries;
+    }
+  }
+
+  @Test
+  public void sizeLimit_listsTheSharedContentsAsOftenForManyAsForOne() throws Exception {
+    assumeUnixPermissions();
+    var listings = new ArrayList<Integer>();
+    for (int count : new int[] {1, 10}) {
+      var listed = new AtomicInteger();
+      var cachePath =
+          TestUtils.createUniqueTmpDir(
+              new JavaIoFileSystem(DigestHashFunction.SHA256) {
+                @Override
+                public Collection<String> getDirectoryEntries(PathFragment path)
+                    throws IOException {
+                  if (path.getBaseName().equals(LocalRepoContentsCache.SHARED_CONTENTS_DIR)) {
+                    listed.incrementAndGet();
+                  }
+                  return super.getDirectoryEntries(path);
+                }
+              });
+      for (int i = 0; i < count; i++) {
+        addSharedContents(cachePath, "" + i, 1000, 100);
+      }
+      var cache = newCache(cachePath);
+      var unused = addFetchedRepo(cache, cachePath, "added");
+
+      cache.createSizeLimitIdleTask(100_000).run();
+
+      listings.add(listed.get());
+    }
+    assertThat(listings.get(1)).isEqualTo(listings.get(0));
+  }
+
+  @Test
+  public void limits_deleteContentsWithoutAnEntry() throws Exception {
+    for (boolean limitsFreeSpace : new boolean[] {true, false}) {
+      var cachePath = newCachePath();
+      var repo = addSizedRepo(cachePath, "a", 1000, 100);
+      var root = root(cachePath);
+      var sharedContents =
+          root.getRelative(LocalRepoContentsCache.SHARED_CONTENTS_DIR).getChild(hashOf("shared"));
+      var leftovers =
+          ImmutableList.of(
+              // Of a server that died, or of an older Bazel that couldn't move them.
+              root.getRelative(id("b", "orphan")),
+              root.getRelative("_read_only_" + id("b", "orphan")),
+              // Of a server that died while it shared the contents of the entry.
+              repo.replaceName(repo.getBaseName() + ".unshared"),
+              sharedContents);
+      for (Path leftover : leftovers) {
+        addContents(leftover, /* readOnly= */ false);
+      }
+      // Linked longer ago than the resolution of file times.
+      sharedContents.setLastModifiedTimeNanos(1);
+      var leased = addContents(root.getRelative(id("c", "leased")), /* readOnly= */ false);
+      leases(cachePath).createDirectoryAndParents();
+      FileSystemUtils.writeContentAsLatin1(
+          leases(cachePath).getChild("x.entries"), id("c", "leased") + "\n");
+
+      try (var lease = ExternalFileSystemLock.getExclusive(leases(cachePath).getChild("x.lock"))) {
+        if (limitsFreeSpace) {
+          freeSpace(cachePath, 501);
+        } else {
+          var cache = newCache(cachePath);
+          var unused = addFetchedRepo(cache, cachePath, "d");
+          cache.createSizeLimitIdleTask(1_000_000).run();
+        }
+      }
+
+      for (Path leftover : leftovers) {
+        assertWithMessage(leftover.getPathString()).that(leftover.exists()).isFalse();
+      }
+      assertThat(leased.exists()).isTrue();
+      assertTrashIsEmpty(cachePath.getChild(root.getBaseName()));
+    }
   }
 
   @Test
@@ -3193,6 +3796,37 @@ public final class LocalRepoContentsCacheTest {
     runGc(newCache(cachePath));
 
     assertUsable(cachePath, "a", repo);
+  }
+
+  @Test
+  public void gc_keepsAnEntryWhoseContentsCannotBeAccessed() throws Exception {
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public FileStatus stat(PathFragment path, boolean followSymlinks)
+                  throws IOException {
+                if (path.getBaseName().equals(uuidOf("repo"))) {
+                  // As on Windows, whatever the reason is.
+                  throw new FileNotFoundException(path + " (No such file or directory)");
+                }
+                return super.stat(path, followSymlinks);
+              }
+
+              @Override
+              public void renameTo(PathFragment sourcePath, PathFragment targetPath)
+                  throws IOException {
+                if (sourcePath.getBaseName().equals(uuidOf("repo"))) {
+                  throw new IOException(sourcePath + " (Access is denied)");
+                }
+                super.renameTo(sourcePath, targetPath);
+              }
+            });
+    addRepo(cachePath, "first", "repo");
+
+    runGc(newCache(cachePath));
+
+    assertThat(newCache(cachePath).getCandidateRepos(hashOf("first"))).hasSize(1);
   }
 
   @Test

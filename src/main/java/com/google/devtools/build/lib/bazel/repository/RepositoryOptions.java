@@ -140,12 +140,13 @@ public abstract class RepositoryOptions extends OptionsBase {
           --repo_contents_cache_gc_idle_delay. A new command interrupts this. Entries that only
           commands that don't analyze, such as query, ever used go first. Entries that repos of this
           server link, and those that a running command or a program started by `bazel run` uses,
-          are kept, so the cache can stay larger. In that case, the size is checked again after
-          each command of this server, and a warning names the size if linked entries caused it.
-          The size is the total apparent size of the files in the entries, so files hard-linked
-          into an entry, for example with --experimental_repository_cache_hardlinks, count in full
-          even though they take no extra disk space. Entries of Bazel versions that use the
-          previous layout of the cache count too, except while a command uses them. With
+          are kept, and so are entries that can't be moved, for example because a file in them is
+          open on Windows. The cache can then stay larger. If this server added an entry, the size
+          is checked again after each of its commands. A warning names the size if linked entries
+          caused it. The size is the total apparent size of the files in the entries, so files
+          hard-linked into an entry, for example with --experimental_repository_cache_hardlinks,
+          count in full even though they take no extra disk space. Entries of Bazel versions that
+          use the previous layout of the cache count too, except while a command uses them. With
           --experimental_repo_contents_cache_read_only, entries with identical contents count once,
           but only after garbage collection has made them share these, which it does last. The limit
           has no effect with --batch. If set to zero, the size is not limited.
