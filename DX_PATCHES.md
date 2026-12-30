@@ -118,6 +118,11 @@ One commit per PR, its head adapted to the base where needed.
   what is still needed: every file that a command may need is protected by its lease, a command
   marks the entries its repos link as used once when it ends, and garbage collection releases its
   lock after each hash or deletion.
+- Lease the entries that repos still link in the repo contents cache of an earlier
+  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
+  collection keeps them while a command uses them (#33172). The earlier cache can be in a
+  subdirectory of the current one, or be the same one under another name, such as a symlink to it.
+  An entry in a cache that can't be locked, such as a read-only one, is used without a lease.
 - Remote repo contents cache: keep files and symlinks in place while prefetching them (#31442),
   reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
   file system (#31446), don't add repos whose root is a symlink (from #31452). Beyond the head of
@@ -849,10 +854,6 @@ Not filed yet:
   test suites), target patterns, packages, tags, output groups, primary outputs, output URIs and
   command lines. Non-ASCII names were encoded twice. The open #32111 covers the same fields; drop
   this patch when the base has it, or strings are converted twice.
-- Lease the entries that repos still link in the repo contents cache of an earlier
-  `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
-  collection keeps them while a command uses them. An entry in a cache that can't be locked, such as
-  a read-only one, is used without a lease. Belongs to #33172, which doesn't have it yet.
 - Skip the waiting requests for local resources behind one for which the rest of its first resource,
   such as its worker or the memory, is reserved. With
   `--experimental_prevent_local_action_starvation`, each request and each release looked at all of

@@ -1102,19 +1102,17 @@ public final class LocalRepoContentsCache {
     if (id != null) {
       contentsDir = root.getRelative(id);
     }
-    boolean inCurrentCache = path != null && contentsDir.startsWith(path);
-    if (inCurrentCache) {
-      if (!contentsDir.startsWith(root)) {
-        return LinkedEntry.OLD_LAYOUT;
+    // Another cache can be in a subdirectory of this one. If the path of this cache ends in dx1,
+    // its old layout looks like the current one.
+    if (!isContentsDir(contentsDir) || entriesPathOf(contentsDir).equals(path)) {
+      if (path != null && contentsDir.startsWith(path)) {
+        return contentsDir.startsWith(root) ? LinkedEntry.UNUSABLE : LinkedEntry.OLD_LAYOUT;
       }
-      if (contentsDir.relativeTo(root).segmentCount() != 2) {
-        return LinkedEntry.UNUSABLE;
+      if (isOldLayoutContentsDir(contentsDir)) {
+        return useOldLayoutEntry(repoName, contentsDir)
+            ? LinkedEntry.USABLE
+            : LinkedEntry.UNUSABLE;
       }
-    } else if (isOldLayoutContentsDir(contentsDir)) {
-      return useOldLayoutEntry(repoName, contentsDir)
-          ? LinkedEntry.USABLE
-          : LinkedEntry.UNUSABLE;
-    } else if (!isContentsDir(contentsDir)) {
       return LinkedEntry.USABLE;
     }
     var candidate = entryOf(contentsDir);
@@ -1130,7 +1128,7 @@ public final class LocalRepoContentsCache {
         addToLease(candidate);
       } catch (IOException e) {
         boolean usable = false;
-        if (!inCurrentCache) {
+        if (!entriesPathOf(contentsDir).equals(root)) {
           // The other cache may be read-only, for example one of another user. With --nofetch, the
           // repo couldn't be set up again.
           try {
@@ -2550,10 +2548,8 @@ public final class LocalRepoContentsCache {
 
     private ImmutableSet<String> leasedHashes = ImmutableSet.of();
 
-    /** The entries of this server's lease, cached while it doesn't change. */
-    @Nullable private String ownId;
-
-    private ImmutableSet<String> ownEntries = ImmutableSet.of();
+    /** The entries of each lease of the running command, cached while the lease doesn't change. */
+    private final Map<String, ImmutableSet<String>> ownEntries = new HashMap<>();
 
     LeaseReader(Path leasesDir) {
       this.leasesDir = leasesDir;
@@ -2570,20 +2566,21 @@ public final class LocalRepoContentsCache {
       synchronized (LocalRepoContentsCache.this) {
         ownIds.addAll(handedOverLeases.keySet());
         current.addAll(handedOverLeases.values());
-        Lease lease = commandLeases == null ? null : commandLeases.get(root);
-        if (lease == null) {
-          ownId = null;
-          ownEntries = ImmutableSet.of();
-        } else if (!lease.id().equals(ownId) || lease.entries().size() != ownEntries.size()) {
-          // Entries are only ever added to a lease.
-          ownId = lease.id();
-          ownEntries = ImmutableSet.copyOf(lease.entries());
+        if (commandLeases != null) {
+          // The cache of an earlier path can be this one under another name, so include all.
+          for (Lease lease : commandLeases.values()) {
+            ownIds.add(lease.id());
+            // Entries are only ever added to a lease.
+            current.add(
+                ownEntries.compute(
+                    lease.id(),
+                    (id, cached) ->
+                        cached != null && cached.size() == lease.entries().size()
+                            ? cached
+                            : ImmutableSet.copyOf(lease.entries())));
+          }
         }
       }
-      if (ownId != null) {
-        ownIds.add(ownId);
-      }
-      current.add(ownEntries);
       readLiveLeases(ownIds, current);
       if (!sameSets(current, sources)) {
         var union = ImmutableSet.<String>builder();

@@ -1633,7 +1633,19 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.repo_contents_cache = repository_cache + '/contents'
     self.doTestGc_keepsEntriesLeasedByAnotherServer(earlier_command=True)
 
-  def doTestGc_keepsEntriesLeasedByAnotherServer(self, earlier_command):
+  def testGc_keepsEntriesLeasedForAnotherServersCachedRepos_nowDisabled(self):
+    self.doTestGc_keepsEntriesLeasedByAnotherServer(
+        earlier_command=True,
+        later_flags=[
+            '--repo_contents_cache=',
+            # Otherwise Bazel fetches the linked repos again.
+            '--noexperimental_check_external_repository_files',
+        ],
+    )
+
+  def doTestGc_keepsEntriesLeasedByAnotherServer(
+      self, earlier_command, later_flags=()
+  ):
     module_bazel_lines = [
         'repo = use_repo_rule("//:repo.bzl", "repo")',
         'repo(name = "my_repo")',
@@ -1651,7 +1663,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     blocker_bzl_lines = [
         'def _blocker_impl(rctx):',
         # Using my_repo leases its cache entry for the running command.
-        '  rctx.path(Label("@my_repo//:BUILD"))',
+        '  used = rctx.path(Label("@my_repo//:BUILD"))',
         '  result = rctx.execute([',
         '      rctx.getenv("WAIT_PYTHON"),',
         '      rctx.path(Label("//:wait.py")),',
@@ -1659,6 +1671,7 @@ class RepoContentsCacheTest(test_base.TestBase):
         '  ], timeout = 120)',
         '  if result.return_code:',
         '    fail(result.stderr)',
+        '  rctx.read(used, watch = "no")',
         '  rctx.file("BUILD", "filegroup(name=\'blocker\')")',
         'blocker = repository_rule(_blocker_impl)',
     ]
@@ -1711,7 +1724,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     def RunA():
       result['a'] = self.RunBazel(
-          ['build'] + repo_env_flags + ['@blocker//:blocker'],
+          ['build', *repo_env_flags, *later_flags, '@blocker//:blocker'],
           cwd=dir_a,
           allow_failure=True,
       )

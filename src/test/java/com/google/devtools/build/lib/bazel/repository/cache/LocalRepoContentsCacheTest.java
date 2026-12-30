@@ -1165,6 +1165,64 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void useLinkedEntry_leasesAnEntryInACacheInsideThisOne() throws Exception {
+    var cachePath = newCachePath();
+    var innerPath = cachePath.getChild("contents");
+    var used = addRepo(innerPath, "first", "used");
+    var link = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("used");
+    link.createSymbolicLink(used);
+    var cache = newCache(cachePath);
+    cache.startCommand();
+
+    assertThat(cache.useLinkedEntry("used", link)).isEqualTo(LinkedEntry.USABLE);
+
+    assertThat(leasedEntries(innerPath)).containsExactly(id("first", "used"));
+    cache.endCommand();
+    assertThat(leases(innerPath).getDirectoryEntries()).isEmpty();
+  }
+
+  @Test
+  public void useLinkedEntry_rejectsOldLayoutEntriesIfThePathEndsInTheLayoutDir()
+      throws Exception {
+    var outerPath = newCachePath();
+    var old = addRepo(outerPath, "first", "old");
+    var link = TestUtils.createUniqueTmpDir(outerPath.getFileSystem()).getChild("old");
+    link.createSymbolicLink(old);
+    var cache = newCache(root(outerPath));
+    cache.startCommand();
+
+    assertThat(cache.useLinkedEntry("old", link)).isEqualTo(LinkedEntry.OLD_LAYOUT);
+
+    assertThat(leases(outerPath).exists()).isFalse();
+    cache.endCommand();
+  }
+
+  @Test
+  public void gc_keepsTheLeaseInAnEarlierCacheThatIsThisOneUnderAnotherName() throws Exception {
+    var cachePath = newCachePath();
+    var used = addRepo(cachePath, "first", "used");
+    var cache = newCache(cachePath);
+    cache.recordHit("repo", candidate(cache, "first", used));
+    var otherName = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("cache");
+    otherName.createSymbolicLink(cachePath);
+
+    cache.setPath(otherName);
+    cache.startCommand();
+    runGc(cache);
+
+    assertThat(used.exists()).isTrue();
+    var lockFiles =
+        leases(cachePath).getDirectoryEntries().stream()
+            .filter(file -> file.getBaseName().endsWith(".lock"))
+            .toList();
+    assertThat(lockFiles).isNotEmpty();
+    for (Path lockFile : lockFiles) {
+      assertThrows(IOException.class, () -> ExternalFileSystemLock.getExclusive(lockFile).close());
+    }
+    cache.endCommand();
+  }
+
+  @Test
   public void startCommand_ignoresTheCacheOfAnEarlierPathThatBecameInaccessible() throws Exception {
     var accessible = new AtomicBoolean(true);
     var earlierPath =
@@ -3338,6 +3396,39 @@ public final class LocalRepoContentsCacheTest {
 
     cache.createFreeSpaceIdleTask(1_000_000).run();
 
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+  }
+
+  @Test
+  public void limits_keepAnEntryLinkedBeforeTheCacheGotAnotherName() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var repoRoot = linkRepo(cachePath, "repo", linked);
+    var alias = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("alias");
+    alias.createSymbolicLink(cachePath);
+    var cache = newCache(cachePath);
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+    cache.setPath(alias);
+    cache.setUsableSpace(path -> 500);
+    cache.setMinFreeSpace(1_000_000, minFreeSpace -> {});
+
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    cache.startCommand();
+    cache.freeSpaceDuringCommand();
+    cache.endCommand();
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+
+    unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+
+    unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    cache.createGcIdleTask(Duration.ZERO, 500, Duration.ZERO).run();
     assertThat(linked.exists()).isTrue();
     assertThat(unlinked.exists()).isFalse();
   }
