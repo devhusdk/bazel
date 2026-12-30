@@ -348,13 +348,14 @@ public final class SandboxHelpers {
    *
    * <p>Without {@code --windows_enable_symlinks}, inputs are staged as copies, and Windows can't
    * delete a copy that the worker still has open from an earlier request. So a copy that is still
-   * right has to stay. Only the copy is read, and only once as long as it doesn't change, since
-   * {@link DigestUtils} remembers its digest.
+   * right has to stay. Only the copy is read, and usually only once as long as it doesn't change,
+   * since {@link DigestUtils} remembers its digest.
    *
    * <p>A symlink is never such a copy. It can lead to another file that only happens to have the
    * same contents now.
    */
-  public static boolean isUnchangedCopy(Path path, PathFragment input, SandboxInputs inputs)
+  public static boolean isUnchangedCopy(
+      Path path, PathFragment input, SandboxInputs inputs, EditTimestamp timestamp)
       throws IOException {
     FileArtifactValue metadata = inputs.getInputMetadata(input);
     byte[] digest = metadata == null ? null : metadata.getDigest();
@@ -365,11 +366,36 @@ public final class SandboxHelpers {
     if (stat == null || !stat.isFile() || stat.getSize() != metadata.getSize()) {
       return false;
     }
-    // On Windows, the change time is looked up when it is first needed. DigestUtils only needs it
-    // after reading the file, but then a write in between would be cached under the old digest.
-    var unused = stat.getLastChangeTimeNanos();
     return Arrays.equals(
-        DigestUtils.getDigestWithManualFallback(path, SyscallCache.NO_CACHE, stat), digest);
+        timestamp.isAfter(stat.getLastChangeTimeNanos())
+            ? DigestUtils.getDigestWithManualFallback(path, SyscallCache.NO_CACHE, stat)
+            : path.getDigest(),
+        digest);
+  }
+
+  /**
+   * Tells whether the contents of a file can be remembered for its change time.
+   *
+   * <p>An edit in the same tick of the file system's clock as the last change can leave the change
+   * time as it is. So the last change must be older than a timestamp, which is only taken when none
+   * is known that is late enough. Any edit after that gives the file times at or after it.
+   */
+  public static final class EditTimestamp {
+    private final Path dir;
+    private long timestamp = Long.MIN_VALUE;
+
+    /** See {@link #takeContentMapTimestamp} for {@code dir}. */
+    public EditTimestamp(Path dir) {
+      this.dir = dir;
+    }
+
+    /** Returns whether every later edit of a file gives it a time after {@code fileTime}. */
+    public boolean isAfter(long fileTime) throws IOException {
+      if (fileTime >= timestamp) {
+        timestamp = takeContentMapTimestamp(dir);
+      }
+      return fileTime < timestamp;
+    }
   }
 
   /**
@@ -412,6 +438,7 @@ public final class SandboxHelpers {
       @Nullable Path execRoot,
       @Nullable SandboxContents sandboxContents)
       throws IOException, InterruptedException {
+    EditTimestamp timestamp = new EditTimestamp(root);
     cleanExisting(
         root,
         inputs,
@@ -421,7 +448,7 @@ public final class SandboxHelpers {
         treeDeleter,
         execRoot,
         sandboxContents,
-        path -> isUnchangedCopy(path, path.relativeTo(workDir), inputs));
+        path -> isUnchangedCopy(path, path.relativeTo(workDir), inputs, timestamp));
   }
 
   /**

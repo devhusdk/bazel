@@ -344,19 +344,34 @@ Filed upstream:
 - Keep unchanged copies of inputs in the sandbox of a worker (Windows without symlinks) (#33113,
   written anew for the older sandbox code here). A copy that still has the size and digest of its
   input is neither deleted nor copied again, so a worker can hold it open. The digest of a copy is
-  cached, so it is only read again after a change.
+  cached, so it is only read again after a change. Not in #33113 yet: a digest read in the clock
+  tick of the last change isn't cached, since an edit in that tick would go unnoticed, and copied
+  worker files are compared by digest. Size and modification time are only enough for a file that
+  can't be read because the worker has it open exclusively, and (fork only) for a copied
+  `lib/modules`.
 - Copy each input of singleplex worker sandboxes only once (Windows without symlinks), into
-  `bazel-workers/_inputs`, and hard link it into the sandboxes (#33892, issue
-  #33891). In rules_dx run 51327556892, two
+  `bazel-workers/_inputs`, and hard link it into the sandboxes (#33892, issue #33891). Not in #33892
+  yet: a copy is read again once its change time differs, so that an edit that keeps the size and
+  modification time doesn't reach later requests. Creating or deleting a link changes that time too.
+  Bazel checks the copy right before it does that and remembers the new time, so that its own links
+  cause no reads if the modification time is in the past. An edit still goes unnoticed if it also
+  sets the modification time back and comes after that check, but before Bazel has read the new
+  change time or in the clock tick of that time. Windows only guarantees file times once the file is
+  closed, so an edit that keeps the size may also go unnoticed while the tool still has it open for
+  writing. So does one by a tool that restores the change time too, which Windows allows. After a
+  worker has ended, each copy it had links to is read up to once more when it is needed again, even
+  if no other worker uses it. If a copy that has to be read again is open exclusively, new sandboxes
+  get their own copy, and size and modification time have to be enough for existing links until it
+  is closed, so an edit that keeps both goes unnoticed until then. In rules_dx run 51327556892, two
   builds copied an estimated 55 GB into worker sandboxes, of 62 GB written to the disk, which was 0%
   idle at up to 287 MB/s while tools waited for it. They have 3.1 GB of different inputs, and 88% of
   the staged bytes are from external repos. The sandboxes have no links to the original files: a
   tool could change these, and nothing repairs the repo contents cache. A copy is only used if it
   has the digest of the input. If a request changes one, all actions that use it at that time fail,
-  as in the hermetic Linux sandbox, and the next one gets a new copy. The copies are read-only,
-  like outputs. Copies without a link are deleted after each command, and during one if they exceed
-  4 GiB. An output that may be a hard link to an input is copied out of the
-  sandbox. The links don't change the ChangeTime of the original files, unlike in dx6 (see below).
+  as in the hermetic Linux sandbox, and the next one gets a new copy. The copies are read-only, like
+  outputs. Copies without a link are deleted after each command, and during one if they exceed 4
+  GiB. An output that may be a hard link to an input is copied out of the sandbox. The links don't
+  change the ChangeTime of the original files, unlike in dx6 (see below).
 - Deduplicate path mapped spawns also when results don't reach the cache or there is no cache
   (#33652).
 - Don't chmod another directory through a tree artifact's root symlink (#33655, fixes #33343).

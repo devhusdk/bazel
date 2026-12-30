@@ -18,6 +18,7 @@ import com.google.common.flogger.GoogleLogger;
 import com.google.common.hash.HashCode;
 import com.google.common.util.concurrent.Striped;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers.EditTimestamp;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.OutputPermissions;
@@ -94,10 +95,11 @@ final class WorkerInputStore {
    *
    * @return the file that {@code link} leads to, to be passed to {@link #release} by the caller, or
    *     null if there is no link, because {@code source} is empty, isn't such a file or can't be
-   *     linked
+   *     linked, or the file in the store has to be read again, but a tool has it open exclusively
    */
   @Nullable
-  StoredFile createLink(Path link, Path source, @Nullable FileArtifactValue metadata)
+  StoredFile createLink(
+      Path link, Path source, @Nullable FileArtifactValue metadata, EditTimestamp timestamp)
       throws IOException {
     byte[] digest = metadata == null ? null : metadata.getDigest();
     // A link to an empty file saves nothing, but all empty inputs would share one file and its
@@ -110,10 +112,18 @@ final class WorkerInputStore {
     lock.lock();
     try {
       StoredFile file = files.get(key);
-      FileStatus stat = file == null ? null : file.path.statIfFound(Symlinks.NOFOLLOW);
-      if (file != null && !file.isUnmodified(stat)) {
-        remove(file);
-        file = null;
+      if (file != null) {
+        boolean unmodified;
+        try {
+          unmodified = file.hasRightContents(file.path, timestamp);
+        } catch (IOException e) {
+          // Another worker couldn't read a link to it either.
+          return null;
+        }
+        if (!unmodified) {
+          remove(file);
+          file = null;
+        }
       }
       if (file == null) {
         file = copy(source, key);
@@ -122,12 +132,9 @@ final class WorkerInputStore {
         }
         files.put(key, file);
         unusedBytes.addAndGet(file.size());
-      } else if ((stat.getPermissions() & 0200) != 0) {
-        // A tool made all links writable through its own.
-        file.path.chmod(PERMISSIONS);
       }
       try {
-        file.path.createHardLink(link);
+        file.createLink(link, timestamp);
       } catch (IOException e) {
         // NTFS allows 1024 links per file.
         if (warnedAboutCopies.compareAndSet(false, true)) {
@@ -152,7 +159,31 @@ final class WorkerInputStore {
   }
 
   /**
-   * Must be called once for each link that isn't needed anymore.
+   * Deletes {@code link}, which {@link #createLink} created, and releases {@code file}.
+   *
+   * <p>If anyone else deletes the link, the file has to be read again for its other links.
+   *
+   * @return false if the caller has to delete whatever is there and call {@link #release}, because
+   *     {@code link} may not lead to the unmodified file anymore or can't be deleted
+   */
+  boolean deleteLink(StoredFile file, Path link, EditTimestamp timestamp) {
+    Lock lock = locks.get(file.key);
+    lock.lock();
+    try {
+      if (!file.deleteLink(link, timestamp)) {
+        return false;
+      }
+    } catch (IOException e) {
+      return false;
+    } finally {
+      lock.unlock();
+    }
+    release(file);
+    return true;
+  }
+
+  /**
+   * Must be called once for each deleted link, unless {@link #deleteLink} deleted it.
    *
    * <p>Deletes all files without links if they take up too much space.
    */
@@ -192,7 +223,7 @@ final class WorkerInputStore {
         return null;
       }
       path.chmod(PERMISSIONS);
-      StoredFile file = new StoredFile(path, key, FileVersion.of(path.stat()));
+      StoredFile file = new StoredFile(path, key, path.stat());
       stored = true;
       return file;
     } finally {
@@ -241,10 +272,15 @@ final class WorkerInputStore {
     /** Guarded by the lock for {@link #key}. */
     private int links = 0;
 
-    private StoredFile(Path path, HashCode key, FileVersion version) {
+    /** The change time with which the contents are known to be right, if any. */
+    @Nullable private Long checkedChangeTime;
+
+    /** The file must have the right contents and no links yet. */
+    private StoredFile(Path path, HashCode key, FileStatus stat) throws IOException {
       this.path = path;
       this.key = key;
-      this.version = version;
+      this.version = FileVersion.of(stat);
+      this.checkedChangeTime = stat.getLastChangeTimeNanos();
     }
 
     private long size() {
@@ -256,17 +292,98 @@ final class WorkerInputStore {
     }
 
     /** Returns whether the file was changed through one of its links. */
-    boolean wasModified() throws IOException {
-      return !isUnmodifiedLink(path);
+    boolean wasModified(EditTimestamp timestamp) throws IOException {
+      return !isUnmodifiedLink(path, timestamp);
     }
 
-    /** Returns whether {@code link}, which was created for this file, still leads to it. */
-    boolean isUnmodifiedLink(Path link) throws IOException {
-      return isUnmodified(link.statIfFound(Symlinks.NOFOLLOW));
+    /**
+     * Returns whether {@code link}, which was created for this file, still leads to it. Its size
+     * and modification time have to be enough while a tool has the file open exclusively.
+     */
+    boolean isUnmodifiedLink(Path link, EditTimestamp timestamp) throws IOException {
+      try {
+        return hasRightContents(link, timestamp);
+      } catch (IOException e) {
+        // Another worker may have found an edit and deleted the file in the store.
+        return hasVersion(link.statIfFound(Symlinks.NOFOLLOW));
+      }
     }
 
-    private boolean isUnmodified(@Nullable FileStatus stat) throws IOException {
+    private boolean hasVersion(@Nullable FileStatus stat) throws IOException {
       return stat != null && stat.isFile() && version.equals(FileVersion.of(stat));
+    }
+
+    private boolean isChecked(@Nullable FileStatus stat) throws IOException {
+      return hasVersion(stat)
+          && checkedChangeTime != null
+          && checkedChangeTime == stat.getLastChangeTimeNanos();
+    }
+
+    /** Reads the file again if only its change time differs, which few edits can keep. */
+    private synchronized boolean hasRightContents(Path link, EditTimestamp timestamp)
+        throws IOException {
+      FileStatus stat = link.statIfFound(Symlinks.NOFOLLOW);
+      if (!hasVersion(stat)) {
+        return false;
+      }
+      long changeTime = stat.getLastChangeTimeNanos();
+      if (checkedChangeTime != null && checkedChangeTime == changeTime) {
+        return true;
+      }
+      boolean remember = timestamp.isAfter(changeTime);
+      if (!Arrays.equals(link.getDigest(), key.asBytes())) {
+        return false;
+      }
+      if (remember) {
+        checkedChangeTime = changeTime;
+      }
+      return true;
+    }
+
+    /**
+     * Returns whether later edits change the modification time, unless they set it back. One in the
+     * clock tick of the last edit may not, and Windows guarantees it only once the file is closed.
+     */
+    private boolean editsChangeVersion(EditTimestamp timestamp) throws IOException {
+      return timestamp.isAfter(version.lastModifiedTimeNanos());
+    }
+
+    private synchronized void createLink(Path link, EditTimestamp timestamp) throws IOException {
+      boolean isUnedited = editsChangeVersion(timestamp);
+      FileStatus stat = path.stat();
+      isUnedited &= isChecked(stat);
+      if ((stat.getPermissions() & 0200) != 0) {
+        // A tool made all links writable through its own.
+        path.chmod(PERMISSIONS);
+      }
+      path.createHardLink(link);
+      checkedChangeTime = isUnedited ? changeTimeAfterOwnChange() : null;
+    }
+
+    private synchronized boolean deleteLink(Path link, EditTimestamp timestamp)
+        throws IOException {
+      if (!editsChangeVersion(timestamp)
+          || !isChecked(link.statIfFound(Symlinks.NOFOLLOW))
+          || !link.delete()) {
+        return false;
+      }
+      checkedChangeTime = changeTimeAfterOwnChange();
+      return true;
+    }
+
+    /**
+     * Returns the change time after this class created or deleted a link, which saves reading the
+     * file again. Only the size and modification time show edits since the check before that.
+     */
+    @Nullable
+    private Long changeTimeAfterOwnChange() {
+      try {
+        FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
+        return hasVersion(stat) ? stat.getLastChangeTimeNanos() : null;
+      } catch (IOException e) {
+        // The next check reads the file.
+        return null;
+      }
     }
 
     boolean hasContents(@Nullable FileArtifactValue metadata) {
@@ -275,8 +392,8 @@ final class WorkerInputStore {
   }
 
   /**
-   * What an edit of a file changes, unlike the creation or deletion of a hard link to it. The node
-   * ID is always the same on Windows.
+   * What most edits of a file change, unlike the creation or deletion of a hard link to it. The
+   * node ID is always the same on Windows.
    */
   record FileVersion(long nodeId, long size, long lastModifiedTimeNanos) {
     static FileVersion of(FileStatus stat) throws IOException {
