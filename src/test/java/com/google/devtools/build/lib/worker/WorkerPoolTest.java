@@ -374,6 +374,7 @@ public class WorkerPoolTest {
 
   private static void waitUntilBlocked(Thread thread) {
     while (thread.getState() != Thread.State.WAITING) {
+      assertThat(thread.getState()).isNotEqualTo(Thread.State.TERMINATED);
       Thread.yield();
     }
   }
@@ -431,6 +432,72 @@ public class WorkerPoolTest {
     assertThat(next).isNotSameInstanceAs(active);
     workerPool.returnWorker(key, next);
     assertThat(workerPool.getIdleWorkers()).containsExactly(next.getWorkerId());
+  }
+
+  @Test
+  public void testRetireWorkers_retiresWorkerPassedToBlockedThread() throws Exception {
+    WorkerKey key = createWorkerKey(fileSystem, "mnem", false);
+    Worker passedOn = workerPool.borrowWorker(key);
+    Worker other = workerPool.borrowWorker(key);
+    TestThread blockedBorrowThread =
+        new TestThread(
+            () -> assertThat(workerPool.borrowWorker(key)).isSameInstanceAs(passedOn));
+    blockedBorrowThread.start();
+    waitUntilBlocked(blockedBorrowThread);
+    // The pool is locked here, so the thread can't do anything between these two calls.
+    doAnswer(
+            args -> {
+              workerPool.returnWorker(key, passedOn);
+              workerPool.retireWorkers();
+              return false;
+            })
+        .when(factoryMock)
+        .validateWorker(key, other);
+
+    workerPool.returnWorker(key, other);
+
+    blockedBorrowThread.joinAndAssertState(10000);
+    workerPool.returnWorker(key, passedOn);
+    verify(factoryMock).destroyWorker(key, passedOn);
+    assertThat(workerPool.getIdleWorkers()).isEmpty();
+    assertThat(workerPool.getNumActive(key)).isEqualTo(0);
+    assertThat(workerPool.getMaxTotalPerKey(key)).isEqualTo(2);
+  }
+
+  @Test
+  public void testRetireWorkers_retiresProcessOfMultiplexWorkerThatIsBeingCreated()
+      throws Exception {
+    WorkerKey key = createWorkerKey(fileSystem, "mnem", true);
+    doAnswer(args -> createProxy(key)).when(factoryMock).create(key);
+    Worker idle = workerPool.borrowWorker(key);
+    doAnswer(
+            args -> {
+              Worker worker = createProxy(key);
+              workerPool.returnWorker(key, idle);
+              workerPool.retireWorkers();
+              return worker;
+            })
+        .when(factoryMock)
+        .create(key);
+
+    Worker worker = workerPool.borrowWorker(key);
+    workerPool.returnWorker(key, worker);
+
+    verify(factoryMock).destroyWorker(key, idle);
+    verify(factoryMock).destroyWorker(key, worker);
+    assertThat(workerPool.getIdleWorkers()).isEmpty();
+    assertThat(workerPool.getNumActive(key)).isEqualTo(0);
+    assertThat(workerPool.getMaxTotalPerKey(key)).isEqualTo(2);
+  }
+
+  private Worker createProxy(WorkerKey key) throws IOException {
+    Path logFile = fileSystem.getPath("/logDir");
+    return new WorkerProxy(
+        key,
+        workerIds++,
+        logFile,
+        WorkerMultiplexerManager.getInstance(key, logFile),
+        fileSystem.getPath("/workDir"));
   }
 
   @Test
@@ -584,6 +651,29 @@ public class WorkerPoolTest {
 
     assertThat(workerPool.getMaxTotalPerKey(workerKey)).isEqualTo(2);
     assertThat(workerPool.getIdleWorkers()).containsExactly(2);
+  }
+
+  @Test
+  public void testReplace_multiplexProcessRetiredMeanwhile_keepsPoolSize() throws Exception {
+    WorkerKey workerKey = createWorkerKey(fileSystem, "mnem", true);
+    doAnswer(args -> createProxy(workerKey)).when(factoryMock).create(workerKey);
+    Worker worker1 = workerPool.borrowWorker(workerKey);
+    doAnswer(
+            args -> {
+              Worker worker = createProxy(workerKey);
+              workerPool.retireWorkers();
+              return worker;
+            })
+        .when(factoryMock)
+        .create(workerKey);
+
+    Worker worker2 = workerPool.replaceWorker(worker1);
+    workerPool.returnWorker(workerKey, worker2);
+
+    verify(factoryMock).destroyWorker(workerKey, worker1);
+    verify(factoryMock).destroyWorker(workerKey, worker2);
+    assertThat(workerPool.getNumActive(workerKey)).isEqualTo(0);
+    assertThat(workerPool.getMaxTotalPerKey(workerKey)).isEqualTo(2);
   }
 
   @Test

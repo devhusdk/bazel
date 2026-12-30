@@ -650,6 +650,10 @@ Filed upstream:
   #33947). Active workers, multiplex ones too, are replaced once they are returned. The key of
   a worker has no real paths, so a worker whose JDK was fetched again kept running from the old
   directory, also after garbage collection deleted it. Needs none of the patches above.
+- Retire also the workers that a command borrows at the moment the contents of a repo move. The pool
+  missed them, so they were used again later although their old files can be deleted. A multiplex
+  worker that joins a process while it is retired is replaced too, and doesn't shrink the pool. Part
+  of #33948.
 - Repo contents cache GC: the limits on the size and the free space first delete the entries that
   only commands without analysis, such as queries, ever used, and then the least recently used ones.
   One query over `deps(//...)` fetches the toolchains of every host, which this machine doesn't

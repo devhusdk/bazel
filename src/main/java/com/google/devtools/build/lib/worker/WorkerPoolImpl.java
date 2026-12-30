@@ -284,6 +284,10 @@ public class WorkerPoolImpl implements WorkerPool {
     }
 
     private synchronized void retireWorkers() {
+      for (Worker worker : idleWorkers) {
+        // A multiplex worker that is being created may share its process.
+        worker.retire();
+      }
       destroyIdleWorkers();
       for (Worker worker : activeSet) {
         worker.retire();
@@ -321,6 +325,7 @@ public class WorkerPoolImpl implements WorkerPool {
           if (factory.validateWorker(key, worker)) {
             acquired.incrementAndGet();
             idleWorkers.remove(worker);
+            activeSet.add(worker);
             break;
           }
           invalidateWorker(worker, /* shouldShrinkPool= */ false);
@@ -353,12 +358,17 @@ public class WorkerPoolImpl implements WorkerPool {
           releaseQuota();
           throw e;
         }
-      }
-
-      synchronized (this) {
-        activeSet.add(worker);
+        addNewActiveWorker(worker);
       }
       return worker;
+    }
+
+    private synchronized void addNewActiveWorker(Worker worker) {
+      activeSet.add(worker);
+      // A new multiplex worker can share a process that was retired in the meantime.
+      if (worker.getStatus().get() == Status.PENDING_KILL_DUE_TO_UNKNOWN) {
+        retiredWorkers.add(worker);
+      }
     }
 
     private synchronized void returnWorker(WorkerKey key, Worker worker) {
@@ -367,9 +377,7 @@ public class WorkerPoolImpl implements WorkerPool {
         return;
       }
 
-      if (activeSet.contains(worker)) {
-        activeSet.remove(worker);
-      } else {
+      if (!activeSet.contains(worker)) {
         throw new IllegalStateException(
             String.format(
                 "Worker %s (id %d) is not in the active set",
@@ -378,9 +386,10 @@ public class WorkerPoolImpl implements WorkerPool {
 
       PendingWorkerRequest pendingReq = waitingQueue.poll();
       if (pendingReq != null) {
-        // Pass the worker directly to the waiting thread.
+        // Pass the worker directly to the waiting thread. It stays active.
         pendingReq.signal(worker);
       } else {
+        activeSet.remove(worker);
         acquired.decrementAndGet();
         idleWorkers.addLast(worker);
       }
@@ -444,7 +453,7 @@ public class WorkerPoolImpl implements WorkerPool {
           if (!retired && worker.getStatus().isPendingEviction()) {
             newWorker.getStatus().maybeUpdateStatus(Status.PENDING_KILL_DUE_TO_MEMORY_PRESSURE);
           }
-          activeSet.add(newWorker);
+          addNewActiveWorker(newWorker);
         }
       }
       // Ending a process and deleting its sandbox can take long, and other requests need the lock.
