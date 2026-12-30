@@ -234,6 +234,7 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
             new ServerDirectories(rootPath, rootPath, rootPath),
             rootPath,
             TestConstants.PRODUCT_NAME);
+    repoContentsCache.setExternalRepoDir(rootPath.getChild("external"));
     RepositoryFetchFunction delegatorFunction =
         new RepositoryFetchFunction(
             ImmutableMap::of, ImmutableMap::of, directories, repoContentsCache);
@@ -520,6 +521,40 @@ public class RepositoryDelegatorTest extends FoundationTestCase {
     fetchCachedRepo(server);
 
     assertThat(fetchedBeforeCheck).containsExactly(false);
+  }
+
+  @Test
+  public void fetch_forgetsTheContentsItReplacesBeforeItChecksTheFreeSpace() throws Exception {
+    Path cachePath = newRepoContentsCachePath();
+    Path rootPath = scratch.dir("/cached_outputbase");
+    Path entry =
+        cachePath
+            .getChild(LocalRepoContentsCache.LAYOUT_DIR)
+            .getRelative("a".repeat(64) + "/123e4567-e89b-12d3-a456-426614174000");
+    scratch.file(entry.getRelative("BUILD").getPathString());
+    scratch.file(entry.getPathString() + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+    // An earlier server set up the repo with these contents.
+    Path repoRoot = fileSystem.getPath(repoDirectory(rootPath));
+    repoRoot.getParentDirectory().createDirectoryAndParents();
+    repoRoot.createSymbolicLink(entry);
+    var repoContentsCache = new LocalRepoContentsCache();
+    repoContentsCache.setPath(cachePath);
+    var linksAtChecks = new ArrayList<ImmutableSet<String>>();
+    repoContentsCache.setMinFreeSpace(
+        1, minFreeSpace -> linksAtChecks.add(repoContentsCache.getReposWithLinks()));
+    Server server =
+        setUpServerWithCachedRepo(
+            rootPath, repoContentsCache, /* remoteRepoContentsCache= */ null);
+
+    repoContentsCache.startCommand();
+    try {
+      assertThat(repoContentsCache.getReposWithLinks()).containsExactly(CACHED_REPO.getName());
+      fetchCachedRepo(server);
+    } finally {
+      repoContentsCache.endCommand();
+    }
+
+    assertThat(linksAtChecks.getFirst()).isEmpty();
   }
 
   @Test

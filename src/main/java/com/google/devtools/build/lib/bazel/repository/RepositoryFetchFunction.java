@@ -225,7 +225,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
 
   /**
    * Posts a {@link RepoContentsMovedEvent} if the repo has been set up and its contents are in
-   * another directory than the last time.
+   * another directory than the last time. Also forgets what the repo linked in an earlier server.
    *
    * @param value the result of setting up the repo, which this returns
    */
@@ -234,10 +234,12 @@ public final class RepositoryFetchFunction implements SkyFunction {
       @Nullable RepositoryDirectoryValue value,
       RepositoryName repositoryName,
       Path repoRoot,
-      ExtendedEventHandler listener) {
+      ExtendedEventHandler listener)
+      throws InterruptedException {
     if (!(value instanceof Success)) {
       return value;
     }
+    repoContentsCache.forgetLinkOnDisk(repositoryName.getName());
     PathFragment contents;
     try {
       contents = repoRoot.readSymbolicLink();
@@ -420,6 +422,8 @@ public final class RepositoryFetchFunction implements SkyFunction {
       // Fetching replaces the state that explains why it was necessary, so that a later command
       // can't find out. The profile is written by default and keeps the reason.
       logFetchEvent("Fetching %s: %s".formatted(repositoryName, String.join("; ", fetchReasons)));
+      // The fetch replaces what the repo links to, so the check below may delete that.
+      repoContentsCache.forgetLinkOnDisk(repositoryName.getName());
       // Downloads check this too, but a repo rule can also write much without one, for example by
       // cloning a Git repository.
       repoContentsCache.freeSpaceDuringCommand();

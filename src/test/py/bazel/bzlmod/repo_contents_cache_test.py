@@ -960,11 +960,10 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertIn('JUST FETCHED', stderr)
     self.assertRegex(stderr, 'its disk has only .* in total')
 
-    # A server that doesn't link the repo deletes it: not cached, but also no
-    # crash
+    # A server of another output base deletes it: not cached, but also no crash
     entry = os.readlink(self.repoDir('my_repo'))
     self.RunBazel(['shutdown'])
-    self.RunBazel(args[:-1])
+    self.RunBazel([self.otherOutputBase()] + args[:-1])
     self.waitUntil(lambda: not os.path.exists(entry))
     _, _, stderr = self.RunBazel(['build', '@my_repo//:haha'])
     stderr = '\n'.join(stderr)
@@ -986,6 +985,7 @@ class RepoContentsCacheTest(test_base.TestBase):
             'repo = repository_rule(_repo_impl)',
             'def _ext_impl(mctx):',
             '  repo(name = "bar")',
+            '  repo(name = "baz")',
             '  for tag in mctx.modules[0].tags.foo:',
             '    repo(name = "foo-" + tag.version)',
             'ext = module_extension(',
@@ -1006,14 +1006,19 @@ class RepoContentsCacheTest(test_base.TestBase):
             'local_path_override(module_name = "repos", path = "repos")',
             'ext = use_extension("@repos//:repo.bzl", "ext")',
             'ext.foo(version = "%s")' % version,
-            'use_repo(ext, "bar", foo = "foo-%s")' % version,
+            'use_repo(ext, "bar", "baz", foo = "foo-%s")' % version,
         ],
     )
 
-  def deleteUnusedEntries(self):
-    """Deletes all entries that a check for free space may delete."""
-    # Add an entry that no server uses, to wait for. It is deleted last, since
-    # it looks like the most recently used one.
+  def otherOutputBase(self):
+    """Returns the startup option for a new output base, which links no entry."""
+    return '--output_base=' + tempfile.mkdtemp(dir=self._tests_root)
+
+  def addUnusedEntry(self):
+    """Adds an entry that no server uses and returns its contents directory.
+
+    It is deleted last, since it looks like the most recently used one.
+    """
     entry = os.path.join(self.repo_contents_cache, 'dx1', 'f' * 64)
     contents = os.path.join(entry, '00000000-0000-0000-0000-000000000000')
     os.makedirs(contents)
@@ -1023,14 +1028,18 @@ class RepoContentsCacheTest(test_base.TestBase):
     with open(recorded_inputs, 'wt'):
       pass
     os.utime(recorded_inputs, (4000000000, 4000000000))
+    return contents
 
+  def deleteUnusedEntries(self, command='help'):
+    """Deletes all entries that a check for free space may delete."""
+    unused = self.addUnusedEntry()
     # No disk has this much free space.
     self.RunBazel([
-        'help',
+        command,
         self.privateRepositoryCache(),
         '--repo_contents_cache_gc_min_free_space=1000000T',
     ])
-    self.waitUntil(lambda: not os.path.exists(contents))
+    self.waitUntil(lambda: not os.path.exists(unused))
 
   def testGc_minFreeSpace_deletesEntriesOfReposThatNoLongerExist(self):
     self.setUpVersionedRepo()
@@ -1067,6 +1076,72 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.deleteUnusedEntries()
 
     self.assertTrue(os.path.exists(foo))
+
+  def testGc_minFreeSpace_newServerKeepsLinkedEntries_firstBuild(self):
+    self.setUpVersionedRepo()
+    self.useVersion('1.0')
+    self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
+    foo = os.readlink(self.repoDir('foo'))
+    bar = os.readlink(self.repoDir('bar'))
+    self.RunBazel(['shutdown'])
+
+    unused = self.addUnusedEntry()
+    # With --batch, only the checks during the command can delete entries, such
+    # as the one before @baz is fetched.
+    _, _, stderr = self.RunBazel([
+        '--batch',
+        'build',
+        self.privateRepositoryCache(),
+        '--repo_contents_cache_gc_min_free_space=1000000T',
+        '@baz//:haha',
+    ])
+
+    self.assertIn('JUST FETCHED baz', '\n'.join(stderr))
+    self.assertFalse(os.path.exists(unused))
+    self.assertTrue(os.path.exists(foo))
+    self.assertTrue(os.path.exists(bar))
+    _, _, stderr = self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
+    self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
+
+  def testGc_minFreeSpace_newServerKeepsLinkedEntries_infoFirst(self):
+    self.setUpVersionedRepo()
+    self.useVersion('1.0')
+    self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
+    foo = os.readlink(self.repoDir('foo'))
+    bar = os.readlink(self.repoDir('bar'))
+    self.RunBazel(['shutdown'])
+
+    self.deleteUnusedEntries('info')
+
+    self.assertTrue(os.path.exists(foo))
+    self.assertTrue(os.path.exists(bar))
+
+    # Once the server knows that a repo no longer exists, its entry can go.
+    self.useVersion('1.1')
+    _, _, stderr = self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
+    self.assertNotIn('JUST FETCHED bar', '\n'.join(stderr))
+    self.deleteUnusedEntries()
+
+    self.assertFalse(os.path.exists(foo))
+    self.assertTrue(os.path.exists(bar))
+
+  def testGc_maxSize_newServerDeletesEntriesOfReposThatNoLongerExist(self):
+    self.setUpVersionedRepo()
+    self.useVersion('1.0')
+    self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
+    old_foo = os.readlink(self.repoDir('foo'))
+    bar = os.readlink(self.repoDir('bar'))
+    self.RunBazel(['shutdown'])
+
+    # The size is only checked after this command, which adds the new @foo.
+    self.useVersion('1.1')
+    self.RunBazel(
+        ['build', '--repo_contents_cache_gc_max_size=1', '@foo//:haha']
+    )
+
+    self.waitUntil(lambda: not os.path.exists(old_foo))
+    self.assertTrue(os.path.exists(bar))
+    self.assertTrue(os.path.exists(os.readlink(self.repoDir('foo'))))
 
   def testGc_minFreeSpace_downloadCacheDuringCommand(self):
     archive = self.ScratchFile('data.txt', ['data'])
@@ -1138,7 +1213,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     self.assertTrue(os.path.exists(entry))
     for recorded_inputs in self.recordedInputsFiles():
       os.utime(recorded_inputs, (1000000000, 1000000000))
-    # The server that fetched the repo would keep it.
+    # A server of this output base would keep the entry.
     self.RunBazel(['shutdown'])
 
     # The command fails while it parses its options, before it fetches a repo,
@@ -1146,6 +1221,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     # that makes option parsing fail would stay full.
     exit_code, _, stderr = self.RunBazel(
         [
+            self.otherOutputBase(),
             'build',
             self.privateRepositoryCache(),
             '--repo_contents_cache_gc_min_free_space=1000000T',

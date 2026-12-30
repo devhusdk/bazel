@@ -310,6 +310,22 @@ public final class LocalRepoContentsCache {
    */
   private final Map<String, Path> oldLayoutEntryOfRepo = new ConcurrentHashMap<>();
 
+  /** The directory with the repos of this server, some of which an earlier server set up. */
+  private Path externalRepoDir;
+
+  /**
+   * The contents directory of the entry that each repo linked on disk when this server started to
+   * use the cache, unless the repo was set up or found to be undefined since. An earlier server
+   * with the same output base created these links. Garbage collection by size or free space keeps
+   * the entries, but they only count as used once a command uses the repos.
+   */
+  private volatile Map<String, Path> linksOnDisk = new ConcurrentHashMap<>();
+
+  /** The {@link #root} that {@link #linksOnDisk} was read for. */
+  @GuardedBy("this")
+  @Nullable
+  private Path rootOfLinksOnDisk;
+
   /**
    * The cache-wide locks of older Bazel versions that the running command holds shared, as commands
    * of these versions do, by the {@link #directoryKey} of the cache. Their garbage collection and
@@ -509,6 +525,11 @@ public final class LocalRepoContentsCache {
         .equals(getEntryDir(predeclaredInputHash, !readOnly));
   }
 
+  /** Sets the directory that contains the repos of this server. It doesn't need to exist. */
+  public void setExternalRepoDir(Path externalRepoDir) {
+    this.externalRepoDir = externalRepoDir;
+  }
+
   @Nullable
   public Path getPath() {
     return path;
@@ -653,6 +674,13 @@ public final class LocalRepoContentsCache {
    */
   public synchronized void startCommand() throws IOException, InterruptedException {
     Preconditions.checkState(commandLeases == null, "a command is already running");
+    try {
+      // Before any repo is set up, which can replace its link.
+      readLinksOnDisk();
+    } catch (IOException e) {
+      // Garbage collection tries this again and deletes nothing if it fails.
+      logger.atWarning().withCause(e).log("Could not read the links of the repos on disk");
+    }
     var linkedEntries = new HashMap<Path, Set<String>>();
     for (Path contentsDir : entryOfRepo.values()) {
       linkedEntries
@@ -947,11 +975,31 @@ public final class LocalRepoContentsCache {
     }
   }
 
-  /** Returns the names of the repos of this server that link an entry. */
+  /**
+   * Forgets the link that an earlier server created for a repo, once the repo no longer uses it. In
+   * contrast to {@link #forgetLink}, this isn't called while the repo may still turn out to be
+   * up-to-date, since parallel fetches could delete its entry then.
+   */
+  public void forgetLinkOnDisk(String repoName) throws InterruptedException {
+    Path contentsDir = linksOnDisk.remove(repoName);
+    if (contentsDir == null || isLinked(contentsDir)) {
+      return;
+    }
+    // A check that is running may have skipped the entry.
+    freeSpaceDuringCommandLock.lockInterruptibly();
+    try {
+      nothingLeftToDelete = false;
+    } finally {
+      freeSpaceDuringCommandLock.unlock();
+    }
+  }
+
+  /** Returns the names of the repos that link an entry, as far as this server knows. */
   public ImmutableSet<String> getReposWithLinks() {
     return ImmutableSet.<String>builder()
         .addAll(entryOfRepo.keySet())
         .addAll(oldLayoutEntryOfRepo.keySet())
+        .addAll(linksOnDisk.keySet())
         .build();
   }
 
@@ -1049,6 +1097,10 @@ public final class LocalRepoContentsCache {
     } catch (IOException e) {
       // Not a symlink, so not a cache entry.
       return LinkedEntry.USABLE;
+    }
+    String id = root == null ? null : idOfLinkedEntry(contentsDir, new HashMap<>());
+    if (id != null) {
+      contentsDir = root.getRelative(id);
     }
     boolean inCurrentCache = path != null && contentsDir.startsWith(path);
     if (inCurrentCache) {
@@ -1731,6 +1783,7 @@ public final class LocalRepoContentsCache {
         setMissingSpace(minFreeSpace, 0);
         return true;
       }
+      readLinksOnDisk();
       logger.atInfo().log(
           "Deleting %d bytes of least recently used repo contents cache entries, since less than %d"
               + " bytes are free",
@@ -1786,6 +1839,75 @@ public final class LocalRepoContentsCache {
   }
 
   /**
+   * Fills {@link #linksOnDisk}, unless that was already done for the current cache.
+   *
+   * @throws IOException if the repos can't be listed, so that their entries don't look unused
+   */
+  private synchronized void readLinksOnDisk() throws IOException {
+    if (root == null || root.equals(rootOfLinksOnDisk)) {
+      return;
+    }
+    Collection<Dirent> dirents;
+    try {
+      dirents = externalRepoDir.readdir(Symlinks.NOFOLLOW);
+    } catch (FileNotFoundException e) {
+      if (!isGone(externalRepoDir)) {
+        throw e;
+      }
+      dirents = ImmutableList.of();
+    }
+    var isRoot = new HashMap<Path, Boolean>();
+    var links = new ConcurrentHashMap<String, Path>();
+    for (Dirent dirent : dirents) {
+      if (dirent.getType() != Dirent.Type.SYMLINK) {
+        continue;
+      }
+      Path target;
+      try {
+        target =
+            externalRepoDir.getRelative(
+                externalRepoDir.getChild(dirent.getName()).readSymbolicLink());
+      } catch (IOException e) {
+        // If this deletes the entry of the repo, useLinkedEntry has the repo fetched again.
+        logger.atInfo().withCause(e).log("Could not read the link of repo %s", dirent.getName());
+        continue;
+      }
+      String id = idOfLinkedEntry(target, isRoot);
+      if (id != null) {
+        links.put(dirent.getName(), root.getRelative(id));
+      } else if (target.startsWith(path) && isOldLayoutContentsDir(target)) {
+        links.put(dirent.getName(), target);
+      }
+    }
+    linksOnDisk = links;
+    rootOfLinksOnDisk = root;
+  }
+
+  /**
+   * Returns the ID of the entry in this cache that the target of a link is, or null.
+   *
+   * @param isRoot the results of {@link #isRoot} so far, since most links share the directory
+   */
+  @Nullable
+  private String idOfLinkedEntry(Path target, Map<Path, Boolean> isRoot) {
+    return isContentsDir(target) && isRoot.computeIfAbsent(entriesPathOf(target), this::isRoot)
+        ? entryOf(target).id()
+        : null;
+  }
+
+  /** Returns whether a directory is {@link #root}, even if its path has other symlinks. */
+  private boolean isRoot(Path dir) {
+    if (dir.equals(root)) {
+      return true;
+    }
+    try {
+      return directoryKey(dir).equals(directoryKey(root));
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /**
    * Returns how many more bytes a check for free disk space has to delete.
    *
    * <p>The size of the entries it deleted counts as free even if the free space didn't grow by as
@@ -1814,8 +1936,13 @@ public final class LocalRepoContentsCache {
   private boolean isLinked(CachedContents contents) {
     return contents.entries().stream()
         .map(entry -> entry.candidate().contentsDir())
-        .anyMatch(
-            dir -> entryOfRepo.containsValue(dir) || oldLayoutEntryOfRepo.containsValue(dir));
+        .anyMatch(this::isLinked);
+  }
+
+  private boolean isLinked(Path contentsDir) {
+    return entryOfRepo.containsValue(contentsDir)
+        || oldLayoutEntryOfRepo.containsValue(contentsDir)
+        || linksOnDisk.containsValue(contentsDir);
   }
 
   private void limitSizeIfNeeded(long maxSize) throws InterruptedException, IOException {
@@ -3554,6 +3681,13 @@ public final class LocalRepoContentsCache {
    */
   private boolean collectLeastRecentlyUsed(long maxSize, LeaseReader leases, Path trashDir)
       throws InterruptedException, IOException {
+    try {
+      readLinksOnDisk();
+    } catch (IOException e) {
+      logger.atWarning().withCause(e).log(
+          "Not limiting the repo contents cache size, since the repos on disk can't be listed");
+      return false;
+    }
     Instant countStart = linkCountStart();
     var sizedContents = new ArrayList<SizedContents>();
     addSizedContents(
@@ -3687,8 +3821,8 @@ public final class LocalRepoContentsCache {
     lastSizeWarning = warning;
     return """
     The repo contents cache [%s] holds %s, more than the %s that \
-    --repo_contents_cache_gc_max_size allows. The entries left are kept, since repos of this \
-    workspace use them. Raise the limit.\
+    --repo_contents_cache_gc_max_size allows. The entries left are kept, since repos in this \
+    output base link them. Raise the limit.\
     """
         .formatted(
             path,

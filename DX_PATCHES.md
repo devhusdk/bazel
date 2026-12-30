@@ -617,6 +617,13 @@ Filed upstream:
   extension defines anymore, such as the old version of a dependency, are released after each
   command. The check for free disk space doesn't measure entries that are leased when it starts. The
   size limit and its warning are in #33173, the rest in #33899.
+- Read the links in the external directory of the output base when the first command of a server
+  starts, and keep what they link in the checks for `--repo_contents_cache_gc_min_free_space` and
+  `--repo_contents_cache_gc_max_size`, until a repo is fetched again or found to be undefined. A new
+  server didn't know what its repos link, so on a short disk its first fetch, or the check after a
+  `bazel info`, deleted these entries and all their repos were fetched again. A kept entry doesn't
+  count as used, so the age limit still deletes it. With `--batch`, links of repos that are no
+  longer defined keep their entries too. Part of #33899.
 - Keep the repo contents cache entries of a `bazel run` command until its program has exited. The
   client takes over the lock of the command's lease and the program inherits it, so garbage
   collection no longer has to guess from the last use of an entry how long a program needs it. A

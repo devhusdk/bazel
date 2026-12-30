@@ -113,10 +113,41 @@ public final class LocalRepoContentsCacheTest {
     return repo;
   }
 
+  /** Like {@link #newCachePath}, but the repos can't be listed while {@code isUnreadable}. */
+  private static Path newCachePathWithUnreadableRepos(AtomicBoolean isUnreadable)
+      throws IOException {
+    return TestUtils.createUniqueTmpDir(
+        new JavaIoFileSystem(DigestHashFunction.SHA256) {
+          @Override
+          public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+            if (isUnreadable.get() && path.getBaseName().equals("external")) {
+              // As on Windows.
+              throw new FileNotFoundException(path + " (Access is denied)");
+            }
+            return super.getDirectoryEntries(path);
+          }
+        });
+  }
+
   private static LocalRepoContentsCache newCache(Path cachePath) {
     var cache = new LocalRepoContentsCache();
     cache.setPath(cachePath);
+    if (cachePath != null) {
+      cache.setExternalRepoDir(externalRepoDir(cachePath));
+    }
     return cache;
+  }
+
+  private static Path externalRepoDir(Path cachePath) {
+    return cachePath.getChild("external");
+  }
+
+  /** Links a repo to an entry, as an earlier server with the same output base did. */
+  private static Path linkRepo(Path cachePath, String repoName, Path target) throws IOException {
+    Path repo = externalRepoDir(cachePath).getChild(repoName);
+    externalRepoDir(cachePath).createDirectoryAndParents();
+    repo.createSymbolicLink(target);
+    return repo;
   }
 
   /** Creates a contents directory with a file in a subdirectory, all of them read-only if asked. */
@@ -1209,6 +1240,30 @@ public final class LocalRepoContentsCacheTest {
     runGc(cache);
 
     assertThat(used.exists()).isTrue();
+    cache.endCommand();
+  }
+
+  @Test
+  public void useLinkedEntry_acceptsAnotherSpellingOfTheCachePath() throws Exception {
+    var cachePath = newCachePath();
+    var used = addSizedRepo(cachePath, "a", 1000, 100);
+    var alias = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("alias");
+    alias.createSymbolicLink(cachePath);
+    var repoRoot = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("repo");
+    repoRoot.createSymbolicLink(alias.getRelative(used.relativeTo(cachePath)));
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.startCommand();
+
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.USABLE);
+    assertThat(leasedEntries(cachePath)).containsExactly(id("a", "repo"));
+    cache.endCommand();
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+    assertThat(used.exists()).isTrue();
+
+    used.deleteTree();
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("repo", repoRoot)).isEqualTo(LinkedEntry.UNUSABLE);
     cache.endCommand();
   }
 
@@ -2648,6 +2703,31 @@ public final class LocalRepoContentsCacheTest {
   }
 
   @Test
+  public void sizeLimit_keepsTheEntriesTheReposOfAnEarlierServerLink() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    linkRepo(cachePath, "linked", linked);
+    var cache = newCache(cachePath);
+    var fetched = addFetchedRepo(cache, cachePath, "c");
+
+    cache.createSizeLimitIdleTask(1500).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+    assertThat(fetched.exists()).isTrue();
+    assertThat(cache.getReposWithLinks()).containsExactly("linked", "repo");
+    assertThat(cache.sizeLimitWarning(1500)).contains("--repo_contents_cache_gc_max_size");
+
+    cache.forgetLinkOnDisk("linked");
+    cache.createSizeLimitIdleTask(1500).run();
+
+    assertThat(linked.exists()).isFalse();
+    assertThat(fetched.exists()).isTrue();
+    assertThat(cache.sizeLimitWarning(1500)).isNull();
+  }
+
+  @Test
   public void freeSpace_deletesLeastRecentlyUsedUntilEnoughIsFree() throws Exception {
     var cachePath = newCachePath();
     var oldest = addSizedRepo(cachePath, "a", 1000, 100);
@@ -2779,6 +2859,47 @@ public final class LocalRepoContentsCacheTest {
 
     assertThat(older.exists()).isFalse();
     assertThat(newer.exists()).isTrue();
+    cache.endCommand();
+  }
+
+  @Test
+  public void freeSpaceDuringCommand_keepsTheEntryOfARepoThatIsAboutToBeReused() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var repo = linkRepo(cachePath, "repo", linked);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.setMinFreeSpace(1_000_000, minFreeSpace -> {});
+    cache.startCommand();
+
+    // Another repo is fetched while this one is checked.
+    cache.forgetLink("repo");
+    cache.freeSpaceDuringCommand();
+
+    assertThat(cache.useLinkedEntry("repo", repo)).isEqualTo(LinkedEntry.USABLE);
+    cache.endCommand();
+  }
+
+  @Test
+  public void freeSpaceDuringCommand_deletesTheEntryOfAnEarlierServerOnceItsRepoIsReplaced()
+      throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    linkRepo(cachePath, "repo", linked);
+    linkRepo(cachePath, "same_entry", linked);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.setMinFreeSpace(1_000_000, minFreeSpace -> {});
+    cache.startCommand();
+    cache.freeSpaceDuringCommand();
+
+    cache.forgetLinkOnDisk("repo");
+    cache.freeSpaceDuringCommand();
+    assertThat(linked.exists()).isTrue();
+
+    cache.forgetLinkOnDisk("same_entry");
+    cache.freeSpaceDuringCommand();
+    assertThat(linked.exists()).isFalse();
     cache.endCommand();
   }
 
@@ -3125,6 +3246,234 @@ public final class LocalRepoContentsCacheTest {
     cache.createFreeSpaceIdleTask(1_000_000).run();
 
     assertThat(linked.exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_keepsTheEntriesTheReposOfAnEarlierServerLink() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    linkRepo(cachePath, "linked", linked);
+    linkRepo(cachePath, "dangling", linked.replaceName(uuid()));
+    linkRepo(cachePath, "in_entry", unlinked.getChild("data"));
+    linkRepo(cachePath, "not_an_entry", unlinked.getParentDirectory());
+    linkRepo(cachePath, "outside", cachePath.getChild("elsewhere"));
+    externalRepoDir(cachePath).getChild("not_cached").createDirectory();
+    FileSystemUtils.writeContentAsLatin1(
+        externalRepoDir(cachePath).getChild("@linked.marker"), "marker");
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+    assertThat(cache.getReposWithLinks()).containsExactly("linked", "dangling");
+
+    cache.forgetLinkOnDisk("linked");
+    cache.forgetLinkOnDisk("dangling");
+    assertThat(cache.getReposWithLinks()).isEmpty();
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+
+    assertThat(linked.exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_doesNotMarkAnEntryAsUsedThatItKeepsForItsLink() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, Duration.ofSeconds(1).toNanos());
+    linkRepo(cachePath, "repo", linked);
+    var entryDir = linked.getParentDirectory();
+    var inputs = entryDir.getChild(uuidOf("repo") + LocalRepoContentsCache.RECORDED_INPUTS_SUFFIX);
+    long mtimeNanos = inputs.getLastModifiedTimeNanos();
+    var files = entryDir.getDirectoryEntries();
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    cache.setMinFreeSpace(1_000_000, minFreeSpace -> {});
+
+    cache.startCommand();
+    cache.freeSpaceDuringCommand();
+    assertThat(leasedEntries(cachePath)).isEmpty();
+    cache.endCommand();
+    cache.startCommand();
+    cache.endCommand();
+
+    assertThat(inputs.getLastModifiedTimeNanos()).isEqualTo(mtimeNanos);
+    assertThat(entryDir.getDirectoryEntries()).containsExactlyElementsIn(files);
+    // Garbage collection by age doesn't look at the links.
+    runGc(cache);
+    assertThat(linked.exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_readsTheLinksIntoEachCachePath() throws Exception {
+    var dir = newCachePath();
+    var cachePath = dir.getChild("cache");
+    var otherCachePath = dir.getChild("other");
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var linkedInOther = addSizedRepo(otherCachePath, "a", 1000, 100);
+    linkRepo(cachePath, "repo", linked);
+    linkRepo(cachePath, "repo_in_other", linkedInOther);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+    cache.setPath(otherCachePath);
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(linkedInOther.exists()).isTrue();
+  }
+
+  @Test
+  public void freeSpace_keepsTheEntryOfALinkWithAnotherSpellingOfTheCachePath() throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    var alias = TestUtils.createUniqueTmpDir(cachePath.getFileSystem()).getChild("alias");
+    alias.createSymbolicLink(cachePath);
+    linkRepo(cachePath, "repo", alias.getRelative(linked.relativeTo(cachePath)));
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+  }
+
+  @Test
+  public void gc_deletesOldEntriesButIgnoresTheSizeLimitIfTheReposCannotBeListed()
+      throws Exception {
+    var isUnreadable = new AtomicBoolean(true);
+    var cachePath = newCachePathWithUnreadableRepos(isUnreadable);
+    var old = addSizedRepo(cachePath, "a", 1000, 100);
+    var oldLayout = addSizedOldLayoutEntry(cachePath, "b", 1000, 100);
+    long now = Instant.now().toEpochMilli() * 1_000_000;
+    var linked = addSizedRepo(cachePath, "c", 1000, now);
+    var unlinked = addSizedRepo(cachePath, "d", 1000, now);
+    linkRepo(cachePath, "repo", linked);
+    var task = newCache(cachePath).createGcIdleTask(Duration.ofDays(1), 500, Duration.ZERO);
+
+    task.run();
+
+    assertThat(old.exists()).isFalse();
+    assertThat(oldLayout.exists()).isFalse();
+    assertThat(root(cachePath).getRelative(LocalRepoContentsCache.TRASH_PATH).getDirectoryEntries())
+        .isEmpty();
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isTrue();
+
+    isUnreadable.set(false);
+    task.run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+  }
+
+  @Test
+  public void gc_maxSizeKeepsTheEntriesOfTheOldLayoutTheReposOfAnEarlierServerLink()
+      throws Exception {
+    var cachePath = newCachePath();
+    var linked = addSizedOldLayoutEntry(cachePath, "a", 1000, 100);
+    var unlinked = addSizedOldLayoutEntry(cachePath, "b", 1000, 200);
+    linkRepo(cachePath, "repo", linked);
+    var cache = newCache(cachePath);
+
+    cache.createGcIdleTask(Duration.ZERO, 500, Duration.ZERO).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+
+    cache.forgetLinkOnDisk("repo");
+    cache.createGcIdleTask(Duration.ZERO, 500, Duration.ZERO).run();
+
+    assertThat(linked.exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_deletesNothingIfTheReposCannotBeListed() throws Exception {
+    var isUnreadable = new AtomicBoolean(true);
+    var cachePath = newCachePathWithUnreadableRepos(isUnreadable);
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    linkRepo(cachePath, "repo", linked);
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+    var task = cache.createFreeSpaceIdleTask(1_000_000);
+
+    cache.startCommand();
+    cache.endCommand();
+    assertThrows(IdleTaskException.class, task::run);
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isTrue();
+
+    isUnreadable.set(false);
+    task.run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+  }
+
+  @Test
+  public void freeSpace_skipsOnlyALinkThatCannotBeRead() throws Exception {
+    var isUnreadable = new AtomicBoolean(true);
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public PathFragment readSymbolicLink(PathFragment path) throws IOException {
+                if (isUnreadable.get() && path.getBaseName().equals("unreadable")) {
+                  throw new IOException(path + " (Permission denied)");
+                }
+                return super.readSymbolicLink(path);
+              }
+            });
+    var linked = addSizedRepo(cachePath, "a", 1000, 100);
+    var unlinked = addSizedRepo(cachePath, "b", 1000, 200);
+    linkRepo(cachePath, "repo", linked);
+    var unreadable = linkRepo(cachePath, "unreadable", addSizedRepo(cachePath, "c", 1000, 300));
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+
+    assertThat(linked.exists()).isTrue();
+    assertThat(unlinked.exists()).isFalse();
+    // Its repo is fetched again.
+    isUnreadable.set(false);
+    cache.startCommand();
+    assertThat(cache.useLinkedEntry("unreadable", unreadable)).isEqualTo(LinkedEntry.UNUSABLE);
+    cache.endCommand();
+  }
+
+  @Test
+  public void startCommand_readsTheLinksOnce() throws Exception {
+    var listings = new AtomicInteger();
+    var cachePath =
+        TestUtils.createUniqueTmpDir(
+            new JavaIoFileSystem(DigestHashFunction.SHA256) {
+              @Override
+              public Collection<String> getDirectoryEntries(PathFragment path) throws IOException {
+                if (path.getBaseName().equals("external")) {
+                  listings.incrementAndGet();
+                }
+                return super.getDirectoryEntries(path);
+              }
+            });
+    linkRepo(cachePath, "repo", addSizedRepo(cachePath, "a", 1000, 100));
+    var cache = newCache(cachePath);
+    cache.setUsableSpace(path -> 500);
+
+    cache.startCommand();
+    assertThat(cache.getReposWithLinks()).containsExactly("repo");
+    cache.endCommand();
+    cache.createFreeSpaceIdleTask(1_000_000).run();
+    cache.startCommand();
+    cache.endCommand();
+
+    assertThat(listings.get()).isEqualTo(1);
   }
 
   @Test

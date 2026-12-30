@@ -255,6 +255,10 @@ public class BazelRepositoryModule extends BlazeModule {
     builder.allowExternalRepositories(true);
     builder.setRepoContentsCachePathSupplier(
         repositoryCache.getRepoContentsCache()::getEntriesPath);
+    repositoryCache
+        .getRepoContentsCache()
+        .setExternalRepoDir(
+            directories.getOutputBase().getRelative(LabelConstants.EXTERNAL_REPOSITORY_LOCATION));
 
     repositoryFetchFunction =
         new RepositoryFetchFunction(
@@ -1068,7 +1072,10 @@ public class BazelRepositoryModule extends BlazeModule {
         k ->
             k.functionName().equals(SkyFunctions.REPOSITORY_DIRECTORY)
                 && toForget.contains(k.argument()));
-    toForget.forEach(repo -> repoContentsCache.forgetLink(repo.getName()));
+    for (RepositoryName repo : toForget) {
+      repoContentsCache.forgetLink(repo.getName());
+      repoContentsCache.forgetLinkOnDisk(repo.getName());
+    }
   }
 
   /** Returns whether it is certain that no module or module extension defines the repo. */
