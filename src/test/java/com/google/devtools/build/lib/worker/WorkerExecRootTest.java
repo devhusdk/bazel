@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.worker;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.ISO_8859_1;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assume.assumeTrue;
 
 import com.google.common.collect.ImmutableList;
@@ -338,7 +339,7 @@ public class WorkerExecRootTest {
     WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
 
     for (SandboxHelper request : ImmutableList.of(first, second, second, first)) {
-      createFileSystem(workerExecRoot, request);
+      createFileSystemWithMetadata(workerExecRoot, request);
 
       // The worker process has this file open, so it can't be replaced on Windows.
       assertIsHardLink("cfg/lib/modules", execRoot.getRelative("k8-opt-exec/lib/modules"));
@@ -355,7 +356,7 @@ public class WorkerExecRootTest {
             .addWorkerFile("bin/builder.jar")
             .addAndCreateInputFile("bin/A.java", "bin/A.java", "old");
     WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
-    createFileSystem(workerExecRoot, sandboxHelper);
+    createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
     Path staged = workDir.getRelative("bin/builder.jar");
     assertThat(staged.isFile(Symlinks.NOFOLLOW)).isTrue();
     long nodeId = staged.stat(Symlinks.NOFOLLOW).getNodeId();
@@ -363,7 +364,7 @@ public class WorkerExecRootTest {
     sandboxHelper.createExecRootFile("bin/leftover", "leftover");
     sandboxHelper.createWorkspaceDirFile("bin/A.java", "new");
 
-    createFileSystem(workerExecRoot, sandboxHelper);
+    createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
 
     // The worker process has this file open, so it can't be replaced on Windows.
     assertThat(staged.stat(Symlinks.NOFOLLOW).getNodeId()).isEqualTo(nodeId);
@@ -427,6 +428,7 @@ public class WorkerExecRootTest {
     try {
       createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
       FileSystemUtils.writeContentAsLatin1(execRoot.getRelative("app.jar"), "longer");
+      clock.advanceMillis(1);
 
       createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
 
@@ -434,6 +436,7 @@ public class WorkerExecRootTest {
       assertThat(fileSystem.digestedFiles).contains(libCopy.asFragment());
       assertThat(fileSystem.digestedFiles).doesNotContain(appCopy.asFragment());
 
+      clock.advanceMillis(1);
       createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
       createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
 
@@ -496,6 +499,71 @@ public class WorkerExecRootTest {
   }
 
   /** Like for the inputs of an action, the metadata of the inputs is known. */
+  @Test
+  public void editWithTheSameSizeAndModificationTimeReachesNoLaterRequest(
+      @TestParameter boolean useInMemoryTracking,
+      @TestParameter boolean isWorkerFile,
+      @TestParameter boolean inTheSameClockTick)
+      throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir).addAndCreateInputFile("lib.jar", "lib.jar", "old");
+    if (isWorkerFile) {
+      sandboxHelper.addWorkerFile("lib.jar");
+    }
+    WorkerExecRoot workerExecRoot = newExecRootForWindows(useInMemoryTracking);
+    Path copy = workDir.getRelative("lib.jar");
+    DigestUtils.configureCache(/* maximumSize= */ 100);
+    try {
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      // This already checks the copy.
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+      if (!inTheSameClockTick) {
+        clock.advanceMillis(1);
+        createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+        clock.advanceMillis(1);
+      }
+      long modificationTime = copy.getLastModifiedTimeNanos();
+      FileSystemUtils.writeContentAsLatin1(copy, "bad");
+      copy.setLastModifiedTimeNanos(modificationTime);
+
+      createFileSystemWithMetadata(workerExecRoot, sandboxHelper);
+
+      assertThat(FileSystemUtils.readContent(copy, ISO_8859_1)).isEqualTo("old");
+    } finally {
+      DigestUtils.configureCache(/* maximumSize= */ 0);
+    }
+  }
+
+  @Test
+  public void keepsExclusivelyOpenCopiesOfWorkerFilesOnly(
+      @TestParameter boolean useInMemoryTracking, @TestParameter boolean isWorkerFile)
+      throws Exception {
+    fileSystem.copiesInsteadOfSymlinks = true;
+    fileSystem.hardLinksFail = true;
+    SandboxHelper sandboxHelper =
+        new SandboxHelper(execRoot, workDir)
+            .addAndCreateInputFile("tool.db", "tool.db", "tool");
+    if (isWorkerFile) {
+      sandboxHelper.addWorkerFile("tool.db");
+    }
+    Path staged = workDir.getRelative("tool.db");
+    WorkerExecRoot worker = newExecRootForWindows(useInMemoryTracking);
+    createFileSystemWithMetadata(worker, sandboxHelper);
+    long nodeId = staged.stat().getNodeId();
+    fileSystem.exclusivelyOpen.add(nodeId);
+
+    if (!isWorkerFile) {
+      // The worker is replaced by one without this file open.
+      assertThrows(
+          IOException.class, () -> createFileSystemWithMetadata(worker, sandboxHelper));
+      return;
+    }
+    createFileSystemWithMetadata(worker, sandboxHelper);
+
+    assertThat(staged.stat().getNodeId()).isEqualTo(nodeId);
+  }
+
   private static void createFileSystemWithMetadata(
       WorkerExecRoot workerExecRoot, SandboxHelper sandboxHelper) throws Exception {
     SandboxInputs inputs = sandboxHelper.getSandboxInputs();
@@ -659,12 +727,21 @@ public class WorkerExecRootTest {
     // As without --windows_enable_symlinks.
     private boolean copiesInsteadOfSymlinks = false;
     private final Set<PathFragment> openFiles = new HashSet<>();
+    // The node IDs of files that Windows doesn't let anyone else open or delete, through any link.
+    private final Set<Long> exclusivelyOpen = new HashSet<>();
     private final List<PathFragment> digestedFiles = new ArrayList<>();
     // New contents that a file gets right after it was read for its digest.
     private final Map<PathFragment, String> writesAfterDigest = new HashMap<>();
 
     WindowsLikeFileSystem(Clock clock) {
       super(clock, DigestHashFunction.SHA256);
+    }
+
+    private void checkNotExclusivelyOpen(PathFragment path) throws IOException {
+      FileStatus status = super.statIfFound(path, /* followSymlinks= */ false);
+      if (status != null && exclusivelyOpen.contains(status.getNodeId())) {
+        throw new IOException(path + " (being used by another process)");
+      }
     }
 
     @Override
@@ -674,6 +751,7 @@ public class WorkerExecRootTest {
 
     @Override
     public byte[] getDigest(PathFragment path) throws IOException {
+      checkNotExclusivelyOpen(path);
       digestedFiles.add(path);
       byte[] digest = super.getDigest(path);
       String newContents = writesAfterDigest.remove(path);
@@ -693,6 +771,12 @@ public class WorkerExecRootTest {
     public boolean delete(PathFragment path) throws IOException {
       if (openFiles.contains(path)) {
         throw new IOException(path + " (Permission denied)");
+      }
+      checkNotExclusivelyOpen(path);
+      FileStatus status = super.statIfFound(path, /* followSymlinks= */ false);
+      if (status != null && status.isFile()) {
+        // This changes the change time of the other links, too.
+        setLastModifiedTimeNanos(path, status.getLastModifiedTimeNanos());
       }
       return super.delete(path);
     }

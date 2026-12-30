@@ -21,11 +21,11 @@ import com.google.common.collect.Iterables;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.exec.TreeDeleter;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers;
+import com.google.devtools.build.lib.sandbox.SandboxHelpers.EditTimestamp;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxContents;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxInputs;
 import com.google.devtools.build.lib.sandbox.SandboxHelpers.SandboxOutputs;
 import com.google.devtools.build.lib.util.OS;
-import com.google.devtools.build.lib.vfs.DigestUtils;
 import com.google.devtools.build.lib.vfs.FileStatus;
 import com.google.devtools.build.lib.vfs.FileSystemUtils;
 import com.google.devtools.build.lib.vfs.Path;
@@ -33,7 +33,6 @@ import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Symlinks;
 import java.io.IOException;
 import java.io.InterruptedIOException;
-import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -117,17 +116,30 @@ final class WorkerExecRoot {
         Iterables.concat(workerFiles, inputs.getFiles().keySet(), inputs.getSymlinks().keySet()),
         outputs);
 
-    // Only trust the size and modification time of worker files that this worker staged. A file of
-    // another worker can be an old version where both are the same. WorkerFactory gives each worker
-    // a new directory, so there should be none.
-    boolean keepWorkerFiles = stageForWindows && stagedByThisWorker;
+    ImmutableSet<PathFragment> jvmModules =
+        stageForWindows ? getJvmModules(workerFiles) : ImmutableSet.of();
+    EditTimestamp editTimestamp = new EditTimestamp(workDir.getParentDirectory());
     SandboxHelpers.StagedFileChecker stagedFileChecker =
         path -> {
           PathFragment file = path.relativeTo(workDir);
-          return (keepWorkerFiles
-                  && workerFiles.contains(file)
-                  && hasSameContents(path, inputs.getFiles().get(file)))
-              || SandboxHelpers.isUnchangedCopy(path, file, inputs);
+          // A file of another worker can be an old version with the same size and modification
+          // time. WorkerFactory gives each worker a new directory, so there should be none.
+          boolean isOwnWorkerFile = stagedByThisWorker && workerFiles.contains(file);
+          Path target = inputs.getFiles().get(file);
+          if (isOwnWorkerFile
+              && jvmModules.contains(file)
+              && hasSameSizeAndModificationTime(path, target)) {
+            return true;
+          }
+          try {
+            return SandboxHelpers.isUnchangedCopy(path, file, inputs, editTimestamp);
+          } catch (IOException e) {
+            // A worker that has its own file open exclusively would do so again after a restart.
+            if (isOwnWorkerFile && hasSameSizeAndModificationTime(path, target)) {
+              return true;
+            }
+            throw e;
+          }
         };
 
     try {
@@ -167,11 +179,7 @@ final class WorkerExecRoot {
     // Finally, create anything that is still missing. This is non-strict only for historical
     // reasons, we haven't seen what would break if we make it strict.
     SandboxHelpers.createDirectories(dirsToCreate, workDir, /* strict= */ false);
-    createInputs(
-        inputsToCreate,
-        inputs,
-        workDir,
-        /* filesToHardLink= */ stageForWindows ? getJvmModules(workerFiles) : ImmutableSet.of());
+    createInputs(inputsToCreate, inputs, workDir, /* filesToHardLink= */ jvmModules);
     stagedByThisWorker = true;
 
     // Track the sandbox contents in memory. This makes the cleanup faster in subsequent runs.
@@ -259,28 +267,22 @@ final class WorkerExecRoot {
   }
 
   /**
-   * Returns whether the worker file {@code path}, which this worker staged for an earlier request,
-   * can stay in the place of {@code target}.
+   * Returns whether the worker file {@code path}, which this worker staged, looks like {@code
+   * target}. All requests to a worker have worker files with the same digests.
    *
-   * <p>All requests to a worker have worker files with the same digests, so the size and
-   * modification time are enough to tell whether a request has replaced the file. They differ
-   * without that if path mapping sends requests with tools from two exec configurations to the same
-   * worker, since these are different files with the same contents.
+   * <p>This is enough for the {@link #JVM_MODULES}, which are large and usually a hard link to
+   * {@code target}. If they had to be copied, an edit that keeps both goes unnoticed.
    */
-  private static boolean hasSameContents(Path path, @Nullable Path target) throws IOException {
+  private static boolean hasSameSizeAndModificationTime(Path path, @Nullable Path target)
+      throws IOException {
     FileStatus stat = path.statIfFound(Symlinks.NOFOLLOW);
     FileStatus targetStat = target == null ? null : target.statIfFound();
-    if (stat == null
-        || !stat.isFile()
-        || targetStat == null
-        || !targetStat.isFile()
-        || stat.getSize() != targetStat.getSize()) {
-      return false;
-    }
-    return stat.getLastModifiedTimeNanos() == targetStat.getLastModifiedTimeNanos()
-        || Arrays.equals(
-            DigestUtils.manuallyComputeDigest(path, stat),
-            DigestUtils.manuallyComputeDigest(target, targetStat));
+    return stat != null
+        && stat.isFile()
+        && targetStat != null
+        && targetStat.isFile()
+        && stat.getSize() == targetStat.getSize()
+        && stat.getLastModifiedTimeNanos() == targetStat.getLastModifiedTimeNanos();
   }
 
   public void copyOutputs(Path execRoot, SandboxOutputs outputs)
