@@ -327,6 +327,10 @@ One commit per PR, its head adapted to the base where needed.
   reads: in a unit test with 8,000 files, 32 million before and 24,191 after, with 4.6 s instead of
   5.9 s of CPU time. Only helps when a repo is really fetched. Adapted: only the imports of the test
   differ.
+- Expand param files in `aquery --include_param_files` only for the selected actions that use them
+  (#34183, issue #34182). A `map_each` function that fails no longer aborts a query that filters out
+  every action that uses its file. Needs the master commit for write errors above. Adapted: the base
+  doesn't have #32115, so the param files keep its encoding.
 
 ## Fork patches
 

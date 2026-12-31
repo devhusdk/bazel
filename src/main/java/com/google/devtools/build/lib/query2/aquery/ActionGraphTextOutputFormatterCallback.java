@@ -77,7 +77,8 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
   private final OutputType outputType;
   private final AqueryActionFilter actionFilters;
   private final LabelPrinter labelPrinter;
-  private Map<String, String> paramFileNameToContentMap;
+  private final Map<String, ParameterFileWriteAction> paramFileNameToActionMap = new HashMap<>();
+  private final Map<ParameterFileWriteAction, String> paramFileActionToContentMap = new HashMap<>();
 
   ActionGraphTextOutputFormatterCallback(
       ExtendedEventHandler eventHandler,
@@ -151,10 +152,8 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
     if (options.getIncludeParamFiles()
         && action instanceof ParameterFileWriteAction parameterFileWriteAction) {
 
-      String fileContent = String.join(" \\\n    ", parameterFileWriteAction.getArguments());
       String paramFileName = action.getPrimaryOutput().getExecPathString();
-
-      getParamFileNameToContentMap().put(paramFileName, fileContent);
+      paramFileNameToActionMap.put(paramFileName, parameterFileWriteAction);
     }
 
     if (!AqueryUtils.matchesAqueryFilters(
@@ -324,12 +323,13 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
       // to provide params to the command.
       for (Artifact input : getActionInputs(action, options.getIncludePrunedInputs()).toList()) {
         String inputFileName = input.getExecPathString();
-        if (getParamFileNameToContentMap().containsKey(inputFileName)) {
+        ParameterFileWriteAction paramFileAction = paramFileNameToActionMap.get(inputFileName);
+        if (paramFileAction != null) {
           stringBuilder
               .append("  Params File Content (")
               .append(inputFileName)
               .append("):\n    ")
-              .append(getParamFileNameToContentMap().get(inputFileName))
+              .append(getParamFileContent(paramFileAction))
               .append("\n");
         }
       }
@@ -412,12 +412,14 @@ class ActionGraphTextOutputFormatterCallback extends AqueryThreadsafeCallback {
     stringBuilder.append('\n');
   }
 
-  /** Lazy initialization of paramFileNameToContentMap. */
-  private Map<String, String> getParamFileNameToContentMap() {
-    if (paramFileNameToContentMap == null) {
-      paramFileNameToContentMap = new HashMap<>();
+  private String getParamFileContent(ParameterFileWriteAction action)
+      throws CommandLineExpansionException, InterruptedException {
+    String content = paramFileActionToContentMap.get(action);
+    if (content == null) {
+      content = String.join(" \\\n    ", action.getArguments());
+      paramFileActionToContentMap.put(action, content);
     }
-    return paramFileNameToContentMap;
+    return content;
   }
 
   /**
