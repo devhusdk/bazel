@@ -251,13 +251,13 @@ One commit per PR, its head adapted to the base where needed.
   is work, so twice as many threads can analyze too. The fork also covers evaluations that create
   their own pool, such as those of `bazel fetch` and of target patterns. Query resolves its patterns
   with 200 threads whatever the flag says, so up to 400 of its fetches can now do such work at once.
-  Programs of `execute` hold no thread and don't count the spares, see "Free the Skyframe thread"
-  below. `execute_wasm` (experimental, off by default) has no such limit: up to twice as many
-  modules can now run at once, inside Bazel's own process. Each may use `memory_limit` bytes, by
-  default 64 MiB.
-  Measured before programs freed their thread: the median time from the first to the last fetch fell
-  from 7.1 s to 6.7 s on a runner with 4 CPUs (devhusdk/bazel run 50983437881, 5 rounds, 8 archives
-  of 300 MB and 200 small ones).
+  `execute` in repo rules and module extensions gets no spares: as before, no more programs run at
+  once than the evaluation has threads without them. `execute_wasm` (experimental, off by default)
+  has no such limit: up to twice as many modules can now run at once, inside Bazel's own process.
+  Each may use `memory_limit` bytes, by default 64 MiB.
+  Measured: the median time from the first to the last fetch fell from 7.1 s to 6.7 s on a
+  runner with 4 CPUs (devhusdk/bazel run 50983437881, 5 rounds, 8 archives of 300 MB and 200 small
+  ones).
 - Let the remote worker of the integration tests pick its own ports and report them (#33708). The
   tests looked for a free port first, which a Bazel server of a parallel test could take or already
   hold on `[::1]`; Bazel then sent its remote requests to that server. `remote_worker_test` is the
@@ -719,13 +719,6 @@ Filed upstream:
 - Let the background process of `clean --async` delete the sandbox trash when the server shuts down
   (#33999). The server waited until all of it was deleted, and the client killed the server after 60
   seconds. The server still waits on Windows, or if that process can't be started.
-- Free the Skyframe thread while a repo rule or module extension runs a program with `execute`
-  (#33995, issue #33994, stacked on #33851 above). Each fetch held one of the
-  `--loading_phase_threads` until the program ended, so with as many programs as threads nothing
-  else could be loaded. The program now runs in the background and the thread does other work until
-  it is done. Each evaluation pool has as many permits as threads, not counting the spare threads of
-  #33285 above, and a program needs one, so no more programs run at once than before. The spare
-  threads stay for work that still holds its thread, such as extraction.
 - Restore inputs and directory permissions in a reused sandbox (#33997, issue #33996). Bazel only
   looked for changes in the names of directory entries, so the next action could read a wrong input
   if an earlier one replaced an input symlink, moved an input directory or wrote to an empty input,

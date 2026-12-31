@@ -14,17 +14,12 @@
 
 package com.google.devtools.build.skyframe;
 
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-
 import com.google.common.collect.ImmutableList;
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.devtools.build.lib.events.Event;
 import com.google.devtools.build.lib.events.ExtendedEventHandler;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.lib.supplier.InterruptibleSupplier;
-import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -46,15 +41,15 @@ class WorkerSkyFunctionEnvironment
     implements SkyFunction.Environment, ExtendedEventHandler, SkyframeLookupResult {
   private SkyFunction.Environment delegate;
   private final InterruptibleSupplier<SkyFunction.Environment> newDelegateSupplier;
-  @Nullable private final Semaphore hostPoolPermits;
+  @Nullable private final Semaphore evaluationPermits;
 
   WorkerSkyFunctionEnvironment(
       SkyFunction.Environment initialDelegate,
       InterruptibleSupplier<SkyFunction.Environment> newDelegateSupplier,
-      @Nullable Semaphore hostPoolPermits) {
+      @Nullable Semaphore evaluationPermits) {
     this.delegate = initialDelegate;
     this.newDelegateSupplier = newDelegateSupplier;
-    this.hostPoolPermits = hostPoolPermits;
+    this.evaluationPermits = evaluationPermits;
   }
 
   @Override
@@ -189,32 +184,13 @@ class WorkerSkyFunctionEnvironment
     }
   }
 
-  /** See {@link WorkerSkyKeyComputeState#callWithoutHostThread}. */
-  <V> V callWithoutHostThread(Executor executor, Callable<V> callable)
-      throws InterruptedException, ExecutionException {
-    if (hostPoolPermits == null) {
-      // Without permits, only the held host threads limit how many calls run at once.
-      return Futures.submit(callable, directExecutor()).get();
+  /** See {@link WorkerSkyKeyComputeState#acquireEvaluationPermit}. */
+  SilentCloseable acquireEvaluationPermit() throws InterruptedException {
+    if (evaluationPermits == null) {
+      return () -> {};
     }
-    // The call can't use Skyframe, so it never needs a host thread while it holds a permit.
-    ListenableFuture<V> future =
-        Futures.submit(
-            () -> {
-              hostPoolPermits.acquire();
-              try {
-                return callable.call();
-              } finally {
-                hostPoolPermits.release();
-              }
-            },
-            executor);
-    yieldForFuture(future);
-    try {
-      return future.get();
-    } catch (InterruptedException e) {
-      future.cancel(true);
-      throw e;
-    }
+    evaluationPermits.acquire();
+    return evaluationPermits::release;
   }
 
   @Override

@@ -25,8 +25,6 @@ import javax.annotation.Nullable;
 /** A {@link ForkJoinPool} with support for thread naming. */
 public class NamedForkJoinPool extends ForkJoinPool {
 
-  private final Semaphore permits;
-
   /**
    * Creates a new NamedForkJoinPool.
    *
@@ -57,14 +55,39 @@ public class NamedForkJoinPool extends ForkJoinPool {
    * <p>A spare that was added for a wait keeps running tasks after the wait ends, until it finds
    * none. So up to {@code 2 * parallelism} threads can be busy.
    */
-  public static NamedForkJoinPool newBlockingPool(String name, int parallelism) {
+  public static ForkJoinPool newBlockingPool(String name, int parallelism) {
     return new BlockingPool(name, parallelism);
   }
 
-  private static final class BlockingPool extends NamedForkJoinPool {
+  private static final class BlockingPool extends ForkJoinPool {
+    private final Semaphore permits;
+
     BlockingPool(String name, int parallelism) {
-      super(name, parallelism, /* maximumPoolSize= */ Math.min(32767, parallelism * 2));
+      super(
+          parallelism,
+          new NamedForkJoinWorkerThreadFactory(name + "-%s"),
+          /* handler= */ null,
+          /* asyncMode= */ false,
+          /* corePoolSize= */ parallelism,
+          /* maximumPoolSize= */ Math.min(32767, parallelism * 2),
+          /* minimumRunnable= */ parallelism,
+          /* saturate= */ pool -> true,
+          /* keepAliveTime= */ 60,
+          TimeUnit.SECONDS);
+      this.permits = new Semaphore(parallelism);
     }
+  }
+
+  /**
+   * Returns the permits of the current thread's {@linkplain #newBlockingPool blocking pool}, or
+   * null if the thread belongs to no such pool. There are as many as the pool's parallelism.
+   *
+   * <p>They are for work that tasks start outside the pool and wait for. On a pool without spares,
+   * the waiting threads limit that work by themselves.
+   */
+  @Nullable
+  public static Semaphore getCurrentPoolPermits() {
+    return ForkJoinTask.getPool() instanceof BlockingPool pool ? pool.permits : null;
   }
 
   /** Acquires a permit, compensating for the wait only on a pool with bounded spares. */
@@ -102,19 +125,6 @@ public class NamedForkJoinPool extends ForkJoinPool {
     }
   }
 
-  /**
-   * Returns the permits of the pool that the current thread belongs to, or null if it belongs to no
-   * {@link NamedForkJoinPool}. There are as many as the pool has threads, not
-   * counting spares.
-   *
-   * <p>They are for blocking work that tasks move off the pool to free their threads. With one
-   * permit each, no more of it runs at once than if it had stayed on a pool without spares.
-   */
-  @Nullable
-  public static Semaphore getCurrentPoolPermits() {
-    return ForkJoinTask.getPool() instanceof NamedForkJoinPool pool ? pool.permits : null;
-  }
-
   private NamedForkJoinPool(
       String name, int poolSize, @Nullable UncaughtExceptionHandler uncaughtExceptionHandler) {
     super(
@@ -122,23 +132,6 @@ public class NamedForkJoinPool extends ForkJoinPool {
         new NamedForkJoinWorkerThreadFactory(name + "-%s"),
         uncaughtExceptionHandler,
         /* asyncMode= */ false);
-    this.permits = new Semaphore(poolSize);
-  }
-
-  /** Creates a pool that adds threads for managed waits, up to {@code maximumPoolSize} in total. */
-  private NamedForkJoinPool(String name, int poolSize, int maximumPoolSize) {
-    super(
-        poolSize,
-        new NamedForkJoinWorkerThreadFactory(name + "-%s"),
-        /* handler= */ null,
-        /* asyncMode= */ false,
-        /* corePoolSize= */ poolSize,
-        maximumPoolSize,
-        /* minimumRunnable= */ poolSize,
-        /* saturate= */ pool -> true,
-        /* keepAliveTime= */ 60,
-        TimeUnit.SECONDS);
-    this.permits = new Semaphore(poolSize);
   }
 
   /** A {@link ForkJoinWorkerThread} named on construction. */

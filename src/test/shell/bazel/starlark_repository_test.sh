@@ -1376,38 +1376,6 @@ EOF
       || fail "expected success after successful sync"
 }
 
-function test_program_does_not_block_other_repos() {
-  # Each program waits until the rules of all repos have started. With one thread and its spare, that
-  # only works if a running program holds neither.
-  cat >> $(setup_module_dot_bazel) <<'EOF'
-wait_for = use_repo_rule("//:repo.bzl", "wait_for")
-
-wait_for(name = "one")
-
-wait_for(name = "two")
-
-wait_for(name = "three")
-EOF
-  touch BUILD
-  cat > repo.bzl <<'EOF'
-def _impl(ctx):
-  ctx.file("started")
-  st = ctx.execute(["bash", "-c", """
-for repo in one two three; do
-  until [[ -e ../+wait_for+$repo/started ]]; do sleep 0.1; done
-done
-"""])
-  if st.return_code:
-    fail("The rule of another repo did not start: " + st.stderr)
-  ctx.file("BUILD")
-
-wait_for = repository_rule(implementation = _impl)
-EOF
-
-  bazel fetch --loading_phase_threads=1 --repo=@one --repo=@two --repo=@three >& $TEST_log \
-      || fail "expected all repos to be fetched at the same time"
-}
-
 function test_query_with_one_loading_thread_runs_programs_in_parallel() {
   if is_windows; then
     # no FIFOs on windows

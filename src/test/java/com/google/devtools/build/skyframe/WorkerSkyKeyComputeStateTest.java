@@ -25,7 +25,6 @@ import com.google.devtools.build.skyframe.GraphTester.StringValue;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.Semaphore;
@@ -157,7 +156,7 @@ public final class WorkerSkyKeyComputeStateTest {
 
   /** One command can evaluate with very different parallelisms, for example {@code bazel query}. */
   @Test
-  public void callWithoutHostThread_hasOnePermitPerThreadOfTheRunningEvaluation()
+  public void acquireEvaluationPermit_hasOnePermitPerThreadOfTheRunningEvaluation()
       throws Exception {
     SkyFunction function =
         (key, functionEnv) -> {
@@ -171,10 +170,9 @@ public final class WorkerSkyKeyComputeStateTest {
                     workerEnv -> {
                       int before = permits.availablePermits();
                       int during;
-                      try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-                        during =
-                            WorkerSkyKeyComputeState.callWithoutHostThread(
-                                workerEnv, executor, permits::availablePermits);
+                      try (var permit =
+                          WorkerSkyKeyComputeState.acquireEvaluationPermit(workerEnv)) {
+                        during = permits.availablePermits();
                       }
                       int after = permits.availablePermits();
                       return new StringValue(before + " " + during + " " + after);

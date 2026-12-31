@@ -16,19 +16,17 @@ package com.google.devtools.build.skyframe;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 
-import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.devtools.build.lib.concurrent.NamedForkJoinPool;
+import com.google.devtools.build.lib.profiler.SilentCloseable;
 import com.google.devtools.build.skyframe.SkyFunction.Environment;
 import com.google.devtools.build.skyframe.SkyFunction.Environment.SkyKeyComputeState;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import javax.annotation.Nullable;
@@ -109,28 +107,20 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
   }
 
   /**
-   * Runs the given callable and returns its result. If {@code env} is the environment passed to a
-   * {@link WorkerCallable}, the callable runs on {@code executor}, and the host Skyframe thread
-   * does other work until it is done.
+   * Waits for one of the permits that the workers of an evaluation share, and returns a handle that
+   * gives it back. There are as many as the evaluation's parallelism.
    *
-   * <p>This is for blocking work that needs too many resources to run as often at once as there are
-   * workers, such as running a program. At most as many callables run at once as the pool of the
-   * host thread has threads, not counting spares; the others wait. If that pool has no permits to
-   * count them (see {@link NamedForkJoinPool#getCurrentPoolPermits}), the callable keeps the host
-   * thread instead.
+   * <p>More workers than that can run at once, since the pool adds spare threads while host threads
+   * wait for them. Workers should hold a permit for work that needs too many resources for that.
    *
-   * <p>If the worker is interrupted, so is the callable. This method doesn't wait for it to end
-   * then; closing {@code executor} does.
-   *
-   * @param callable the work, which must not use {@code env}
-   * @throws ExecutionException if the callable throws an exception
+   * <p>This doesn't wait if {@code env} isn't the environment passed to a {@link WorkerCallable},
+   * or if the evaluation's pool has no spare threads.
    */
-  public static <V> V callWithoutHostThread(
-      Environment env, Executor executor, Callable<V> callable)
-      throws InterruptedException, ExecutionException {
+  public static SilentCloseable acquireEvaluationPermit(Environment env)
+      throws InterruptedException {
     return env instanceof WorkerSkyFunctionEnvironment workerEnv
-        ? workerEnv.callWithoutHostThread(executor, callable)
-        : Futures.submit(callable, directExecutor()).get();
+        ? workerEnv.acquireEvaluationPermit()
+        : () -> {};
   }
 
   /**
@@ -204,16 +194,16 @@ public class WorkerSkyKeyComputeState<T> implements SkyKeyComputeState {
     signalSemaphore.drainPermits();
     delegateEnvQueue.clear();
 
-    // This state only lives as long as its evaluation, so the worker never gets a host thread of
-    // another pool.
-    Semaphore hostPoolPermits = NamedForkJoinPool.getCurrentPoolPermits();
+    // This state only lives as long as its evaluation, so the worker never needs another pool's
+    // permits.
+    Semaphore evaluationPermits = NamedForkJoinPool.getCurrentPoolPermits();
     // Start the worker.
     workerFuture =
         workerExecutorService.submit(
             () -> {
               var workerEnv =
                   new WorkerSkyFunctionEnvironment(
-                      delegateEnvQueue.take(), this::signalForFreshEnv, hostPoolPermits);
+                      delegateEnvQueue.take(), this::signalForFreshEnv, evaluationPermits);
               return workerCallable.call(workerEnv);
             });
     workerFuture.addListener(signalSemaphore::release, directExecutor());
