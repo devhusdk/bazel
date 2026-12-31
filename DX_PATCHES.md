@@ -843,6 +843,9 @@ Filed upstream:
   CPU time and 0.9 s instead of 1.8 s of wall time (medians of 12 pairs, on master); a large build
   saves about as much, which doesn't show there. #33687 fixes the order of the same scan and will
   conflict in a small way.
+- Don't crash the server after analyzing a chain of about 2,000 or more dependencies (#34185, issue
+  #34184). The collector that runs after analysis waited for the dependencies of each target on the
+  same stack, which ended in a `StackOverflowError`. Now its tasks don't wait for each other.
 
 Not filed yet:
 
