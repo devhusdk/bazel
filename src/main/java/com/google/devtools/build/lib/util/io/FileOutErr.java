@@ -374,13 +374,6 @@ public class FileOutErr extends OutErr {
     private String error;
     private Long cachedSize;
 
-    /**
-     * Whether the file may have been created by this stream or by a caller that got its path. If
-     * not, a file at that path is left over from elsewhere and is neither read nor deleted. This is
-     * never reset, as a caller can keep the path and write to it again after {@link #clear}.
-     */
-    private boolean mayHaveBeenCreated;
-
     protected FileRecordingOutputStream(Path outputFile) {
       this.outputFile = outputFile;
       this.cachedSize = 0L;
@@ -406,7 +399,6 @@ public class FileOutErr extends OutErr {
 
     private synchronized void markDirty() {
       cachedSize = null;
-      mayHaveBeenCreated = true;
     }
 
     private OutputStream getOutputStream() throws IOException {
@@ -425,10 +417,7 @@ public class FileOutErr extends OutErr {
     public synchronized void clear() throws IOException {
       close();
       outputStream = null;
-      // Most actions write no output, so avoid a file system operation for them.
-      if (mayHaveBeenCreated) {
-        outputFile.delete();
-      }
+      outputFile.delete();
       cachedSize = 0L;
     }
 
@@ -455,10 +444,8 @@ public class FileOutErr extends OutErr {
       byte[] bytes = null;
       synchronized (this) {
         try {
-          if (mayHaveBeenCreated) {
-            bytes = FileSystemUtils.readContent(outputFile);
-            cachedSize = (long) bytes.length;
-          }
+          bytes = FileSystemUtils.readContent(outputFile);
+          cachedSize = (long) bytes.length;
         } catch (FileNotFoundException e) {
           cachedSize = 0L;
         } catch (IOException ex) {
@@ -498,15 +485,13 @@ public class FileOutErr extends OutErr {
     @Override
     void dumpOut(OutputStream out) {
       synchronized (this) {
-        if (mayHaveBeenCreated) {
-          try (InputStream in = outputFile.getInputStream()) {
-            ByteStreams.copy(in, out);
-            out.flush();
-          } catch (FileNotFoundException e) {
-            cachedSize = 0L;
-          } catch (IOException ex) {
-            recordError(ex);
-          }
+        try (InputStream in = outputFile.getInputStream()) {
+          ByteStreams.copy(in, out);
+          out.flush();
+        } catch (FileNotFoundException e) {
+          cachedSize = 0L;
+        } catch (IOException ex) {
+          recordError(ex);
         }
       }
 
