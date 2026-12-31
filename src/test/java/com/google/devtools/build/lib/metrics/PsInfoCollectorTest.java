@@ -15,6 +15,7 @@ package com.google.devtools.build.lib.metrics;
 
 import static com.google.common.truth.Truth.assertThat;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -28,8 +29,11 @@ import com.google.devtools.build.lib.shell.JavaSubprocessFactory;
 import com.google.devtools.build.lib.shell.Subprocess;
 import com.google.devtools.build.lib.shell.SubprocessBuilder;
 import com.google.devtools.build.lib.shell.SubprocessFactory;
+import com.google.devtools.build.lib.testutil.ManualClock;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -134,5 +138,32 @@ public final class PsInfoCollectorTest {
     ImmutableMap<Long, Integer> expectedMemoryUsageByPid =
         ImmutableMap.of(1L, 3216 + 1234 + 2345 + 3456, 2L, 4232 + 1001 + 1032, 5L, 40000);
     assertThat(resourceSnapshot.pidToMemoryInKb()).isEqualTo(expectedMemoryUsageByPid);
+  }
+
+  @Test
+  public void testDiscardSnapshotStartedBefore() {
+    ManualClock clock = new ManualClock();
+    ImmutableSet<Long> pids = ImmutableSet.of(1L);
+    AtomicInteger psRuns = new AtomicInteger();
+    doAnswer(
+            args -> {
+              int memoryKb = 100 * psRuns.incrementAndGet();
+              clock.advanceMillis(10);
+              return ImmutableMap.of(1L, new PsInfoCollector.PsInfo(1, 0, memoryKb));
+            })
+        .when(spyCollector)
+        .collectDataFromPs();
+    Instant beforeRun = clock.now();
+    assertThat(spyCollector.collectResourceUsage(pids, clock).pidToMemoryInKb())
+        .containsExactly(1L, 100);
+
+    spyCollector.discardSnapshotStartedBefore(beforeRun);
+    assertThat(spyCollector.collectResourceUsage(pids, clock).pidToMemoryInKb())
+        .containsExactly(1L, 100);
+
+    Instant duringRun = beforeRun.plusMillis(5);
+    spyCollector.discardSnapshotStartedBefore(duringRun);
+    assertThat(spyCollector.collectResourceUsage(pids, clock).pidToMemoryInKb())
+        .containsExactly(1L, 200);
   }
 }

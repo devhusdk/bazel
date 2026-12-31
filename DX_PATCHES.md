@@ -885,6 +885,17 @@ Not filed yet:
   of the Bazel repository took 5.4 s instead of 8.8 s on a fresh server, with 20.0 s instead of
   28.9 s of server CPU, and 15.3 s instead of 20.1 s with a fresh output base (medians of 10 runs
   each). Queries whose packages are already loaded don't get faster. Not measured with this base.
+- End idle workers when a local action without a worker declares more memory than the machine has
+  available (Linux only, #34191, issue #34190, on top of #34078 above). Just enough of them are
+  ended, at the same time, or none if all together wouldn't cover it, and the action waits until
+  they have exited. Idle workers aren't part of the
+  memory budget, so such an action could start and use up the memory of the machine. Adapted to
+  #33948: ending a retired multiplex worker doesn't block the creation of others either, and no new
+  worker joins a process that is being ended. On hosted 16 GB runners without swap, with 7 GB of
+  idle workers and an action that needs 8 GB, master finished 0 of 4 builds and the change 4 of 4.
+  Ordinary Java builds showed no gain: their medians were 1.2% and 1.3% higher, with too few builds
+  to say why. Measured on master with an earlier version that ended the workers one after another,
+  not with this base.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

@@ -127,22 +127,43 @@ public class WorkerMultiplexerManager {
   }
 
   /** Removes a {@code WorkerProxy} that talks to the given multiplexer, which may be retired. */
-  static synchronized void removeInstance(WorkerKey key, WorkerMultiplexer multiplexer)
+  static void removeInstance(WorkerKey key, WorkerMultiplexer multiplexer)
       throws UserExecException {
-    InstanceInfo instanceInfo = retiredInstances.get(multiplexer);
-    if (instanceInfo == null) {
-      removeInstance(key);
-      return;
-    }
-    instanceInfo.decreaseRefCount();
-    if (instanceInfo.getRefCount() == 0) {
-      multiplexer.destroyMultiplexer();
-      retiredInstances.remove(multiplexer);
-    }
+    destroyIfUnused(removeReference(key, multiplexer));
   }
 
   /** Removes a {@code WorkerProxy} instance and reference count since it is no longer in use. */
-  public static synchronized void removeInstance(WorkerKey key) throws UserExecException {
+  public static void removeInstance(WorkerKey key) throws UserExecException {
+    destroyIfUnused(removeReference(key));
+  }
+
+  private static void destroyIfUnused(@Nullable WorkerMultiplexer unusedMultiplexer) {
+    // Waits for the process to exit, which must not keep others from getting an instance.
+    if (unusedMultiplexer != null) {
+      unusedMultiplexer.destroyMultiplexer();
+    }
+  }
+
+  /** Returns the multiplexer, which may be retired, if that was its last reference. */
+  @Nullable
+  private static synchronized WorkerMultiplexer removeReference(
+      WorkerKey key, WorkerMultiplexer multiplexer) throws UserExecException {
+    InstanceInfo instanceInfo = retiredInstances.get(multiplexer);
+    if (instanceInfo == null) {
+      return removeReference(key);
+    }
+    instanceInfo.decreaseRefCount();
+    if (instanceInfo.getRefCount() != 0) {
+      return null;
+    }
+    retiredInstances.remove(multiplexer);
+    return multiplexer;
+  }
+
+  /** Returns the multiplexer if that was its last reference. */
+  @Nullable
+  private static synchronized WorkerMultiplexer removeReference(WorkerKey key)
+      throws UserExecException {
     InstanceInfo instanceInfo = multiplexerInstance.get(key);
     if (instanceInfo == null) {
       throw createUserExecException(
@@ -151,10 +172,11 @@ public class WorkerMultiplexerManager {
           Code.MULTIPLEXER_INSTANCE_REMOVAL_FAILURE);
     }
     instanceInfo.decreaseRefCount();
-    if (instanceInfo.getRefCount() == 0) {
-      instanceInfo.getWorkerMultiplexer().destroyMultiplexer();
-      multiplexerInstance.remove(key);
+    if (instanceInfo.getRefCount() != 0) {
+      return null;
     }
+    multiplexerInstance.remove(key);
+    return instanceInfo.getWorkerMultiplexer();
   }
 
   @VisibleForTesting
