@@ -19,7 +19,6 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.clock.BlazeClock;
@@ -34,7 +33,6 @@ import com.google.devtools.build.lib.worker.WorkerPool;
 import com.google.devtools.build.lib.worker.WorkerProcessStatus.Status;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -84,8 +82,6 @@ public class ResourceManager implements ResourceEstimator {
   private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
 
   private boolean allowOneActionOnResourceUnavailable;
-
-  private boolean preventLocalStarvation;
 
   /**
    * A handle returned by {@link #acquireResources(ActionExecutionMetadata, ResourceSet,
@@ -195,11 +191,6 @@ public class ResourceManager implements ResourceEstimator {
     this.allowOneActionOnResourceUnavailable = allowOneActionOnResourceUnavailable;
   }
 
-  /** Sets whether resources are reserved for waiting local requests. */
-  public synchronized void setPreventLocalStarvation(boolean preventLocalStarvation) {
-    this.preventLocalStarvation = preventLocalStarvation;
-  }
-
   /** Returns prediction of RAM in Mb used by registered actions. */
   @Override
   public double getUsedMemoryInMb() {
@@ -222,26 +213,8 @@ public class ResourceManager implements ResourceEstimator {
       ImmutableMap.of(ResourceSet.CPU, 0.6);
   private static final int MAX_ACTIONS_PER_CPU = 3;
 
-  // The key of the test slots in a map of reservations.
-  private static final Object LOCAL_TEST_COUNT = new Object();
-
-  // The key of how much the oldest request that is missing the resource needs to start.
-  private record NeededByOldest(String resource) {}
-
-  private static final double ROUNDING_TOLERANCE = 0.0001;
-
-  // CPUs come last, so that they aren't idle for a request that still waits for something else.
-  private static final Comparator<String> COLLECTION_ORDER =
-      Comparator.comparing((String name) -> name.equals(ResourceSet.CPU))
-          .thenComparing(name -> name.equals(ResourceSet.MEMORY))
-          .thenComparing(Comparator.naturalOrder());
-
-  // Pair of requested resources and latch represented it for waiting. firstCollected is only set
-  // with preventLocalStarvation.
-  record WaitingRequest(
-      ResourceRequest getResourceRequest,
-      ResourceLatch getResourceLatch,
-      @Nullable Object firstCollected) {}
+  // Pair of requested resources and latch represented it for waiting.
+  record WaitingRequest(ResourceRequest getResourceRequest, ResourceLatch getResourceLatch) {}
   ;
 
   // Lists of blocked threads. Associated CountDownLatch object will always
@@ -273,9 +246,6 @@ public class ResourceManager implements ResourceEstimator {
   // Used amount of resources. Corresponds to the resource
   // definition in the ResourceSet class.
   private Map<String, Double> usedResources = new HashMap<>();
-
-  // By request id.
-  private final Map<Integer, ResourceSet> grantedResources = new HashMap<>();
 
   // Used local test count. Corresponds to the local test count definition in the ResourceSet class.
   private int usedLocalTestCount;
@@ -360,7 +330,6 @@ public class ResourceManager implements ResourceEstimator {
    */
   public synchronized void resetResourceUsage() {
     usedResources = new HashMap<>();
-    grantedResources.clear();
     usedLocalTestCount = 0;
     for (WaitingRequest request : localRequests) {
       request.getResourceLatch().getLatch().countDown();
@@ -465,10 +434,6 @@ public class ResourceManager implements ResourceEstimator {
           } else {
             // Inform other side that resources shouldn't be acquired.
             resourceLatch.getLatch().countDown();
-            if (preventLocalStarvation) {
-              // Others may be waiting only for what was reserved for this request.
-              processAllWaitingRequests();
-            }
           }
         }
       }
@@ -495,8 +460,7 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   @Nullable
-  @VisibleForTesting
-  synchronized Worker incrementResources(ResourceRequest request)
+  private synchronized Worker incrementResources(ResourceRequest request)
       throws IOException, InterruptedException {
     ResourceSet resources = request.getResourceSet();
     // Must come first: if the worker fails to start, nobody releases what was marked as used.
@@ -514,7 +478,6 @@ public class ResourceManager implements ResourceEstimator {
               }
               usedResources.put(key, value);
             });
-    grantedResources.put(request.getId(), resources);
 
     windowRequestIds.add(request.getId());
     windowEstimationCpu += resources.getResources().getOrDefault(ResourceSet.CPU, 0.0);
@@ -582,8 +545,7 @@ public class ResourceManager implements ResourceEstimator {
    * resources. The latch isn't null if we could not acquire the resources right now and need to
    * wait.
    */
-  @VisibleForTesting
-  synchronized ResourceLatch acquire(ResourceRequest request)
+  private synchronized ResourceLatch acquire(ResourceRequest request)
       throws IOException, InterruptedException, UserExecException {
     ResourceSet resources = request.getResourceSet();
     // Permanent limits must be checked before enqueueing; waiting latches cannot deliver an error.
@@ -600,22 +562,12 @@ public class ResourceManager implements ResourceEstimator {
         checkResourceAvailable(availableResources.get(key), requested, key);
       }
     }
-    Map<Object, Double> reserved = new HashMap<>();
-    if (preventLocalStarvation) {
-      reserveForAll(localRequests, reserved);
-      if (request.getPriority() != ResourcePriority.LOCAL || isDeferredTest(request)) {
-        reserveForAll(localTestRequests, reserved);
-      }
-    }
-    if (areResourcesAvailable(resources, reserved)) {
+    if (areResourcesAvailable(resources)) {
       Worker worker = incrementResources(request);
       return new ResourceLatch(/* latch= */ null, worker);
     }
     WaitingRequest waitingRequest =
-        new WaitingRequest(
-            request,
-            new ResourceLatch(new CountDownLatch(1), /* worker= */ null),
-            preventLocalStarvation ? firstCollected(resources) : null);
+        new WaitingRequest(request, new ResourceLatch(new CountDownLatch(1), /* worker= */ null));
     switch (request.getPriority()) {
       case LOCAL ->
           (isDeferredTest(request) ? localTestRequests : localRequests).addLast(waitingRequest);
@@ -633,7 +585,8 @@ public class ResourceManager implements ResourceEstimator {
 
   /** Returns whether the request has to let the waiting requests of build actions go first. */
   private static boolean isDeferredTest(ResourceRequest request) {
-    // Only the spawn that runs the test itself takes a test slot. Those that process its results
+    // Only the spawn that runs the test itself takes a test slot, and actions that ask for one with
+    // the "local_test" key of their resource_set. The spawns that process the results of a test
     // don't, so they can finish what has started.
     return request.getPriority() == ResourcePriority.LOCAL
         && request.getResourceSet().getLocalTestCount() > 0;
@@ -647,16 +600,16 @@ public class ResourceManager implements ResourceEstimator {
     }
 
     ResourceSet resources = request.getResourceSet();
-    grantedResources.remove(request.getId());
     usedLocalTestCount -= resources.getLocalTestCount();
     // TODO(bazel-team): (2010) rounding error can accumulate and value below can end up being
     // e.g. 1E-15. So if it is small enough, we set it to 0. But maybe there is a better solution.
+    double epsilon = 0.0001;
     Set<String> toRemove = new HashSet<>();
     for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
       String key = resource.getKey();
       double value = usedResources.getOrDefault(key, 0.0) - resource.getValue();
       usedResources.put(key, value);
-      if (value < ROUNDING_TOLERANCE) {
+      if (value < epsilon) {
         toRemove.add(key);
       }
     }
@@ -675,15 +628,13 @@ public class ResourceManager implements ResourceEstimator {
   }
 
   private synchronized void processAllWaitingRequests() throws InterruptedException {
-    Map<Object, Double> reserved = new HashMap<>();
-    processWaitingRequests(localRequests, reserved);
-    processWaitingRequests(localTestRequests, reserved);
-    processWaitingRequests(dynamicWorkerRequests, reserved);
-    processWaitingRequests(dynamicStandaloneRequests, reserved);
+    processWaitingRequests(localRequests);
+    processWaitingRequests(localTestRequests);
+    processWaitingRequests(dynamicWorkerRequests);
+    processWaitingRequests(dynamicStandaloneRequests);
   }
 
-  private synchronized void processWaitingRequests(
-      Deque<WaitingRequest> requests, Map<Object, Double> reserved)
+  private synchronized void processWaitingRequests(Deque<WaitingRequest> requests)
       throws InterruptedException {
     if (requests.isEmpty()) {
       return;
@@ -693,10 +644,7 @@ public class ResourceManager implements ResourceEstimator {
     while (iterator.hasNext()) {
       WaitingRequest request = iterator.next();
       if (request.getResourceLatch().getLatch().getCount() != 0) {
-        if (preventLocalStarvation && isExhausted(request.firstCollected(), reserved)) {
-          continue;
-        }
-        if (areResourcesAvailable(request.getResourceRequest().getResourceSet(), reserved)) {
+        if (areResourcesAvailable(request.getResourceRequest().getResourceSet())) {
           try {
             Worker worker = incrementResources(request.getResourceRequest());
             request.getResourceLatch().setWorker(worker);
@@ -706,157 +654,12 @@ public class ResourceManager implements ResourceEstimator {
           }
           request.getResourceLatch().getLatch().countDown();
           iterator.remove();
-        } else if (preventLocalStarvation) {
-          reserveFor(request, reserved);
         }
       } else {
         // Cancelled by other side.
         iterator.remove();
       }
     }
-  }
-
-  private synchronized void reserveForAll(
-      Deque<WaitingRequest> requests, Map<Object, Double> reserved) {
-    for (WaitingRequest waiting : requests) {
-      if (!isExhausted(waiting.firstCollected(), reserved)) {
-        reserveFor(waiting, reserved);
-      }
-    }
-  }
-
-  /** Then, requests that collect {@code resource} first can neither start nor reserve more. */
-  @VisibleForTesting
-  boolean isExhausted(@Nullable Object resource, Map<Object, Double> reserved) {
-    Double amount = reserved.get(resource);
-    return amount != null && amount == Double.POSITIVE_INFINITY;
-  }
-
-  /** Returns the key of what {@link #collect} looks at first, null if there is nothing. */
-  @Nullable
-  private static Object firstCollected(ResourceSet resources) {
-    if (resources.getWorkerKey() != null) {
-      return resources.getWorkerKey();
-    }
-    if (resources.getLocalTestCount() > 0) {
-      return LOCAL_TEST_COUNT;
-    }
-    return resources.getResources().entrySet().stream()
-        .filter(resource -> resource.getValue() != 0)
-        .map(Map.Entry::getKey)
-        .min(COLLECTION_ORDER)
-        .orElse(null);
-  }
-
-  private synchronized void reserveFor(WaitingRequest waiting, Map<Object, Double> reserved) {
-    ResourceRequest request = waiting.getResourceRequest();
-    if (request.getPriority() != ResourcePriority.LOCAL
-        || waiting.getResourceLatch().getLatch().getCount() == 0) {
-      return;
-    }
-
-    ResourceSet resources = request.getResourceSet();
-    // Several such requests could otherwise use up the room next to the oldest one.
-    if (hasToWaitForOldest(resources, reserved)) {
-      return;
-    }
-    Map<Object, Double> kept = new HashMap<>();
-    if (collect(resources, reserved, kept)) {
-      kept.forEach((resource, amount) -> reserved.merge(resource, amount, Double::sum));
-    }
-  }
-
-  private synchronized boolean collect(
-      ResourceSet resources, Map<Object, Double> reserved, Map<Object, Double> kept) {
-    WorkerKey workerKey = resources.getWorkerKey();
-    if (workerKey != null) {
-      if (!isWorkerAvailable(workerKey, reserved)) {
-        kept.put(workerKey, Double.POSITIVE_INFINITY);
-        return true;
-      }
-      kept.put(workerKey, 1.0);
-    }
-
-    int localTestCount = resources.getLocalTestCount();
-    if (localTestCount > 0) {
-      if (!isLocalTestCountAvailable(localTestCount, reserved)) {
-        kept.put(LOCAL_TEST_COUNT, Double.POSITIVE_INFINITY);
-        return true;
-      }
-      kept.put(LOCAL_TEST_COUNT, (double) localTestCount);
-    }
-
-    for (Map.Entry<String, Double> resource :
-        ImmutableList.sortedCopyOf(
-            Map.Entry.comparingByKey(COLLECTION_ORDER), resources.getResources().entrySet())) {
-      String key = resource.getKey();
-      if (resource.getValue() == 0) {
-        continue;
-      }
-      if (!isResourceAvailable(resource, reserved)) {
-        reserveMissing(resource, reserved, kept);
-        // Otherwise, other processes are in the way, and a reservation could stall the build.
-        return usedResources.getOrDefault(key, 0.0) > 0 || reserved.containsKey(key);
-      }
-      kept.put(key, resource.getValue());
-    }
-    return true;
-  }
-
-  private synchronized void reserveMissing(
-      Map.Entry<String, Double> resource, Map<Object, Double> reserved, Map<Object, Double> kept) {
-    String key = resource.getKey();
-    // It isn't known how much of the measured load ends with which action.
-    if (isScheduledByLoad(key) || reserved.containsKey(new NeededByOldest(key))) {
-      kept.put(key, Double.POSITIVE_INFINITY);
-      return;
-    }
-
-    double needed = getNeededAmount(resource, reserved);
-    double unreserved = availableResources.get(key) - reserved.getOrDefault(key, 0.0);
-    double roomLeft = unreserved - needed;
-    for (ResourceSet granted : grantedResources.values()) {
-      double amount = granted.getResources().getOrDefault(key, 0.0);
-      // The others have to end before the oldest request can start in any case.
-      if (fitTogether(key, amount, needed)) {
-        roomLeft -= amount;
-      }
-    }
-    double left = unreserved - usedResources.getOrDefault(key, 0.0);
-    // Lets isExhausted() skip the requests behind this one.
-    kept.put(
-        key,
-        roomLeft < ROUNDING_TOLERANCE
-            ? Double.POSITIVE_INFINITY
-            : Math.max(0, left - roomLeft));
-    kept.put(new NeededByOldest(key), needed);
-  }
-
-  private synchronized boolean hasToWaitForOldest(
-      ResourceSet resources, Map<Object, Double> reserved) {
-    for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
-      String key = resource.getKey();
-      Double neededByOldest = reserved.get(new NeededByOldest(key));
-      // 0 even fits next to a request for more than there is.
-      if (resource.getValue() > 0
-          && neededByOldest != null
-          && !fitTogether(key, resource.getValue(), neededByOldest)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private synchronized boolean fitTogether(String resource, double amount, double other) {
-    return amount + other <= availableResources.get(resource) + ROUNDING_TOLERANCE;
-  }
-
-  private boolean isScheduledByLoad(String resource) {
-    return switch (resource) {
-      case ResourceSet.CPU -> cpuLoadScheduling;
-      case ResourceSet.MEMORY -> memoryLoadScheduling;
-      default -> false;
-    };
   }
 
   /** Throws an exception if requested extra resource isn't being tracked */
@@ -910,102 +713,77 @@ public class ResourceManager implements ResourceEstimator {
     // "allow_one_action_on_resource_unavailable" is enabled, it is considered to be
     // available regardless of how much is requested.
     // 3) If effective resource usage and the requested amount fit within the available amount.
-    // The tolerance is there because a request must not wait for a younger one by a rounding error.
     return requested == 0
         || (allowOneActionOnResourceUnavailable && trackedUsage == 0)
-        || effectiveUsage + requested
-            <= available + (preventLocalStarvation ? ROUNDING_TOLERANCE : 0);
+        || effectiveUsage + requested <= available;
   }
 
   // Method will return true if all requested resources are considered to be available.
   @VisibleForTesting
   synchronized boolean areResourcesAvailable(ResourceSet resources) {
-    return areResourcesAvailable(resources, /* reserved= */ ImmutableMap.of());
-  }
-
-  private synchronized boolean areResourcesAvailable(
-      ResourceSet resources, Map<Object, Double> reserved) {
     Preconditions.checkNotNull(availableResources);
     // Comparison below is robust, since any calculation errors will be fixed
     // by the release() method.
 
     WorkerKey workerKey = resources.getWorkerKey();
-    if (workerKey != null && !isWorkerAvailable(workerKey, reserved)) {
+    if (workerKey != null && !this.workerPool.hasAvailableQuota(workerKey)) {
       return false;
     }
 
     if (allowOneActionOnResourceUnavailable
         && usedResources.isEmpty()
         && usedLocalTestCount == 0
-        && reserved.isEmpty()
         && resources.getLocalTestCount() > 0) {
       return true;
     }
 
-    if (!isLocalTestCountAvailable(resources.getLocalTestCount(), reserved)) {
+    int availableLocalTestCount = availableResources.getLocalTestCount();
+    if (!isAvailable(
+        availableLocalTestCount,
+        usedLocalTestCount,
+        usedLocalTestCount,
+        resources.getLocalTestCount())) {
       return false;
     }
 
     for (Map.Entry<String, Double> resource : resources.getResources().entrySet()) {
-      if (!isResourceAvailable(resource, reserved)) {
+      String key = resource.getKey();
+
+      if (key.equals(ResourceSet.CPU)) {
+        if (!isCpuAvailable(resource)) {
+          return false;
+        }
+        continue;
+      }
+      if (key.equals(ResourceSet.MEMORY)) {
+        if (!isMemoryAvailable(resource)) {
+          return false;
+        }
+        continue;
+      }
+      // Use only MIN_NECESSARY_RATIO of the resource value to check for
+      // allocation. This is necessary to account for the fact that most of the
+      // requested resource sets use pessimistic estimations. Note that this
+      // ratio is used only during comparison - for tracking we will actually
+      // mark whole requested amount as used.
+      double requested =
+          resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
+      double used = usedResources.getOrDefault(key, 0.0);
+      double available = availableResources.get(key);
+      if (!isAvailable(available, used, used, requested)) {
         return false;
       }
     }
     return true;
   }
 
-  private synchronized boolean isWorkerAvailable(
-      WorkerKey workerKey, Map<Object, Double> reserved) {
-    double reservedWorkers = reserved.getOrDefault(workerKey, 0.0);
-    if (reservedWorkers == 0) {
-      return workerPool.hasAvailableQuota(workerKey);
-    }
-    return workerPool.getMaxTotalPerKey(workerKey) - workerPool.getNumActive(workerKey)
-        > reservedWorkers;
-  }
-
-  private synchronized boolean isLocalTestCountAvailable(
-      int requested, Map<Object, Double> reserved) {
-    double used = usedLocalTestCount + reserved.getOrDefault(LOCAL_TEST_COUNT, 0.0);
-    return isAvailable(availableResources.getLocalTestCount(), used, used, requested);
-  }
-
-  private synchronized boolean isResourceAvailable(
-      Map.Entry<String, Double> resource, Map<Object, Double> reserved) {
+  synchronized boolean isCpuAvailable(Map.Entry<String, Double> resource) {
     String key = resource.getKey();
-    double reservedAmount = reserved.getOrDefault(key, 0.0);
-    double requested = getNeededAmount(resource, reserved);
-    return switch (key) {
-      case ResourceSet.CPU -> isCpuAvailable(requested, reservedAmount);
-      case ResourceSet.MEMORY -> isMemoryAvailable(requested, reservedAmount);
-      default -> {
-        double used = usedResources.getOrDefault(key, 0.0) + reservedAmount;
-        yield isAvailable(availableResources.get(key), used, used, requested);
-      }
-    };
-  }
 
-  private static double getNecessaryAmount(Map.Entry<String, Double> resource) {
-    // Use only MIN_NECESSARY_RATIO of the resource value to check for
-    // allocation. This is necessary to account for the fact that most of the
-    // requested resource sets use pessimistic estimations. Note that this
-    // ratio is used only during comparison - for tracking we will actually
-    // mark whole requested amount as used.
-    return resource.getValue()
-        * MIN_NECESSARY_RATIO.getOrDefault(resource.getKey(), DEFAULT_MIN_NECESSARY_RATIO);
-  }
-
-  private static double getNeededAmount(
-      Map.Entry<String, Double> resource, Map<Object, Double> reserved) {
-    // MIN_NECESSARY_RATIO would allow taking what is reserved for an older request.
-    return reserved.containsKey(resource.getKey())
-        ? resource.getValue()
-        : getNecessaryAmount(resource);
-  }
-
-  private synchronized boolean isCpuAvailable(double requested, double reserved) {
-    double available = availableResources.get(ResourceSet.CPU);
-    double used = usedResources.getOrDefault(ResourceSet.CPU, 0.0) + reserved;
+    double requested =
+        resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
+    double available = availableResources.get(key);
+    double used = usedResources.getOrDefault(key, 0.0);
 
     if (cpuLoadScheduling) {
       // Allow the first action past the cap when no local action is running.
@@ -1015,23 +793,27 @@ public class ResourceManager implements ResourceEstimator {
       return isAvailable(
           available,
           used,
-          windowEstimationCpu + machineLoadProvider.getCurrentCpuUsage() + reserved,
+          windowEstimationCpu + machineLoadProvider.getCurrentCpuUsage(),
           requested);
     }
 
     return isAvailable(available, used, used, requested);
   }
 
-  private synchronized boolean isMemoryAvailable(double requested, double reserved) {
-    double available = availableResources.get(ResourceSet.MEMORY);
-    double used = usedResources.getOrDefault(ResourceSet.MEMORY, 0.0) + reserved;
+  synchronized boolean isMemoryAvailable(Map.Entry<String, Double> resource) {
+    String key = resource.getKey();
+
+    double requested =
+        resource.getValue() * MIN_NECESSARY_RATIO.getOrDefault(key, DEFAULT_MIN_NECESSARY_RATIO);
+    double available = availableResources.get(key);
+    double used = usedResources.getOrDefault(key, 0.0);
 
     if (memoryLoadScheduling) {
       double currentUsage = machineLoadProvider.getCurrentMemoryUsageMb();
       if (currentUsage < 0) {
         return isAvailable(available, used, used, requested);
       }
-      double windowEstimation = windowEstimationMemory + reserved;
+      double windowEstimation = windowEstimationMemory;
       return isAvailable(available, used, windowEstimation + currentUsage, requested);
     }
 
@@ -1048,7 +830,7 @@ public class ResourceManager implements ResourceEstimator {
 
   // Latch which indicates the availability of resources. Also via this latch worker could be passed
   // when it's ready, or the reason why it couldn't be started.
-  static class ResourceLatch {
+  private static class ResourceLatch {
     private final CountDownLatch latch;
     private Worker worker;
     @Nullable private IOException failure;

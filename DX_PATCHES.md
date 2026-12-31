@@ -98,14 +98,6 @@ waits for all Merkle subtrees before it reports a failed one (#32567, as #33541)
 
 One commit per PR, its head adapted to the base where needed.
 
-- Give local actions each resource in the order in which they asked for it, with
-  `--experimental_prevent_local_action_starvation` (#33858). A request that didn't fit was passed by
-  every later one that did, so an action that needs 2 CPUs could wait until no more actions for 1
-  CPU came. With the flag, later requests only get what doesn't make it wait longer for the resource
-  that it is missing. Until it starts, others can use the memory, CPUs and extra resources that fit
-  next to it. Nothing is reserved for one that has to wait for the resource in any case. The cost:
-  resources can be idle until enough running actions have ended, which can make a build slower. Off
-  by default.
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
   runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
@@ -815,7 +807,7 @@ Filed upstream:
   being shut down".
 - Let waiting build actions go before waiting tests (#34076, issue #34075): local tests that wait
   for resources only get what the waiting build actions leave. In CI builds, two or three long tests
-  held the CPUs while 223 to 901 other actions waited. Independent of #33858.
+  held the CPUs while 223 to 901 other actions waited.
 - Kill a worker process that hasn't ended 10 seconds after SIGTERM (#34078, issue #34077). Bazel
   waited for it without a limit while it held the lock of the local resources, so no local action
   could start, and an interrupt didn't end the build. This may be the cause of a CI build that hung
@@ -874,15 +866,6 @@ Not filed yet:
   test suites), target patterns, packages, tags, output groups, primary outputs, output URIs and
   command lines. Non-ASCII names were encoded twice. The open #32111 covers the same fields; drop
   this patch when the base has it, or strings are converted twice.
-- Skip the waiting requests for local resources behind one for which the rest of its first resource,
-  such as its worker or the memory, is reserved. With
-  `--experimental_prevent_local_action_starvation`, each request and each release looked at all of
-  them. `10.0.0-dx16` grouped the requests by that resource instead, which made builds without the
-  flag and waiting tests a bit slower. With that version, `ResourceManager` took 0.8 s of the
-  server's CPU time instead of 5.1 s in a build with 39,077 processes, 6,215 of them local. The CPU
-  and wall time of the whole build didn't change measurably. This version was only measured in a
-  benchmark. All waiting tests are still visited if the number of test slots isn't limited. To be
-  filed on its own once #33858 has merged.
 - With Skymeld, plant the symlinks for lazily loaded packages once per external repository (branch
   `skymeld-noop-targets`). Every build submitted a task for each package to a pool of up to 200
   threads and waited for it, though most tasks had nothing to do. Threads now only start if a target
@@ -925,6 +908,14 @@ Dropped in dx6, with what replaces them:
 
 ## Dropped on 10.0
 
+Dropped after dx17:
+
+- Local resource reservation, `--experimental_prevent_local_action_starvation`
+  (bazelbuild/bazel#33858, closed): large actions started earlier, but builds got no faster. On
+  GitHub's Linux runners with 4 cores (10 pairs of runs, 100 small actions next to large ones), the
+  median wall time was 25.7 s without and 25.2 s with it for 7 large actions, and 26.1 s both ways
+  for one that 24 others wait for.
+
 Dropped after dx15:
 
 - Load all Starlark flags of a command together, so that flags in different repos share one fetch
@@ -948,7 +939,6 @@ Carried on 9.4.0-dxN, not here:
   - skipping only the repository cache entries in use (#33323): part of #33000;
   - removal of empty repo contents cache hash directories (#33310) and holding entry locks only
     during commands: the leases of #33172;
-  - local resource reservation: `--experimental_prevent_local_action_starvation` (#33858);
   - shared copies for the hard links of Windows worker sandboxes: `bazel-workers/_inputs`.
 - Project-specific flags and policies: `--rules_dx_requires_patched_bazel`,
   `--experimental_analyze_toolchain_declarations_once` (the fork's gate for #31301),

@@ -36,7 +36,6 @@ import com.google.devtools.common.options.EnumConverter;
 import com.google.devtools.common.options.Option;
 import com.google.devtools.common.options.OptionDocumentationCategory;
 import com.google.devtools.common.options.OptionEffectTag;
-import com.google.devtools.common.options.OptionMetadataTag;
 import com.google.devtools.common.options.OptionsBase;
 import com.google.devtools.common.options.OptionsClass;
 import com.google.devtools.common.options.OptionsParsingException;
@@ -608,22 +607,6 @@ public abstract class ExecutionOptions extends OptionsBase {
           "If set, allow at least one action to run even if the resource is not enough or"
               + " unavailable.")
   public abstract boolean getAllowOneActionOnResourceUnavailable();
-
-  @Option(
-      name = "experimental_prevent_local_action_starvation",
-      defaultValue = "false",
-      documentationCategory = OptionDocumentationCategory.EXECUTION_STRATEGY,
-      effectTags = {OptionEffectTag.EXECUTION},
-      metadataTags = {OptionMetadataTag.EXPERIMENTAL},
-      help =
-          "If set, the oldest waiting local action that is missing a resource, such as memory or"
-              + " CPUs, is only passed by others that don't make it wait longer for that resource."
-              + " Waiting build actions always go before waiting tests."
-              + " Otherwise, an action that needs several CPUs, for example, can wait for as long"
-              + " as there are actions that need only one. The cost: CPUs and other resources can"
-              + " be idle until enough running actions have ended for the action whose turn it is,"
-              + " even if other waiting actions could use them. This can make a build slower.")
-  public abstract boolean getPreventLocalActionStarvation();
 
   /**
    * Accepts a filesystem path, or boolean-like values selecting a default location or disabling the
