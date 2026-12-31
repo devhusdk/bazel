@@ -249,8 +249,8 @@ void ReleaseLock(LockHandle lock_handle);
 // until the program that ExecuteRunRequest runs has exited. On POSIX, that
 // program inherits the lock, and so do the processes it starts, unless they
 // close the file descriptor. A Bazel client among them closes it for the server
-// it starts, which would outlive the program. On Windows, this process keeps the lock, as it
-// waits for the program.
+// it starts, which would outlive the program. On Windows, this process keeps
+// the lock, as it waits for the program.
 // Returns false if the lock can't be taken; GetLastErrorString() has the
 // reason.
 bool HoldLockForRunRequest(const blaze_util::Path& path);

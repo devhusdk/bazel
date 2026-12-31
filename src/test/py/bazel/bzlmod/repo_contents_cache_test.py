@@ -15,6 +15,7 @@
 # pylint: disable=g-bad-todo
 # pylint: disable=g-long-ternary
 
+from concurrent import futures
 import hashlib
 import json
 import os
@@ -91,6 +92,61 @@ class RepoContentsCacheTest(test_base.TestBase):
     """
     while not condition():
       time.sleep(0.1)
+
+  def runBazelAndWaitForGc(self, args):
+    """Runs Bazel and waits until its server has run the idle cache GC.
+
+    The server logs to a named pipe. Reading from it blocks until the server
+    logs that the GC has ended, successfully or not, or the server has exited,
+    so this needs no time limit. Not for Windows, which has no such files.
+
+    Args:
+      args: the arguments of Bazel, without startup options.
+
+    Returns:
+      What the server logged during the GC.
+    """
+    log_dir = tempfile.mkdtemp(dir=self._tests_root)
+    pipe = os.path.join(log_dir, 'server_log')
+    os.mkfifo(pipe)
+    logging_config = os.path.join(log_dir, 'logging.properties')
+    with open(logging_config, 'w') as f:
+      f.write(
+          'handlers=java.util.logging.FileHandler\n'
+          'java.util.logging.FileHandler.pattern=%s\n'
+          'java.util.logging.FileHandler.formatter='
+          'java.util.logging.SimpleFormatter\n' % pipe
+      )
+    logging_flag = '-Djava.util.logging.config.file=' + logging_config
+    task = 'Repo contents cache garbage collection idle task '
+
+    def ReadUntilGcEnds(log):
+      gc_log = ''
+      for line in log:
+        if task + 'started' in line:
+          gc_log = line
+        elif gc_log:
+          gc_log += line
+          if task in line:
+            return gc_log
+      return gc_log + 'the server exited before the end of the GC'
+
+    # Without O_NONBLOCK, this would wait for the server to open the pipe.
+    read_fd = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+    os.set_blocking(read_fd, True)
+    # The reader sees the end of the file while nobody has the pipe open for
+    # writing, so keep it open until the server has it open or failed to start.
+    write_fd = os.open(pipe, os.O_WRONLY)
+    with open(read_fd, 'r') as log, futures.ThreadPoolExecutor(1) as executor:
+      # Read while the command runs: a full pipe would block the server.
+      gc_end = executor.submit(ReadUntilGcEnds, log)
+      try:
+        self.RunBazel(['--host_jvm_args=' + logging_flag] + args)
+      finally:
+        os.close(write_fd)
+      gc_log = gc_end.result()
+      self.assertIn(task + 'finished', gc_log)
+      return gc_log
 
   def repoDir(self, repo_name, cwd=None):
     _, stdout, _ = self.RunBazel(['info', 'output_base'], cwd=cwd)
@@ -1015,33 +1071,35 @@ class RepoContentsCacheTest(test_base.TestBase):
     return '--output_base=' + tempfile.mkdtemp(dir=self._tests_root)
 
   def addUnusedEntry(self):
-    """Adds an entry that no server uses and returns its contents directory.
+    """Adds two entries that no server uses and returns the contents of one.
 
-    It is deleted last, since it looks like the most recently used one.
+    The size limit deletes the most recently used entry first and then the
+    others, oldest first. So the returned one, which looks like the second most
+    recently used one, is deleted last.
     """
-    entry = os.path.join(self.repo_contents_cache, 'dx1', 'f' * 64)
-    contents = os.path.join(entry, '00000000-0000-0000-0000-000000000000')
-    os.makedirs(contents)
-    with open(os.path.join(contents, 'file'), 'wt') as f:
-      f.write('unused')
-    recorded_inputs = contents + '.recorded_inputs'
-    with open(recorded_inputs, 'wt'):
-      pass
-    os.utime(recorded_inputs, (4000000000, 4000000000))
+    for name, mtime in (('e', 4000000000), ('f', 3999999999)):
+      entry = os.path.join(self.repo_contents_cache, 'dx1', name * 64)
+      contents = os.path.join(entry, '00000000-0000-0000-0000-000000000000')
+      os.makedirs(contents)
+      with open(os.path.join(contents, 'file'), 'wt') as f:
+        f.write('unused')
+      recorded_inputs = contents + '.recorded_inputs'
+      with open(recorded_inputs, 'wt'):
+        pass
+      os.utime(recorded_inputs, (mtime, mtime))
     return contents
 
   def deleteUnusedEntries(self, command='help'):
-    """Deletes all entries that a check for free space may delete."""
+    """Deletes all entries that the size limit may delete."""
     unused = self.addUnusedEntry()
-    # No disk has this much free space.
     self.RunBazel([
         command,
-        self.privateRepositoryCache(),
-        '--repo_contents_cache_gc_min_free_space=1000000T',
+        '--repo_contents_cache_gc_max_size=1',
+        '--repo_contents_cache_gc_idle_delay=0',
     ])
     self.waitUntil(lambda: not os.path.exists(unused))
 
-  def testGc_minFreeSpace_deletesEntriesOfReposThatNoLongerExist(self):
+  def testGc_maxSize_deletesEntriesOfReposThatNoLongerExist(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')
     self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
@@ -1061,9 +1119,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
-  def testGc_minFreeSpace_deletesTheEntryOfARequestedRepoThatNoLongerExists(
-      self,
-  ):
+  def testGc_maxSize_deletesTheEntryOfARequestedRepoThatNoLongerExists(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')
     self.RunBazel(['build', '@foo//:haha'])
@@ -1081,7 +1137,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     self.assertFalse(os.path.exists(old_foo))
 
-  def testGc_minFreeSpace_keepsTheEntryOfARepoThatCameBack(self):
+  def testGc_maxSize_keepsTheEntryOfARepoThatCameBack(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')
     self.RunBazel(['build', '@foo//:haha'])
@@ -1097,7 +1153,7 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     self.assertTrue(os.path.exists(foo))
 
-  def testGc_minFreeSpace_newServerKeepsLinkedEntries_firstBuild(self):
+  def testGc_minFreeSpace_newServerKeepsLinkedEntries(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')
     self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
@@ -1123,7 +1179,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     _, _, stderr = self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
     self.assertNotIn('JUST FETCHED', '\n'.join(stderr))
 
-  def testGc_minFreeSpace_newServerKeepsLinkedEntries_infoFirst(self):
+  def testGc_maxSize_newServerKeepsLinkedEntries(self):
     self.setUpVersionedRepo()
     self.useVersion('1.0')
     self.RunBazel(['build', '@foo//:haha', '@bar//:haha'])
@@ -1487,8 +1543,7 @@ class RepoContentsCacheTest(test_base.TestBase):
     linked_repo = os.readlink(repo_dir)
 
     # Make the linked entry the older duplicate, which GC removes regardless of
-    # its age, as if another server were still using the other entry after the
-    # next command, which marks the linked entry as used when it ends.
+    # its age, as if another server had used the other entry later.
     entry_dir = os.path.dirname(linked_repo)
     (other_inputs,) = [
         os.path.join(entry_dir, name)
@@ -2106,35 +2161,32 @@ class RepoContentsCacheTest(test_base.TestBase):
     ]
     self.ScratchFile('repo.bzl', repo_bzl)
     self.RunBazel(['build', '@my_repo//:haha'])
-    repo_dir = self.repoDir('my_repo')
 
-    # An edit to the .bzl file that doesn't change what the repo contains
-    # fetches it again into a new entry, which the idle garbage collection
-    # makes share the contents with the first one.
+    # Fetches the same contents into a second entry.
     self.ScratchFile('repo.bzl', repo_bzl + ['# edited'])
-    self.RunBazel(['build', '@my_repo//:haha'])
-    self.RunBazel(
+    gc_log = self.runBazelAndWaitForGc(
         ['build', '--repo_contents_cache_gc_idle_delay=1ms', '@my_repo//:haha']
     )
 
     shared_dir = os.path.realpath(
         os.path.join(self.repo_contents_cache, 'dx1', '_shared')
     )
+    contents_dir = os.path.realpath(self.repoDir('my_repo'))
+    self.assertEqual(os.path.dirname(contents_dir), shared_dir, gc_log)
+    linked = [
+        recorded_inputs
+        for recorded_inputs in self.recordedInputsFiles()
+        if os.path.realpath(os.path.splitext(recorded_inputs)[0])
+        == contents_dir
+    ]
+    self.assertLen(linked, 2)
+    with open(os.path.join(contents_dir, 'sub/data')) as f:
+      self.assertEqual(f.read(), 'data')
 
-    # Runs no Bazel command, which would interrupt the garbage collection.
-    def SharesContents():
-      contents_dir = os.path.realpath(repo_dir)
-      # The cache also holds entries of other repos.
-      linked = [
-          recorded_inputs
-          for recorded_inputs in self.recordedInputsFiles()
-          if os.path.realpath(os.path.splitext(recorded_inputs)[0])
-          == contents_dir
-      ]
-      return len(linked) == 2 and os.path.dirname(contents_dir) == shared_dir
-
-    self.waitUntil(SharesContents)
-    with open(os.path.join(repo_dir, 'sub/data')) as f:
+    self.RunBazel(['vendor', '--vendor_dir=vendor', '--repo=@my_repo'])
+    with open(
+        os.path.join(self._test_cwd, 'vendor/+repo+my_repo/sub/data')
+    ) as f:
       self.assertEqual(f.read(), 'data')
 
   def testCachedRepoIsReadOnly(self):
@@ -2178,18 +2230,16 @@ class RepoContentsCacheTest(test_base.TestBase):
 
     # GC deletes the read-only entry.
     self.RunBazel(['clean', '--expunge'])
-    self.RunBazel([
+    self.runBazelAndWaitForGc([
         'build',
         '--repo_contents_cache_gc_max_age=1ms',
         '--repo_contents_cache_gc_idle_delay=1s',
         '@my_repo//:haha',
     ])
+    self.assertFalse(self.hasCacheEntry())
+    self.assertFalse(os.path.exists(contents_dir))
     trash_dir = os.path.join(self.repo_contents_cache, 'dx1', '_trash')
-    self.waitUntil(
-        lambda: not self.hasCacheEntry()
-        and not os.path.exists(contents_dir)
-        and not os.listdir(trash_dir)
-    )
+    self.assertEmpty(os.listdir(trash_dir))
 
   def testReadOnlyAndWritableEntriesAreSeparate(self):
     if self.IsWindows():

@@ -1303,8 +1303,8 @@ bool HoldLockForRunRequest(const blaze_util::Path& path) {
     SetLastError(lock_error);
     return false;
   }
-  // Leave the handle open. ExecuteProgram exits together with the program, whose
-  // job object doesn't let any process it started live longer.
+  // Leave the handle open. ExecuteProgram exits together with the program,
+  // whose job object doesn't let any process it started live longer.
   return true;
 }
 

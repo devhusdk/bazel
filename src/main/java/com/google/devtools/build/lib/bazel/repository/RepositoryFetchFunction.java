@@ -422,7 +422,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
       // Fetching replaces the state that explains why it was necessary, so that a later command
       // can't find out. The profile is written by default and keeps the reason.
       logFetchEvent("Fetching %s: %s".formatted(repositoryName, String.join("; ", fetchReasons)));
-      // The fetch replaces what the repo links to, so the check below may delete that.
+      // The fetch replaces what the repo links to, also if it fails.
       repoContentsCache.forgetLinkOnDisk(repositoryName.getName());
       // Downloads check this too, but a repo rule can also write much without one, for example by
       // cloning a Git repository.
@@ -546,9 +546,10 @@ public final class RepositoryFetchFunction implements SkyFunction {
       return new Success(Root.fromPath(repoRoot), excludeRepoFromVendoring);
     }
 
-    boolean repoRootExists;
+    boolean isUsable;
     try {
-      repoRootExists = repoRoot.exists();
+      isUsable =
+          repoContentsCache.useLinkedEntryWithoutFetching(repositoryName.getName(), repoRoot);
     } catch (IOException e) {
       throw new RepositoryFunctionException(
           new IOException(
@@ -560,8 +561,7 @@ public final class RepositoryFetchFunction implements SkyFunction {
 
     // A repo that links to a cache entry that is gone can't be used. One that links to an entry in
     // the layout of older Bazel versions is used like any other repo that isn't up-to-date.
-    if (!repoRootExists
-        || !repoContentsCache.useLinkedEntryWithoutFetching(repositoryName.getName(), repoRoot)) {
+    if (!isUsable) {
       // The repository isn't on the file system, there is nothing we can do.
       throw new RepositoryFunctionException(
           new IOException(

@@ -31,7 +31,6 @@ public final class UnreportedFreeSpaceTest {
         /* minFreeSpace= */ 10_000,
         /* usableAtStart= */ 9_000,
         /* usable= */ 9_000,
-        /* missing= */ 0,
         /* deleted= */ 1_000);
 
     assertThat(unreported.missing(10_000, 9_000)).isEqualTo(0);
@@ -46,7 +45,6 @@ public final class UnreportedFreeSpaceTest {
         /* minFreeSpace= */ 10_000,
         /* usableAtStart= */ 2_000,
         /* usable= */ 2_000,
-        /* missing= */ 0,
         /* deleted= */ 8_000);
 
     assertThat(unreported.missing(10_000, 2_000)).isEqualTo(0);
@@ -59,7 +57,6 @@ public final class UnreportedFreeSpaceTest {
         /* minFreeSpace= */ 10_000,
         /* usableAtStart= */ 9_000,
         /* usable= */ 7_000,
-        /* missing= */ 0,
         /* deleted= */ 1_000);
 
     assertThat(unreported.missing(10_000, 7_000)).isEqualTo(2_000);
@@ -72,7 +69,6 @@ public final class UnreportedFreeSpaceTest {
         /* minFreeSpace= */ 10_000,
         /* usableAtStart= */ 7_000,
         /* usable= */ 8_500,
-        /* missing= */ 0,
         /* deleted= */ 3_000);
 
     assertThat(unreported.missing(10_000, 8_500)).isEqualTo(1_500);

@@ -100,10 +100,11 @@ One commit per PR, its head adapted to the base where needed.
 
 - Repo contents cache GC: make read-only entries with identical contents share one copy (#33528).
   Goes on top of #33316 and `--repo_contents_cache_gc_min_free_space` below. Unlike upstream, it
-  runs after the size limit, links entries of one size at a time, largest first, and goes on hashing
-  an entry where it was interrupted. Both the size limit and the free space limit delete a shared
-  copy only together with all entries that link it. Read-only entries are in `dx1/_read_only_<hash>`
-  and shared copies in `dx1/_shared`.
+  runs after the size limit and goes on hashing an entry where it was interrupted, and both the size
+  limit and the free space limit keep or delete all entries that link a shared copy together. The
+  check for free disk space (#33899) counts a shared copy once and first deletes those that no entry
+  links anymore. Read-only entries are in `dx1/_read_only_<hash>` and shared copies in
+  `dx1/_shared`.
 - The entries of the repo contents cache live in the layout directory `dx1`. Upstream uses `v2`
   (#33172) and may use `v3` later with another protocol, so the fork has a name of its own. Earlier
   releases used `v2` (9.4.0-dxN from dx7 on with per-entry `.lock` files, 10.0.0rc4-dx1 to dx5 with
@@ -119,6 +120,8 @@ One commit per PR, its head adapted to the base where needed.
   `--repo_contents_cache`, also if the cache is disabled now, so that another server's garbage
   collection keeps them while a command uses them (#33172). The earlier cache can be in a
   subdirectory of the current one, or be the same one under another name, such as a symlink to it.
+  The limits on the size and the free space compare what repos link by the ID of the entry, so they
+  recognize it under another name of the cache too.
   An entry in a cache that can't be locked, such as a read-only one, is used without a lease.
 - Remote repo contents cache: keep files and symlinks in place while prefetching them (#31442),
   reproduce symlink loops (#31444), only cache repos whose symlinks can be reproduced on the local
@@ -182,7 +185,8 @@ One commit per PR, its head adapted to the base where needed.
 - Only mark repo contents cache entries as used in commands that analyze (#33448), adapted to the
   entry leases of #33172.
 - `--experimental_repo_contents_cache_read_only` (#33316): make the repos that move into the repo
-  contents cache read-only. Off by default. Goes on top of #33172.
+  contents cache read-only. If that fails, the files it changed get their old modes back and a
+  warning is shown. Off by default. Goes on top of #33172.
 - Fix query crashes on a failing module extension (#33494).
 - Wait for a server that is shutting down instead of killing it (#33495).
 - Avoid invalidating unchanged symlinks to trusted remote outputs (#31730).

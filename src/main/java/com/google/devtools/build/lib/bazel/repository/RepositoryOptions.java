@@ -144,13 +144,11 @@ public abstract class RepositoryOptions extends OptionsBase {
           is open on Windows. The cache can then stay larger. If this server added an entry, the
           size is checked again after each of its commands. A warning names the size if linked
           entries caused it. The size is the total apparent size of the files in the entries, so
-          files hard-linked into an entry, for example with
-          --experimental_repository_cache_hardlinks, count in full even though they take no extra
-          disk space. Entries of Bazel versions that use the previous layout of the cache count too,
-          except while a command uses them. With --experimental_repo_contents_cache_read_only,
-          entries with identical contents count once, but only after garbage collection has made
-          them share these, which it does last. The limit has no effect with --batch. If set to
-          zero, the size is not limited.
+          each name of a hard-linked file, as tar archives can contain, counts in full. Entries of
+          Bazel versions that use the previous layout of the cache count too, except while a command
+          uses them. With --experimental_repo_contents_cache_read_only, entries with identical
+          contents count once, but only after garbage collection has made them share these, which it
+          does last. The limit has no effect with --batch. If set to zero, the size is not limited.
           """)
   public abstract long getRepoContentsCacheGcMaxSize();
 

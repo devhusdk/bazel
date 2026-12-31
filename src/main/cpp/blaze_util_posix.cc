@@ -351,10 +351,10 @@ void ExecuteServerJvm(const blaze_util::Path& exe,
   ExecuteProgram(exe, server_jvm_args, run_in_user_cgroup);
 }
 
-// Names the locks that HoldLockForRunRequest took for a program, and so also for
-// the Bazel clients it starts, as space-separated <fd>:<device>:<inode>. With
-// the device and inode, a file descriptor that the program closed and reused
-// isn't mistaken for a lock.
+// Names the locks that HoldLockForRunRequest took for a program, and so also
+// for the Bazel clients it starts, as space-separated <fd>:<device>:<inode>.
+// With the device and inode, a file descriptor that the program closed and
+// reused isn't mistaken for a lock.
 static const char kRunLocksEnv[] = "BAZEL_RUN_LOCKS";
 
 // The locks that this process took, in the format above.

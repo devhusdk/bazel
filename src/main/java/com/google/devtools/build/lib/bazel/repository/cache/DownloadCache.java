@@ -312,7 +312,6 @@ public class DownloadCache {
               minFreeSpace,
               usableAtStart,
               usableSpace.of(root),
-              Math.max(0, missing - freed),
               unreported.bytes() + freed);
         }
       } catch (LockAlreadyHeldException e) {
