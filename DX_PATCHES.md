@@ -896,6 +896,12 @@ Not filed yet:
   Ordinary Java builds showed no gain: their medians were 1.2% and 1.3% higher, with too few builds
   to say why. Measured on master with an earlier version that ended the workers one after another,
   not with this base.
+- Compress build events of at least 32 KB with zstd while they wait for the acknowledgement of the
+  Build Event Service (#34192). Some services acknowledge only at the end, so Bazel kept all sent events in
+  memory: in one CI build, 509,717 events took 1,216 MB, a third of the live heap. A resend sends
+  the same bytes, and without zstd the events stay uncompressed. Related: issue #20579. Adapted: the
+  base already keeps bytes instead of messages, so only the compression is new. Not measured with
+  this base.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

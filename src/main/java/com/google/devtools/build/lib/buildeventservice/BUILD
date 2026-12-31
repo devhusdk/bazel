@@ -72,6 +72,7 @@ java_library(
         "//third_party/java/guava:concurrent",
         "//third_party/java/guava:eventbus",
         "//third_party/java/jsr305_annotations",
+        "//third_party/java/zstd_jni",
     ],
 )
 

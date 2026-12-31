@@ -29,12 +29,17 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
+import com.google.common.testing.GcFinalization;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.devtools.build.lib.buildeventservice.client.BuildEventServiceClient;
 import com.google.devtools.build.lib.buildeventservice.client.BuildEventServiceProtoUtil;
 import com.google.devtools.build.lib.buildeventservice.client.CommandContext;
+import com.google.devtools.build.lib.buildeventservice.client.LifecycleEvent;
 import com.google.devtools.build.lib.buildeventservice.client.LifecycleEvent.InvocationStatus;
+import com.google.devtools.build.lib.buildeventservice.client.StreamEvent;
 import com.google.devtools.build.lib.buildeventstream.ArtifactGroupNamer;
 import com.google.devtools.build.lib.buildeventstream.BuildCompletingEvent;
 import com.google.devtools.build.lib.buildeventstream.BuildEvent;
@@ -76,8 +81,10 @@ import io.grpc.Status;
 import io.netty.util.AbstractReferenceCounted;
 import io.netty.util.ReferenceCounted;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -89,7 +96,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
@@ -967,6 +976,42 @@ public abstract class AbstractBuildEventServiceTransportTest extends FoundationT
     verify(uploader, Mockito.times(2)).upload(anyMap());
   }
 
+  @Test(timeout = TIMEOUT_MILLIS)
+  public void largeUnackedEvent_isNotRetainedAndIsResentUnchanged() throws Exception {
+    BuildEvent large = ProgressEvent.progressUpdate(1, "some output\n".repeat(100_000), null);
+    AckWithholdingClient client = new AckWithholdingClient();
+    BuildEventServiceTransport transport =
+        newBuildEventServiceTransport(
+            client,
+            /* publishLifecycleEvents= */ false,
+            Duration.ZERO,
+            new LocalFilesArtifactUploader());
+    transport.sendBuildEvent(started);
+    transport.sendBuildEvent(large);
+    transport.sendBuildEvent(success);
+    ListenableFuture<Void> closeFuture = transport.close();
+
+    AckWithholdingClient.Stream firstStream = client.streams.take();
+    firstStream.halfClosed.get();
+    GcFinalization.awaitClear(firstStream.payloads.get(1));
+    firstStream.status.set(new FakeStreamStatus(/* isOk= */ false));
+
+    AckWithholdingClient.Stream secondStream = client.streams.take();
+    secondStream.halfClosed.get();
+    secondStream.ackAll();
+    closeFuture.get();
+
+    assertThat(firstStream.payloadHashes)
+        .containsExactly(
+            sha256(started.asStreamProto(buildEventContext).toByteArray()),
+            sha256(large.asStreamProto(buildEventContext).toByteArray()),
+            sha256(success.asStreamProto(buildEventContext).toByteArray()))
+        .inOrder();
+    assertThat(secondStream.payloadHashes)
+        .containsExactlyElementsIn(firstStream.payloadHashes)
+        .inOrder();
+  }
+
   /**
    * Tests that sending ACKS out of order or for non-existing events fails the upload without
    * retries, as this signals a bug in the server code.
@@ -1072,6 +1117,85 @@ public abstract class AbstractBuildEventServiceTransportTest extends FoundationT
         .commandContext(COMMAND_CONTEXT)
         .commandStartTime(COMMAND_START_TIME)
         .build();
+  }
+
+  private static HashCode sha256(byte[] bytes) {
+    return Hashing.sha256().hashBytes(bytes);
+  }
+
+  private record FakeStreamStatus(boolean isOk) implements BuildEventServiceClient.StreamStatus {
+    @Override
+    public boolean isRetriable() {
+      return !isOk;
+    }
+
+    @Override
+    public boolean isFailedPrecondition() {
+      return false;
+    }
+
+    @Override
+    public String getErrorMessage() {
+      return isOk ? "OK" : "UNAVAILABLE";
+    }
+  }
+
+  /** A client that sends ACKs only when asked to and doesn't keep the events it is given. */
+  private static final class AckWithholdingClient implements BuildEventServiceClient {
+    private final BlockingQueue<Stream> streams = new LinkedBlockingQueue<>();
+
+    @Override
+    public StreamContext openStream(CommandContext commandContext, AckCallback callback) {
+      Stream stream = new Stream(callback);
+      streams.add(stream);
+      return stream;
+    }
+
+    @Override
+    public void publish(CommandContext commandContext, LifecycleEvent lifecycleEvent) {}
+
+    @Override
+    public void shutdown() {}
+
+    private static final class Stream implements StreamContext {
+      private final AckCallback ackCallback;
+      private final List<Long> sequenceNumbers = new ArrayList<>();
+      private final List<HashCode> payloadHashes = new ArrayList<>();
+      private final List<WeakReference<byte[]>> payloads = new ArrayList<>();
+      private final SettableFuture<Void> halfClosed = SettableFuture.create();
+      private final SettableFuture<StreamStatus> status = SettableFuture.create();
+
+      Stream(AckCallback ackCallback) {
+        this.ackCallback = ackCallback;
+      }
+
+      void ackAll() {
+        sequenceNumbers.forEach(ackCallback::apply);
+        status.set(new FakeStreamStatus(/* isOk= */ true));
+      }
+
+      @Override
+      public ListenableFuture<StreamStatus> getStatus() {
+        return status;
+      }
+
+      @Override
+      public void sendOverStream(StreamEvent streamEvent) {
+        sequenceNumbers.add(streamEvent.sequenceNumber());
+        if (streamEvent instanceof StreamEvent.BazelEvent bazelEvent) {
+          payloadHashes.add(sha256(bazelEvent.payload()));
+          payloads.add(new WeakReference<>(bazelEvent.payload()));
+        }
+      }
+
+      @Override
+      public void halfCloseStream() {
+        halfClosed.set(null);
+      }
+
+      @Override
+      public void abortStream(AbortReason reason, @Nullable String description) {}
+    }
   }
 
   private static final class BuildEventWithFiles implements BuildEvent {

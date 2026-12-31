@@ -15,7 +15,10 @@ package com.google.devtools.build.lib.buildeventservice;
 
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static java.util.concurrent.TimeUnit.MINUTES;
 
+import com.github.luben.zstd.Zstd;
+import com.github.luben.zstd.ZstdException;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Throwables;
@@ -107,8 +110,46 @@ public final class BuildEventServiceUploader implements Runnable {
     /** Tells the event loop that this is the last event of the stream. */
     record SendLastBuildEvent(long sequenceNumber, Instant creationTime) implements Command {}
 
-    /** Tells the event loop to retransmit a serialized build event. */
-    record SendSerializedBuildEvent(StreamEvent request) implements Command {}
+    /**
+     * Tells the event loop to retransmit a serialized build event.
+     *
+     * @param uncompressedSize the size of the event's payload if it is compressed, otherwise 0
+     */
+    record SendSerializedBuildEvent(StreamEvent event, int uncompressedSize) implements Command {
+      private static final int MIN_SIZE_TO_COMPRESS = 32 * 1024;
+
+      static SendSerializedBuildEvent create(StreamEvent event) {
+        if (event instanceof StreamEvent.BazelEvent bazelEvent
+            && bazelEvent.payload().length >= MIN_SIZE_TO_COMPRESS) {
+          try {
+            byte[] compressed = Zstd.compress(bazelEvent.payload());
+            return new SendSerializedBuildEvent(
+                new BazelEventImpl(
+                    bazelEvent.eventTime(), bazelEvent.sequenceNumber(), compressed),
+                bazelEvent.payload().length);
+          } catch (ZstdException | LinkageError e) {
+            // LinkageError: the zstd library couldn't be unpacked to the temporary directory.
+            logger.atWarning().withCause(e).atMostEvery(1, MINUTES).log(
+                "Keeping a large build event uncompressed");
+          }
+        }
+        return new SendSerializedBuildEvent(event, /* uncompressedSize= */ 0);
+      }
+
+      StreamEvent request() {
+        if (uncompressedSize > 0 && event instanceof StreamEvent.BazelEvent bazelEvent) {
+          return new BazelEventImpl(
+              bazelEvent.eventTime(),
+              bazelEvent.sequenceNumber(),
+              Zstd.decompress(bazelEvent.payload(), uncompressedSize));
+        }
+        return event;
+      }
+
+      long sequenceNumber() {
+        return event.sequenceNumber();
+      }
+    }
 
     /**
      * Tells the event loop to notify the future when all previous events have been acknowledged.
@@ -506,14 +547,14 @@ public final class BuildEventServiceUploader implements Runnable {
                     sendRegularBuildEventCmd.creationTime(),
                     sendRegularBuildEventCmd.sequenceNumber(),
                     serializedRegularBuildEvent.toByteArray());
-            ackQueue.addLast(new Command.SendSerializedBuildEvent(bazelEvent));
+            ackQueue.addLast(Command.SendSerializedBuildEvent.create(bazelEvent));
             streamContext.sendOverStream(bazelEvent);
           }
           case Command.SendSerializedBuildEvent sendSerializedBuildEvent -> {
             ackQueue.addLast(sendSerializedBuildEvent);
-            streamContext.sendOverStream(sendSerializedBuildEvent.request);
+            streamContext.sendOverStream(sendSerializedBuildEvent.request());
             // Re-close the stream if we are re-sending the last event.
-            if (sendSerializedBuildEvent.request instanceof StreamEvent.StreamFinished) {
+            if (sendSerializedBuildEvent.event instanceof StreamEvent.StreamFinished) {
               halfCloseEventUploadingStream();
             }
           }
@@ -523,7 +564,7 @@ public final class BuildEventServiceUploader implements Runnable {
             var streamFinishedEvent =
                 new StreamFinishedImpl(
                     sendLastBuildEventCmd.creationTime(), sendLastBuildEventCmd.sequenceNumber());
-            ackQueue.addLast(new Command.SendSerializedBuildEvent(streamFinishedEvent));
+            ackQueue.addLast(Command.SendSerializedBuildEvent.create(streamFinishedEvent));
             streamContext.sendOverStream(streamFinishedEvent);
             halfCloseEventUploadingStream();
           }
@@ -531,7 +572,7 @@ public final class BuildEventServiceUploader implements Runnable {
             if (ackQueue.isEmpty()) {
               quiesceCmd.future().set(null);
             } else {
-              long targetSeqNum = ackQueue.peekLast().request.sequenceNumber();
+              long targetSeqNum = ackQueue.peekLast().sequenceNumber();
               // BES backend holds back the ACK for the last build event in an open stream
               // (b/73904614). If only one event is in ackQueue, that single event is the held ACK,
               // so all prior events are already acknowledged.
@@ -547,14 +588,14 @@ public final class BuildEventServiceUploader implements Runnable {
             if (!ackQueue.isEmpty()) {
               Command.SendSerializedBuildEvent expected = ackQueue.removeFirst();
               long actualSeqNum = ackReceivedCmd.sequenceNumber();
-              if (expected.request.sequenceNumber() == actualSeqNum) {
+              if (expected.sequenceNumber() == actualSeqNum) {
                 acksReceived++;
               } else {
                 ackQueue.addFirst(expected);
                 String message =
                     String.format(
                         "expected ACK with seqNum=%d but received ACK with seqNum=%d",
-                        expected.request.sequenceNumber(), actualSeqNum);
+                        expected.sequenceNumber(), actualSeqNum);
                 logger.atInfo().log("%s", message);
                 streamContext.abortStream(AbortReason.FAILED_PRECONDITION, message);
               }
@@ -571,8 +612,7 @@ public final class BuildEventServiceUploader implements Runnable {
               // or if targetSeqNum has reached the head of ackQueue (accounting for the withheld
               // ACK per b/73904614).
               if (ackQueue.isEmpty()
-                  || ackQueue.peekFirst().request.sequenceNumber()
-                      >= pendingQuiesce.targetSeqNum()) {
+                  || ackQueue.peekFirst().sequenceNumber() >= pendingQuiesce.targetSeqNum()) {
                 pendingQuiesce.future().set(null);
                 pendingQuiesce = null;
               }
