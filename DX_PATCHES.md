@@ -207,7 +207,6 @@ One commit per PR, its head adapted to the base where needed.
 - Skip package lookups that globs already answer (#33654, fixes #33653), reworked: the PR's head
   checks directory listings instead of the states of the BUILD files, so it can miss that a BUILD
   file was added to a fetched repo, and it fails on a subpackage that can't be listed.
-- Key persistent workers on the paths of their tool files (#33642, fixes #33641).
 - Only treat inputs as lost if the cache can't provide them and report why (#33821, issue #33842;
   idea from #30759, which lets the build fail when the cache is unavailable, while this one still
   recreates the inputs).
