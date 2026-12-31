@@ -902,6 +902,10 @@ Not filed yet:
   the same bytes, and without zstd the events stay uncompressed. Related: issue #20579. Adapted: the
   base already keeps bytes instead of messages, so only the compression is new. Not measured with
   this base.
+- Remember finished downloads by the exec path that the input already holds, not by a new absolute
+  path (#34197). In one CI build these entries, with those of finished uploads, held 122 MB. For 200,000
+  files on master, each kept 24 bytes instead of 288, and a symlink with its target 208 instead of
+  328. Files outside the exec root still have an absolute path. Not measured with this base.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 

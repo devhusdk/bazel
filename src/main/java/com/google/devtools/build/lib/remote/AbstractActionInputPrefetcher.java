@@ -14,6 +14,7 @@
 package com.google.devtools.build.lib.remote;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -105,7 +106,8 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
       Striped.lazyWeakReadWriteLock(Integer.MAX_VALUE);
 
   private final Reporter reporter;
-  private final AsyncTaskCache.NoResult<Path> downloadCache = AsyncTaskCache.NoResult.create();
+  private final AsyncTaskCache.NoResult<PathFragment> downloadCache =
+      AsyncTaskCache.NoResult.create();
   private final TempPathGenerator tempPathGenerator;
   private final OutputPermissions outputPermissions;
   private final ConcurrentArtifactPathTrie rewoundActionOutputs = new ConcurrentArtifactPathTrie();
@@ -563,7 +565,8 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
       var plantSymlinks =
           concat(
               Lists.transform(
-                  ImmutableSet.copyOf(symlinks.reverse()).asList(), this::plantSymlink));
+                  ImmutableSet.copyOf(symlinks.reverse()).asList(),
+                  symlink -> plantSymlink(symlink, input)));
 
       for (var symlink : symlinks) {
         // A symlink may be located at an ancestor of the path, e.g. at the root of the tree
@@ -866,7 +869,7 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
                                         permissionsMode))));
 
     return downloadCache.execute(
-        finalPath,
+        downloadKey(finalPath, input.getExecPath()),
         Completable.defer(
             () -> {
               if (shouldDownloadFile(finalPath, metadata)) {
@@ -1053,11 +1056,11 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
     }
   }
 
-  private Completable plantSymlink(Symlink symlink) {
+  private Completable plantSymlink(Symlink symlink, ActionInput input) {
     Path linkPath = symlink.linkPath().forHostFileSystem();
     boolean inExecRoot = symlink.linkPath().asFragment().startsWith(execRoot.asFragment());
     return downloadCache.execute(
-        linkPath,
+        downloadKey(linkPath, input.getExecPath()),
         Completable.defer(
             () -> {
               Path parentDir = checkNotNull(linkPath.getParentDirectory());
@@ -1215,26 +1218,43 @@ public abstract class AbstractActionInputPrefetcher implements ActionInputPrefet
   }
 
   /**
+   * Returns the path relative to the exec root if it lies below it, or else the absolute path.
+   * Prefers the given {@code execPath} instance over an equal copy, as the cache retains the key.
+   */
+  private PathFragment downloadKey(Path path, PathFragment execPath) {
+    PathFragment key = path.asFragment();
+    if (key.startsWith(execRoot.asFragment())) {
+      key = key.relativeTo(execRoot.asFragment());
+    }
+    return key.equals(execPath) ? execPath : key;
+  }
+
+  private ImmutableSet<Path> downloadPaths(ImmutableSet<PathFragment> keys) {
+    return keys.stream()
+        .map(key -> execRoot.getRelative(key).forHostFileSystem())
+        .collect(toImmutableSet());
+  }
+
+  /**
    * Forgets about completed downloads of the given paths so that the next prefetch of each of them
    * verifies it against the local file system instead of assuming that it is still in place.
    */
   public void invalidateDownloads(Iterable<PathFragment> execPaths) {
     for (PathFragment path : execPaths) {
-      // Downloads are written to the actual host file system, not any overlays.
-      downloadCache.invalidate(execRoot.getRelative(path).forHostFileSystem());
+      downloadCache.invalidate(downloadKey(execRoot.getRelative(path), path));
     }
   }
 
   public ImmutableSet<Path> downloadedFiles() {
-    return downloadCache.getFinishedTasks();
+    return downloadPaths(downloadCache.getFinishedTasks());
   }
 
   public ImmutableSet<Path> downloadsInProgress() {
-    return downloadCache.getInProgressTasks();
+    return downloadPaths(downloadCache.getInProgressTasks());
   }
 
   @VisibleForTesting
-  AsyncTaskCache.NoResult<Path> getDownloadCache() {
+  AsyncTaskCache.NoResult<PathFragment> getDownloadCache() {
     return downloadCache;
   }
 
