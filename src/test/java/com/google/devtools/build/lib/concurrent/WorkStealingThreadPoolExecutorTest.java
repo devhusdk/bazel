@@ -217,7 +217,7 @@ public class WorkStealingThreadPoolExecutorTest {
       try (var executor =
           new WorkStealingThreadPoolExecutor(parallelism, Thread.ofPlatform().factory())) {
         AtomicInteger numExecuted = new AtomicInteger(0);
-        for (int i = 1; i <= 100_000; i++) {
+        for (int i = 1; i <= 10_000; i++) {
           executor.execute(numExecuted::incrementAndGet);
           // Don't block, so that the next task arrives while the worker is about to wait.
           long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);

@@ -745,13 +745,14 @@ Filed upstream:
   contents (`--noexperimental_inmemory_sandbox_stashes`, and sandboxed multiplex workers), creating
   an empty input such as an implicit `__init__.py` emptied the target of a symlink that an earlier
   action had left in its place.
-- Only read the directories of a worker's sandbox that changed since its last request (on top of
-  #33997 above). Every request read each input symlink again. The in-memory contents are now used
-  by all sandboxed singleplex workers. `--experimental_worker_sandbox_inmemory_tracking` now takes
-  `[mnemonic=]value`, so `=false` turns them off, and a mnemonic alone is an error. Changes that the
-  worker process makes while its sandbox is prepared, or after the clock was set back, are now found
-  at the next request, copies of the targets of input symlinks are made again, and a directory that
-  two inputs spell differently on a case-insensitive file system is read in full.
+- Only read the directories of a worker's sandbox that changed since its last request (#34179 and
+  #34180, issue #34178, on top of #33997 above). Every request read each input symlink again. The
+  in-memory contents are now used by all sandboxed singleplex workers.
+  `--experimental_worker_sandbox_inmemory_tracking` now takes `[mnemonic=]value`, so `=false` turns
+  them off, and a mnemonic alone is an error. Changes that the worker process makes while its
+  sandbox is prepared, or after the clock was set back, are now found at the next request, copies of
+  the targets of input symlinks are made again, and a directory that two inputs spell differently on
+  a case-insensitive file system is read in full.
 - Collect garbage in the repository cache at the end of a command too if the server has stored an
   entry since it last started to, and delete leftover trash after any other command (#33989).
   Servers that run one command after the other never reach the idle delay, so the limits weren't
@@ -841,6 +842,12 @@ Filed upstream:
 - Report a missing module with the failure code `MODULE_NOT_FOUND` instead of `BAD_MODULE` (#34135,
   issue #34134). The error that shows the dependency chain replaced the code. The exit code stays
   48.
+- Look for tasks to steal in the thread pool of `--experimental_async_execution` only if it has
+  queued tasks (#34177, issue #34176). Each of its 5,000 workers looked at all other queues before it
+  went idle. For a build of one action on a GitHub runner, that is 1.6 s instead of 5.2 s of server
+  CPU time and 0.9 s instead of 1.8 s of wall time (medians of 12 pairs, on master); a large build
+  saves about as much, which doesn't show there. #33687 fixes the order of the same scan and will
+  conflict in a small way.
 
 Not filed yet:
 
@@ -877,11 +884,6 @@ Not filed yet:
   and wall time of the whole build didn't change measurably. This version was only measured in a
   benchmark. All waiting tests are still visited if the number of test slots isn't limited. To be
   filed on its own once #33858 has merged.
-- Look for tasks to steal in the thread pool of `--experimental_async_execution` only if it has
-  queued tasks (branch `idle-workers-skip-scan-up`). Each of its 5,000 workers looked at all other
-  queues before it went idle. The scan was 1.5% of the samples in a CPU profile of a warm CI build.
-  That is a share of the profile, not a measured saving. #33687 fixes the order of the same scan and
-  will conflict in a small way.
 - With Skymeld, plant the symlinks for lazily loaded packages once per external repository (branch
   `skymeld-noop-targets`). Every build submitted a task for each package to a pool of up to 200
   threads and waited for it, though most tasks had nothing to do. Threads now only start if a target
