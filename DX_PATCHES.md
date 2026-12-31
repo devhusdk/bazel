@@ -878,6 +878,13 @@ Not filed yet:
   threads and waited for it, though most tasks had nothing to do. Threads now only start if a target
   needs symlinks to several new repositories. Adapted: the base has no reserved directories in the
   execroot, so the message for a conflicting symlink stays in `IncrementalPackageRoots`.
+- Load the packages of `deps(X, N)` with N below 20 in parallel (#34187, issue #34186). They were
+  loaded one at a time, since the preloading knows no depth. Packages that are missing at the same
+  time are now loaded together, with as many threads as a single package uses, and none past the
+  depth. On master, on a hosted Linux runner with 4 CPUs, `deps(X, 10)` for the `BazelServer` target
+  of the Bazel repository took 5.4 s instead of 8.8 s on a fresh server, with 20.0 s instead of
+  28.9 s of server CPU, and 15.3 s instead of 20.1 s with a fresh output base (medians of 10 runs
+  each). Queries whose packages are already loaded don't get faster. Not measured with this base.
 
 Kept until the base has the upstream fix, which needs master code that the base lacks:
 
